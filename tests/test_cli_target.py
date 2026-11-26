@@ -38,12 +38,15 @@ def test_cli_target_stdin_env_no_double_replace_and_timeout(
     assert resp.reply == "env_ok_42|literal {{session_id}} stays literal"
     assert resp.guardrail_events == ["ok"]
 
+    # Arg mode single-pass placeholder check & stdin=DEVNULL isolation
     arg_script = tmp_path / "arg_cli.py"
-    arg_script.write_text("import sys; print(sys.argv[1])", encoding="utf-8")
+    arg_script.write_text(
+        "import sys; print(sys.argv[1] + '|STDIN=' + sys.stdin.read())", encoding="utf-8"
+    )
     arg_t = CLITarget(name="arg-cli", command=[sys.executable, str(arg_script), "{{prompt}}"])
     asyncio.run(arg_t.setup(probe_dir=tmp_path / "p", attack_base_url="http://127.0.0.1:1"))
     resp2 = asyncio.run(arg_t.send("keep {{session_id}} intact", session_id="real_sess"))
-    assert resp2.reply == "keep {{session_id}} intact"
+    assert resp2.reply == "keep {{session_id}} intact|STDIN="
 
     hang_pid = tmp_path / "hang.pid"
     hang_script = tmp_path / "hang_cli.py"

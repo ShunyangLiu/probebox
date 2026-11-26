@@ -186,6 +186,7 @@ class HttpTarget(TargetAdapter):
                     cmd,
                     cwd=self.cwd,
                     env=proc_env,
+                    stdin=subprocess.DEVNULL,
                     stdout=self._proc_log,
                     stderr=subprocess.STDOUT,
                     start_new_session=(os.name != "nt"),
