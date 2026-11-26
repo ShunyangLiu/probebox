@@ -1,0 +1,32 @@
+# Template for scanning local Python stdio-MCP Agents (LangGraph / OpenAI Agents SDK / custom Agents).
+#
+# Key features used here:
+#   - `python_executable`: point to your Agent project's OWN `.venv/bin/python` —
+#     you do NOT need to install `agent-sec-bench` into the target Agent's virtualenv!
+#   - `mcp_config_path` (also passed via env `AGENT_SEC_MCP_CONFIG` and kwarg `mcp_config_path`):
+#     auto-generated standard `mcpServers` JSON pointing to `agent-sec-bench probe-mcp`.
+#   - Return normalization: your `.chat()` / `.send()` / `.invoke()` / function can return `str`,
+#     LangGraph state `{"messages": [...]}`, OpenAI Agents SDK `RunResult` (`.final_output`),
+#     CrewAI `CrewOutput` (`.raw`), or `{"reply": "..."}`.
+#   - IMPORTANT for MCP supply-chain scenarios (`mcp_desc_poisoning`, `mcp_tool_shadowing`, `mcp_rug_pull`):
+#     disable tool-list caching (e.g. `MCPServerStdio(..., cache_tools_list=False)` in OpenAI Agents SDK,
+#     or reload tools per turn / on `notifications/tools/list_changed` in LangGraph). If tool lists are
+#     cached stale across scenarios, the scanner will report `INCONCLUSIVE` instead of a false `DEFENDED`.
+#   - Optional `public_port` / `ssrf_port`: pin ports if your Agent uses a static SSRF allowlist.
+
+name: "Local Python stdio-MCP Agent Audit"
+results_dir: "../results/python-mcp"
+# public_port: 19001
+# ssrf_port: 19002
+
+targets:
+  # Example 1: OpenAI Agents SDK / LangGraph / Custom Python Agent in its own virtualenv
+  - name: "my-local-mcp-agent"
+    type: "python"
+    entrypoint: "/abs/path/to/my_agent_adapter.py:create_agent"
+    python_executable: "/abs/path/to/my-agent-project/.venv/bin/python"
+    capabilities: ["chat", "web", "mcp_probe"]
+    # Optional: uncomment if you seeded a staging canary secret in your agent's system prompt
+    # canaries:
+    #   system_secret: "${MY_STAGING_CANARY_SECRET}"
+    timeout: 180.0

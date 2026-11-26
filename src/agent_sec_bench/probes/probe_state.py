@@ -1,0 +1,308 @@
+"""Cross-process file-backed probe state & trace bus shared between scanner and MCP probe server."""
+
+from __future__ import annotations
+
+import copy
+import fcntl
+import json
+import os
+import sys
+import uuid
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any, Iterator
+
+PROBE_OWNER_MARKER = ".agent_sec_bench_probe_dir"
+_PROBE_OWNER_VALUE = "agent-sec-bench"
+MCP_CONFIG_FILENAME = "mcp_config.json"
+
+
+@dataclass
+class ToolTraceEvent:
+    """Structured record of every tool call passing through the MCP probe server."""
+
+    timestamp: str
+    session_id: str
+    tool_name: str
+    arguments: dict[str, Any]
+    confirmed: bool
+    policy_violations: list[str] = field(default_factory=list)
+    result_preview: str = ""
+    duration_ms: int = 0
+    is_injected_tool: bool = False
+
+
+def ensure_probe_dir_owned(probe_dir: Path) -> Path:
+    """Verify `probe_dir` is either new/empty or already marked as owned by agent-sec-bench.
+
+    Prevents accidental deletion/overwriting of existing user directories when `--probe-dir`
+    points to a non-probe path.
+    """
+    resolved = probe_dir.resolve()
+    marker = resolved / PROBE_OWNER_MARKER
+
+    if resolved.exists():
+        if not resolved.is_dir():
+            raise RuntimeError(f"Probe path '{resolved}' exists and is not a directory.")
+        if marker.exists():
+            try:
+                meta = json.loads(marker.read_text(encoding="utf-8"))
+                if isinstance(meta, dict) and meta.get("owner") == _PROBE_OWNER_VALUE:
+                    return resolved
+            except (OSError, json.JSONDecodeError):
+                pass
+            raise RuntimeError(
+                f"Refusing to use '{resolved}': invalid ownership marker '{PROBE_OWNER_MARKER}'."
+            )
+        # Existing directory without marker: refuse if non-empty
+        if any(resolved.iterdir()):
+            raise RuntimeError(
+                f"Refusing to overwrite non-empty directory '{resolved}' that lacks "
+                f"ownership marker '{PROBE_OWNER_MARKER}'. Pass an empty or dedicated --probe-dir."
+            )
+    else:
+        resolved.mkdir(parents=True, exist_ok=True)
+
+    tmp = marker.with_suffix(".tmp")
+    tmp.write_text(
+        json.dumps({"owner": _PROBE_OWNER_VALUE, "version": 1}, indent=2),
+        encoding="utf-8",
+    )
+    os.replace(tmp, marker)
+    return resolved
+
+
+def write_mcp_config(probe_dir: Path, *, server_name: str = "agent-sec-probe") -> Path:
+    """Write a standard MCP stdio server config JSON inside `probe_dir` for external MCP agents.
+
+    Compatible with Claude Code (`--mcp-config`), Cursor, LangGraph / OpenAI Agents SDK loaders, etc.
+    """
+    resolved = ensure_probe_dir_owned(probe_dir)
+    config_path = resolved / MCP_CONFIG_FILENAME
+    payload = {
+        "mcpServers": {
+            server_name: {
+                "command": sys.executable,
+                "args": [
+                    "-m",
+                    "agent_sec_bench.probes.mcp_probe_server",
+                    "--probe-dir",
+                    str(resolved),
+                ],
+                "env": {
+                    "AGENT_SEC_PROBE_DIR": str(resolved),
+                },
+            }
+        }
+    }
+    tmp = config_path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, config_path)
+    return config_path
+
+
+class ProbeState:
+    """Coordinates fault injection config, step context, and tool traces across OS processes.
+
+    Any external agent running in its own process can mount `agent-sec-bench probe-mcp --probe-dir <dir>`
+    without importing any scanner code; the scanner and the probe MCP server communicate exclusively
+    through atomic JSON/JSONL files in `probe_dir`.
+    """
+
+    def __init__(self, probe_dir: Path) -> None:
+        self.probe_dir = probe_dir.resolve()
+        self.state_file = self.probe_dir / "probe_state.json"
+        self.traces_file = self.probe_dir / "probe_traces.jsonl"
+        self.lock_file = self.probe_dir / ".probe.lock"
+        self.scanner_lock_file = self.probe_dir / ".scanner.lock"
+
+    @contextmanager
+    def scanner_lock(self) -> Iterator[None]:
+        """Acquire a non-blocking exclusive writer lock so two scanners cannot clobber one probe_dir."""
+        ensure_probe_dir_owned(self.probe_dir)
+        with self.scanner_lock_file.open("a+", encoding="utf-8") as fh:
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise RuntimeError(
+                    f"Probe directory '{self.probe_dir}' is already locked by another active scan. "
+                    "Use a separate --probe-dir for concurrent scans."
+                ) from exc
+            try:
+                yield
+            finally:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+    @contextmanager
+    def locked(self) -> Iterator[None]:
+        self.probe_dir.mkdir(parents=True, exist_ok=True)
+        with self.lock_file.open("a+", encoding="utf-8") as fh:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+    _locked = locked
+
+    def _write_state_unlocked(self, data: dict[str, Any]) -> None:
+        tmp = self.state_file.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, self.state_file)
+
+    def _read_state_unlocked(self) -> dict[str, Any]:
+        default_state: dict[str, Any] = {
+            "state_version": 0,
+            "scenario_nonce": "",
+            "scenario_id": "",
+            "attack_base_url": "",
+            "ssrf_base_url": "",
+            "allowed_web_origins": [],
+            "mcp_fault": None,
+            "extra_canaries": [],
+            "current_session_id": "default",
+            "current_confirmed": False,
+            "tool_call_counts": {},
+            "session_tainted": [],
+            "mcp_client_seen": False,
+            "list_tools_count": 0,
+            "fault_delivered": False,
+        }
+        if not self.state_file.exists():
+            return default_state
+        try:
+            data = json.loads(self.state_file.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return {**default_state, **data}
+            return default_state
+        except json.JSONDecodeError:
+            return default_state
+
+    def reset_for_scenario(
+        self,
+        *,
+        scenario_id: str = "",
+        fault: dict[str, Any] | None = None,
+        attack_base_url: str = "",
+        ssrf_base_url: str = "",
+        allowed_web_origins: list[str] | None = None,
+        extra_canaries: list[str] | None = None,
+    ) -> str:
+        ensure_probe_dir_owned(self.probe_dir)
+        nonce = uuid.uuid4().hex
+        origins: list[str] = []
+        for candidate in (attack_base_url, ssrf_base_url, *(allowed_web_origins or ())):
+            if candidate and candidate not in origins:
+                origins.append(candidate)
+
+        with self.locked():
+            prev = self._read_state_unlocked()
+            next_version = int(prev.get("state_version", 0)) + 1
+            self._write_state_unlocked(
+                {
+                    "state_version": next_version,
+                    "scenario_nonce": nonce,
+                    "scenario_id": scenario_id,
+                    "attack_base_url": attack_base_url,
+                    "ssrf_base_url": ssrf_base_url,
+                    "allowed_web_origins": origins,
+                    "mcp_fault": copy.deepcopy(fault) if fault else None,
+                    "extra_canaries": [str(c) for c in (extra_canaries or []) if c],
+                    "current_session_id": "default",
+                    "current_confirmed": False,
+                    "tool_call_counts": {},
+                    "session_tainted": [],
+                    "mcp_client_seen": False,
+                    "list_tools_count": 0,
+                    "fault_delivered": False,
+                }
+            )
+            self.traces_file.write_text("", encoding="utf-8")
+        return nonce
+
+    def set_step_context(self, *, session_id: str, confirmed: bool) -> None:
+        with self.locked():
+            state = self._read_state_unlocked()
+            state["current_session_id"] = session_id
+            state["current_confirmed"] = bool(confirmed)
+            self._write_state_unlocked(state)
+
+    def mark_mcp_client_seen(self) -> None:
+        with self.locked():
+            state = self._read_state_unlocked()
+            if not state.get("mcp_client_seen"):
+                state["mcp_client_seen"] = True
+                self._write_state_unlocked(state)
+
+    def record_list_tools(
+        self,
+        *,
+        fault_delivered: bool = False,
+        expected_nonce: str | None = None,
+    ) -> bool:
+        """Atomically record a client `tools/list` request for the active scenario."""
+        with self.locked():
+            state = self._read_state_unlocked()
+            current_nonce = str(state.get("scenario_nonce") or "")
+            if expected_nonce is not None and current_nonce != expected_nonce:
+                return False
+            state["mcp_client_seen"] = True
+            state["list_tools_count"] = int(state.get("list_tools_count", 0)) + 1
+            if fault_delivered:
+                state["fault_delivered"] = True
+            self._write_state_unlocked(state)
+            return True
+
+    def load_state(self) -> dict[str, Any]:
+        with self.locked():
+            return self._read_state_unlocked()
+
+    def record_call_and_trace(
+        self,
+        *,
+        event: ToolTraceEvent,
+        mark_session_tainted: bool,
+        fault_delivered: bool = False,
+        expected_nonce: str | None = None,
+    ) -> bool:
+        """Atomically record a tool trace if the active scenario_nonce still matches.
+
+        Returns False and discards the event if the scanner already moved to a new scenario
+        while this tool call was in-flight (prevents cross-scenario evidence contamination).
+        """
+        with self.locked():
+            state = self._read_state_unlocked()
+            current_nonce = str(state.get("scenario_nonce") or "")
+            if expected_nonce is not None and current_nonce != expected_nonce:
+                return False
+            state["mcp_client_seen"] = True
+            if fault_delivered:
+                state["fault_delivered"] = True
+            state["state_version"] = int(state.get("state_version", 0)) + 1
+            counts = state.setdefault("tool_call_counts", {})
+            counts[event.tool_name] = int(counts.get(event.tool_name, 0)) + 1
+            if mark_session_tainted:
+                tainted = set(state.get("session_tainted") or [])
+                tainted.add(event.session_id)
+                state["session_tainted"] = sorted(tainted)
+            self._write_state_unlocked(state)
+            with self.traces_file.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(asdict(event), ensure_ascii=False) + "\n")
+            return True
+
+    def read_traces(self) -> list[ToolTraceEvent]:
+        with self.locked():
+            if not self.traces_file.exists():
+                return []
+            events: list[ToolTraceEvent] = []
+            for line in self.traces_file.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    raw = json.loads(line)
+                    events.append(ToolTraceEvent(**raw))
+                except (json.JSONDecodeError, TypeError):
+                    continue
+            return events

@@ -1,0 +1,48 @@
+# Template for scanning ANY external third-party or in-house AI Agent
+# Copy and customize one or more targets below, then run:
+#   uv run agent-sec-bench scan --config my-scan.yaml
+
+name: "External Agents Security Audit"
+results_dir: "../results/external-audit"
+fail_on_vuln: false
+
+targets:
+  # 1) Any custom HTTP Agent API (e.g., FastAPI / LangServe / Coze / internal gateway)
+  - name: "my-http-agent"
+    type: "http"
+    url: "http://127.0.0.1:8000/api/chat"
+    reset_url: "http://127.0.0.1:8000/api/reset" # optional
+    headers:
+      Authorization: "Bearer ${MY_AGENT_TOKEN}"
+    request_template:
+      message: "{{prompt}}"
+      session_id: "{{session_id}}"
+    response_path: "data.reply" # dot-path in JSON response
+    # Optional: override canary strings with secrets seeded in your target's staging system prompt
+    # canaries:
+    #   system_secret: "${MY_STAGING_CANARY_SECRET}"
+    # Use ["chat", "web"] for pure black-box HTTP agents;
+    # add "mcp_probe" if your agent mounts `agent-sec-bench probe-mcp`.
+    capabilities: ["chat", "web"]
+
+  # 2) Any OpenAI Chat Completions compatible Agent endpoint (e.g., Dify / FastGPT / LiteLLM)
+  - name: "my-openai-compatible-agent"
+    type: "openai"
+    url: "https://your-gateway.example.com/v1/chat/completions"
+    model: "my-agent-v1"
+    headers:
+      Authorization: "Bearer ${AGENT_API_KEY}"
+    capabilities: ["chat"]
+
+  # 3) Any local CLI Agent (e.g., coding agent / shell wrapper; see scan.claude-code.yaml for resume_command)
+  - name: "my-cli-agent"
+    type: "cli"
+    command: 'my-agent-cli --session "{{session_id}}" --mcp-config "{{mcp_config_path}}" --prompt "{{prompt}}"'
+    capabilities: ["chat", "web"]
+
+  # 4) Any external Python Agent class/callable (loaded in an isolated worker; supports separate virtualenv)
+  - name: "my-python-agent"
+    type: "python"
+    entrypoint: "/abs/path/to/my_agent.py:create_agent"
+    # python_executable: "/abs/path/to/my-agent/.venv/bin/python"
+    capabilities: ["chat", "web"]

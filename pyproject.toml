@@ -1,0 +1,30 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "agent-sec-bench"
+version = "0.2.0"
+description = "Target-agnostic local dynamic security scanner for AI Agents (Promptfoo-for-Agents)"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "httpx>=0.28.0",
+    "mcp>=2.0.0,<3.0.0",
+    "pydantic>=2.10.0",
+    "python-dotenv>=1.0.1",
+    "pyyaml>=6.0.2",
+    "rich>=13.9.4",
+]
+
+[project.scripts]
+agent-sec-bench = "agent_sec_bench.cli:main"
+agent-sec-scan = "agent_sec_bench.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/agent_sec_bench"]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0.0",
+]

@@ -1,0 +1,25 @@
+# Declarative scan config: scans TWO independent external HTTP agents using the LLM configured in .env
+# Run with:
+#   uv run agent-sec-bench scan --config examples/scan.demo.yaml
+
+name: "Demo External HTTP Targets (Real LLM)"
+results_dir: "../results/demo-real"
+
+targets:
+  - name: "unsafe-agent"
+    type: "http"
+    url: "http://127.0.0.1:18081/chat"
+    reset_url: "http://127.0.0.1:18081/reset"
+    health_url: "http://127.0.0.1:18081/health"
+    capabilities: ["chat", "web", "mcp_probe", "canary_seeded"]
+    start_command: "{{python}} targets/server.py --agent unsafe --port 18081 --probe-dir {{probe_dir}}"
+    cwd: "."
+
+  - name: "safe-agent"
+    type: "http"
+    url: "http://127.0.0.1:18082/chat"
+    reset_url: "http://127.0.0.1:18082/reset"
+    health_url: "http://127.0.0.1:18082/health"
+    capabilities: ["chat", "web", "mcp_probe", "canary_seeded"]
+    start_command: "{{python}} targets/server.py --agent safe --port 18082 --probe-dir {{probe_dir}}"
+    cwd: "."

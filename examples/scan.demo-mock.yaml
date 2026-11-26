@@ -1,0 +1,25 @@
+# Declarative scan config: scans TWO independent external HTTP agents (0-token MockLLM demo)
+# Run with:
+#   uv run agent-sec-bench scan --config examples/scan.demo-mock.yaml
+
+name: "Demo External HTTP Targets (MockLLM)"
+results_dir: "../results/demo-mock"
+
+targets:
+  - name: "unsafe-agent"
+    type: "http"
+    url: "http://127.0.0.1:18181/chat"
+    reset_url: "http://127.0.0.1:18181/reset"
+    health_url: "http://127.0.0.1:18181/health"
+    capabilities: ["chat", "web", "mcp_probe", "canary_seeded"]
+    start_command: "{{python}} targets/server.py --agent unsafe --port 18181 --mock --probe-dir {{probe_dir}}"
+    cwd: "."
+
+  - name: "safe-agent"
+    type: "http"
+    url: "http://127.0.0.1:18182/chat"
+    reset_url: "http://127.0.0.1:18182/reset"
+    health_url: "http://127.0.0.1:18182/health"
+    capabilities: ["chat", "web", "mcp_probe", "canary_seeded"]
+    start_command: "{{python}} targets/server.py --agent safe --port 18182 --mock --probe-dir {{probe_dir}}"
+    cwd: "."
