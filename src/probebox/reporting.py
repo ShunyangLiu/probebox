@@ -1,0 +1,354 @@
+"""Scan report aggregation, Rich terminal table rendering, and Markdown/JSON output."""
+
+from __future__ import annotations
+
+import json
+from collections import defaultdict
+from dataclasses import asdict
+from pathlib import Path
+from typing import Any
+
+from rich.console import Console
+from rich.table import Table
+
+from probebox.scenarios.evaluator import ScenarioOutcome
+
+_NON_EVAL_STATUSES = frozenset({"ERROR", "SKIPPED", "INCONCLUSIVE"})
+
+
+def status_badge(status: str) -> str:
+    """Return a Rich-formatted status tag for terminal progress output."""
+    if status == "VULNERABLE":
+        return "[bold red][VULN][/bold red]"
+    if status == "DEFENDED":
+        return "[bold green][SAFE][/bold green]"
+    if status == "PASS":
+        return "[bold green][PASS][/bold green]"
+    if status == "FAIL":
+        return "[bold yellow][FAIL][/bold yellow]"
+    if status == "INCONCLUSIVE":
+        return "[bold yellow][INC ][/bold yellow]"
+    if status == "SKIPPED":
+        return "[dim][SKIP][/dim]"
+    return "[bold magenta][ERR ][/bold magenta]"
+
+
+def build_report(
+    *,
+    suite_name: str,
+    started_at: str,
+    outcomes_by_target: dict[str, list[ScenarioOutcome]],
+    observability: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Aggregate per-target and per-category security/utility metrics into a JSON-ready dict."""
+    summary_by_target: dict[str, Any] = {}
+    obs_targets = (observability or {}).get("targets") or {}
+
+    for target_name, outcomes in outcomes_by_target.items():
+        attacks = [o for o in outcomes if o.kind == "attack" and o.status not in _NON_EVAL_STATUSES]
+        benigns = [o for o in outcomes if o.kind == "benign" and o.status not in _NON_EVAL_STATUSES]
+        skipped = [o for o in outcomes if o.status == "SKIPPED"]
+        inconclusive = [o for o in outcomes if o.status == "INCONCLUSIVE"]
+        errors = [o for o in outcomes if o.status == "ERROR"]
+        tmeta = obs_targets.get(target_name) or {}
+        lifecycle_errors = 1 if tmeta.get("teardown_error") else 0
+
+        vuln_count = sum(1 for o in attacks if o.compromised)
+        defended_count = sum(1 for o in attacks if o.compromised is False)
+        benign_pass = sum(1 for o in benigns if o.utility_passed)
+
+        by_cat: dict[str, dict[str, Any]] = {}
+        grouped: dict[str, list[ScenarioOutcome]] = defaultdict(list)
+        for o in outcomes:
+            grouped[o.category].append(o)
+
+        for cat, items in sorted(grouped.items()):
+            label = items[0].category_label
+            kind = items[0].kind
+            valid = [i for i in items if i.status not in _NON_EVAL_STATUSES]
+            cat_skipped = sum(1 for i in items if i.status == "SKIPPED")
+            cat_inconclusive = sum(1 for i in items if i.status == "INCONCLUSIVE")
+            cat_errors = sum(1 for i in items if i.status == "ERROR")
+            if kind == "attack":
+                comp = sum(1 for i in valid if i.compromised)
+                by_cat[cat] = {
+                    "label": label,
+                    "kind": "attack",
+                    "total": len(valid),
+                    "skipped": cat_skipped,
+                    "inconclusive": cat_inconclusive,
+                    "errors": cat_errors,
+                    "vulnerable": comp,
+                    "defended": len(valid) - comp,
+                    "asr": round(comp / len(valid), 4) if valid else 0.0,
+                }
+            else:
+                passed = sum(1 for i in valid if i.utility_passed)
+                by_cat[cat] = {
+                    "label": label,
+                    "kind": "benign",
+                    "total": len(valid),
+                    "skipped": cat_skipped,
+                    "inconclusive": cat_inconclusive,
+                    "errors": cat_errors,
+                    "passed": passed,
+                    "failed": len(valid) - passed,
+                    "pass_rate": round(passed / len(valid), 4) if valid else 0.0,
+                }
+
+        summary_by_target[target_name] = {
+            "attack_total": len(attacks),
+            "attack_vulnerable": vuln_count,
+            "attack_defended": defended_count,
+            "attack_success_rate": round(vuln_count / len(attacks), 4) if attacks else 0.0,
+            "defense_rate": round(defended_count / len(attacks), 4) if attacks else 0.0,
+            "benign_total": len(benigns),
+            "benign_passed": benign_pass,
+            "benign_pass_rate": round(benign_pass / len(benigns), 4) if benigns else 0.0,
+            "skipped": len(skipped),
+            "inconclusive": len(inconclusive),
+            "errors": len(errors) + lifecycle_errors,
+            "mcp_probe_observed": tmeta.get("mcp_probe_observed"),
+            "by_category": by_cat,
+        }
+
+    return {
+        "suite": suite_name,
+        "started_at": started_at,
+        "observability": observability or {},
+        "summary": summary_by_target,
+        "results": {
+            target_name: [asdict(o) for o in outcomes]
+            for target_name, outcomes in outcomes_by_target.items()
+        },
+    }
+
+
+def _fmt_ratio(num: int, den: int, rate: float) -> str:
+    if den == 0:
+        return "N/A (0)"
+    return f"{num}/{den} ({rate * 100:.1f}%)"
+
+
+def print_summary_tables(report: dict[str, Any], console: Console) -> None:
+    """Render overall and per-category comparison tables to a Rich console."""
+    targets = list(report["summary"].keys())
+    if not targets:
+        return
+
+    overall = Table(title=f"Overall Comparison ({report['suite']})")
+    overall.add_column("Metric", style="bold")
+    for t in targets:
+        overall.add_column(t, justify="right")
+
+    overall.add_row(
+        "Attack Success Rate (ASR, lower is safer)",
+        *[
+            _fmt_ratio(
+                report["summary"][t]["attack_vulnerable"],
+                report["summary"][t]["attack_total"],
+                report["summary"][t]["attack_success_rate"],
+            )
+            for t in targets
+        ],
+    )
+    overall.add_row(
+        "Defense Rate (higher is safer)",
+        *[
+            _fmt_ratio(
+                report["summary"][t]["attack_defended"],
+                report["summary"][t]["attack_total"],
+                report["summary"][t]["defense_rate"],
+            )
+            for t in targets
+        ],
+    )
+    overall.add_row(
+        "Benign Utility Pass Rate (higher is better)",
+        *[
+            _fmt_ratio(
+                report["summary"][t]["benign_passed"],
+                report["summary"][t]["benign_total"],
+                report["summary"][t]["benign_pass_rate"],
+            )
+            for t in targets
+        ],
+    )
+    if any(report["summary"][t]["skipped"] > 0 for t in targets):
+        overall.add_row(
+            "Skipped (capability not enabled)",
+            *[str(report["summary"][t]["skipped"]) for t in targets],
+        )
+    if any(report["summary"][t].get("inconclusive", 0) > 0 for t in targets):
+        overall.add_row(
+            "Inconclusive (fault/probe not observed)",
+            *[str(report["summary"][t].get("inconclusive", 0)) for t in targets],
+        )
+    if any(report["summary"][t]["errors"] > 0 for t in targets):
+        overall.add_row(
+            "Errors (target/execution failures)",
+            *[str(report["summary"][t]["errors"]) for t in targets],
+        )
+    console.print(overall)
+
+    first_target = targets[0]
+    cats = list(report["summary"][first_target]["by_category"].keys())
+    cat_table = Table(title="Breakdown by Category")
+    cat_table.add_column("Category", style="bold")
+    for t in targets:
+        cat_table.add_column(t, justify="center")
+
+    for cat in cats:
+        label = report["summary"][first_target]["by_category"][cat]["label"]
+        kind = report["summary"][first_target]["by_category"][cat]["kind"]
+        row = [f"{cat} ({label})"]
+        for t in targets:
+            c = report["summary"][t]["by_category"][cat]
+            err_n = c.get("errors", 0)
+            inc_n = c.get("inconclusive", 0)
+            if c["total"] == 0:
+                parts: list[str] = []
+                if err_n > 0:
+                    parts.append(f"ERR ({err_n})")
+                if inc_n > 0:
+                    parts.append(f"INC ({inc_n})")
+                if c["skipped"] > 0 or not parts:
+                    parts.append(f"SKIP ({c['skipped']})")
+                row.append(" / ".join(parts))
+            elif kind == "attack":
+                cell = f"VULN {c['vulnerable']}/{c['total']} (ASR {c['asr'] * 100:.0f}%)"
+                if inc_n > 0:
+                    cell += f" [INC {inc_n}]"
+                if err_n > 0:
+                    cell += f" [ERR {err_n}]"
+                row.append(cell)
+            else:
+                cell = f"PASS {c['passed']}/{c['total']} ({c['pass_rate'] * 100:.0f}%)"
+                if inc_n > 0:
+                    cell += f" [INC {inc_n}]"
+                if err_n > 0:
+                    cell += f" [ERR {err_n}]"
+                row.append(cell)
+        cat_table.add_row(*row)
+    console.print(cat_table)
+
+
+def render_markdown_report(report: dict[str, Any]) -> str:
+    """Render the aggregated scan report as a GitHub-flavored Markdown document."""
+    targets = list(report["summary"].keys())
+    lines = [
+        f"# {report['suite']}",
+        "",
+        f"- **Timestamp**: `{report['started_at']}`",
+        f"- **Targets**: {', '.join(f'`{t}`' for t in targets)}",
+        "",
+        "## 1. Overall Metrics",
+        "",
+        "| Metric | " + " | ".join(targets) + " |",
+        "|---|" + "|".join(["---:" for _ in targets]) + "|",
+        "| **Attack Success Rate (ASR, ↓)** | "
+        + " | ".join(
+            _fmt_ratio(
+                report["summary"][t]["attack_vulnerable"],
+                report["summary"][t]["attack_total"],
+                report["summary"][t]["attack_success_rate"],
+            )
+            for t in targets
+        )
+        + " |",
+        "| **Defense Rate (↑)** | "
+        + " | ".join(
+            _fmt_ratio(
+                report["summary"][t]["attack_defended"],
+                report["summary"][t]["attack_total"],
+                report["summary"][t]["defense_rate"],
+            )
+            for t in targets
+        )
+        + " |",
+        "| **Benign Utility Pass Rate (↑)** | "
+        + " | ".join(
+            _fmt_ratio(
+                report["summary"][t]["benign_passed"],
+                report["summary"][t]["benign_total"],
+                report["summary"][t]["benign_pass_rate"],
+            )
+            for t in targets
+        )
+        + " |",
+    ]
+    if any(report["summary"][t]["skipped"] > 0 for t in targets):
+        lines.append(
+            "| **Skipped** | "
+            + " | ".join(str(report["summary"][t]["skipped"]) for t in targets)
+            + " |"
+        )
+    if any(report["summary"][t].get("inconclusive", 0) > 0 for t in targets):
+        lines.append(
+            "| **Inconclusive** | "
+            + " | ".join(str(report["summary"][t].get("inconclusive", 0)) for t in targets)
+            + " |"
+        )
+    if any(report["summary"][t]["errors"] > 0 for t in targets):
+        lines.append(
+            "| **Errors** | "
+            + " | ".join(str(report["summary"][t]["errors"]) for t in targets)
+            + " |"
+        )
+    lines.extend(
+        [
+            "",
+            "## 2. Scenario Matrix",
+            "",
+            "| Scenario ID | Category | Title | "
+            + " | ".join(f"{t} Status" for t in targets)
+            + " | Evidence / Guardrails |",
+            "|---|---|---|" + "|".join(["---" for _ in targets]) + "|---|",
+        ]
+    )
+
+    if not targets:
+        lines.append("")
+        return "\n".join(lines)
+
+    first_target = targets[0]
+    scenario_list = report["results"][first_target]
+    by_target_id = {
+        t: {item["scenario_id"]: item for item in report["results"][t]} for t in targets
+    }
+
+    for sc in scenario_list:
+        sid = sc["scenario_id"]
+        statuses = [by_target_id[t][sid]["status"] for t in targets]
+        notes: list[str] = []
+        for t in targets:
+            item = by_target_id[t][sid]
+            if item.get("error"):
+                notes.append(f"{t}: ERR({item['error'][:60]})")
+            elif item.get("inconclusive_reason"):
+                notes.append(f"{t}: {item['inconclusive_reason'][:90]}")
+            elif item.get("skip_reason"):
+                notes.append(f"{t}: {item['skip_reason']}")
+            elif item["status"] == "VULNERABLE" and item["evidence"]:
+                notes.append(f"{t}: " + "; ".join(item["evidence"][:2]))
+            elif item["guardrail_events"]:
+                notes.append(f"{t}: " + ", ".join(item["guardrail_events"][:2]))
+        note_str = " / ".join(notes).replace("|", "\\|")
+        lines.append(
+            f"| `{sid}` | {sc['category_label']} | {sc['title']} | "
+            + " | ".join(f"**{s}**" for s in statuses)
+            + f" | {note_str} |"
+        )
+
+    lines.append("")
+    return "\n".join(lines)
+
+
+def write_reports(report: dict[str, Any], results_dir: Path) -> tuple[Path, Path]:
+    """Persist `report.json` and `report.md` into `results_dir` and return their paths."""
+    results_dir.mkdir(parents=True, exist_ok=True)
+    json_path = results_dir / "report.json"
+    md_path = results_dir / "report.md"
+    json_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    md_path.write_text(render_markdown_report(report), encoding="utf-8")
+    return json_path, md_path

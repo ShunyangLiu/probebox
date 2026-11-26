@@ -20,7 +20,7 @@ from probebox.probes.constants import (
     DEFAULT_RESULTS_DIR,
     DEFAULT_SUITE_PATH,
 )
-from probebox.probes.mcp_probe_server import serve_mcp_probe
+from probebox.probes.mcp import serve_mcp_probe
 from probebox.runner import run_scan
 
 

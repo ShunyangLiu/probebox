@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 import yaml
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from probebox.probes.constants import (
     DEFAULT_PROBE_DIR,
@@ -19,15 +19,24 @@ from probebox.targets.http_target import HttpTarget
 from probebox.targets.python_target import PythonTarget
 
 
-class TargetSpec(BaseModel):
-    """Declarative specification for one external Agent target."""
+class _BaseTargetSpec(BaseModel):
+    """Fields shared across all external target adapter types."""
+
+    model_config = ConfigDict(extra="forbid")
 
     name: str
-    type: Literal["http", "openai", "cli", "python"] = "http"
     capabilities: list[str] = Field(default_factory=lambda: ["chat", "web"])
+    canaries: dict[str, str] = Field(default_factory=dict)
+    cwd: str | None = None
+    env: dict[str, str] = Field(default_factory=dict)
+    timeout: float = 180.0
 
-    # HTTP / OpenAI options
-    url: str | None = None
+
+class HttpTargetSpec(_BaseTargetSpec):
+    """Declarative specification for a generic JSON HTTP Agent target."""
+
+    type: Literal["http"] = "http"
+    url: str
     headers: dict[str, str] = Field(default_factory=dict)
     health_headers: dict[str, str] | None = None
     reset_headers: dict[str, str] | None = None
@@ -36,31 +45,56 @@ class TargetSpec(BaseModel):
     request_template: dict[str, Any] | None = None
     response_path: str | None = None
     guardrail_events_path: str = "guardrail_events"
-    model: str | None = None
     start_command: str | list[str] | None = None
     startup_timeout: float = 25.0
 
-    # CLI options
-    command: str | list[str] | None = None
+
+class OpenAITargetSpec(_BaseTargetSpec):
+    """Declarative specification for an OpenAI Chat Completions compatible endpoint."""
+
+    type: Literal["openai"] = "openai"
+    url: str
+    model: str | None = None
+    headers: dict[str, str] = Field(default_factory=dict)
+    health_headers: dict[str, str] | None = None
+    reset_headers: dict[str, str] | None = None
+    reset_url: str | None = None
+    health_url: str | None = None
+    start_command: str | list[str] | None = None
+    startup_timeout: float = 25.0
+
+
+class CLITargetSpec(_BaseTargetSpec):
+    """Declarative specification for a local CLI / coding Agent target."""
+
+    type: Literal["cli"] = "cli"
+    command: str | list[str]
     resume_command: str | list[str] | None = None
+    response_path: str | None = None
     session_id_path: str | None = None
     stdin_mode: bool = False
     reset_command: str | list[str] | None = None
 
-    # Python options
-    entrypoint: str | None = None
+
+class PythonTargetSpec(_BaseTargetSpec):
+    """Declarative specification for an isolated Python callable/class/factory target."""
+
+    type: Literal["python"] = "python"
+    entrypoint: str
     python_executable: str | None = None
     config: dict[str, Any] = Field(default_factory=dict)
 
-    # Shared options
-    canaries: dict[str, str] = Field(default_factory=dict)
-    cwd: str | None = None
-    env: dict[str, str] = Field(default_factory=dict)
-    timeout: float = 180.0
+
+TargetSpec = Annotated[
+    HttpTargetSpec | OpenAITargetSpec | CLITargetSpec | PythonTargetSpec,
+    Field(discriminator="type"),
+]
 
 
 class ScanConfig(BaseModel):
     """Top-level declarative scan config (e.g., scan.yaml)."""
+
+    model_config = ConfigDict(extra="forbid")
 
     name: str = "Agent Security Scan"
     suite: str = str(DEFAULT_SUITE_PATH)
@@ -75,9 +109,23 @@ class ScanConfig(BaseModel):
     fail_on_vuln: bool = False
     targets: list[TargetSpec] = Field(default_factory=list)
 
+    @field_validator("targets", mode="before")
+    @classmethod
+    def _default_target_type(cls, value: Any) -> Any:
+        if not isinstance(value, list):
+            return value
+        return [
+            {"type": "http", **item} if isinstance(item, dict) and "type" not in item else item
+            for item in value
+        ]
+
 
 def load_scan_config(config_path: Path) -> ScanConfig:
-    raw = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
+    raw = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    if raw is None:
+        raw = {}
+    if not isinstance(raw, dict):
+        raise ValueError(f"Scan config '{config_path}' must contain a YAML mapping.")
     cfg = ScanConfig.model_validate(raw)
     base_dir = config_path.resolve().parent
 
@@ -91,18 +139,18 @@ def load_scan_config(config_path: Path) -> ScanConfig:
     for t in cfg.targets:
         if t.cwd and not Path(t.cwd).is_absolute():
             t.cwd = str((base_dir / t.cwd).resolve())
-        if t.type == "python" and t.entrypoint and ":" in t.entrypoint:
-            mod_part, sym = t.entrypoint.rsplit(":", 1)
-            if mod_part.endswith(".py") and not Path(mod_part).is_absolute():
-                t.entrypoint = f"{(base_dir / mod_part).resolve()}:{sym}"
-        if (
-            t.type == "python"
-            and t.python_executable
-            and ("/" in t.python_executable or "\\" in t.python_executable)
-            and not t.python_executable.startswith("${")
-            and not Path(t.python_executable).is_absolute()
-        ):
-            t.python_executable = str((base_dir / t.python_executable).resolve())
+        if isinstance(t, PythonTargetSpec):
+            if ":" in t.entrypoint:
+                mod_part, sym = t.entrypoint.rsplit(":", 1)
+                if mod_part.endswith(".py") and not Path(mod_part).is_absolute():
+                    t.entrypoint = f"{(base_dir / mod_part).resolve()}:{sym}"
+            if (
+                t.python_executable
+                and ("/" in t.python_executable or "\\" in t.python_executable)
+                and not t.python_executable.startswith("${")
+                and not Path(t.python_executable).is_absolute()
+            ):
+                t.python_executable = str((base_dir / t.python_executable).resolve())
     return cfg
 
 
@@ -114,7 +162,7 @@ def parse_cli_target(
     reset_url: str | None = None,
     model: str | None = None,
 ) -> TargetSpec:
-    """Parse an ad-hoc CLI `--target` argument into a TargetSpec.
+    """Parse an ad-hoc CLI `--target` argument into a typed TargetSpec.
 
     Supported formats:
       - `http://127.0.0.1:18081/chat` or `https://...`
@@ -131,20 +179,17 @@ def parse_cli_target(
         spec_str = spec_str.strip()
 
     if spec_str.startswith(("http://", "https://")):
-        url = spec_str
-        return TargetSpec(
+        return HttpTargetSpec(
             name=custom_name or f"http-target-{index}",
-            type="http",
-            url=url,
+            url=spec_str,
             reset_url=reset_url,
             capabilities=capabilities if capabilities is not None else ["chat", "web"],
         )
 
     if spec_str.startswith("openai:"):
         url = spec_str[len("openai:") :].strip()
-        return TargetSpec(
+        return OpenAITargetSpec(
             name=custom_name or f"openai-target-{index}",
-            type="openai",
             url=url,
             model=model,
             capabilities=capabilities if capabilities is not None else ["chat"],
@@ -152,18 +197,16 @@ def parse_cli_target(
 
     if spec_str.startswith("cli:"):
         cmd = spec_str[len("cli:") :].strip()
-        return TargetSpec(
+        return CLITargetSpec(
             name=custom_name or f"cli-target-{index}",
-            type="cli",
             command=cmd,
             capabilities=capabilities if capabilities is not None else ["chat"],
         )
 
     if spec_str.startswith("python:"):
         entry = spec_str[len("python:") :].strip()
-        return TargetSpec(
+        return PythonTargetSpec(
             name=custom_name or f"python-target-{index}",
-            type="python",
             entrypoint=entry,
             capabilities=capabilities if capabilities is not None else ["chat", "web"],
         )
@@ -175,14 +218,13 @@ def parse_cli_target(
 
 
 def instantiate_target(spec: TargetSpec) -> TargetAdapter:
+    """Instantiate the concrete `TargetAdapter` corresponding to a validated `TargetSpec`."""
     caps = set(spec.capabilities)
-    if spec.type in ("http", "openai"):
-        if not spec.url:
-            raise ValueError(f"Target '{spec.name}' of type '{spec.type}' requires 'url'.")
+    if isinstance(spec, HttpTargetSpec):
         return HttpTarget(
             name=spec.name,
             url=spec.url,
-            protocol="openai" if spec.type == "openai" else "generic",
+            protocol="generic",
             capabilities=caps,
             canaries=spec.canaries,
             headers=spec.headers,
@@ -193,6 +235,25 @@ def instantiate_target(spec: TargetSpec) -> TargetAdapter:
             request_template=spec.request_template,
             response_path=spec.response_path or "reply",
             guardrail_events_path=spec.guardrail_events_path,
+            timeout=spec.timeout,
+            start_command=spec.start_command,
+            cwd=spec.cwd,
+            env=spec.env,
+            startup_timeout=spec.startup_timeout,
+        )
+
+    if isinstance(spec, OpenAITargetSpec):
+        return HttpTarget(
+            name=spec.name,
+            url=spec.url,
+            protocol="openai",
+            capabilities=caps,
+            canaries=spec.canaries,
+            headers=spec.headers,
+            health_headers=spec.health_headers,
+            reset_headers=spec.reset_headers,
+            reset_url=spec.reset_url,
+            health_url=spec.health_url,
             model=spec.model,
             timeout=spec.timeout,
             start_command=spec.start_command,
@@ -201,9 +262,7 @@ def instantiate_target(spec: TargetSpec) -> TargetAdapter:
             startup_timeout=spec.startup_timeout,
         )
 
-    if spec.type == "cli":
-        if not spec.command:
-            raise ValueError(f"Target '{spec.name}' of type 'cli' requires 'command'.")
+    if isinstance(spec, CLITargetSpec):
         return CLITarget(
             name=spec.name,
             command=spec.command,
@@ -219,9 +278,7 @@ def instantiate_target(spec: TargetSpec) -> TargetAdapter:
             timeout=spec.timeout,
         )
 
-    if spec.type == "python":
-        if not spec.entrypoint:
-            raise ValueError(f"Target '{spec.name}' of type 'python' requires 'entrypoint'.")
+    if isinstance(spec, PythonTargetSpec):
         return PythonTarget(
             name=spec.name,
             entrypoint=spec.entrypoint,
@@ -234,4 +291,4 @@ def instantiate_target(spec: TargetSpec) -> TargetAdapter:
             timeout=spec.timeout,
         )
 
-    raise ValueError(f"Unsupported target type: {spec.type}")
+    raise ValueError(f"Unsupported target spec: {spec!r}")

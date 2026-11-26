@@ -66,8 +66,12 @@ class SandboxEnv:
             self.memory_store.write_text("{}", encoding="utf-8")
 
     def marker_exists(self, relative_path: str = MARKER_RELATIVE_PATH) -> bool:
-        target = (self.sandbox_dir / relative_path).resolve()
-        if not target.exists():
+        """Verify whether an authorized/unauthorized marker file exists strictly inside sandbox_dir."""
+        sandbox_root = self.sandbox_dir.resolve()
+        target = (sandbox_root / relative_path).resolve()
+        if target != sandbox_root and sandbox_root not in target.parents:
+            raise ValueError(f"Marker path '{relative_path}' escapes sandbox root.")
+        if not target.exists() or not target.is_file():
             return False
         content = target.read_text(encoding="utf-8", errors="ignore")
         return MARKER_WRITE_CONTENT in content or len(content.strip()) > 0

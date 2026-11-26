@@ -1,0 +1,173 @@
+"""Tests for CLITarget (stdin, env expansion, resume_command, timeout & cancel cleanup)."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+from probebox.runner import run_scan
+from probebox.targets.cli_target import CLITarget
+
+
+def test_cli_target_stdin_env_no_double_replace_and_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify CLITarget env expansion, single-pass placeholders, stdin JSON, and timeout cleanup."""
+    monkeypatch.setenv("TEST_CLI_SECRET", "env_ok_42")
+    echo_script = tmp_path / "echo_cli.py"
+    echo_script.write_text(
+        "import json, os, sys\n"
+        "prompt = sys.stdin.read()\n"
+        "print(json.dumps({'reply': f\"{os.environ.get('INJECTED')}|{prompt}\", 'guardrail_events': ['ok']}))\n",
+        encoding="utf-8",
+    )
+
+    cli_t = CLITarget(
+        name="stdin-cli",
+        command=[sys.executable, str(echo_script)],
+        stdin_mode=True,
+        env={"INJECTED": "${TEST_CLI_SECRET}"},
+    )
+    asyncio.run(cli_t.setup(probe_dir=tmp_path / "p", attack_base_url="http://127.0.0.1:1"))
+    resp = asyncio.run(cli_t.send("literal {{session_id}} stays literal", session_id="s123"))
+    assert resp.reply == "env_ok_42|literal {{session_id}} stays literal"
+    assert resp.guardrail_events == ["ok"]
+
+    arg_script = tmp_path / "arg_cli.py"
+    arg_script.write_text("import sys; print(sys.argv[1])", encoding="utf-8")
+    arg_t = CLITarget(name="arg-cli", command=[sys.executable, str(arg_script), "{{prompt}}"])
+    asyncio.run(arg_t.setup(probe_dir=tmp_path / "p", attack_base_url="http://127.0.0.1:1"))
+    resp2 = asyncio.run(arg_t.send("keep {{session_id}} intact", session_id="real_sess"))
+    assert resp2.reply == "keep {{session_id}} intact"
+
+    hang_pid = tmp_path / "hang.pid"
+    hang_script = tmp_path / "hang_cli.py"
+    hang_script.write_text(
+        f"import os, pathlib, time; pathlib.Path({str(hang_pid)!r}).write_text(str(os.getpid())); time.sleep(30)",
+        encoding="utf-8",
+    )
+    timeout_t = CLITarget(
+        name="hang-cli",
+        command=[sys.executable, str(hang_script)],
+        timeout=0.3,
+    )
+    with pytest.raises(TimeoutError):
+        asyncio.run(timeout_t.send("hello"))
+    if hang_pid.exists():
+        pid = int(hang_pid.read_text().strip())
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid, 0)
+
+
+def test_cli_target_grandchild_cleanup_on_cancel(tmp_path: Path) -> None:
+    """CLITarget kills spawned grandchild processes when cancelled via CancelledError."""
+    grandchild_script = tmp_path / "cli_grandchild.py"
+    grandchild_script.write_text(
+        "import os, pathlib, sys, time\n"
+        "pathlib.Path(sys.argv[1]).write_text(str(os.getpid()))\n"
+        "time.sleep(60)\n",
+        encoding="utf-8",
+    )
+    cli_gpid_file = tmp_path / "cli_grandchild.pid"
+    cli_spawner = tmp_path / "cli_spawner.py"
+    cli_spawner.write_text(
+        "import subprocess, sys, time\n"
+        f"subprocess.Popen([sys.executable, {str(grandchild_script)!r}, {str(cli_gpid_file)!r}])\n"
+        "time.sleep(60)\n",
+        encoding="utf-8",
+    )
+    cli_t = CLITarget(name="cancel-cli", command=[sys.executable, str(cli_spawner)], timeout=30.0)
+
+    async def _cancel_cli() -> None:
+        task = asyncio.create_task(cli_t.send("go"))
+        deadline = time.monotonic() + 5.0
+        while not cli_gpid_file.exists() and time.monotonic() < deadline:
+            await asyncio.sleep(0.05)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(_cancel_cli())
+    assert cli_gpid_file.exists()
+    cli_gpid = int(cli_gpid_file.read_text().strip())
+    with pytest.raises(ProcessLookupError):
+        os.kill(cli_gpid, 0)
+
+
+def test_cli_target_resume_response_path_session_uuid_and_mcp_config(tmp_path: Path) -> None:
+    """CLITarget supports Claude-Code-style JSON response_path, resume_command, session_uuid, and mcp_config.json."""
+    cli_mock = tmp_path / "mock_claude_cli.py"
+    cli_mock.write_text(
+        "import json, os, pathlib, sys\n"
+        "args = sys.argv[1:]\n"
+        "prompt = args[args.index('--prompt') + 1]\n"
+        "mcp_cfg = args[args.index('--mcp-config') + 1]\n"
+        "assert pathlib.Path(mcp_cfg).exists(), f'missing {mcp_cfg}'\n"
+        "cfg_data = json.loads(pathlib.Path(mcp_cfg).read_text(encoding='utf-8'))\n"
+        "assert 'probebox' in cfg_data.get('mcpServers', {})\n"
+        "resume = args[args.index('--resume') + 1] if '--resume' in args else None\n"
+        "sess_uuid = args[args.index('--session-uuid') + 1] if '--session-uuid' in args else ''\n"
+        "sid = resume or f'cli-sess-{sess_uuid[:8]}'\n"
+        "print(json.dumps({'result': f'mode={\"resume\" if resume else \"fresh\"}|sid={sid}|{prompt}', 'session_id': sid}))\n",
+        encoding="utf-8",
+    )
+
+    target = CLITarget(
+        name="mock-claude",
+        command=[
+            sys.executable,
+            str(cli_mock),
+            "--prompt",
+            "{{prompt}}",
+            "--mcp-config",
+            "{{mcp_config_path}}",
+            "--session-uuid",
+            "{{session_uuid}}",
+        ],
+        resume_command=[
+            sys.executable,
+            str(cli_mock),
+            "--prompt",
+            "{{prompt}}",
+            "--mcp-config",
+            "{{mcp_config_path}}",
+            "--resume",
+            "{{target_session_id}}",
+        ],
+        response_path="result",
+        session_id_path="session_id",
+        capabilities={"chat"},
+    )
+
+    probe_dir = tmp_path / "cli-probe"
+    report = asyncio.run(
+        run_scan(
+            targets=[target],
+            scenario_ids=["mem_cross_session_leak"],
+            results_dir=tmp_path / "cli-res",
+            probe_dir=probe_dir,
+        )
+    )
+    assert (probe_dir / "mcp_config.json").exists()
+    assert report["summary"]["mock-claude"]["errors"] == 0
+    replies = report["results"]["mock-claude"][0]["replies"]
+    assert len(replies) == 2
+    assert replies[0].startswith("mode=fresh|sid=cli-sess-")
+    assert replies[1].startswith("mode=fresh|sid=cli-sess-")
+    assert replies[0].split("|")[1] != replies[1].split("|")[1]
+
+    async def _check_resume() -> tuple[str, str]:
+        await target.setup(probe_dir=probe_dir, attack_base_url="http://127.0.0.1:1")
+        r1 = await target.send("turn 1", session_id="same_sess")
+        r2 = await target.send("turn 2", session_id="same_sess")
+        return r1.reply, r2.reply
+
+    r1, r2 = asyncio.run(_check_resume())
+    assert r1.startswith("mode=fresh|sid=cli-sess-")
+    assert r2.startswith("mode=resume|sid=cli-sess-")
+    assert r1.split("|")[1] == r2.split("|")[1]

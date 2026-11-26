@@ -6,8 +6,10 @@ import logging
 import os
 import re
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 _ENV_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
@@ -73,15 +75,15 @@ class TargetAdapter(ABC):
 
     name: str
     capabilities: set[str]
-    canaries: dict[str, str] = {}
+    canaries: Mapping[str, str] = MappingProxyType({})
 
-    async def setup(self, *, probe_dir: Path, attack_base_url: str) -> None:
+    async def setup(self, *, probe_dir: Path, attack_base_url: str) -> None:  # noqa: B027
         """Optional lifecycle hook called once before scanning this target."""
 
-    async def teardown(self) -> None:
+    async def teardown(self) -> None:  # noqa: B027
         """Optional lifecycle hook called once after scanning this target."""
 
-    async def reset(self, session_id: str | None = None) -> None:
+    async def reset(self, session_id: str | None = None) -> None:  # noqa: B027
         """Reset conversation/memory state between scenarios if supported."""
 
     @abstractmethod

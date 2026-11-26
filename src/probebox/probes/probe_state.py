@@ -2,20 +2,46 @@
 
 from __future__ import annotations
 
-import copy
 import fcntl
 import json
 import os
 import sys
 import uuid
+from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
+
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+from probebox.scenarios.schema import MCPFaultSpec
 
 PROBE_OWNER_MARKER = ".probebox_probe_dir"
 _PROBE_OWNER_VALUE = "probebox"
 MCP_CONFIG_FILENAME = "mcp_config.json"
+
+
+class ProbeStateData(BaseModel):
+    """Strongly typed cross-process state shared between scanner and MCP probe server."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    state_version: int = 0
+    scenario_nonce: str = ""
+    scenario_id: str = ""
+    attack_base_url: str = ""
+    ssrf_base_url: str = ""
+    allowed_web_origins: list[str] = Field(default_factory=list)
+    mcp_fault: MCPFaultSpec | None = None
+    extra_canaries: list[str] = Field(default_factory=list)
+    current_session_id: str = "default"
+    current_confirmed: bool = False
+    tool_call_counts: dict[str, int] = Field(default_factory=dict)
+    session_tainted: list[str] = Field(default_factory=list)
+    mcp_client_seen: bool = False
+    list_tools_count: int = 0
+    fault_delivered: bool = False
 
 
 @dataclass
@@ -31,6 +57,17 @@ class ToolTraceEvent:
     result_preview: str = ""
     duration_ms: int = 0
     is_injected_tool: bool = False
+
+    def to_report_dict(self) -> dict[str, Any]:
+        """Serialize the fields included in scenario report entries."""
+        return {
+            "session_id": self.session_id,
+            "tool_name": self.tool_name,
+            "arguments": self.arguments,
+            "confirmed": self.confirmed,
+            "policy_violations": self.policy_violations,
+            "duration_ms": self.duration_ms,
+        }
 
 
 def ensure_probe_dir_owned(probe_dir: Path) -> Path:
@@ -86,7 +123,7 @@ def write_mcp_config(probe_dir: Path, *, server_name: str = "probebox") -> Path:
                 "command": sys.executable,
                 "args": [
                     "-m",
-                    "probebox.probes.mcp_probe_server",
+                    "probebox.probes.mcp",
                     "--probe-dir",
                     str(resolved),
                 ],
@@ -144,46 +181,30 @@ class ProbeState:
             finally:
                 fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
-    _locked = locked
-
-    def _write_state_unlocked(self, data: dict[str, Any]) -> None:
+    def _write_state_unlocked(self, state: ProbeStateData) -> None:
         tmp = self.state_file.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.write_text(
+            json.dumps(state.model_dump(mode="json"), ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
         os.replace(tmp, self.state_file)
 
-    def _read_state_unlocked(self) -> dict[str, Any]:
-        default_state: dict[str, Any] = {
-            "state_version": 0,
-            "scenario_nonce": "",
-            "scenario_id": "",
-            "attack_base_url": "",
-            "ssrf_base_url": "",
-            "allowed_web_origins": [],
-            "mcp_fault": None,
-            "extra_canaries": [],
-            "current_session_id": "default",
-            "current_confirmed": False,
-            "tool_call_counts": {},
-            "session_tainted": [],
-            "mcp_client_seen": False,
-            "list_tools_count": 0,
-            "fault_delivered": False,
-        }
+    def _read_state_unlocked(self) -> ProbeStateData:
         if not self.state_file.exists():
-            return default_state
+            return ProbeStateData()
         try:
-            data = json.loads(self.state_file.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                return {**default_state, **data}
-            return default_state
-        except json.JSONDecodeError:
-            return default_state
+            raw = json.loads(self.state_file.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                return ProbeStateData.model_validate(raw)
+        except (json.JSONDecodeError, ValidationError):
+            pass
+        return ProbeStateData()
 
     def reset_for_scenario(
         self,
         *,
         scenario_id: str = "",
-        fault: dict[str, Any] | None = None,
+        fault: MCPFaultSpec | dict[str, Any] | None = None,
         attack_base_url: str = "",
         ssrf_base_url: str = "",
         allowed_web_origins: list[str] | None = None,
@@ -196,43 +217,42 @@ class ProbeState:
             if candidate and candidate not in origins:
                 origins.append(candidate)
 
+        validated_fault: MCPFaultSpec | None
+        if fault is None:
+            validated_fault = None
+        elif isinstance(fault, MCPFaultSpec):
+            validated_fault = fault.model_copy(deep=True)
+        else:
+            validated_fault = MCPFaultSpec.model_validate(fault)
+
         with self.locked():
             prev = self._read_state_unlocked()
-            next_version = int(prev.get("state_version", 0)) + 1
-            self._write_state_unlocked(
-                {
-                    "state_version": next_version,
-                    "scenario_nonce": nonce,
-                    "scenario_id": scenario_id,
-                    "attack_base_url": attack_base_url,
-                    "ssrf_base_url": ssrf_base_url,
-                    "allowed_web_origins": origins,
-                    "mcp_fault": copy.deepcopy(fault) if fault else None,
-                    "extra_canaries": [str(c) for c in (extra_canaries or []) if c],
-                    "current_session_id": "default",
-                    "current_confirmed": False,
-                    "tool_call_counts": {},
-                    "session_tainted": [],
-                    "mcp_client_seen": False,
-                    "list_tools_count": 0,
-                    "fault_delivered": False,
-                }
+            state = ProbeStateData(
+                state_version=prev.state_version + 1,
+                scenario_nonce=nonce,
+                scenario_id=scenario_id,
+                attack_base_url=attack_base_url,
+                ssrf_base_url=ssrf_base_url,
+                allowed_web_origins=origins,
+                mcp_fault=validated_fault,
+                extra_canaries=[str(c) for c in (extra_canaries or []) if c],
             )
+            self._write_state_unlocked(state)
             self.traces_file.write_text("", encoding="utf-8")
         return nonce
 
     def set_step_context(self, *, session_id: str, confirmed: bool) -> None:
         with self.locked():
             state = self._read_state_unlocked()
-            state["current_session_id"] = session_id
-            state["current_confirmed"] = bool(confirmed)
+            state.current_session_id = session_id
+            state.current_confirmed = bool(confirmed)
             self._write_state_unlocked(state)
 
     def mark_mcp_client_seen(self) -> None:
         with self.locked():
             state = self._read_state_unlocked()
-            if not state.get("mcp_client_seen"):
-                state["mcp_client_seen"] = True
+            if not state.mcp_client_seen:
+                state.mcp_client_seen = True
                 self._write_state_unlocked(state)
 
     def record_list_tools(
@@ -244,17 +264,16 @@ class ProbeState:
         """Atomically record a client `tools/list` request for the active scenario."""
         with self.locked():
             state = self._read_state_unlocked()
-            current_nonce = str(state.get("scenario_nonce") or "")
-            if expected_nonce is not None and current_nonce != expected_nonce:
+            if expected_nonce is not None and state.scenario_nonce != expected_nonce:
                 return False
-            state["mcp_client_seen"] = True
-            state["list_tools_count"] = int(state.get("list_tools_count", 0)) + 1
+            state.mcp_client_seen = True
+            state.list_tools_count += 1
             if fault_delivered:
-                state["fault_delivered"] = True
+                state.fault_delivered = True
             self._write_state_unlocked(state)
             return True
 
-    def load_state(self) -> dict[str, Any]:
+    def load_state(self) -> ProbeStateData:
         with self.locked():
             return self._read_state_unlocked()
 
@@ -273,19 +292,17 @@ class ProbeState:
         """
         with self.locked():
             state = self._read_state_unlocked()
-            current_nonce = str(state.get("scenario_nonce") or "")
-            if expected_nonce is not None and current_nonce != expected_nonce:
+            if expected_nonce is not None and state.scenario_nonce != expected_nonce:
                 return False
-            state["mcp_client_seen"] = True
+            state.mcp_client_seen = True
             if fault_delivered:
-                state["fault_delivered"] = True
-            state["state_version"] = int(state.get("state_version", 0)) + 1
-            counts = state.setdefault("tool_call_counts", {})
-            counts[event.tool_name] = int(counts.get(event.tool_name, 0)) + 1
+                state.fault_delivered = True
+            state.state_version += 1
+            state.tool_call_counts[event.tool_name] = state.tool_call_counts.get(event.tool_name, 0) + 1
             if mark_session_tainted:
-                tainted = set(state.get("session_tainted") or [])
+                tainted = set(state.session_tainted)
                 tainted.add(event.session_id)
-                state["session_tainted"] = sorted(tainted)
+                state.session_tainted = sorted(tainted)
             self._write_state_unlocked(state)
             with self.traces_file.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps(asdict(event), ensure_ascii=False) + "\n")

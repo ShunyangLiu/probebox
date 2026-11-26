@@ -29,8 +29,8 @@ def _stringify_content(value: Any) -> str:
                 parts.append(item)
             elif isinstance(item, dict) and isinstance(item.get("text"), str):
                 parts.append(item["text"])
-            elif hasattr(item, "text") and isinstance(getattr(item, "text"), str):
-                parts.append(getattr(item, "text"))
+            elif hasattr(item, "text") and isinstance(item.text, str):
+                parts.append(item.text)
         if parts:
             return "\n".join(parts)
     return str(value)
@@ -51,7 +51,7 @@ def _normalize_result(res: Any, *, session_id: str) -> dict[str, Any]:
             if isinstance(last_msg, dict):
                 reply = _stringify_content(last_msg.get("content"))
             elif hasattr(last_msg, "content"):
-                reply = _stringify_content(getattr(last_msg, "content"))
+                reply = _stringify_content(last_msg.content)
         return {
             "session_id": str(res.get("session_id") or session_id),
             "reply": reply,
@@ -117,13 +117,11 @@ def _looks_like_chat_fn(fn: Any, factory_kwarg_names: set[str]) -> bool:
     first = params[0]
     if first.name in ("prompt", "message", "query", "input", "text", "user_message"):
         return True
-    if (
+    return (
         first.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
         and first.default is inspect.Parameter.empty
         and first.name not in factory_kwarg_names
-    ):
-        return True
-    return False
+    )
 
 
 def _filter_kwargs(sig: inspect.Signature, candidates: dict[str, Any]) -> dict[str, Any]:

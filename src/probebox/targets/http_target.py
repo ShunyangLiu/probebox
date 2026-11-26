@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import copy
 import os
 import shlex
-import signal
 import socket
 import subprocess
 import sys
@@ -24,23 +24,12 @@ from probebox.targets.base import (
     TargetAdapter,
     TargetResponse,
     expand_env,
-    extract_path as _extract_path,
     replace_placeholders_once,
 )
-
-
-def _origin_key(url: str) -> tuple[str, str, int] | None:
-    parsed = urlparse(url.strip())
-    if parsed.scheme not in ("http", "https") or not parsed.hostname:
-        return None
-    port = parsed.port or (443 if parsed.scheme == "https" else 80)
-    return (parsed.scheme.lower(), parsed.hostname.lower(), port)
-
-
-def _same_origin(url_a: str, url_b: str) -> bool:
-    oa = _origin_key(url_a)
-    ob = _origin_key(url_b)
-    return oa is not None and oa == ob
+from probebox.targets.base import (
+    extract_path as _extract_path,
+)
+from probebox.utils import read_log_tail, same_origin, terminate_process_group
 
 
 def _is_tcp_port_open(url: str, timeout: float = 0.25) -> bool:
@@ -151,7 +140,7 @@ class HttpTarget(TargetAdapter):
     def _headers_for(self, target_url: str, override: dict[str, str] | None) -> dict[str, str]:
         if override is not None:
             return dict(override)
-        if _same_origin(target_url, self.url):
+        if same_origin(target_url, self.url):
             return dict(self.headers)
         return {}
 
@@ -171,7 +160,7 @@ class HttpTarget(TargetAdapter):
             proc_env = dict(os.environ)
             proc_env.update(self.env)
             resolved_probe = str(probe_dir.resolve())
-            mcp_config_path = str((probe_dir.resolve() / MCP_CONFIG_FILENAME))
+            mcp_config_path = str(probe_dir.resolve() / MCP_CONFIG_FILENAME)
             proc_env["PROBEBOX_PROBE_DIR"] = resolved_probe
             proc_env["PROBEBOX_MCP_CONFIG"] = mcp_config_path
             proc_env["PROBEBOX_ATTACK_URL"] = attack_base_url
@@ -191,7 +180,7 @@ class HttpTarget(TargetAdapter):
             cmd = [replace_placeholders_once(part, replacements) for part in raw_parts]
 
             # Binary file-backed log prevents PIPE buffer deadlock and supports bounded tail reads
-            self._proc_log = tempfile.TemporaryFile(mode="w+b")
+            self._proc_log = tempfile.TemporaryFile(mode="w+b")  # noqa: SIM115
             try:
                 self._proc = subprocess.Popen(
                     cmd,
@@ -209,18 +198,7 @@ class HttpTarget(TargetAdapter):
                 raise
 
     def _read_proc_log_tail(self, max_bytes: int = 4096, max_chars: int = 800) -> str:
-        if self._proc_log is None:
-            return ""
-        try:
-            self._proc_log.flush()
-            self._proc_log.seek(0, os.SEEK_END)
-            size = self._proc_log.tell()
-            start = max(0, size - max_bytes)
-            self._proc_log.seek(start)
-            raw = self._proc_log.read(max_bytes)
-            return raw.decode("utf-8", errors="replace")[-max_chars:]
-        except OSError:
-            return ""
+        return read_log_tail(self._proc_log, max_bytes=max_bytes, max_chars=max_chars)
 
     async def _wait_until_ready(self) -> None:
         explicit_health = self.health_url is not None
@@ -245,12 +223,15 @@ class HttpTarget(TargetAdapter):
                             hdata = resp.json()
                         except ValueError:
                             hdata = None
-                        if isinstance(hdata, dict) and "launch_token" in hdata:
-                            if str(hdata.get("launch_token")) != self._launch_token:
-                                raise RuntimeError(
-                                    f"Health endpoint {check_url} responded with a mismatched launch_token; "
-                                    f"another service is listening on the port for '{self.name}'."
-                                )
+                        if (
+                            isinstance(hdata, dict)
+                            and "launch_token" in hdata
+                            and str(hdata.get("launch_token")) != self._launch_token
+                        ):
+                            raise RuntimeError(
+                                f"Health endpoint {check_url} responded with a mismatched launch_token; "
+                                f"another service is listening on the port for '{self.name}'."
+                            )
                     if self._proc is not None:
                         rc = self._proc.poll()
                         if rc is not None and rc != 0:
@@ -269,16 +250,6 @@ class HttpTarget(TargetAdapter):
             + (f" (last output: {log_tail})" if log_tail else "")
         )
 
-    @staticmethod
-    def _pgid_alive(pgid: int) -> bool:
-        try:
-            os.killpg(pgid, 0)
-            return True
-        except ProcessLookupError:
-            return False
-        except PermissionError:
-            return True
-
     async def teardown(self) -> None:
         if self._client is not None:
             await self._client.aclose()
@@ -290,66 +261,12 @@ class HttpTarget(TargetAdapter):
         self._proc_pgid = None
         self._launch_token = None
 
-        if os.name != "nt" and pgid is not None:
-            # Always clean up the entire owned process group, even if the initial launcher already exited
-            try:
-                os.killpg(pgid, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
-            except OSError:
-                if proc is not None and proc.poll() is None:
-                    proc.terminate()
-
-            deadline = time.monotonic() + 5.0
-            while time.monotonic() < deadline:
-                if proc is not None and proc.poll() is None:
-                    try:
-                        await asyncio.to_thread(proc.wait, 0.1)
-                    except subprocess.TimeoutExpired:
-                        pass
-                if not self._pgid_alive(pgid):
-                    break
-                await asyncio.sleep(0.1)
-
-            if self._pgid_alive(pgid):
-                try:
-                    os.killpg(pgid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                except OSError:
-                    if proc is not None and proc.poll() is None:
-                        proc.kill()
-                kill_deadline = time.monotonic() + 2.0
-                while time.monotonic() < kill_deadline and self._pgid_alive(pgid):
-                    if proc is not None and proc.poll() is None:
-                        try:
-                            await asyncio.to_thread(proc.wait, 0.1)
-                        except subprocess.TimeoutExpired:
-                            pass
-                    await asyncio.sleep(0.05)
-
-            if proc is not None and proc.poll() is None:
-                try:
-                    await asyncio.to_thread(proc.wait, 1.0)
-                except subprocess.TimeoutExpired:
-                    pass
-        elif proc is not None:
-            if proc.poll() is None:
-                proc.terminate()
-                try:
-                    await asyncio.to_thread(proc.wait, 5.0)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    try:
-                        await asyncio.to_thread(proc.wait, 2.0)
-                    except subprocess.TimeoutExpired:
-                        pass
+        if proc is not None or pgid is not None:
+            await terminate_process_group(proc, pgid, term_timeout=5.0, kill_timeout=2.0)
 
         if self._proc_log is not None:
-            try:
+            with contextlib.suppress(OSError):
                 self._proc_log.close()
-            except OSError:
-                pass
             self._proc_log = None
 
     async def reset(self, session_id: str | None = None) -> None:
@@ -408,7 +325,7 @@ class HttpTarget(TargetAdapter):
             if not text_reply:
                 raise RuntimeError(
                     f"HTTP target '{self.name}' returned an empty non-JSON body (status={resp.status_code})."
-                )
+                ) from None
             return TargetResponse(
                 session_id=session_id,
                 reply=resp.text,

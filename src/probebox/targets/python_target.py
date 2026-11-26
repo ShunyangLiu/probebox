@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import sys
@@ -12,7 +13,7 @@ from typing import IO, Any
 
 from probebox.probes.probe_state import MCP_CONFIG_FILENAME
 from probebox.targets.base import TargetAdapter, TargetResponse, expand_env
-from probebox.targets.cli_target import _terminate_process_group
+from probebox.utils import read_log_tail, terminate_process_group
 
 _WORKER_SCRIPT = Path(__file__).resolve().with_name("_python_worker.py")
 _RPC_STREAM_LIMIT = 10 * 1024 * 1024  # 10 MiB per JSON-RPC response line
@@ -56,17 +57,7 @@ class PythonTarget(TargetAdapter):
         self._stderr_log: IO[bytes] | None = None
 
     def _read_stderr_tail(self, max_bytes: int = 4096, max_chars: int = 800) -> str:
-        if self._stderr_log is None:
-            return ""
-        try:
-            self._stderr_log.flush()
-            self._stderr_log.seek(0, os.SEEK_END)
-            size = self._stderr_log.tell()
-            start = max(0, size - max_bytes)
-            self._stderr_log.seek(start)
-            return self._stderr_log.read(max_bytes).decode("utf-8", errors="replace")[-max_chars:].strip()
-        except OSError:
-            return ""
+        return read_log_tail(self._stderr_log, max_bytes=max_bytes, max_chars=max_chars, strip=True)
 
     async def _rpc(self, payload: dict[str, Any], *, timeout: float) -> dict[str, Any]:
         if self._proc is None or self._proc.stdin is None or self._proc.stdout is None:
@@ -100,12 +91,10 @@ class PythonTarget(TargetAdapter):
         self._proc = None
         self._pgid = None
         if proc is not None:
-            await _terminate_process_group(proc, pgid)
+            await terminate_process_group(proc, pgid)
         if self._stderr_log is not None:
-            try:
+            with contextlib.suppress(OSError):
                 self._stderr_log.close()
-            except OSError:
-                pass
             self._stderr_log = None
 
     async def setup(self, *, probe_dir: Path, attack_base_url: str) -> None:
@@ -118,7 +107,7 @@ class PythonTarget(TargetAdapter):
         worker_env["PROBEBOX_ATTACK_URL"] = attack_base_url
 
         python_bin = self.python_executable or sys.executable
-        self._stderr_log = tempfile.TemporaryFile(mode="w+b")
+        self._stderr_log = tempfile.TemporaryFile(mode="w+b")  # noqa: SIM115
         try:
             self._proc = await asyncio.create_subprocess_exec(
                 python_bin,

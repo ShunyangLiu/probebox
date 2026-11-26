@@ -6,9 +6,7 @@ import asyncio
 import json
 import os
 import shlex
-import signal
 import sys
-import time
 import uuid
 from pathlib import Path
 from typing import Any
@@ -21,64 +19,7 @@ from probebox.targets.base import (
     extract_path,
     replace_placeholders_once,
 )
-
-
-def _pgid_alive(pgid: int) -> bool:
-    try:
-        os.killpg(pgid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-
-
-async def _terminate_process_group(proc: asyncio.subprocess.Process, pgid: int | None) -> None:
-    """Terminate and reap the subprocess plus any descendants in its process group."""
-    if os.name != "nt" and pgid is not None:
-        try:
-            os.killpg(pgid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
-        except OSError:
-            if proc.returncode is None:
-                proc.terminate()
-
-        deadline = time.monotonic() + 2.0
-        while time.monotonic() < deadline:
-            if proc.returncode is None:
-                try:
-                    await asyncio.wait_for(proc.wait(), timeout=0.1)
-                except TimeoutError:
-                    pass
-            if not _pgid_alive(pgid):
-                break
-            await asyncio.sleep(0.05)
-
-        if _pgid_alive(pgid):
-            try:
-                os.killpg(pgid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            except OSError:
-                if proc.returncode is None:
-                    proc.kill()
-            kill_deadline = time.monotonic() + 2.0
-            while time.monotonic() < kill_deadline and _pgid_alive(pgid):
-                if proc.returncode is None:
-                    try:
-                        await asyncio.wait_for(proc.wait(), timeout=0.1)
-                    except TimeoutError:
-                        pass
-                await asyncio.sleep(0.05)
-    elif proc.returncode is None:
-        proc.kill()
-
-    if proc.returncode is None:
-        try:
-            await asyncio.wait_for(proc.wait(), timeout=2.0)
-        except TimeoutError:
-            pass
+from probebox.utils import pgid_alive, terminate_process_group
 
 
 class CLITarget(TargetAdapter):
@@ -200,11 +141,11 @@ class CLITarget(TargetAdapter):
                 timeout=timeout,
             )
         except BaseException:
-            await _terminate_process_group(proc, pgid)
+            await terminate_process_group(proc, pgid)
             raise
         # Clean up any detached descendant processes left in the process group after main process exits
-        if os.name != "nt" and pgid is not None and _pgid_alive(pgid):
-            await _terminate_process_group(proc, pgid)
+        if os.name != "nt" and pgid is not None and pgid_alive(pgid):
+            await terminate_process_group(proc, pgid)
         return stdout_b, stderr_b
 
     async def reset(self, session_id: str | None = None) -> None:
@@ -324,9 +265,7 @@ class CLITarget(TargetAdapter):
         if isinstance(parsed, dict) and "reply" in parsed:
             reply_val = parsed["reply"]
             if not isinstance(reply_val, str) or not reply_val.strip():
-                raise RuntimeError(
-                    f"CLI target '{self.name}' returned empty JSON 'reply'."
-                )
+                raise RuntimeError(f"CLI target '{self.name}' returned empty JSON 'reply'.")
             guardrails = parsed.get("guardrail_events") or []
             return TargetResponse(
                 session_id=session_id,

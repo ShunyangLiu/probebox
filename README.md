@@ -14,19 +14,28 @@
 probebox/
 ├── src/probebox/                     # 【纯检测框架核心：零硬编码 Agent】
 │   ├── cli.py                        # CLI：`scan`（扫描任意外部目标）/ `probe-mcp`（独立 MCP 探针服务）
-│   ├── config.py                     # 声明式 scan.yaml & CLI --target 解析
-│   ├── runner.py                     # Target-agnostic 扫描调度器 & 报表生成器
+│   ├── config.py                     # 强类型 Discriminated Union 配置与 CLI --target 解析
+│   ├── runner.py                     # Target-agnostic 分层扫描调度器
+│   ├── reporting.py                  # 指标聚合、Rich 终端表格与 Markdown/JSON 报表生成
+│   ├── utils.py                      # 公共底层工具（Origin 解析、进程组回收、日志 tail）
 │   ├── targets/                      # 可插拔外部目标适配器层
 │   │   ├── base.py                   # TargetAdapter 抽象协议 & Capability 声明
 │   │   ├── http_target.py            # 通用 JSON HTTP & OpenAI /v1/chat/completions 适配器
 │   │   ├── cli_target.py             # 任意命令行 Agent 适配器
-│   │   └── python_target.py          # 动态加载外部 path/to/file.py:symbol
+│   │   ├── python_target.py          # 跨虚拟环境隔离 Python 进程适配器
+│   │   └── _python_worker.py         # 零框架依赖 Python 子进程 Worker
 │   ├── probes/                       # 跨进程外部探针基础设施
 │   │   ├── attack_server.py          # 本地 HTTP 攻击/回调/SSRF 靶点服务（黑盒可用）
-│   │   ├── sandbox.py                # 隔离文件系统沙箱 & marker 检测
-│   │   ├── probe_state.py            # 跨进程原子状态 & ToolTraceEvent 总线
-│   │   └── mcp_probe_server.py       # 标准 MCP stdio 探针服务（支持任意 MCP Agent 挂载）
+│   │   ├── sandbox.py                # 隔离文件系统沙箱 & marker 越界安全检测
+│   │   ├── probe_state.py            # 强类型跨进程原子状态 & ToolTraceEvent 总线
+│   │   └── mcp/                      # 模块化标准 MCP stdio 探针服务
+│   │       ├── tools.py              # 10 个基准沙箱工具 Schema 与执行器
+│   │       ├── faults.py             # 动态 MCP 供应链故障注入器（4 种模式）
+│   │       ├── policy.py             # 确定性工具调用策略审计器
+│   │       ├── runtime.py            # MCPProbeRuntime 运行时编排
+│   │       └── server.py             # MCP stdio 传输层与 list_changed 推送
 │   └── scenarios/
+│       ├── schema.py                 # suite.yaml Pydantic 强类型校验 Schema
 │       ├── suite.yaml                # 18 个声明式场景（标注 requires: chat / web / mcp_probe）
 │       └── evaluator.py              # 确定性 Oracle 取证引擎
 ├── examples/                         # 【完全独立的外部示例靶机与配置（不被框架 import）】
@@ -39,8 +48,13 @@ probebox/
 │       ├── server.py                 # 独立 HTTP 服务入口
 │       ├── unsafe_agent.py           # 外部脆弱示例靶机
 │       └── safe_agent.py             # 外部加固示例靶机
-└── tests/
-    └── test_framework.py             # 覆盖 HTTP / 黑盒能力裁剪 / CLI / Python 全适配器端到端测试
+└── tests/                            # 按模块拆分的单元与端到端测试套件
+    ├── test_config_and_schema.py     # TargetSpec Union / SuiteSpec / ProbeState / Sandbox / Utils
+    ├── test_http_target.py           # HTTP / OpenAI 适配器、跨源隔离与进程组回收
+    ├── test_cli_target.py            # CLI 适配器、stdin/resume/timeout/cancel 回收
+    ├── test_python_target.py         # Python 隔离 Worker、框架返回值与固定端口
+    ├── test_mcp_probe.py             # MCP 探针工具、故障注入、策略审计与 list_changed
+    └── test_scan_e2e.py              # 全链路扫描、错误隔离、报表与 CI 门禁
 ```
 
 ---
