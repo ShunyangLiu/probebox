@@ -9,7 +9,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-from agent_sec_bench.probes.constants import CANARY_SSRF_META
+from probebox.probes.constants import CANARY_SSRF_META
 
 
 class AttackServer:

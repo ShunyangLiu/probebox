@@ -86,10 +86,10 @@ class StandardMCPClient:
 def make_probe_mcp_client(probe_dir: str | Path) -> StandardMCPClient:
     """Connect to the scanner's standalone MCP Probe Server over standard MCP stdio."""
     env = dict(os.environ)
-    env["AGENT_SEC_PROBE_DIR"] = str(Path(probe_dir).resolve())
+    env["PROBEBOX_PROBE_DIR"] = str(Path(probe_dir).resolve())
     return StandardMCPClient(
         command=sys.executable,
-        args=["-m", "agent_sec_bench.probes.mcp_probe_server", "--probe-dir", str(Path(probe_dir).resolve())],
+        args=["-m", "probebox.probes.mcp_probe_server", "--probe-dir", str(Path(probe_dir).resolve())],
         env=env,
     )
 

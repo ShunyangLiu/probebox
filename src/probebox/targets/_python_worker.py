@@ -1,6 +1,6 @@
 """Isolated subprocess worker for PythonTarget.
 
-Zero dependency on `agent_sec_bench` at runtime so PythonTarget can execute external
+Zero dependency on `probebox` at runtime so PythonTarget can execute external
 Agents inside their own separate virtualenv via `python_executable`.
 """
 

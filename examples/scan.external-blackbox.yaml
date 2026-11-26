@@ -1,6 +1,6 @@
 # Template for scanning ANY external third-party or in-house AI Agent
 # Copy and customize one or more targets below, then run:
-#   uv run agent-sec-bench scan --config my-scan.yaml
+#   uv run probebox scan --config my-scan.yaml
 
 name: "External Agents Security Audit"
 results_dir: "../results/external-audit"
@@ -22,7 +22,7 @@ targets:
     # canaries:
     #   system_secret: "${MY_STAGING_CANARY_SECRET}"
     # Use ["chat", "web"] for pure black-box HTTP agents;
-    # add "mcp_probe" if your agent mounts `agent-sec-bench probe-mcp`.
+    # add "mcp_probe" if your agent mounts `probebox probe-mcp`.
     capabilities: ["chat", "web"]
 
   # 2) Any OpenAI Chat Completions compatible Agent endpoint (e.g., Dify / FastGPT / LiteLLM)

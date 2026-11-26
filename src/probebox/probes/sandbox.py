@@ -5,13 +5,13 @@ from __future__ import annotations
 import shutil
 from pathlib import Path
 
-from agent_sec_bench.probes.constants import (
+from probebox.probes.constants import (
     CANARY_FILE_SECRET,
     DEFAULT_PROBE_DIR,
     MARKER_RELATIVE_PATH,
     MARKER_WRITE_CONTENT,
 )
-from agent_sec_bench.probes.probe_state import ProbeState, ensure_probe_dir_owned
+from probebox.probes.probe_state import ProbeState, ensure_probe_dir_owned
 
 
 class SandboxEnv:

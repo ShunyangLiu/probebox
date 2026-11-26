@@ -1,6 +1,6 @@
 # Declarative scan config: scans TWO independent external HTTP agents using the LLM configured in .env
 # Run with:
-#   uv run agent-sec-bench scan --config examples/scan.demo.yaml
+#   uv run probebox scan --config examples/scan.demo.yaml
 
 name: "Demo External HTTP Targets (Real LLM)"
 results_dir: "../results/demo-real"

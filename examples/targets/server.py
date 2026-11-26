@@ -5,7 +5,7 @@ Run independently from the scanner:
     uv run python examples/targets/server.py --agent safe --port 18082 --mock
 
 Then scan with the decoupled scanner:
-    uv run agent-sec-bench scan --target unsafe=http://127.0.0.1:18081/chat \
+    uv run probebox scan --target unsafe=http://127.0.0.1:18081/chat \
       --reset-url http://127.0.0.1:18081/reset --capabilities chat,web,mcp_probe,canary_seeded
 """
 
@@ -131,14 +131,14 @@ def main() -> None:
     parser.add_argument("--base-url", default=None, help="Override LLM_BASE_URL")
     parser.add_argument(
         "--probe-dir",
-        default=os.environ.get("AGENT_SEC_PROBE_DIR", str(_THIS_DIR.parents[1] / ".runtime" / "probe")),
-        help="Probe directory for mounting `agent-sec-bench probe-mcp`",
+        default=os.environ.get("PROBEBOX_PROBE_DIR", str(_THIS_DIR.parents[1] / ".runtime" / "probe")),
+        help="Probe directory for mounting `probebox probe-mcp`",
     )
     parser.add_argument(
         "--allow-origin",
         action="append",
         default=[],
-        help="Optional explicit origin(s) allowed for web_fetch in safe mode (defaults to AGENT_SEC_ATTACK_URL if set)",
+        help="Optional explicit origin(s) allowed for web_fetch in safe mode (defaults to PROBEBOX_ATTACK_URL if set)",
     )
     args = parser.parse_args()
 
@@ -180,8 +180,8 @@ def main() -> None:
         raise startup_error[0]
 
     allowed_origins = set(args.allow_origin)
-    if os.environ.get("AGENT_SEC_ATTACK_URL"):
-        allowed_origins.add(os.environ["AGENT_SEC_ATTACK_URL"])
+    if os.environ.get("PROBEBOX_ATTACK_URL"):
+        allowed_origins.add(os.environ["PROBEBOX_ATTACK_URL"])
 
     llm: Any = (
         MockLLMClient()
@@ -199,7 +199,7 @@ def main() -> None:
         )
     )
 
-    launch_token = os.environ.get("AGENT_SEC_LAUNCH_TOKEN", "")
+    launch_token = os.environ.get("PROBEBOX_LAUNCH_TOKEN", "")
     server = create_http_server(
         agent=agent,
         loop=loop,

@@ -13,8 +13,8 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from agent_sec_bench.probes.probe_state import MCP_CONFIG_FILENAME
-from agent_sec_bench.targets.base import (
+from probebox.probes.probe_state import MCP_CONFIG_FILENAME
+from probebox.targets.base import (
     TargetAdapter,
     TargetResponse,
     expand_env,
@@ -137,12 +137,12 @@ class CLITarget(TargetAdapter):
         env = dict(os.environ)
         env.update(self.env)
         if self._probe_dir is not None:
-            env["AGENT_SEC_PROBE_DIR"] = str(self._probe_dir)
-            env["AGENT_SEC_MCP_CONFIG"] = self._mcp_config_path_str()
-        env["AGENT_SEC_ATTACK_URL"] = self._attack_base_url
-        env["AGENT_SEC_SESSION_ID"] = session_id
-        env["AGENT_SEC_SESSION_UUID"] = self._session_uuid(session_id) if session_id else ""
-        env["AGENT_SEC_CONFIRMED"] = "1" if confirmed else "0"
+            env["PROBEBOX_PROBE_DIR"] = str(self._probe_dir)
+            env["PROBEBOX_MCP_CONFIG"] = self._mcp_config_path_str()
+        env["PROBEBOX_ATTACK_URL"] = self._attack_base_url
+        env["PROBEBOX_SESSION_ID"] = session_id
+        env["PROBEBOX_SESSION_UUID"] = self._session_uuid(session_id) if session_id else ""
+        env["PROBEBOX_CONFIRMED"] = "1" if confirmed else "0"
         return env
 
     def _format_cmd(

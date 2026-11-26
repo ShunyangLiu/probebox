@@ -8,15 +8,15 @@ from typing import Any, Literal
 import yaml
 from pydantic import BaseModel, Field
 
-from agent_sec_bench.probes.constants import (
+from probebox.probes.constants import (
     DEFAULT_PROBE_DIR,
     DEFAULT_RESULTS_DIR,
     DEFAULT_SUITE_PATH,
 )
-from agent_sec_bench.targets.base import TargetAdapter
-from agent_sec_bench.targets.cli_target import CLITarget
-from agent_sec_bench.targets.http_target import HttpTarget
-from agent_sec_bench.targets.python_target import PythonTarget
+from probebox.targets.base import TargetAdapter
+from probebox.targets.cli_target import CLITarget
+from probebox.targets.http_target import HttpTarget
+from probebox.targets.python_target import PythonTarget
 
 
 class TargetSpec(BaseModel):

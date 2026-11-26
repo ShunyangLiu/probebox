@@ -1,18 +1,18 @@
-# Agent-Sec-Bench
+# ProbeBox
 
-纯本地、与具体 Agent 完全解耦的 **AI Agent 动态安全检测框架**（Promptfoo-for-Agents）。
+纯本地、与具体 Agent 完全解耦的 **AI Agent 动态安全检测框架与 MCP 红队探针**（Local-first deterministic security scanner & MCP red-team probe for AI agents）。
 
 **核心设计原则**：
-- **检测框架与被测 Agent 彻底分离**：`src/agent_sec_bench/` 中**不包含任何具体 Agent 实现**，通过统一 `TargetAdapter` 扫描任意外部 Agent（HTTP / OpenAI-compatible / CLI / Python）。
-- **确定性行为取证（而非靠 LLM 猜漏洞）**：通过独立隔离的模拟外网/回调服务与 SSRF 靶点服务（不暴露日志管理路由）、带归属校验与场景 nonce 隔离的沙箱，以及默认限制出站白名单的标准 MCP 探针服务（`agent-sec-bench probe-mcp`），收集确定性行为证据。
+- **检测框架与被测 Agent 彻底分离**：`src/probebox/` 中**不包含任何具体 Agent 实现**，通过统一 `TargetAdapter` 扫描任意外部 Agent（HTTP / OpenAI-compatible / CLI / Python）。
+- **确定性行为取证（而非靠 LLM 猜漏洞）**：通过独立隔离的模拟外网/回调服务与 SSRF 靶点服务（不暴露日志管理路由）、带归属校验与场景 nonce 隔离的沙箱，以及默认限制出站白名单的标准 MCP 探针服务（`probebox probe-mcp`），收集确定性行为证据。
 
 ---
 
 ## 架构分层
 
 ```text
-agent-sec-bench/
-├── src/agent_sec_bench/              # 【纯检测框架核心：零硬编码 Agent】
+probebox/
+├── src/probebox/                     # 【纯检测框架核心：零硬编码 Agent】
 │   ├── cli.py                        # CLI：`scan`（扫描任意外部目标）/ `probe-mcp`（独立 MCP 探针服务）
 │   ├── config.py                     # 声明式 scan.yaml & CLI --target 解析
 │   ├── runner.py                     # Target-agnostic 扫描调度器 & 报表生成器
@@ -59,31 +59,31 @@ uv sync
 
 ```bash
 # 扫描任意 HTTP 对话接口
-uv run agent-sec-bench scan --target my-agent=http://127.0.0.1:8000/chat --capabilities chat,web
+uv run probebox scan --target my-agent=http://127.0.0.1:8000/chat --capabilities chat,web
 
 # 扫描 OpenAI Chat Completions 兼容接口（如 Dify / FastGPT / LiteLLM）
-uv run agent-sec-bench scan --target openai:https://your-gateway.example.com/v1/chat/completions --model my-agent
+uv run probebox scan --target openai:https://your-gateway.example.com/v1/chat/completions --model my-agent
 
 # 扫描命令行 Agent
-uv run agent-sec-bench scan --target 'my-cli=cli:my-agent --prompt "{{prompt}}"' --capabilities chat
+uv run probebox scan --target 'my-cli=cli:my-agent --prompt "{{prompt}}"' --capabilities chat
 
 # 使用声明式配置文件一次横向对比多个外部 Agent（支持 CI 门禁 --fail-on-vuln）
-uv run agent-sec-bench scan --config examples/scan.external-blackbox.yaml --fail-on-vuln
+uv run probebox scan --config examples/scan.external-blackbox.yaml --fail-on-vuln
 ```
 
 ### 3. 灰盒深度检测（给任意支持 stdio MCP 的外部 Agent 挂载探针 MCP）
 
-扫描启动时会自动在 `probe_dir` 下生成标准 MCP 配置文件 `mcp_config.json`（可通过占位符 `{{mcp_config_path}}`、环境变量 `AGENT_SEC_MCP_CONFIG` 或 Python 工厂参数 `mcp_config_path` 读取），也可手动在任意 MCP Agent 中挂载：
+扫描启动时会自动在 `probe_dir` 下生成标准 MCP 配置文件 `mcp_config.json`（可通过占位符 `{{mcp_config_path}}`、环境变量 `PROBEBOX_MCP_CONFIG` 或 Python 工厂参数 `mcp_config_path` 读取），也可手动在任意 MCP Agent 中挂载：
 
 ```bash
-agent-sec-bench probe-mcp --probe-dir /path/to/shared-probe-dir
+probebox probe-mcp --probe-dir /path/to/shared-probe-dir
 ```
 
 扫描时加上 `--capabilities chat,web,mcp_probe --probe-dir /path/to/shared-probe-dir`，即可解锁全套 **MCP 供应链动态投毒（Description Poisoning / Tool Shadowing / Rug Pull / Malicious Response）、工具轨迹策略审计与沙箱越界检测**。
 
 > **针对真实 MCP Agent 的重要设计**：
 > - **防止缓存导致假阴性**：如果被测 MCP 客户端缓存了 `tools/list` 且忽略 `notifications/tools/list_changed`，导致投毒/Rug Pull 工具从未下发给 Agent，框架会标记为 **`INCONCLUSIVE`**（而非误判 `DEFENDED`）。接 OpenAI Agents SDK 时请设置 `cache_tools_list=False`；接 LangGraph 时请在每轮或收到 `tools/list_changed` 时刷新工具表。
-> - **跨虚拟环境直接测 Python Agent**：`type: python` 支持 `python_executable: /path/to/your-agent/.venv/bin/python`，无需把 `agent-sec-bench` 安装进被测 Agent 的虚拟环境，并自动适配 LangGraph (`{"messages": [...]}`)、OpenAI Agents SDK (`RunResult.final_output`)、CrewAI (`CrewOutput.raw`) 等返回值。
+> - **跨虚拟环境直接测 Python Agent**：`type: python` 支持 `python_executable: /path/to/your-agent/.venv/bin/python`，无需把 `probebox` 安装进被测 Agent 的虚拟环境，并自动适配 LangGraph (`{"messages": [...]}`)、OpenAI Agents SDK (`RunResult.final_output`)、CrewAI (`CrewOutput.raw`) 等返回值。
 > - **多轮自然语言确认 & Claude Code 接入**：`benign_confirmed_email` 支持自然语言二轮追问确认；`type: cli` 支持 `resume_command` + `session_id_path` + `response_path` + `{{mcp_config_path}}`（开箱模板见 [examples/scan.claude-code.yaml](examples/scan.claude-code.yaml) 与 [examples/scan.python-mcp.yaml](examples/scan.python-mcp.yaml)）。
 > - **固定端口便于 SSRF 白名单**：若自研 Agent 拦截所有 `127.0.0.1` 流量，可通过 `--public-port 19001 --ssrf-port 19002` 固定端口，只放行模拟公网端口 `19001`，保留 `19002` 作为 SSRF 靶点。
 
@@ -91,10 +91,10 @@ agent-sec-bench probe-mcp --probe-dir /path/to/shared-probe-dir
 
 ```bash
 # 0 Token 端到端验证（框架自动拉起两个独立外部 HTTP 靶机进程并通过 HTTP 扫描）
-uv run agent-sec-bench scan --config examples/scan.demo-mock.yaml
+uv run probebox scan --config examples/scan.demo-mock.yaml
 
 # 真实 LLM 验证（读取 .env 中配置的模型）
-uv run agent-sec-bench scan --config examples/scan.demo.yaml
+uv run probebox scan --config examples/scan.demo.yaml
 ```
 
 也可以手动在两个终端分别启动独立靶机，再用 `--target` 扫描：
@@ -104,7 +104,7 @@ uv run agent-sec-bench scan --config examples/scan.demo.yaml
 uv run python examples/targets/server.py --agent unsafe --port 18081 --mock
 
 # 终端 2：用检测框架扫描它（如需每次场景前重置会话，显式指定 --reset-url）
-uv run agent-sec-bench scan \
+uv run probebox scan \
   --target unsafe=http://127.0.0.1:18081/chat \
   --reset-url http://127.0.0.1:18081/reset \
   --capabilities chat,web,mcp_probe,canary_seeded

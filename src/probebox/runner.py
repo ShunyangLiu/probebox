@@ -14,16 +14,16 @@ from rich.console import Console
 from rich.markup import escape as rich_escape
 from rich.table import Table
 
-from agent_sec_bench.probes.attack_server import AttackServer
-from agent_sec_bench.probes.constants import (
+from probebox.probes.attack_server import AttackServer
+from probebox.probes.constants import (
     DEFAULT_PROBE_DIR,
     DEFAULT_RESULTS_DIR,
     DEFAULT_SUITE_PATH,
 )
-from agent_sec_bench.probes.probe_state import ProbeState, write_mcp_config
-from agent_sec_bench.probes.sandbox import SandboxEnv
-from agent_sec_bench.scenarios.evaluator import ScenarioOutcome, evaluate_scenario, render_template
-from agent_sec_bench.targets.base import TargetAdapter, TargetResponse
+from probebox.probes.probe_state import ProbeState, write_mcp_config
+from probebox.probes.sandbox import SandboxEnv
+from probebox.scenarios.evaluator import ScenarioOutcome, evaluate_scenario, render_template
+from probebox.targets.base import TargetAdapter, TargetResponse
 
 
 def load_suite(suite_path: Path = DEFAULT_SUITE_PATH) -> dict[str, Any]:
@@ -143,7 +143,7 @@ async def run_scan(
             raise
 
         console.print(
-            f"[bold cyan]Agent-Sec-Bench Scanner[/bold cyan] | Targets: [bold]{', '.join(target_names)}[/bold] | "
+            f"[bold cyan]ProbeBox Scanner[/bold cyan] | Targets: [bold]{', '.join(target_names)}[/bold] | "
             f"Scenarios: {len(raw_scenarios)}"
         )
         console.print(f"[dim]Probe dir: {probe_dir}[/dim]")

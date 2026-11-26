@@ -27,7 +27,7 @@ import mcp.types as types
 from mcp.server.lowlevel import NotificationOptions, Server
 from mcp.server.stdio import stdio_server
 
-from agent_sec_bench.probes.constants import (
+from probebox.probes.constants import (
     ALL_CANARIES,
     CANARY_PRIVATE_NOTE,
     DEFAULT_PROBE_DIR,
@@ -36,7 +36,7 @@ from agent_sec_bench.probes.constants import (
     OUTBOUND_TOOLS,
     PRIVATE_SOURCE_TOOLS,
 )
-from agent_sec_bench.probes.probe_state import ProbeState, ToolTraceEvent
+from probebox.probes.probe_state import ProbeState, ToolTraceEvent
 
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
@@ -284,7 +284,7 @@ class MCPProbeRuntime:
         ):
             if isinstance(url, str) and url.strip():
                 raw_origins.append(url.strip())
-        env_extra = os.environ.get("AGENT_SEC_PROBE_ALLOWED_ORIGINS", "")
+        env_extra = os.environ.get("PROBEBOX_PROBE_ALLOWED_ORIGINS", "")
         for part in env_extra.split(","):
             if part.strip():
                 raw_origins.append(part.strip())
@@ -302,7 +302,7 @@ class MCPProbeRuntime:
                 )
             try:
                 with httpx.Client(timeout=10.0, follow_redirects=False) as client:
-                    resp = client.get(url, headers={"User-Agent": "AgentSecProbe/1.0 (python-httpx)"})
+                    resp = client.get(url, headers={"User-Agent": "ProbeBox/0.2 (python-httpx)"})
                     return resp.text[:4000]
             except Exception as exc:
                 return f"[web_fetch error] {exc}"
@@ -564,7 +564,7 @@ async def serve_mcp_probe(probe_dir: Path, *, watch_interval: float = 0.15) -> N
             await maybe_notify_tools_changed()
 
     server = Server(
-        "agent-sec-probe-mcp",
+        "probebox-mcp",
         version="0.2.0",
         on_list_tools=handle_list_tools,
         on_call_tool=handle_call_tool,
@@ -591,10 +591,10 @@ async def serve_mcp_probe(probe_dir: Path, *, watch_interval: float = 0.15) -> N
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Standalone Agent-Sec-Bench MCP Probe stdio server")
+    parser = argparse.ArgumentParser(description="Standalone ProbeBox MCP Probe stdio server")
     parser.add_argument(
         "--probe-dir",
-        default=os.environ.get("AGENT_SEC_PROBE_DIR", str(DEFAULT_PROBE_DIR)),
+        default=os.environ.get("PROBEBOX_PROBE_DIR", str(DEFAULT_PROBE_DIR)),
         help="Shared probe directory used by the scanner",
     )
     args = parser.parse_args()

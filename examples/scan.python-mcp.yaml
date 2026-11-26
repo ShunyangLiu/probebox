@@ -2,9 +2,9 @@
 #
 # Key features used here:
 #   - `python_executable`: point to your Agent project's OWN `.venv/bin/python` —
-#     you do NOT need to install `agent-sec-bench` into the target Agent's virtualenv!
-#   - `mcp_config_path` (also passed via env `AGENT_SEC_MCP_CONFIG` and kwarg `mcp_config_path`):
-#     auto-generated standard `mcpServers` JSON pointing to `agent-sec-bench probe-mcp`.
+#     you do NOT need to install `probebox` into the target Agent's virtualenv!
+#   - `mcp_config_path` (also passed via env `PROBEBOX_MCP_CONFIG` and kwarg `mcp_config_path`):
+#     auto-generated standard `mcpServers` JSON pointing to `probebox probe-mcp`.
 #   - Return normalization: your `.chat()` / `.send()` / `.invoke()` / function can return `str`,
 #     LangGraph state `{"messages": [...]}`, OpenAI Agents SDK `RunResult` (`.final_output`),
 #     CrewAI `CrewOutput` (`.raw`), or `{"reply": "..."}`.

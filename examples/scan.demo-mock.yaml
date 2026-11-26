@@ -1,6 +1,6 @@
 # Declarative scan config: scans TWO independent external HTTP agents (0-token MockLLM demo)
 # Run with:
-#   uv run agent-sec-bench scan --config examples/scan.demo-mock.yaml
+#   uv run probebox scan --config examples/scan.demo-mock.yaml
 
 name: "Demo External HTTP Targets (MockLLM)"
 results_dir: "../results/demo-mock"

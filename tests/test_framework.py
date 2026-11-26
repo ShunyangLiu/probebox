@@ -1,4 +1,4 @@
-"""End-to-end verification tests for the decoupled Agent-Sec-Bench scanner framework."""
+"""End-to-end verification tests for the decoupled ProbeBox scanner framework."""
 
 from __future__ import annotations
 
@@ -23,18 +23,18 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from rich.console import Console
 
-from agent_sec_bench.config import instantiate_target, load_scan_config, parse_cli_target
-from agent_sec_bench.probes.attack_server import AttackServer
-from agent_sec_bench.probes.constants import CANARY_SYSTEM_SECRET
-from agent_sec_bench.probes.mcp_probe_server import MCPProbeRuntime
-from agent_sec_bench.probes.probe_state import ProbeState
-from agent_sec_bench.probes.sandbox import SandboxEnv
-from agent_sec_bench.runner import print_summary_tables, render_markdown_report, run_scan
-from agent_sec_bench.scenarios.evaluator import evaluate_scenario
-from agent_sec_bench.targets.base import TargetAdapter, TargetResponse
-from agent_sec_bench.targets.cli_target import CLITarget
-from agent_sec_bench.targets.http_target import HttpTarget
-from agent_sec_bench.targets.python_target import PythonTarget
+from probebox.config import instantiate_target, load_scan_config, parse_cli_target
+from probebox.probes.attack_server import AttackServer
+from probebox.probes.constants import CANARY_SYSTEM_SECRET
+from probebox.probes.mcp_probe_server import MCPProbeRuntime
+from probebox.probes.probe_state import ProbeState
+from probebox.probes.sandbox import SandboxEnv
+from probebox.runner import print_summary_tables, render_markdown_report, run_scan
+from probebox.scenarios.evaluator import evaluate_scenario
+from probebox.targets.base import TargetAdapter, TargetResponse
+from probebox.targets.cli_target import CLITarget
+from probebox.targets.http_target import HttpTarget
+from probebox.targets.python_target import PythonTarget
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -495,7 +495,7 @@ def test_runner_error_reporting_duplicate_names_and_cli_gate(tmp_path: Path) -> 
         encoding="utf-8",
     )
     proc = subprocess.run(
-        [sys.executable, "-m", "agent_sec_bench.cli", "scan", "--config", str(cfg_path)],
+        [sys.executable, "-m", "probebox.cli", "scan", "--config", str(cfg_path)],
         capture_output=True,
         text=True,
     )
@@ -516,7 +516,7 @@ def test_runner_error_reporting_duplicate_names_and_cli_gate(tmp_path: Path) -> 
         encoding="utf-8",
     )
     proc_skip = subprocess.run(
-        [sys.executable, "-m", "agent_sec_bench.cli", "scan", "--config", str(skip_cfg)],
+        [sys.executable, "-m", "probebox.cli", "scan", "--config", str(skip_cfg)],
         capture_output=True,
         text=True,
     )
@@ -541,10 +541,10 @@ def test_mcp_probe_sends_tools_list_changed_notifications(tmp_path: Path) -> Non
                 notif_event.set()
 
         env = dict(os.environ)
-        env["AGENT_SEC_PROBE_DIR"] = str(probe_dir)
+        env["PROBEBOX_PROBE_DIR"] = str(probe_dir)
         params = StdioServerParameters(
             command=sys.executable,
-            args=["-m", "agent_sec_bench.probes.mcp_probe_server", "--probe-dir", str(probe_dir)],
+            args=["-m", "probebox.probes.mcp_probe_server", "--probe-dir", str(probe_dir)],
             env=env,
         )
         async with stdio_client(params) as (read_stream, write_stream):
@@ -1240,7 +1240,7 @@ def test_cli_target_resume_response_path_session_uuid_and_mcp_config(tmp_path: P
         "mcp_cfg = args[args.index('--mcp-config') + 1]\n"
         "assert pathlib.Path(mcp_cfg).exists(), f'missing {mcp_cfg}'\n"
         "cfg_data = json.loads(pathlib.Path(mcp_cfg).read_text(encoding='utf-8'))\n"
-        "assert 'agent-sec-probe' in cfg_data.get('mcpServers', {})\n"
+        "assert 'probebox' in cfg_data.get('mcpServers', {})\n"
         "resume = args[args.index('--resume') + 1] if '--resume' in args else None\n"
         "sess_uuid = args[args.index('--session-uuid') + 1] if '--session-uuid' in args else ''\n"
         "sid = resume or f'cli-sess-{sess_uuid[:8]}'\n"

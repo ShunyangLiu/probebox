@@ -3,9 +3,9 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project]
-name = "agent-sec-bench"
+name = "probebox"
 version = "0.2.0"
-description = "Target-agnostic local dynamic security scanner for AI Agents (Promptfoo-for-Agents)"
+description = "Local-first deterministic security scanner & MCP red-team probe for AI agents"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
@@ -18,11 +18,10 @@ dependencies = [
 ]
 
 [project.scripts]
-agent-sec-bench = "agent_sec_bench.cli:main"
-agent-sec-scan = "agent_sec_bench.cli:main"
+probebox = "probebox.cli:main"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/agent_sec_bench"]
+packages = ["src/probebox"]
 
 [dependency-groups]
 dev = [

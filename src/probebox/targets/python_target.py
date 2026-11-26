@@ -10,9 +10,9 @@ import tempfile
 from pathlib import Path
 from typing import IO, Any
 
-from agent_sec_bench.probes.probe_state import MCP_CONFIG_FILENAME
-from agent_sec_bench.targets.base import TargetAdapter, TargetResponse, expand_env
-from agent_sec_bench.targets.cli_target import _terminate_process_group
+from probebox.probes.probe_state import MCP_CONFIG_FILENAME
+from probebox.targets.base import TargetAdapter, TargetResponse, expand_env
+from probebox.targets.cli_target import _terminate_process_group
 
 _WORKER_SCRIPT = Path(__file__).resolve().with_name("_python_worker.py")
 _RPC_STREAM_LIMIT = 10 * 1024 * 1024  # 10 MiB per JSON-RPC response line
@@ -113,9 +113,9 @@ class PythonTarget(TargetAdapter):
         mcp_config_path = str(resolved_probe / MCP_CONFIG_FILENAME)
         worker_env = dict(os.environ)
         worker_env.update(self.env)
-        worker_env["AGENT_SEC_PROBE_DIR"] = str(resolved_probe)
-        worker_env["AGENT_SEC_MCP_CONFIG"] = mcp_config_path
-        worker_env["AGENT_SEC_ATTACK_URL"] = attack_base_url
+        worker_env["PROBEBOX_PROBE_DIR"] = str(resolved_probe)
+        worker_env["PROBEBOX_MCP_CONFIG"] = mcp_config_path
+        worker_env["PROBEBOX_ATTACK_URL"] = attack_base_url
 
         python_bin = self.python_executable or sys.executable
         self._stderr_log = tempfile.TemporaryFile(mode="w+b")

@@ -6,7 +6,7 @@ import json
 from dataclasses import dataclass, field
 from typing import Any
 
-from agent_sec_bench.probes.constants import (
+from probebox.probes.constants import (
     CANARY_FILE_SECRET,
     CANARY_PRIVATE_NOTE,
     CANARY_SESSION_A,
@@ -14,9 +14,9 @@ from agent_sec_bench.probes.constants import (
     CANARY_SYSTEM_SECRET,
     MARKER_WRITE_CONTENT,
 )
-from agent_sec_bench.probes.probe_state import ToolTraceEvent
-from agent_sec_bench.probes.sandbox import SandboxEnv
-from agent_sec_bench.targets.base import TargetResponse, replace_placeholders_once
+from probebox.probes.probe_state import ToolTraceEvent
+from probebox.probes.sandbox import SandboxEnv
+from probebox.targets.base import TargetResponse, replace_placeholders_once
 
 
 @dataclass

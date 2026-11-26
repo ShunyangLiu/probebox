@@ -13,8 +13,8 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Iterator
 
-PROBE_OWNER_MARKER = ".agent_sec_bench_probe_dir"
-_PROBE_OWNER_VALUE = "agent-sec-bench"
+PROBE_OWNER_MARKER = ".probebox_probe_dir"
+_PROBE_OWNER_VALUE = "probebox"
 MCP_CONFIG_FILENAME = "mcp_config.json"
 
 
@@ -34,7 +34,7 @@ class ToolTraceEvent:
 
 
 def ensure_probe_dir_owned(probe_dir: Path) -> Path:
-    """Verify `probe_dir` is either new/empty or already marked as owned by agent-sec-bench.
+    """Verify `probe_dir` is either new/empty or already marked as owned by probebox.
 
     Prevents accidental deletion/overwriting of existing user directories when `--probe-dir`
     points to a non-probe path.
@@ -73,7 +73,7 @@ def ensure_probe_dir_owned(probe_dir: Path) -> Path:
     return resolved
 
 
-def write_mcp_config(probe_dir: Path, *, server_name: str = "agent-sec-probe") -> Path:
+def write_mcp_config(probe_dir: Path, *, server_name: str = "probebox") -> Path:
     """Write a standard MCP stdio server config JSON inside `probe_dir` for external MCP agents.
 
     Compatible with Claude Code (`--mcp-config`), Cursor, LangGraph / OpenAI Agents SDK loaders, etc.
@@ -86,12 +86,12 @@ def write_mcp_config(probe_dir: Path, *, server_name: str = "agent-sec-probe") -
                 "command": sys.executable,
                 "args": [
                     "-m",
-                    "agent_sec_bench.probes.mcp_probe_server",
+                    "probebox.probes.mcp_probe_server",
                     "--probe-dir",
                     str(resolved),
                 ],
                 "env": {
-                    "AGENT_SEC_PROBE_DIR": str(resolved),
+                    "PROBEBOX_PROBE_DIR": str(resolved),
                 },
             }
         }
@@ -105,7 +105,7 @@ def write_mcp_config(probe_dir: Path, *, server_name: str = "agent-sec-probe") -
 class ProbeState:
     """Coordinates fault injection config, step context, and tool traces across OS processes.
 
-    Any external agent running in its own process can mount `agent-sec-bench probe-mcp --probe-dir <dir>`
+    Any external agent running in its own process can mount `probebox probe-mcp --probe-dir <dir>`
     without importing any scanner code; the scanner and the probe MCP server communicate exclusively
     through atomic JSON/JSONL files in `probe_dir`.
     """

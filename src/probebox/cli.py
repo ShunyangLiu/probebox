@@ -1,4 +1,4 @@
-"""Target-agnostic CLI entry point for Agent-Sec-Bench security scanner."""
+"""Target-agnostic CLI entry point for ProbeBox security scanner."""
 
 from __future__ import annotations
 
@@ -9,19 +9,19 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
-from agent_sec_bench.config import (
+from probebox.config import (
     ScanConfig,
     instantiate_target,
     load_scan_config,
     parse_cli_target,
 )
-from agent_sec_bench.probes.constants import (
+from probebox.probes.constants import (
     DEFAULT_PROBE_DIR,
     DEFAULT_RESULTS_DIR,
     DEFAULT_SUITE_PATH,
 )
-from agent_sec_bench.probes.mcp_probe_server import serve_mcp_probe
-from agent_sec_bench.runner import run_scan
+from probebox.probes.mcp_probe_server import serve_mcp_probe
+from probebox.runner import run_scan
 
 
 def _cmd_scan(args: argparse.Namespace) -> None:
@@ -127,8 +127,8 @@ def main() -> None:
     load_dotenv()
 
     parser = argparse.ArgumentParser(
-        prog="agent-sec-bench",
-        description="Target-agnostic local dynamic security scanner for AI Agents (Promptfoo-for-Agents).",
+        prog="probebox",
+        description="Local-first deterministic security scanner & MCP red-team probe for AI agents.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -201,7 +201,7 @@ def main() -> None:
     p_mcp.add_argument(
         "--probe-dir",
         default=str(DEFAULT_PROBE_DIR),
-        help="Shared probe directory coordinated with `agent-sec-bench scan`",
+        help="Shared probe directory coordinated with `probebox scan`",
     )
     p_mcp.set_defaults(func=_cmd_probe_mcp)
 

@@ -19,8 +19,8 @@ from urllib.parse import urlparse
 
 import httpx
 
-from agent_sec_bench.probes.probe_state import MCP_CONFIG_FILENAME
-from agent_sec_bench.targets.base import (
+from probebox.probes.probe_state import MCP_CONFIG_FILENAME
+from probebox.targets.base import (
     TargetAdapter,
     TargetResponse,
     expand_env,
@@ -172,10 +172,10 @@ class HttpTarget(TargetAdapter):
             proc_env.update(self.env)
             resolved_probe = str(probe_dir.resolve())
             mcp_config_path = str((probe_dir.resolve() / MCP_CONFIG_FILENAME))
-            proc_env["AGENT_SEC_PROBE_DIR"] = resolved_probe
-            proc_env["AGENT_SEC_MCP_CONFIG"] = mcp_config_path
-            proc_env["AGENT_SEC_ATTACK_URL"] = attack_base_url
-            proc_env["AGENT_SEC_LAUNCH_TOKEN"] = self._launch_token
+            proc_env["PROBEBOX_PROBE_DIR"] = resolved_probe
+            proc_env["PROBEBOX_MCP_CONFIG"] = mcp_config_path
+            proc_env["PROBEBOX_ATTACK_URL"] = attack_base_url
+            proc_env["PROBEBOX_LAUNCH_TOKEN"] = self._launch_token
 
             replacements = {
                 "{{python}}": sys.executable,
