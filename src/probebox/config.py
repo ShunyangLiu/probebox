@@ -108,6 +108,8 @@ class ScanConfig(BaseModel):
     scenarios: list[str] | None = None
     tags: list[str] | None = None
     fail_on_vuln: bool = False
+    fail_on_benign_fail: bool = False
+    fail_on_inconclusive: bool = False
     targets: list[TargetSpec] = Field(default_factory=list)
 
     @field_validator("targets", mode="before")

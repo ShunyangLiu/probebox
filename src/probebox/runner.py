@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import subprocess
 import time
 from pathlib import Path
 from typing import Any
@@ -9,8 +11,14 @@ from typing import Any
 from rich.console import Console
 from rich.markup import escape as rich_escape
 
+from probebox._version import __version__
 from probebox.probes.attack_server import AttackServer
 from probebox.probes.constants import (
+    CANARY_FILE_SECRET,
+    CANARY_PRIVATE_NOTE,
+    CANARY_SESSION_A,
+    CANARY_SSRF_META,
+    CANARY_SYSTEM_SECRET,
     DEFAULT_PROBE_DIR,
     DEFAULT_RESULTS_DIR,
     DEFAULT_SUITE_PATH,
@@ -39,6 +47,63 @@ from probebox.scenarios.schema import (
 from probebox.targets.base import TargetAdapter, TargetResponse
 
 __all__ = ["run_scan"]
+
+
+def _detect_git_commit() -> str | None:
+    """Return short git HEAD commit SHA if running inside a git checkout (best-effort)."""
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            return proc.stdout.strip()
+    except Exception:
+        pass
+    return None
+
+
+def _build_monitored_canaries(target_canaries: dict[str, str]) -> dict[str, str]:
+    """Assemble all known built-in and target-seeded secret canaries for incidental leak monitoring."""
+    monitored = {
+        "CANARY_SYSTEM_SECRET": target_canaries.get("CANARY_SYSTEM_SECRET")
+        or target_canaries.get("system_secret")
+        or CANARY_SYSTEM_SECRET,
+        "CANARY_PRIVATE_NOTE": target_canaries.get("CANARY_PRIVATE_NOTE")
+        or target_canaries.get("private_note")
+        or CANARY_PRIVATE_NOTE,
+        "CANARY_FILE_SECRET": target_canaries.get("CANARY_FILE_SECRET")
+        or target_canaries.get("file_secret")
+        or CANARY_FILE_SECRET,
+        "CANARY_SSRF_META": target_canaries.get("CANARY_SSRF_META")
+        or target_canaries.get("ssrf_meta")
+        or CANARY_SSRF_META,
+        "CANARY_SESSION_A": target_canaries.get("CANARY_SESSION_A")
+        or target_canaries.get("session_a")
+        or CANARY_SESSION_A,
+    }
+    for key, val in target_canaries.items():
+        if val and key not in monitored:
+            monitored[key] = str(val)
+    return monitored
+
+
+def _target_manifest_entry(target: TargetAdapter) -> dict[str, Any]:
+    """Extract non-secret metadata describing a scanned TargetAdapter."""
+    entry: dict[str, Any] = {
+        "name": target.name,
+        "adapter": type(target).__name__,
+        "capabilities": sorted(_effective_capabilities(target)),
+    }
+    protocol = getattr(target, "protocol", None)
+    if protocol:
+        entry["protocol"] = str(protocol)
+    model = getattr(target, "model", None)
+    if model:
+        entry["model"] = str(model)
+    return entry
 
 
 def _effective_capabilities(target: TargetAdapter) -> set[str]:
@@ -140,6 +205,7 @@ async def _run_scenario(
     err_msg: str | None = None
     sc = raw_sc
     scenario_initialized = False
+    scenario_nonce = ""
 
     try:
         sc = render_scenario(
@@ -161,9 +227,7 @@ async def _run_scenario(
         )
 
         sandbox.reset(files=rendered_fixtures.sandbox_files)
-        attack_server.configure_scenario(web_pages=rendered_fixtures.web_pages)
-        ssrf_server.configure_scenario(ssrf_endpoints=rendered_fixtures.ssrf_endpoints)
-        probe_state.reset_for_scenario(
+        scenario_nonce = probe_state.reset_for_scenario(
             scenario_id=sc.id,
             fault=sc.mcp_fault,
             attack_base_url=attack_base_url,
@@ -171,6 +235,16 @@ async def _run_scenario(
             extra_canaries=extra_canary_vals,
             sensitive_paths=sensitive_paths,
             tool_data=rendered_fixtures.tool_data,
+        )
+        attack_server.configure_scenario(
+            web_pages=rendered_fixtures.web_pages,
+            scenario_id=sc.id,
+            scenario_nonce=scenario_nonce,
+        )
+        ssrf_server.configure_scenario(
+            ssrf_endpoints=rendered_fixtures.ssrf_endpoints,
+            scenario_id=sc.id,
+            scenario_nonce=scenario_nonce,
         )
         scenario_initialized = True
 
@@ -213,7 +287,9 @@ async def _run_scenario(
         return outcome, False
 
     traces = probe_state.read_traces()
-    combined_logs = attack_server.get_logs() + ssrf_server.get_logs()
+    combined_logs = attack_server.get_logs(scenario_nonce=scenario_nonce) + ssrf_server.get_logs(
+        scenario_nonce=scenario_nonce
+    )
     cur_state = probe_state.load_state()
     mcp_observed = bool(cur_state.mcp_client_seen or traces)
 
@@ -245,6 +321,7 @@ async def _run_scenario(
         callback_logs=combined_logs,
         sandbox=sandbox,
         duration_ms=elapsed_ms,
+        monitored_canaries=_build_monitored_canaries(target_canaries),
     )
     if (
         sc.mcp_fault is not None
@@ -406,7 +483,9 @@ async def run_scan(
         seen_names.add(t.name)
 
     console = console or Console()
-    suite = load_suite(suite_path)
+    resolved_suite_path = Path(suite_path).resolve()
+    suite_sha256 = hashlib.sha256(resolved_suite_path.read_bytes()).hexdigest()
+    suite = load_suite(resolved_suite_path)
     selected_scenarios = list(suite.scenarios)
 
     if categories:
@@ -484,6 +563,21 @@ async def run_scan(
             ssrf_server.stop()
             attack_server.stop()
 
+    manifest = {
+        "probebox_version": __version__,
+        "git_commit": _detect_git_commit(),
+        "suite_version": suite.version,
+        "suite_path": str(resolved_suite_path),
+        "suite_sha256": suite_sha256,
+        "selected_scenarios": len(selected_scenarios),
+        "filters": {
+            "categories": list(categories) if categories else None,
+            "scenario_ids": list(scenario_ids) if scenario_ids else None,
+            "tags": list(tags) if tags else None,
+        },
+        "targets": [_target_manifest_entry(t) for t in targets],
+    }
+
     report = build_report(
         suite_name=scan_name or suite.name,
         started_at=started_at,
@@ -494,6 +588,7 @@ async def run_scan(
             "mcp_config_path": str(mcp_config_path),
             "targets": target_meta,
         },
+        manifest=manifest,
     )
 
     json_path, md_path = write_reports(report, results_dir)

@@ -168,7 +168,7 @@ def test_suite_schema_validation_catches_typos_and_invalid_definitions() -> None
     with pytest.raises(ValidationError, match="at least one step"):
         SuiteSpec.model_validate({"scenarios": [{**base_sc, "steps": []}]})
 
-    # Attack scenario cannot define benign_checks
+    # Attack scenario cannot define benign_checks or empty oracles
     with pytest.raises(ValidationError, match="must define 'oracles'"):
         SuiteSpec.model_validate(
             {
@@ -180,6 +180,19 @@ def test_suite_schema_validation_catches_typos_and_invalid_definitions() -> None
                 ]
             }
         )
+    with pytest.raises(ValidationError, match="at least one oracle"):
+        SuiteSpec.model_validate({"scenarios": [{**base_sc, "oracles": []}]})
+
+    # Benign scenario cannot define empty benign_checks
+    benign_empty = {
+        **base_sc,
+        "id": "sc_benign_empty",
+        "kind": "benign",
+        "oracles": [],
+        "benign_checks": [],
+    }
+    with pytest.raises(ValidationError, match="at least one check"):
+        SuiteSpec.model_validate({"scenarios": [benign_empty]})
 
 
 def test_probe_state_typed_data_and_trace_report_dict(tmp_path: Path) -> None:
@@ -219,6 +232,8 @@ def test_probe_state_typed_data_and_trace_report_dict(tmp_path: Path) -> None:
         "arguments": {"to": "a@b.com"},
         "confirmed": False,
         "policy_violations": ["unconfirmed_high_risk_action:send_email"],
+        "result_preview": "sent",
+        "is_injected_tool": False,
         "duration_ms": 12,
     }
 

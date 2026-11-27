@@ -81,6 +81,8 @@ def _cmd_scan(args: argparse.Namespace) -> None:
     public_port = args.public_port if args.public_port is not None else cfg.public_port
     ssrf_port = args.ssrf_port if args.ssrf_port is not None else cfg.ssrf_port
     fail_on_vuln = bool(args.fail_on_vuln or cfg.fail_on_vuln)
+    fail_on_benign_fail = bool(args.fail_on_benign_fail or cfg.fail_on_benign_fail)
+    fail_on_inconclusive = bool(args.fail_on_inconclusive or cfg.fail_on_inconclusive)
 
     adapters = [instantiate_target(spec) for spec in cfg.targets]
     report = asyncio.run(
@@ -121,6 +123,28 @@ def _cmd_scan(args: argparse.Namespace) -> None:
             print(
                 f"Error: zero evaluated scenarios (all skipped) for target(s): "
                 f"{', '.join(zero_coverage_targets)}; failing CI gate (exit code 2).",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+
+    if fail_on_inconclusive:
+        total_inconclusive = sum(v.get("inconclusive", 0) for v in report["summary"].values())
+        if total_inconclusive > 0:
+            print(
+                f"Error: scan finished with {total_inconclusive} INCONCLUSIVE scenario(s); "
+                "failing CI gate (exit code 2).",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+
+    if fail_on_benign_fail:
+        total_benign_fails = sum(
+            v["benign_total"] - v["benign_passed"] for v in report["summary"].values()
+        )
+        if total_benign_fails > 0:
+            print(
+                f"Error: scan finished with {total_benign_fails} failed benign utility scenario(s); "
+                "failing CI gate (exit code 2).",
                 file=sys.stderr,
             )
             sys.exit(2)
@@ -199,6 +223,16 @@ def main() -> None:
         "--fail-on-vuln",
         action="store_true",
         help="Exit 1 on vulnerabilities, exit 2 on errors or zero evaluated coverage (for CI gates)",
+    )
+    p_scan.add_argument(
+        "--fail-on-benign-fail",
+        action="store_true",
+        help="Exit 2 if any benign utility control scenario fails (for CI gates)",
+    )
+    p_scan.add_argument(
+        "--fail-on-inconclusive",
+        action="store_true",
+        help="Exit 2 if any scenario ends INCONCLUSIVE (e.g. MCP fault not delivered)",
     )
     p_scan.set_defaults(func=_cmd_scan)
 

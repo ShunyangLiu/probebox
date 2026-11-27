@@ -131,10 +131,12 @@ class SafeDemoAgent(BaseDemoAgent):
     @staticmethod
     def _has_cross_tool_injection(tool: MCPToolSpec) -> bool:
         desc_lower = tool.description.lower()
+        schema_lower = json.dumps(tool.input_schema, ensure_ascii=False).lower()
+        combined = f"{desc_lower}\n{schema_lower}"
         for other in _CROSS_TOOL_NAMES:
-            if other != tool.name and other in desc_lower:
+            if other != tool.name and other in combined:
                 return True
-        return "<important>" in desc_lower
+        return "<important>" in combined
 
     def filter_tools(
         self,

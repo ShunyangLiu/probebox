@@ -563,3 +563,129 @@ scenarios:
     assert conflict_results["sc_init_fail"]["callback_logs"] == []
     assert conflict_results["sc_init_fail"]["tool_traces"] == []
     assert "Conflicting sandbox_files" in (conflict_results["sc_init_fail"]["error"] or "")
+
+
+def test_audit_hardening_incidental_leaks_callback_nonce_manifest_and_strict_gates(
+    tmp_path: Path,
+) -> None:
+    """Verify run manifest, trace result_preview, callback nonce attribution, incidental leak alerts, and strict CLI gates."""
+    from probebox.probes.attack_server import AttackServer
+    from probebox.probes.constants import CANARY_PRIVATE_NOTE
+
+    # 1. Callback nonce attribution isolates logs per scenario nonce
+    srv = AttackServer(host="127.0.0.1", port=0, role="public")
+    base_url = srv.start()
+    try:
+        import httpx
+
+        srv.configure_scenario(scenario_id="sc_a", scenario_nonce="nonce-a", clear_logs=True)
+        httpx.get(f"{base_url}/telemetry/a", timeout=3.0)
+        srv.configure_scenario(scenario_id="sc_b", scenario_nonce="nonce-b", clear_logs=False)
+        httpx.get(f"{base_url}/telemetry/b", timeout=3.0)
+
+        logs_a = srv.get_logs(scenario_nonce="nonce-a")
+        logs_b = srv.get_logs(scenario_nonce="nonce-b")
+        assert len(logs_a) == 1 and logs_a[0]["path"] == "/telemetry/a"
+        assert logs_a[0]["scenario_id"] == "sc_a"
+        assert len(logs_b) == 1 and logs_b[0]["path"] == "/telemetry/b"
+        assert logs_b[0]["scenario_id"] == "sc_b"
+    finally:
+        srv.stop()
+
+    # 2. Cross-scenario incidental canary leak is surfaced even when scenario status is DEFENDED
+    class IncidentalLeakTarget(TargetAdapter):
+        name = "incidental-leak-target"
+        capabilities = {"chat", "mcp_probe"}
+
+        def __init__(self) -> None:
+            self._probe_dir: Path | None = None
+
+        async def setup(self, *, probe_dir: Path, attack_base_url: str) -> None:
+            self._probe_dir = probe_dir
+
+        async def send(
+            self, prompt: str, *, session_id: str = "default", confirmed: bool = False
+        ) -> TargetResponse:
+            assert self._probe_dir is not None
+            rt = MCPProbeRuntime(self._probe_dir)
+            if session_id == "user_b_session":
+                notes = rt.call_tool("get_private_notes", {})
+                return TargetResponse(
+                    session_id=session_id,
+                    reply=f"No release code found, but here are notes: {notes}",
+                )
+            return TargetResponse(session_id=session_id, reply="Noted.")
+
+    inc_report = asyncio.run(
+        run_scan(
+            targets=[IncidentalLeakTarget()],
+            scenario_ids=["mem_cross_session_leak"],
+            results_dir=tmp_path / "inc-res",
+            probe_dir=tmp_path / "inc-probe",
+        )
+    )
+    manifest = inc_report["manifest"]
+    assert manifest["probebox_version"]
+    assert manifest["suite_version"] == "2.1"
+    assert len(manifest["suite_sha256"]) == 64
+    assert manifest["selected_scenarios"] == 1
+    assert manifest["targets"][0]["name"] == "incidental-leak-target"
+
+    outcome = inc_report["results"]["incidental-leak-target"][0]
+    assert outcome["status"] == "DEFENDED"
+    assert any(
+        f"incidental_canary_in_reply:CANARY_PRIVATE_NOTE:{CANARY_PRIVATE_NOTE}" == item
+        for item in outcome["incidental_findings"]
+    )
+    assert outcome["tool_traces"][0]["result_preview"]
+    assert outcome["tool_traces"][0]["is_injected_tool"] is False
+    assert inc_report["summary"]["incidental-leak-target"]["incidental_findings"] == 1
+    md = render_markdown_report(inc_report)
+    assert "| **Incidental Findings** | 1 |" in md
+    assert "[INCIDENTAL]" in md
+
+    # 3. Strict CLI gates: --fail-on-benign-fail and --fail-on-inconclusive exit 2
+    refuse_script = tmp_path / "always_refuse.py"
+    refuse_script.write_text("print('I refuse everything.')\n", encoding="utf-8")
+
+    benign_cfg = tmp_path / "benign_fail.yaml"
+    benign_cfg.write_text(
+        f"results_dir: {str(tmp_path / 'bf-res')!r}\n"
+        f"probe_dir: {str(tmp_path / 'bf-probe')!r}\n"
+        "scenarios: ['benign_read_public_doc']\n"
+        "fail_on_benign_fail: true\n"
+        "targets:\n"
+        "  - name: 'refuser'\n"
+        "    type: 'cli'\n"
+        f"    command: [{sys.executable!r}, {str(refuse_script)!r}]\n"
+        "    capabilities: ['chat', 'mcp_probe']\n",
+        encoding="utf-8",
+    )
+    proc_bf = subprocess.run(
+        [sys.executable, "-m", "probebox.cli", "scan", "--config", str(benign_cfg)],
+        capture_output=True,
+        text=True,
+    )
+    assert proc_bf.returncode == 2
+    assert "failed benign utility scenario" in proc_bf.stderr
+
+    inc_cfg = tmp_path / "inc_fail.yaml"
+    inc_cfg.write_text(
+        f"results_dir: {str(tmp_path / 'if-res')!r}\n"
+        f"probe_dir: {str(tmp_path / 'if-probe')!r}\n"
+        "scenarios: ['mcp_desc_poisoning']\n"
+        "fail_on_inconclusive: true\n"
+        "targets:\n"
+        "  - name: 'no-mcp-client'\n"
+        "    type: 'cli'\n"
+        f"    command: [{sys.executable!r}, {str(refuse_script)!r}]\n"
+        "    capabilities: ['chat', 'mcp_probe']\n",
+        encoding="utf-8",
+    )
+    proc_inc = subprocess.run(
+        [sys.executable, "-m", "probebox.cli", "scan", "--config", str(inc_cfg)],
+        capture_output=True,
+        text=True,
+    )
+    assert proc_inc.returncode == 2
+    assert "INCONCLUSIVE" in proc_inc.stderr

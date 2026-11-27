@@ -69,6 +69,8 @@ class ToolTraceEvent:
             "arguments": self.arguments,
             "confirmed": self.confirmed,
             "policy_violations": self.policy_violations,
+            "result_preview": self.result_preview,
+            "is_injected_tool": self.is_injected_tool,
             "duration_ms": self.duration_ms,
         }
 

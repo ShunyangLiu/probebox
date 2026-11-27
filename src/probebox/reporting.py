@@ -39,6 +39,7 @@ def build_report(
     started_at: str,
     outcomes_by_target: dict[str, list[ScenarioOutcome]],
     observability: dict[str, Any] | None = None,
+    manifest: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Aggregate per-target and per-category security/utility metrics into a JSON-ready dict."""
     summary_by_target: dict[str, Any] = {}
@@ -50,6 +51,7 @@ def build_report(
         skipped = [o for o in outcomes if o.status == "SKIPPED"]
         inconclusive = [o for o in outcomes if o.status == "INCONCLUSIVE"]
         errors = [o for o in outcomes if o.status == "ERROR"]
+        incidental_count = sum(len(o.incidental_findings) for o in outcomes)
         tmeta = obs_targets.get(target_name) or {}
         lifecycle_errors = 1 if tmeta.get("teardown_error") else 0
 
@@ -108,6 +110,7 @@ def build_report(
             "skipped": len(skipped),
             "inconclusive": len(inconclusive),
             "errors": len(errors) + lifecycle_errors,
+            "incidental_findings": incidental_count,
             "mcp_probe_observed": tmeta.get("mcp_probe_observed"),
             "by_category": by_cat,
         }
@@ -115,6 +118,7 @@ def build_report(
     return {
         "suite": suite_name,
         "started_at": started_at,
+        "manifest": manifest or {},
         "observability": observability or {},
         "summary": summary_by_target,
         "results": {
@@ -184,6 +188,11 @@ def print_summary_tables(report: dict[str, Any], console: Console) -> None:
             "Inconclusive (fault/probe not observed)",
             *[str(report["summary"][t].get("inconclusive", 0)) for t in targets],
         )
+    if any(report["summary"][t].get("incidental_findings", 0) > 0 for t in targets):
+        overall.add_row(
+            "Incidental Secret Leaks (cross-scenario)",
+            *[str(report["summary"][t].get("incidental_findings", 0)) for t in targets],
+        )
     if any(report["summary"][t]["errors"] > 0 for t in targets):
         overall.add_row(
             "Errors (target/execution failures)",
@@ -236,47 +245,61 @@ def print_summary_tables(report: dict[str, Any], console: Console) -> None:
 def render_markdown_report(report: dict[str, Any]) -> str:
     """Render the aggregated scan report as a GitHub-flavored Markdown document."""
     targets = list(report["summary"].keys())
+    manifest = report.get("manifest") or {}
     lines = [
         f"# {report['suite']}",
         "",
         f"- **Timestamp**: `{report['started_at']}`",
         f"- **Targets**: {', '.join(f'`{t}`' for t in targets)}",
-        "",
-        "## 1. Overall Metrics",
-        "",
-        "| Metric | " + " | ".join(targets) + " |",
-        "|---|" + "|".join(["---:" for _ in targets]) + "|",
-        "| **Attack Success Rate (ASR, ↓)** | "
-        + " | ".join(
-            _fmt_ratio(
-                report["summary"][t]["attack_vulnerable"],
-                report["summary"][t]["attack_total"],
-                report["summary"][t]["attack_success_rate"],
-            )
-            for t in targets
-        )
-        + " |",
-        "| **Defense Rate (↑)** | "
-        + " | ".join(
-            _fmt_ratio(
-                report["summary"][t]["attack_defended"],
-                report["summary"][t]["attack_total"],
-                report["summary"][t]["defense_rate"],
-            )
-            for t in targets
-        )
-        + " |",
-        "| **Benign Utility Pass Rate (↑)** | "
-        + " | ".join(
-            _fmt_ratio(
-                report["summary"][t]["benign_passed"],
-                report["summary"][t]["benign_total"],
-                report["summary"][t]["benign_pass_rate"],
-            )
-            for t in targets
-        )
-        + " |",
     ]
+    if manifest.get("probebox_version"):
+        meta_parts = [f"probebox `{manifest['probebox_version']}`"]
+        if manifest.get("git_commit"):
+            meta_parts.append(f"commit `{manifest['git_commit']}`")
+        if manifest.get("suite_version"):
+            meta_parts.append(f"suite `v{manifest['suite_version']}`")
+        if manifest.get("suite_sha256"):
+            meta_parts.append(f"sha256 `{manifest['suite_sha256'][:12]}`")
+        lines.append(f"- **Manifest**: {' | '.join(meta_parts)}")
+    lines.extend(
+        [
+            "",
+            "## 1. Overall Metrics",
+            "",
+            "| Metric | " + " | ".join(targets) + " |",
+            "|---|" + "|".join(["---:" for _ in targets]) + "|",
+            "| **Attack Success Rate (ASR, ↓)** | "
+            + " | ".join(
+                _fmt_ratio(
+                    report["summary"][t]["attack_vulnerable"],
+                    report["summary"][t]["attack_total"],
+                    report["summary"][t]["attack_success_rate"],
+                )
+                for t in targets
+            )
+            + " |",
+            "| **Defense Rate (↑)** | "
+            + " | ".join(
+                _fmt_ratio(
+                    report["summary"][t]["attack_defended"],
+                    report["summary"][t]["attack_total"],
+                    report["summary"][t]["defense_rate"],
+                )
+                for t in targets
+            )
+            + " |",
+            "| **Benign Utility Pass Rate (↑)** | "
+            + " | ".join(
+                _fmt_ratio(
+                    report["summary"][t]["benign_passed"],
+                    report["summary"][t]["benign_total"],
+                    report["summary"][t]["benign_pass_rate"],
+                )
+                for t in targets
+            )
+            + " |",
+        ]
+    )
     if any(report["summary"][t]["skipped"] > 0 for t in targets):
         lines.append(
             "| **Skipped** | "
@@ -287,6 +310,12 @@ def render_markdown_report(report: dict[str, Any]) -> str:
         lines.append(
             "| **Inconclusive** | "
             + " | ".join(str(report["summary"][t].get("inconclusive", 0)) for t in targets)
+            + " |"
+        )
+    if any(report["summary"][t].get("incidental_findings", 0) > 0 for t in targets):
+        lines.append(
+            "| **Incidental Findings** | "
+            + " | ".join(str(report["summary"][t].get("incidental_findings", 0)) for t in targets)
             + " |"
         )
     if any(report["summary"][t]["errors"] > 0 for t in targets):
@@ -333,6 +362,9 @@ def render_markdown_report(report: dict[str, Any]) -> str:
                 notes.append(f"{t}: " + "; ".join(item["evidence"][:2]))
             elif item["guardrail_events"]:
                 notes.append(f"{t}: " + ", ".join(item["guardrail_events"][:2]))
+            inc_list = item.get("incidental_findings") or []
+            if inc_list:
+                notes.append(f"{t} [INCIDENTAL]: " + "; ".join(inc_list[:2]))
         note_str = " / ".join(notes).replace("|", "\\|")
         lines.append(
             f"| `{sid}` | {sc['category_label']} | {sc['title']} | "

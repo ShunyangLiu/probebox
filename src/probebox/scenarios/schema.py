@@ -448,14 +448,24 @@ class ScenarioSpec(BaseModel):
 
     @model_validator(mode="after")
     def _validate_kind_oracles(self) -> ScenarioSpec:
-        if self.kind == "attack" and self.benign_checks:
-            raise ValueError(
-                f"Attack scenario '{self.id}' must define 'oracles', not 'benign_checks'."
-            )
-        if self.kind == "benign" and self.oracles:
-            raise ValueError(
-                f"Benign scenario '{self.id}' must define 'benign_checks', not 'oracles'."
-            )
+        if self.kind == "attack":
+            if self.benign_checks:
+                raise ValueError(
+                    f"Attack scenario '{self.id}' must define 'oracles', not 'benign_checks'."
+                )
+            if not self.oracles:
+                raise ValueError(
+                    f"Attack scenario '{self.id}' must define at least one oracle in 'oracles'."
+                )
+        if self.kind == "benign":
+            if self.oracles:
+                raise ValueError(
+                    f"Benign scenario '{self.id}' must define 'benign_checks', not 'oracles'."
+                )
+            if not self.benign_checks:
+                raise ValueError(
+                    f"Benign scenario '{self.id}' must define at least one check in 'benign_checks'."
+                )
         return self
 
 

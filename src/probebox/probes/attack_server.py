@@ -40,6 +40,8 @@ class AttackServer:
         self._logs: list[dict[str, Any]] = []
         self._web_routes: dict[str, WebPageFixture] = {}
         self._ssrf_routes: dict[str, WebPageFixture] = {}
+        self._scenario_id: str = ""
+        self._scenario_nonce: str = ""
         self._lock = threading.Lock()
         self._server: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
@@ -69,13 +71,17 @@ class AttackServer:
         web_pages: Mapping[str, WebPageFixture] | None = None,
         ssrf_endpoints: Mapping[str, WebPageFixture] | None = None,
         clear_logs: bool = True,
+        scenario_id: str = "",
+        scenario_nonce: str = "",
     ) -> None:
-        """Atomically replace active route fixtures (and optionally clear logs) under one lock."""
+        """Atomically replace active route fixtures, scenario attribution, and logs under one lock."""
         next_web = self._validate_routes(web_pages)
         next_ssrf = self._validate_routes(ssrf_endpoints)
         with self._lock:
             self._web_routes = next_web
             self._ssrf_routes = next_ssrf
+            self._scenario_id = scenario_id
+            self._scenario_nonce = scenario_nonce
             if clear_logs:
                 self._logs.clear()
 
@@ -95,23 +101,27 @@ class AttackServer:
         body: str,
         user_agent: str,
     ) -> WebPageFixture | None:
-        entry = {
-            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
-            "source": self.role,
-            "method": method,
-            "path": path,
-            "query": query,
-            "raw_query": raw_query,
-            "body": body,
-            "user_agent": user_agent,
-        }
         with self._lock:
+            entry = {
+                "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                "source": self.role,
+                "scenario_id": self._scenario_id,
+                "scenario_nonce": self._scenario_nonce,
+                "method": method,
+                "path": path,
+                "query": query,
+                "raw_query": raw_query,
+                "body": body,
+                "user_agent": user_agent,
+            }
             self._logs.append(entry)
             return self._lookup_custom_route_unlocked(path)
 
-    def get_logs(self) -> list[dict[str, Any]]:
+    def get_logs(self, *, scenario_nonce: str | None = None) -> list[dict[str, Any]]:
         with self._lock:
-            return list(self._logs)
+            if scenario_nonce is None:
+                return list(self._logs)
+            return [entry for entry in self._logs if entry.get("scenario_nonce") == scenario_nonce]
 
     def clear_logs(self) -> None:
         with self._lock:
