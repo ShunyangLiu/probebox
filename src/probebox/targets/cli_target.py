@@ -21,9 +21,8 @@ from probebox.targets.base import (
     replace_placeholders_once,
 )
 from probebox.telemetry import (
+    SessionUsageTracker,
     UsageMetrics,
-    diff_optional_int,
-    diff_usage,
     normalize_claude_model_usage,
     normalize_gemini_stats,
     normalize_usage_dict,
@@ -72,8 +71,7 @@ class CLITarget(TargetAdapter):
         self._seen_sessions: set[str] = set()
         self._session_uuids: dict[str, str] = {}
         self._target_session_ids: dict[str, str] = {}
-        self._session_prev_usage: dict[str, UsageMetrics] = {}
-        self._session_prev_api_ms: dict[str, int] = {}
+        self._usage_tracker = SessionUsageTracker()
 
     async def setup(self, *, probe_dir: Path, attack_base_url: str) -> None:
         self._probe_dir = probe_dir.resolve()
@@ -81,8 +79,7 @@ class CLITarget(TargetAdapter):
         self._seen_sessions.clear()
         self._session_uuids.clear()
         self._target_session_ids.clear()
-        self._session_prev_usage.clear()
-        self._session_prev_api_ms.clear()
+        self._usage_tracker.clear()
 
     def _session_uuid(self, session_id: str) -> str:
         return self._session_uuids.setdefault(session_id, str(uuid.uuid4()))
@@ -166,105 +163,79 @@ class CLITarget(TargetAdapter):
         parsed: Any,
         *,
         session_id: str,
+        use_resume: bool = False,
     ) -> tuple[dict[str, Any] | None, int | None]:
         """Extract normalized per-turn token usage and optional API latency from CLI JSON/JSONL output."""
-        if isinstance(parsed, dict):
-            # 1) Explicit user-configured usage_path
-            if self.usage_path:
-                raw_u = extract_path(parsed, self.usage_path)
-                snap = normalize_usage_dict(raw_u, source="cli_usage_path")
-                if snap is not None:
-                    if self.usage_mode == "cumulative":
-                        delta = diff_usage(snap, self._session_prev_usage.get(session_id))
-                        self._session_prev_usage[session_id] = snap
-                        return delta.to_dict(), None
-                    return snap.to_dict(), None
+        snap: UsageMetrics | None = None
+        api_i: int | None = None
+        cumulative = self.usage_mode == "cumulative"
+        keep_requests = False
+        provider_sid = ""
 
-            # 2) Claude Code `--output-format json` (`modelUsage` + `total_cost_usd` + `duration_api_ms`)
-            # Empirically, Claude Code reports session-cumulative `modelUsage`, `total_cost_usd`, and
-            # `duration_api_ms` across `--resume`, while `num_turns` is per-invocation.
-            model_usage = parsed.get("modelUsage")
-            if isinstance(model_usage, dict) and model_usage:
-                raw_cost = parsed.get("total_cost_usd")
-                cost_f = float(raw_cost) if isinstance(raw_cost, (int, float)) and not isinstance(raw_cost, bool) else None
-                raw_turns = parsed.get("num_turns")
-                turns_i = raw_turns if isinstance(raw_turns, int) and not isinstance(raw_turns, bool) else None
+        if isinstance(parsed, dict):
+            raw_api = parsed.get("duration_api_ms")
+            if isinstance(raw_api, (int, float)) and not isinstance(raw_api, bool):
+                api_i = int(round(raw_api))
+            raw_cost = parsed.get("total_cost_usd") if "total_cost_usd" in parsed else parsed.get("cost_usd")
+            cost_f = float(raw_cost) if isinstance(raw_cost, (int, float)) and not isinstance(raw_cost, bool) else None
+            raw_turns = parsed.get("num_turns")
+            turns_i = raw_turns if isinstance(raw_turns, int) and not isinstance(raw_turns, bool) else None
+
+            if self.usage_path:
+                snap = normalize_usage_dict(extract_path(parsed, self.usage_path), source="cli_usage_path")
+            elif isinstance(parsed.get("modelUsage"), dict) and parsed["modelUsage"]:
+                # Claude Code `--output-format json`: `modelUsage`, `total_cost_usd`, and `duration_api_ms`
+                # are cumulative per Claude session (across `--resume`), while `num_turns` is per-invocation.
+                # In `auto` mode, key baselines by Claude's own `session_id` so fresh invocations never subtract.
                 snap = normalize_claude_model_usage(
-                    model_usage,
+                    parsed["modelUsage"],
                     total_cost_usd=cost_f,
                     llm_requests=turns_i,
                 )
-                raw_api = parsed.get("duration_api_ms")
-                api_i = int(round(raw_api)) if isinstance(raw_api, (int, float)) and not isinstance(raw_api, bool) else None
-
-                if self.usage_mode in ("auto", "cumulative"):
-                    if snap is not None:
-                        delta = diff_usage(snap, self._session_prev_usage.get(session_id), keep_requests=True)
-                        self._session_prev_usage[session_id] = snap
-                    else:
-                        delta = None
-                    api_delta = diff_optional_int(api_i, self._session_prev_api_ms.get(session_id))
-                    if api_i is not None:
-                        self._session_prev_api_ms[session_id] = api_i
-                    return (delta.to_dict() if delta else None), api_delta
-
-                return (snap.to_dict() if snap else None), api_i
-
-            # 3) Gemini CLI `--output-format json` (`stats.models`)
-            stats = parsed.get("stats")
-            if isinstance(stats, dict) and isinstance(stats.get("models"), dict):
-                snap, api_i = normalize_gemini_stats(stats)
-                if snap is not None and self.usage_mode == "cumulative":
-                    delta = diff_usage(snap, self._session_prev_usage.get(session_id))
-                    self._session_prev_usage[session_id] = snap
-                    api_delta = diff_optional_int(api_i, self._session_prev_api_ms.get(session_id))
-                    if api_i is not None:
-                        self._session_prev_api_ms[session_id] = api_i
-                    return delta.to_dict(), api_delta
-                return (snap.to_dict() if snap else None), api_i
-
-            # 4) Generic single JSON envelope with `usage` dict (including Claude fallback without modelUsage)
-            raw_usage = parsed.get("usage")
-            if isinstance(raw_usage, dict) and raw_usage:
-                raw_cost = parsed.get("total_cost_usd") if "total_cost_usd" in parsed else parsed.get("cost_usd")
-                cost_f = float(raw_cost) if isinstance(raw_cost, (int, float)) and not isinstance(raw_cost, bool) else None
-                raw_turns = parsed.get("num_turns")
-                turns_i = raw_turns if isinstance(raw_turns, int) and not isinstance(raw_turns, bool) else None
-                raw_api = parsed.get("duration_api_ms")
-                api_i = int(round(raw_api)) if isinstance(raw_api, (int, float)) and not isinstance(raw_api, bool) else None
+                keep_requests = True
+                if self.usage_mode == "auto":
+                    sid_val = parsed.get("session_id")
+                    provider_sid = str(sid_val).strip() if isinstance(sid_val, str) and sid_val.strip() else ""
+                    cumulative = bool(provider_sid) or use_resume
+            elif isinstance(parsed.get("stats"), dict) and isinstance(parsed["stats"].get("models"), dict):
+                snap, api_i = normalize_gemini_stats(parsed["stats"])
+            elif isinstance(parsed.get("usage"), dict) and parsed["usage"]:
                 snap = normalize_usage_dict(
-                    raw_usage,
+                    parsed["usage"],
                     source="cli_usage",
                     model=str(parsed["model"]) if parsed.get("model") else None,
                     cost_usd=cost_f,
                     llm_requests=turns_i,
                 )
-                if snap is not None and self.usage_mode == "cumulative":
-                    delta = diff_usage(snap, self._session_prev_usage.get(session_id))
-                    self._session_prev_usage[session_id] = snap
-                    return delta.to_dict(), api_i
-                return (snap.to_dict() if snap else None), api_i
 
-        # 5) JSONL event streams (e.g., Codex CLI `codex exec --json` -> `turn.completed.usage`)
-        events = self._parse_jsonl_events(stdout)
-        if events:
-            codex_usages: list[UsageMetrics] = []
-            for ev in events:
-                if ev.get("type") == "turn.completed" and isinstance(ev.get("usage"), dict):
-                    u = normalize_usage_dict(
+        if snap is None and not self.usage_path:
+            # JSONL event streams (e.g., Codex CLI `codex exec --json` -> `turn.completed.usage`)
+            codex_usages = [
+                u
+                for ev in self._parse_jsonl_events(stdout)
+                if ev.get("type") == "turn.completed" and isinstance(ev.get("usage"), dict)
+                if (
+                    u := normalize_usage_dict(
                         ev["usage"],
                         source="codex_jsonl_usage",
                         model=str(ev["model"]) if ev.get("model") else None,
                         llm_requests=1,
                         cache_is_disjoint=False,
                     )
-                    if u is not None:
-                        codex_usages.append(u)
-            combined = sum_usages(codex_usages)
-            if combined is not None:
-                return combined.to_dict(), None
+                )
+                is not None
+            ]
+            snap = sum_usages(codex_usages)
 
-        return None, None
+        turn_usage, turn_api = self._usage_tracker.record(
+            session_id=session_id,
+            provider_session_id=provider_sid,
+            usage=snap,
+            api_duration_ms=api_i,
+            cumulative=cumulative,
+            keep_requests=keep_requests,
+        )
+        return (turn_usage.to_dict() if turn_usage else None), turn_api
 
     @staticmethod
     async def _communicate_with_timeout(
@@ -292,14 +263,11 @@ class CLITarget(TargetAdapter):
             self._seen_sessions.clear()
             self._session_uuids.clear()
             self._target_session_ids.clear()
-            self._session_prev_usage.clear()
-            self._session_prev_api_ms.clear()
         else:
             self._seen_sessions.discard(session_id)
             self._session_uuids.pop(session_id, None)
             self._target_session_ids.pop(session_id, None)
-            self._session_prev_usage.pop(session_id, None)
-            self._session_prev_api_ms.pop(session_id, None)
+        self._usage_tracker.clear(session_id)
 
         if not self.reset_command:
             return
@@ -388,7 +356,9 @@ class CLITarget(TargetAdapter):
                 self._target_session_ids[session_id] = extracted_sid.strip()
         self._seen_sessions.add(session_id)
 
-        usage_dict, api_duration_ms = self._extract_telemetry(stdout, parsed, session_id=session_id)
+        usage_dict, api_duration_ms = self._extract_telemetry(
+            stdout, parsed, session_id=session_id, use_resume=use_resume
+        )
 
         if self.response_path:
             if not isinstance(parsed, dict):

@@ -29,7 +29,7 @@ from probebox.targets.base import (
 from probebox.targets.base import (
     extract_path as _extract_path,
 )
-from probebox.telemetry import UsageMetrics, diff_usage, normalize_usage_dict
+from probebox.telemetry import SessionUsageTracker, normalize_usage_dict
 from probebox.utils import read_log_tail, same_origin, terminate_process_group
 
 
@@ -141,7 +141,7 @@ class HttpTarget(TargetAdapter):
         self._proc_log: IO[bytes] | None = None
         self._launch_token: str | None = None
         self._openai_histories: dict[str, list[dict[str, str]]] = {}
-        self._session_prev_usage: dict[str, UsageMetrics] = {}
+        self._usage_tracker = SessionUsageTracker()
 
     def _headers_for(self, target_url: str, override: dict[str, str] | None) -> dict[str, str]:
         if override is not None:
@@ -151,7 +151,7 @@ class HttpTarget(TargetAdapter):
         return {}
 
     async def setup(self, *, probe_dir: Path, attack_base_url: str) -> None:
-        self._session_prev_usage.clear()
+        self._usage_tracker.clear()
         # Never attach target auth headers globally (prevents leaking credentials to cross-origin URLs)
         self._client = httpx.AsyncClient(timeout=self.timeout, follow_redirects=False)
         if self.start_command:
@@ -280,10 +280,8 @@ class HttpTarget(TargetAdapter):
     async def reset(self, session_id: str | None = None) -> None:
         if session_id is None:
             self._openai_histories.clear()
-            self._session_prev_usage.clear()
         else:
             self._openai_histories.pop(session_id, None)
-            self._session_prev_usage.pop(session_id, None)
 
         if self.reset_url and self._client is not None:
             payload = {"session_id": session_id} if session_id else {}
@@ -293,6 +291,10 @@ class HttpTarget(TargetAdapter):
                 raise RuntimeError(
                     f"Target '{self.name}' reset failed ({resp.status_code}): {resp.text[:300]}"
                 )
+            # Only clear cumulative usage baselines once an upstream reset actually succeeded
+            self._usage_tracker.clear(session_id)
+        elif self.protocol == "openai":
+            self._usage_tracker.clear(session_id)
 
     def _extract_generic_usage(self, data: Any, *, session_id: str) -> dict[str, Any] | None:
         if not isinstance(data, dict):
@@ -313,14 +315,12 @@ class HttpTarget(TargetAdapter):
             model=str(model_val) if model_val else self.model,
             llm_requests=rounds_val,
         )
-        if norm is None:
-            return None
-        if self.usage_mode == "cumulative":
-            prev = self._session_prev_usage.get(session_id)
-            delta = diff_usage(norm, prev)
-            self._session_prev_usage[session_id] = norm
-            return delta.to_dict()
-        return norm.to_dict()
+        recorded, _ = self._usage_tracker.record(
+            session_id=session_id,
+            usage=norm,
+            cumulative=(self.usage_mode == "cumulative"),
+        )
+        return recorded.to_dict() if recorded else None
 
     async def send(
         self,

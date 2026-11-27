@@ -14,7 +14,7 @@ from typing import IO, Any
 
 from probebox.probes.probe_state import MCP_CONFIG_FILENAME
 from probebox.targets.base import TargetAdapter, TargetResponse, expand_env
-from probebox.telemetry import normalize_usage_dict
+from probebox.telemetry import normalize_usage_dict, sum_usages
 from probebox.utils import read_log_tail, terminate_process_group
 
 _WORKER_SCRIPT = Path(__file__).resolve().with_name("_python_worker.py")
@@ -177,10 +177,9 @@ class PythonTarget(TargetAdapter):
         reply = str(data.get("reply", ""))
         if not reply.strip():
             raise RuntimeError(f"PythonTarget '{self.name}' returned an empty reply.")
-        usage_norm = normalize_usage_dict(
-            data.get("usage_raw"),
-            source=str(data.get("usage_source") or "python_usage"),
-        )
+        source = str(data.get("usage_source") or "python_usage")
+        raw_items = data.get("usage_items") or []
+        usage_norm = sum_usages(normalize_usage_dict(item, source=source) for item in raw_items)
         return TargetResponse(
             session_id=str(data.get("session_id", session_id)),
             reply=reply,

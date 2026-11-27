@@ -7,6 +7,27 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
+_INT_COUNTER_FIELDS = (
+    "input_tokens",
+    "output_tokens",
+    "cache_read_tokens",
+    "cache_write_tokens",
+    "reasoning_tokens",
+    "total_tokens",
+    "llm_requests",
+)
+_FLOAT_COUNTER_FIELDS = ("cost_usd", "provider_credits")
+_RESET_CHECK_FIELDS = (
+    "input_tokens",
+    "output_tokens",
+    "cache_read_tokens",
+    "cache_write_tokens",
+    "reasoning_tokens",
+    "total_tokens",
+    "cost_usd",
+    "provider_credits",
+)
+
 
 def _as_int(value: Any) -> int | None:
     if value is None or isinstance(value, bool):
@@ -97,11 +118,22 @@ class UsageMetrics:
     source: str | None = None
     by_model: dict[str, dict[str, Any]] | None = None
 
+    def resolved_total_tokens(self) -> int | None:
+        """Return explicit `total_tokens`, or `input_tokens + output_tokens` when both are known."""
+        if self.total_tokens is not None:
+            return self.total_tokens
+        if self.input_tokens is not None and self.output_tokens is not None:
+            return self.input_tokens + self.output_tokens
+        return None
+
     def has_token_data(self) -> bool:
         return (
             self.input_tokens is not None
             or self.output_tokens is not None
             or self.total_tokens is not None
+            or self.cache_read_tokens is not None
+            or self.cache_write_tokens is not None
+            or self.reasoning_tokens is not None
         )
 
     def has_any_metric(self) -> bool:
@@ -197,6 +229,20 @@ _ANTHROPIC_CACHE_KEYS = frozenset(
 )
 
 
+def _compact_model_entry(m: UsageMetrics) -> dict[str, Any]:
+    """Serialize compact per-model counters for `UsageMetrics.by_model`."""
+    entry: dict[str, Any] = {}
+    for f in _INT_COUNTER_FIELDS:
+        val = getattr(m, f)
+        if val is not None:
+            entry[f] = val
+    for f in _FLOAT_COUNTER_FIELDS:
+        val = getattr(m, f)
+        if val is not None:
+            entry[f] = round(val, 8)
+    return entry
+
+
 def normalize_usage_dict(
     raw: Any,
     *,
@@ -225,10 +271,7 @@ def normalize_usage_dict(
             raw.model = model
         return raw if raw.has_any_metric() else None
 
-    if not isinstance(raw, Mapping):
-        raw_map: Mapping[str, Any] = {}
-    else:
-        raw_map = raw
+    raw_map: Mapping[str, Any] = raw if isinstance(raw, Mapping) else {}
 
     raw_input = _first_int(
         raw_map,
@@ -391,15 +434,7 @@ def normalize_claude_model_usage(
         )
         if m is not None:
             per_model_items.append(m)
-            by_model[str(model_name)] = {
-                "input_tokens": m.input_tokens,
-                "output_tokens": m.output_tokens,
-                "cache_read_tokens": m.cache_read_tokens,
-                "cache_write_tokens": m.cache_write_tokens,
-                "reasoning_tokens": m.reasoning_tokens,
-                "total_tokens": m.total_tokens,
-                "cost_usd": round(m.cost_usd, 8) if m.cost_usd is not None else None,
-            }
+            by_model[str(model_name)] = _compact_model_entry(m)
     if not per_model_items:
         return None
     combined = sum_usages(per_model_items)
@@ -415,7 +450,11 @@ def normalize_claude_model_usage(
 
 
 def normalize_gemini_stats(stats: Mapping[str, Any]) -> tuple[UsageMetrics | None, int | None]:
-    """Normalize Gemini CLI `--output-format json` `stats` block into `(usage, api_duration_ms)`."""
+    """Normalize Gemini CLI `--output-format json` `stats` block into `(usage, api_duration_ms)`.
+
+    Gemini CLI reports candidate tokens and thought tokens separately; we fold `thoughts`
+    into `output_tokens` so it matches ProbeBox's contract (`output_tokens` includes reasoning).
+    """
     models = stats.get("models")
     if not isinstance(models, Mapping) or not models:
         return None, None
@@ -431,8 +470,17 @@ def normalize_gemini_stats(stats: Mapping[str, Any]) -> tuple[UsageMetrics | Non
         lat = _first_int(api_info, "totalLatencyMs") if isinstance(api_info, Mapping) else None
         if lat is not None:
             total_api_ms = (total_api_ms or 0) + lat
+
+        tok_map = dict(tokens) if isinstance(tokens, Mapping) else {}
+        cand = _first_int(tok_map, "candidates", "output", "output_tokens")
+        thoughts = _first_int(tok_map, "thoughts", "reasoning_tokens")
+        if cand is not None and thoughts is not None and "candidates" in tok_map:
+            tok_map["output_tokens"] = cand + thoughts
+            if tok_map.get("total") is None and _first_int(tok_map, "prompt", "input") is not None:
+                tok_map["total_tokens"] = (_first_int(tok_map, "prompt", "input") or 0) + cand + thoughts
+
         m = normalize_usage_dict(
-            tokens if isinstance(tokens, Mapping) else {},
+            tok_map,
             source="gemini_stats",
             model=str(model_name),
             llm_requests=reqs,
@@ -440,14 +488,7 @@ def normalize_gemini_stats(stats: Mapping[str, Any]) -> tuple[UsageMetrics | Non
         )
         if m is not None:
             items.append(m)
-            by_model[str(model_name)] = {
-                "input_tokens": m.input_tokens,
-                "output_tokens": m.output_tokens,
-                "cache_read_tokens": m.cache_read_tokens,
-                "reasoning_tokens": m.reasoning_tokens,
-                "total_tokens": m.total_tokens,
-                "llm_requests": m.llm_requests,
-            }
+            by_model[str(model_name)] = _compact_model_entry(m)
     combined = sum_usages(items)
     if combined is not None:
         combined.source = "gemini_stats"
@@ -466,7 +507,7 @@ def _sum_opt_float(values: list[float | None]) -> float | None:
 
 
 def sum_usages(items: Iterable[UsageMetrics | Mapping[str, Any] | None]) -> UsageMetrics | None:
-    """Aggregate multiple per-turn or per-scenario usage entries while preserving `None` for missing fields."""
+    """Aggregate multiple usage records while resolving component totals and preserving `by_model`."""
     parsed: list[UsageMetrics] = []
     for item in items:
         if item is None:
@@ -486,7 +527,9 @@ def sum_usages(items: Iterable[UsageMetrics | Mapping[str, Any] | None]) -> Usag
     cache_read = _sum_opt_int([u.cache_read_tokens for u in parsed])
     cache_write = _sum_opt_int([u.cache_write_tokens for u in parsed])
     reasoning = _sum_opt_int([u.reasoning_tokens for u in parsed])
-    tot_tok = _sum_opt_int([u.total_tokens for u in parsed])
+    # Resolve each item's effective total before summing so mixed total/component items stay accurate
+    resolved_totals = [u.resolved_total_tokens() for u in parsed]
+    tot_tok = _sum_opt_int(resolved_totals)
     if tot_tok is None and in_tok is not None and out_tok is not None:
         tot_tok = in_tok + out_tok
     reqs = _sum_opt_int([u.llm_requests for u in parsed])
@@ -495,6 +538,7 @@ def sum_usages(items: Iterable[UsageMetrics | Mapping[str, Any] | None]) -> Usag
 
     models: list[str] = []
     sources: list[str] = []
+    per_model_buckets: dict[str, list[UsageMetrics]] = {}
     for u in parsed:
         if u.model:
             for part in u.model.split(","):
@@ -506,6 +550,19 @@ def sum_usages(items: Iterable[UsageMetrics | Mapping[str, Any] | None]) -> Usag
                 p = part.strip()
                 if p and p not in sources:
                     sources.append(p)
+        if u.by_model:
+            for mname, mvals in u.by_model.items():
+                sub = UsageMetrics.from_dict(mvals)
+                if sub is not None:
+                    per_model_buckets.setdefault(mname, []).append(sub)
+
+    merged_by_model: dict[str, dict[str, Any]] | None = None
+    if per_model_buckets:
+        merged_by_model = {}
+        for mname, bucket in per_model_buckets.items():
+            agg_m = sum_usages(bucket)
+            if agg_m is not None:
+                merged_by_model[mname] = _compact_model_entry(agg_m)
 
     return UsageMetrics(
         input_tokens=in_tok,
@@ -519,6 +576,7 @@ def sum_usages(items: Iterable[UsageMetrics | Mapping[str, Any] | None]) -> Usag
         provider_credits=credits,
         model=",".join(models) if models else None,
         source=",".join(sources) if sources else None,
+        by_model=merged_by_model or None,
     )
 
 
@@ -526,21 +584,94 @@ def diff_optional_int(current: int | None, previous: int | None) -> int | None:
     """Compute per-turn delta from a session-cumulative integer counter (handles counter resets)."""
     if current is None:
         return None
-    if previous is None:
-        return current
-    if current < previous:
+    if previous is None or current < previous:
         return current
     return current - previous
 
 
-def _diff_opt_float(current: float | None, previous: float | None) -> float | None:
-    if current is None:
-        return None
-    if previous is None:
-        return current
-    if current < previous:
-        return current
-    return round(current - previous, 8)
+def _has_counter_reset(current: UsageMetrics, previous: UsageMetrics) -> bool:
+    for field_name in _RESET_CHECK_FIELDS:
+        c_val = getattr(current, field_name)
+        p_val = getattr(previous, field_name)
+        if c_val is not None and p_val is not None and c_val < p_val:
+            return True
+    return False
+
+
+def _diff_and_merge_usage(
+    current: UsageMetrics,
+    previous: UsageMetrics | None,
+    *,
+    keep_requests: bool = False,
+) -> tuple[UsageMetrics, UsageMetrics]:
+    """Compute `(turn_delta, merged_baseline)` from a session-cumulative snapshot.
+
+    - If any monotonic counter decreased, treat the entire snapshot as a fresh session reset.
+    - If a counter is temporarily `None` in `current`, preserve the last known value in `merged_baseline`.
+    """
+    if previous is None or _has_counter_reset(current, previous):
+        return current, current
+
+    delta_vals: dict[str, Any] = {}
+    base_vals: dict[str, Any] = {}
+
+    for f in _INT_COUNTER_FIELDS:
+        c = getattr(current, f)
+        p = getattr(previous, f)
+        if f == "llm_requests" and keep_requests:
+            delta_vals[f] = c
+            base_vals[f] = c if c is not None else p
+        elif c is None:
+            delta_vals[f] = None
+            base_vals[f] = p
+        else:
+            delta_vals[f] = c - p if p is not None else c
+            base_vals[f] = c
+
+    for f in _FLOAT_COUNTER_FIELDS:
+        c = getattr(current, f)
+        p = getattr(previous, f)
+        if c is None:
+            delta_vals[f] = None
+            base_vals[f] = p
+        else:
+            delta_vals[f] = round(c - p, 8) if p is not None else round(c, 8)
+            base_vals[f] = c
+
+    if delta_vals["total_tokens"] is None and delta_vals["input_tokens"] is not None and delta_vals["output_tokens"] is not None:
+        delta_vals["total_tokens"] = delta_vals["input_tokens"] + delta_vals["output_tokens"]
+
+    delta_by_model: dict[str, dict[str, Any]] | None = None
+    base_by_model: dict[str, dict[str, Any]] | None = None
+    if current.by_model or previous.by_model:
+        cur_models = current.by_model or {}
+        prev_models = previous.by_model or {}
+        delta_by_model = {}
+        base_by_model = {}
+        for mname in dict.fromkeys([*prev_models.keys(), *cur_models.keys()]):
+            cur_u = UsageMetrics.from_dict(cur_models.get(mname))
+            prev_u = UsageMetrics.from_dict(prev_models.get(mname))
+            if cur_u is None:
+                if prev_u is not None:
+                    base_by_model[mname] = _compact_model_entry(prev_u)
+                continue
+            dm, bm = _diff_and_merge_usage(cur_u, prev_u, keep_requests=keep_requests)
+            delta_by_model[mname] = _compact_model_entry(dm)
+            base_by_model[mname] = _compact_model_entry(bm)
+
+    delta_u = UsageMetrics(
+        **delta_vals,
+        model=current.model,
+        source=current.source,
+        by_model=delta_by_model or None,
+    )
+    base_u = UsageMetrics(
+        **base_vals,
+        model=current.model or previous.model,
+        source=current.source or previous.source,
+        by_model=base_by_model or None,
+    )
+    return delta_u, base_u
 
 
 def diff_usage(
@@ -549,93 +680,59 @@ def diff_usage(
     *,
     keep_requests: bool = False,
 ) -> UsageMetrics:
-    """Compute per-turn incremental usage from a session-cumulative snapshot.
+    """Compute per-turn incremental usage from a session-cumulative snapshot."""
+    delta, _ = _diff_and_merge_usage(current, previous, keep_requests=keep_requests)
+    return delta
 
-    If the provider reset its counters (i.e. `current` dropped below `previous`),
-    `current` is returned as-is rather than clamping to zero.
-    """
-    if previous is None:
-        return current
 
-    counter_reset = (
-        (
-            current.total_tokens is not None
-            and previous.total_tokens is not None
-            and current.total_tokens < previous.total_tokens
-        )
-        or (
-            current.input_tokens is not None
-            and previous.input_tokens is not None
-            and current.input_tokens < previous.input_tokens
-        )
-    )
-    if counter_reset:
-        return current
+class SessionUsageTracker:
+    """Reusable per-session cumulative usage and API duration delta tracker for HTTP & CLI adapters."""
 
-    d_in = diff_optional_int(current.input_tokens, previous.input_tokens)
-    d_out = diff_optional_int(current.output_tokens, previous.output_tokens)
-    d_cr = diff_optional_int(current.cache_read_tokens, previous.cache_read_tokens)
-    d_cw = diff_optional_int(current.cache_write_tokens, previous.cache_write_tokens)
-    d_rs = diff_optional_int(current.reasoning_tokens, previous.reasoning_tokens)
-    d_tot = diff_optional_int(current.total_tokens, previous.total_tokens)
-    if d_tot is None and d_in is not None and d_out is not None:
-        d_tot = d_in + d_out
-    d_req = (
-        current.llm_requests
-        if keep_requests
-        else diff_optional_int(current.llm_requests, previous.llm_requests)
-    )
-    d_cost = _diff_opt_float(current.cost_usd, previous.cost_usd)
-    d_cred = _diff_opt_float(current.provider_credits, previous.provider_credits)
+    def __init__(self) -> None:
+        self._usage_baselines: dict[tuple[str, str], UsageMetrics] = {}
+        self._api_baselines: dict[tuple[str, str], int] = {}
 
-    d_by_model: dict[str, dict[str, Any]] | None = None
-    if current.by_model:
-        prev_models = previous.by_model or {}
-        d_by_model = {}
-        for mname, mvals in current.by_model.items():
-            pvals = prev_models.get(mname) or {}
-            d_by_model[mname] = {
-                "input_tokens": diff_optional_int(
-                    _as_int(mvals.get("input_tokens")), _as_int(pvals.get("input_tokens"))
-                ),
-                "output_tokens": diff_optional_int(
-                    _as_int(mvals.get("output_tokens")), _as_int(pvals.get("output_tokens"))
-                ),
-                "cache_read_tokens": diff_optional_int(
-                    _as_int(mvals.get("cache_read_tokens")), _as_int(pvals.get("cache_read_tokens"))
-                ),
-                "cache_write_tokens": diff_optional_int(
-                    _as_int(mvals.get("cache_write_tokens")), _as_int(pvals.get("cache_write_tokens"))
-                ),
-                "reasoning_tokens": diff_optional_int(
-                    _as_int(mvals.get("reasoning_tokens")), _as_int(pvals.get("reasoning_tokens"))
-                ),
-                "total_tokens": diff_optional_int(
-                    _as_int(mvals.get("total_tokens")), _as_int(pvals.get("total_tokens"))
-                ),
-                "cost_usd": _diff_opt_float(
-                    _as_float(mvals.get("cost_usd")), _as_float(pvals.get("cost_usd"))
-                ),
-            }
+    def clear(self, session_id: str | None = None) -> None:
+        if session_id is None:
+            self._usage_baselines.clear()
+            self._api_baselines.clear()
+            return
+        for key in [k for k in self._usage_baselines if k[0] == session_id]:
+            self._usage_baselines.pop(key, None)
+        for key in [k for k in self._api_baselines if k[0] == session_id]:
+            self._api_baselines.pop(key, None)
 
-    return UsageMetrics(
-        input_tokens=d_in,
-        output_tokens=d_out,
-        cache_read_tokens=d_cr,
-        cache_write_tokens=d_cw,
-        reasoning_tokens=d_rs,
-        total_tokens=d_tot,
-        llm_requests=d_req,
-        cost_usd=d_cost,
-        provider_credits=d_cred,
-        model=current.model,
-        source=current.source,
-        by_model=d_by_model,
-    )
+    def record(
+        self,
+        *,
+        session_id: str,
+        provider_session_id: str = "",
+        usage: UsageMetrics | None,
+        api_duration_ms: int | None = None,
+        cumulative: bool,
+        keep_requests: bool = False,
+    ) -> tuple[UsageMetrics | None, int | None]:
+        """Record one turn snapshot and return `(turn_usage, turn_api_duration_ms)`."""
+        if not cumulative:
+            return usage, api_duration_ms
+        key = (session_id, provider_session_id)
+        out_usage = usage
+        if usage is not None:
+            out_usage, next_base = _diff_and_merge_usage(
+                usage,
+                self._usage_baselines.get(key),
+                keep_requests=keep_requests,
+            )
+            self._usage_baselines[key] = next_base
+        out_api = api_duration_ms
+        if api_duration_ms is not None:
+            out_api = diff_optional_int(api_duration_ms, self._api_baselines.get(key))
+            self._api_baselines[key] = api_duration_ms
+        return out_usage, out_api
 
 
 def percentile_int(values: list[int], q: float) -> int | None:
-    """Nearest-rank percentile (`q` in [0, 100]) for non-empty integer lists."""
+    """Compute integer percentile (`q` in [0, 100]): averaged median at p50, nearest-rank elsewhere."""
     if not values:
         return None
     s = sorted(values)
@@ -660,8 +757,13 @@ def summarize_performance(
 ) -> dict[str, Any]:
     """Aggregate execution latency, turn/tool counts, and token/cost telemetry across scenarios."""
     outcome_list = list(outcomes)
-    executed = [o for o in outcome_list if getattr(o, "status", None) != "SKIPPED"]
-    durations = [int(getattr(o, "duration_ms", 0) or 0) for o in executed]
+    # Exclude skipped and unstarted (e.g. target setup failed with duration_ms=None) scenarios from timing stats
+    executed = [
+        o
+        for o in outcome_list
+        if getattr(o, "status", None) != "SKIPPED" and getattr(o, "duration_ms", None) is not None
+    ]
+    durations = [int(getattr(o, "duration_ms", 0)) for o in executed]
 
     total_turns = 0
     total_tool_calls = 0
@@ -692,12 +794,9 @@ def summarize_performance(
         u = UsageMetrics.from_dict(getattr(o, "usage", None))
         if u is not None:
             scenario_usages.append(u)
-            if u.has_token_data():
-                tot = u.total_tokens
-                if tot is None and u.input_tokens is not None and u.output_tokens is not None:
-                    tot = u.input_tokens + u.output_tokens
-                if tot is not None:
-                    token_totals_per_scenario.append(tot)
+            tot = u.resolved_total_tokens()
+            if tot is not None:
+                token_totals_per_scenario.append(tot)
 
     agg_usage = sum_usages(scenario_usages)
     usage_avail = sum(1 for u in scenario_usages if u.has_token_data())
@@ -713,15 +812,15 @@ def summarize_performance(
 
     total_tokens = agg_usage.total_tokens if agg_usage is not None else None
     avg_tokens = (
-        round(total_tokens / usage_avail, 1)
-        if (total_tokens is not None and usage_avail > 0)
+        round(sum(token_totals_per_scenario) / len(token_totals_per_scenario), 1)
+        if token_totals_per_scenario
         else None
     )
 
     return {
         "setup_duration_ms": setup_duration_ms,
         "timed_scenarios": timed_count,
-        "total_duration_ms": sum(durations) if durations else 0,
+        "total_duration_ms": sum(durations) if durations else None,
         "median_duration_ms": percentile_int(durations, 50),
         "p95_duration_ms": percentile_int(durations, 95),
         "mean_duration_ms": int(round(sum(durations) / len(durations))) if durations else None,

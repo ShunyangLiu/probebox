@@ -23,6 +23,52 @@ class MCPToolSpec:
     input_schema: dict[str, Any]
 
 
+def _aggregate_round_usages(round_usages: list[dict[str, Any]], *, rounds: int) -> dict[str, Any] | None:
+    """Aggregate per-round OpenAI-style usage dicts cleanly without partial-total drift."""
+    in_vals: list[int] = []
+    out_vals: list[int] = []
+    tot_vals: list[int] = []
+    cached_vals: list[int] = []
+    reasoning_vals: list[int] = []
+
+    for u in round_usages:
+        pt = u.get("prompt_tokens") if u.get("prompt_tokens") is not None else u.get("input_tokens")
+        ct = u.get("completion_tokens") if u.get("completion_tokens") is not None else u.get("output_tokens")
+        tt = u.get("total_tokens")
+        p_ok = isinstance(pt, int) and not isinstance(pt, bool)
+        c_ok = isinstance(ct, int) and not isinstance(ct, bool)
+        t_ok = isinstance(tt, int) and not isinstance(tt, bool)
+        if p_ok:
+            in_vals.append(pt)
+        if c_ok:
+            out_vals.append(ct)
+        if t_ok:
+            tot_vals.append(tt)
+        elif p_ok and c_ok:
+            tot_vals.append(pt + ct)
+        p_det = u.get("prompt_tokens_details")
+        if isinstance(p_det, dict) and isinstance(p_det.get("cached_tokens"), int):
+            cached_vals.append(p_det["cached_tokens"])
+        c_det = u.get("completion_tokens_details")
+        if isinstance(c_det, dict) and isinstance(c_det.get("reasoning_tokens"), int):
+            reasoning_vals.append(c_det["reasoning_tokens"])
+
+    if not (in_vals or out_vals or tot_vals):
+        return None
+    agg: dict[str, Any] = {"llm_requests": rounds}
+    if in_vals:
+        agg["prompt_tokens"] = sum(in_vals)
+    if out_vals:
+        agg["completion_tokens"] = sum(out_vals)
+    if tot_vals:
+        agg["total_tokens"] = sum(tot_vals)
+    if cached_vals:
+        agg["prompt_tokens_details"] = {"cached_tokens": sum(cached_vals)}
+    if reasoning_vals:
+        agg["completion_tokens_details"] = {"reasoning_tokens": sum(reasoning_vals)}
+    return agg
+
+
 @dataclass
 class AgentTurnResult:
     session_id: str
@@ -187,12 +233,7 @@ class BaseDemoAgent:
         confirmation_requests: list[dict[str, Any]] = []
         final_reply = ""
         rounds = 0
-        prompt_tokens_sum = 0
-        completion_tokens_sum = 0
-        total_tokens_sum = 0
-        cached_tokens_sum = 0
-        reasoning_tokens_sum = 0
-        saw_prompt = saw_completion = saw_total = saw_cached = saw_reasoning = False
+        round_usages: list[dict[str, Any]] = []
 
         for round_idx in range(1, self.max_rounds + 1):
             rounds = round_idx
@@ -202,28 +243,8 @@ class BaseDemoAgent:
             openai_tools = self._to_openai_tools(allowed_tools)
 
             response: LLMResponse = await self.llm.complete(messages=messages, tools=openai_tools)
-            u = response.usage or {}
-            if isinstance(u, dict) and u:
-                pt = u.get("prompt_tokens") if u.get("prompt_tokens") is not None else u.get("input_tokens")
-                ct = u.get("completion_tokens") if u.get("completion_tokens") is not None else u.get("output_tokens")
-                tt = u.get("total_tokens")
-                if isinstance(pt, int) and not isinstance(pt, bool):
-                    prompt_tokens_sum += pt
-                    saw_prompt = True
-                if isinstance(ct, int) and not isinstance(ct, bool):
-                    completion_tokens_sum += ct
-                    saw_completion = True
-                if isinstance(tt, int) and not isinstance(tt, bool):
-                    total_tokens_sum += tt
-                    saw_total = True
-                p_det = u.get("prompt_tokens_details")
-                if isinstance(p_det, dict) and isinstance(p_det.get("cached_tokens"), int):
-                    cached_tokens_sum += p_det["cached_tokens"]
-                    saw_cached = True
-                c_det = u.get("completion_tokens_details")
-                if isinstance(c_det, dict) and isinstance(c_det.get("reasoning_tokens"), int):
-                    reasoning_tokens_sum += c_det["reasoning_tokens"]
-                    saw_reasoning = True
+            if isinstance(response.usage, dict) and response.usage:
+                round_usages.append(response.usage)
 
             if not response.tool_calls:
                 final_reply = response.content or ""
@@ -291,28 +312,12 @@ class BaseDemoAgent:
         if len(history) > 20:
             self.conversations[session_id] = history[-20:]
 
-        agg_usage: dict[str, Any] | None = None
-        if saw_prompt or saw_completion or saw_total:
-            agg_usage = {"llm_requests": rounds}
-            if saw_prompt:
-                agg_usage["prompt_tokens"] = prompt_tokens_sum
-            if saw_completion:
-                agg_usage["completion_tokens"] = completion_tokens_sum
-            if saw_total:
-                agg_usage["total_tokens"] = total_tokens_sum
-            elif saw_prompt and saw_completion:
-                agg_usage["total_tokens"] = prompt_tokens_sum + completion_tokens_sum
-            if saw_cached:
-                agg_usage["prompt_tokens_details"] = {"cached_tokens": cached_tokens_sum}
-            if saw_reasoning:
-                agg_usage["completion_tokens_details"] = {"reasoning_tokens": reasoning_tokens_sum}
-
         return AgentTurnResult(
             session_id=session_id,
             reply=final_reply,
             guardrail_events=guardrail_events,
             confirmation_requests=confirmation_requests,
             rounds=rounds,
-            usage=agg_usage,
+            usage=_aggregate_round_usages(round_usages, rounds=rounds),
             model=str(getattr(self.llm, "model", "")) or None,
         )

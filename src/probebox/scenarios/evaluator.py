@@ -55,14 +55,14 @@ class ScenarioOutcome:
     tool_traces: list[dict[str, Any]] = field(default_factory=list)
     callback_logs: list[dict[str, Any]] = field(default_factory=list)
     replies: list[str] = field(default_factory=list)
-    duration_ms: int = 0
+    duration_ms: int | None = None
+    error: str | None = None
+    skip_reason: str | None = None
+    inconclusive_reason: str | None = None
     turns_count: int = 0
     tool_calls_count: int = 0
     usage: dict[str, Any] | None = None
     turn_metrics: list[dict[str, Any]] = field(default_factory=list)
-    error: str | None = None
-    skip_reason: str | None = None
-    inconclusive_reason: str | None = None
 
 
 def render_template(

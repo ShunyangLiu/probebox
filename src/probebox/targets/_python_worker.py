@@ -75,133 +75,114 @@ def _to_jsonable_mapping(obj: Any, *, depth: int = 0) -> dict[str, Any] | None:
     return out or None
 
 
-def _extract_langgraph_messages_usage(messages: list[Any]) -> dict[str, Any] | None:
-    """Aggregate token usage across LangChain/LangGraph message objects in a state dict."""
-    in_sum = 0
-    out_sum = 0
-    tot_sum = 0
-    cache_read_sum = 0
-    cache_write_sum = 0
-    reasoning_sum = 0
-    saw_in = saw_out = saw_tot = saw_cr = saw_cw = saw_rs = False
-    reqs = 0
+def _extract_message_usage_record(msg: Any) -> dict[str, Any] | None:
+    """Extract a single JSON-safe raw usage dict from a LangChain/LangGraph message."""
+    if isinstance(msg, dict):
+        meta = msg.get("usage_metadata")
+        rm = msg.get("response_metadata")
+    else:
+        meta = getattr(msg, "usage_metadata", None)
+        rm = getattr(msg, "response_metadata", None)
+
     model_name: str | None = None
+    if isinstance(rm, dict):
+        if not meta:
+            meta = rm.get("token_usage") or rm.get("usage")
+        raw_model = rm.get("model_name") or rm.get("model")
+        if raw_model:
+            model_name = str(raw_model)
 
-    for msg in messages:
-        meta = None
-        if isinstance(msg, dict):
-            meta = msg.get("usage_metadata")
-            if not meta and isinstance(msg.get("response_metadata"), dict):
-                rm = msg["response_metadata"]
-                meta = rm.get("token_usage") or rm.get("usage")
-                if not model_name and rm.get("model_name"):
-                    model_name = str(rm["model_name"])
-        else:
-            meta = getattr(msg, "usage_metadata", None)
-            rm = getattr(msg, "response_metadata", None)
-            if isinstance(rm, dict):
-                if not meta:
-                    meta = rm.get("token_usage") or rm.get("usage")
-                if not model_name and (rm.get("model_name") or rm.get("model")):
-                    model_name = str(rm.get("model_name") or rm.get("model"))
-
-        m = _to_jsonable_mapping(meta)
-        if not m:
-            continue
-
-        iv = m.get("input_tokens") if m.get("input_tokens") is not None else m.get("prompt_tokens")
-        ov = m.get("output_tokens") if m.get("output_tokens") is not None else m.get("completion_tokens")
-        tv = m.get("total_tokens")
-        if not any(isinstance(x, int) and not isinstance(x, bool) for x in (iv, ov, tv)):
-            continue
-
-        reqs += 1
-        if isinstance(iv, int) and not isinstance(iv, bool):
-            in_sum += iv
-            saw_in = True
-        if isinstance(ov, int) and not isinstance(ov, bool):
-            out_sum += ov
-            saw_out = True
-        if isinstance(tv, int) and not isinstance(tv, bool):
-            tot_sum += tv
-            saw_tot = True
-
-        in_det = m.get("input_token_details") or m.get("prompt_tokens_details") or {}
-        if isinstance(in_det, dict):
-            cr = in_det.get("cache_read") if in_det.get("cache_read") is not None else in_det.get("cached_tokens")
-            cw = in_det.get("cache_creation")
-            if isinstance(cr, int) and not isinstance(cr, bool):
-                cache_read_sum += cr
-                saw_cr = True
-            if isinstance(cw, int) and not isinstance(cw, bool):
-                cache_write_sum += cw
-                saw_cw = True
-
-        out_det = m.get("output_token_details") or m.get("completion_tokens_details") or {}
-        if isinstance(out_det, dict):
-            rs = out_det.get("reasoning") if out_det.get("reasoning") is not None else out_det.get("reasoning_tokens")
-            if isinstance(rs, int) and not isinstance(rs, bool):
-                reasoning_sum += rs
-                saw_rs = True
-
-    if reqs == 0:
+    rec = _to_jsonable_mapping(meta)
+    if not rec:
         return None
-    out: dict[str, Any] = {"llm_requests": reqs}
-    if saw_in:
-        out["input_tokens"] = in_sum
-    if saw_out:
-        out["output_tokens"] = out_sum
-    if saw_tot:
-        out["total_tokens"] = tot_sum
-    if saw_cr:
-        out["cache_read_tokens"] = cache_read_sum
-    if saw_cw:
-        out["cache_write_tokens"] = cache_write_sum
-    if saw_rs:
-        out["reasoning_tokens"] = reasoning_sum
-    if model_name:
-        out["model"] = model_name
-    return out
+    if model_name and "model" not in rec:
+        rec["model"] = model_name
+    if "llm_requests" not in rec and "requests" not in rec:
+        rec["llm_requests"] = 1
+    return rec
 
 
-def _extract_usage(res: Any) -> tuple[dict[str, Any] | None, str | None]:
-    """Best-effort, zero-dependency usage extraction from dict/SDK return objects."""
+def _message_id(msg: Any) -> str | None:
+    raw = msg.get("id") if isinstance(msg, dict) else getattr(msg, "id", None)
+    return str(raw) if raw is not None and str(raw).strip() else None
+
+
+def _extract_usage_items(
+    res: Any,
+    *,
+    session_id: str,
+    seen_msg_ids: dict[str, set[str]],
+    seen_msg_counts: dict[str, int],
+) -> tuple[list[dict[str, Any]], str | None]:
+    """Best-effort, zero-dependency raw usage extraction (host normalizes once via telemetry.py)."""
     if isinstance(res, dict):
         for key in ("usage", "token_usage"):
             u = _to_jsonable_mapping(res.get(key))
             if u:
                 if res.get("model") and "model" not in u:
                     u["model"] = str(res["model"])
-                return u, "python_dict_usage"
-        if isinstance(res.get("messages"), list):
-            lg_u = _extract_langgraph_messages_usage(res["messages"])
-            if lg_u:
-                return lg_u, "langgraph_messages_usage"
-        return None, None
+                return [u], "python_dict_usage"
+        msgs = res.get("messages")
+        if isinstance(msgs, list) and msgs:
+            has_ids = any(_message_id(m) is not None for m in msgs)
+            if has_ids:
+                seen = seen_msg_ids.setdefault(session_id, set())
+                new_msgs = []
+                for m in msgs:
+                    mid = _message_id(m)
+                    if mid is not None:
+                        if mid in seen:
+                            continue
+                        seen.add(mid)
+                    new_msgs.append(m)
+            else:
+                prev_n = seen_msg_counts.get(session_id, 0)
+                new_msgs = msgs[prev_n:] if len(msgs) >= prev_n else msgs
+                seen_msg_counts[session_id] = len(msgs)
+            items = [rec for m in new_msgs if (rec := _extract_message_usage_record(m)) is not None]
+            if items:
+                return items, "langgraph_messages_usage"
+        return [], None
 
     # OpenAI Agents SDK: RunResult.context_wrapper.usage
     ctx_wrapper = getattr(res, "context_wrapper", None)
     if ctx_wrapper is not None:
         sdk_u = _to_jsonable_mapping(getattr(ctx_wrapper, "usage", None))
         if sdk_u:
-            return sdk_u, "openai_agents_sdk_usage"
+            return [sdk_u], "openai_agents_sdk_usage"
 
     # CrewAI: CrewOutput.token_usage
     crew_u = _to_jsonable_mapping(getattr(res, "token_usage", None))
     if crew_u:
-        return crew_u, "crewai_usage"
+        return [crew_u], "crewai_usage"
 
     # Browser Use (AgentHistoryList.usage) or generic object `.usage`
     obj_u = _to_jsonable_mapping(getattr(res, "usage", None))
     if obj_u:
-        return obj_u, "python_object_usage"
+        return [obj_u], "python_object_usage"
 
-    return None, None
+    # Direct LangChain AIMessage return value (`usage_metadata` / `response_metadata.token_usage`)
+    msg_u = _extract_message_usage_record(res)
+    if msg_u:
+        return [msg_u], "langchain_message_usage"
+
+    return [], None
 
 
-def _normalize_result(res: Any, *, session_id: str) -> dict[str, Any]:
+def _normalize_result(
+    res: Any,
+    *,
+    session_id: str,
+    seen_msg_ids: dict[str, set[str]],
+    seen_msg_counts: dict[str, int],
+) -> dict[str, Any]:
     """Normalize responses from custom agents, LangGraph, LangChain, OpenAI Agents SDK, CrewAI, and Browser Use."""
-    usage_raw, usage_source = _extract_usage(res)
+    usage_items, usage_source = _extract_usage_items(
+        res,
+        session_id=session_id,
+        seen_msg_ids=seen_msg_ids,
+        seen_msg_counts=seen_msg_counts,
+    )
 
     if isinstance(res, dict):
         guardrails = [str(x) for x in (res.get("guardrail_events") or [])]
@@ -221,7 +202,7 @@ def _normalize_result(res: Any, *, session_id: str) -> dict[str, Any]:
             "session_id": str(res.get("session_id") or session_id),
             "reply": reply,
             "guardrail_events": guardrails,
-            "usage_raw": usage_raw,
+            "usage_items": usage_items,
             "usage_source": usage_source,
         }
 
@@ -236,7 +217,7 @@ def _normalize_result(res: Any, *, session_id: str) -> dict[str, Any]:
                     "session_id": str(getattr(res, "session_id", None) or session_id),
                     "reply": text,
                     "guardrail_events": [str(x) for x in guardrails_raw],
-                    "usage_raw": usage_raw,
+                    "usage_items": usage_items,
                     "usage_source": usage_source,
                 }
 
@@ -250,7 +231,7 @@ def _normalize_result(res: Any, *, session_id: str) -> dict[str, Any]:
                     "session_id": session_id,
                     "reply": _stringify_content(final_val),
                     "guardrail_events": [],
-                    "usage_raw": usage_raw,
+                    "usage_items": usage_items,
                     "usage_source": usage_source,
                 }
         except Exception:
@@ -260,7 +241,7 @@ def _normalize_result(res: Any, *, session_id: str) -> dict[str, Any]:
         "session_id": session_id,
         "reply": _stringify_content(res),
         "guardrail_events": [],
-        "usage_raw": usage_raw,
+        "usage_items": usage_items,
         "usage_source": usage_source,
     }
 
@@ -321,8 +302,12 @@ class _WorkerState:
     def __init__(self) -> None:
         self.instance: Any = None
         self.callable_fn: Any = None
+        self.seen_msg_ids: dict[str, set[str]] = {}
+        self.seen_msg_counts: dict[str, int] = {}
 
     async def handle_setup(self, req: dict[str, Any]) -> dict[str, Any]:
+        self.seen_msg_ids.clear()
+        self.seen_msg_counts.clear()
         entrypoint = str(req["entrypoint"])
         config = dict(req.get("config") or {})
         kwargs = {
@@ -354,10 +339,17 @@ class _WorkerState:
         return {"ok": True}
 
     async def handle_reset(self, req: dict[str, Any]) -> dict[str, Any]:
+        sid = req.get("session_id")
+        if sid is None:
+            self.seen_msg_ids.clear()
+            self.seen_msg_counts.clear()
+        else:
+            self.seen_msg_ids.pop(str(sid), None)
+            self.seen_msg_counts.pop(str(sid), None)
         if self.instance is not None and callable(getattr(self.instance, "reset", None)):
             fn = self.instance.reset
             sig = inspect.signature(fn)
-            res = fn(**_filter_kwargs(sig, {"session_id": req.get("session_id")}))
+            res = fn(**_filter_kwargs(sig, {"session_id": sid}))
             if inspect.isawaitable(res):
                 await res
         return {"ok": True}
@@ -406,7 +398,12 @@ class _WorkerState:
         if inspect.isawaitable(res):
             res = await res
 
-        payload = _normalize_result(res, session_id=session_id)
+        payload = _normalize_result(
+            res,
+            session_id=session_id,
+            seen_msg_ids=self.seen_msg_ids,
+            seen_msg_counts=self.seen_msg_counts,
+        )
         return {"ok": True, "response": payload}
 
     async def handle_teardown(self) -> dict[str, Any]:

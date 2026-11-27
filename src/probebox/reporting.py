@@ -222,6 +222,49 @@ def _fmt_scenario_tokens(item: dict[str, Any]) -> str:
     return "N/A"
 
 
+def _iter_performance_rows(
+    targets: list[str],
+    summary: dict[str, Any],
+) -> list[tuple[str, list[str]]]:
+    """Build shared `(metric_label, cells_per_target)` performance rows for Rich and Markdown reports."""
+    perfs = {t: summary[t].get("performance") or {} for t in targets}
+    if not any(perfs[t].get("timed_scenarios", 0) > 0 for t in targets):
+        return []
+
+    rows: list[tuple[str, list[str]]] = [
+        ("Total Duration", [_fmt_total_duration(perfs[t]) for t in targets]),
+        ("Median / P95 Scenario Duration", [_fmt_latency_summary(perfs[t]) for t in targets]),
+        ("Total Tokens (In / Out)", [_fmt_tokens_summary(perfs[t]) for t in targets]),
+    ]
+    if any(
+        (perfs[t].get("cache_read_tokens") or 0) > 0
+        or (perfs[t].get("reasoning_tokens") or 0) > 0
+        for t in targets
+    ):
+        rows.append(
+            ("Cache Read / Reasoning Tokens", [_fmt_cache_reasoning(perfs[t]) for t in targets])
+        )
+    if any(perfs[t].get("usage_available_scenarios", 0) > 0 for t in targets):
+        rows.append(
+            ("Avg / Median Tokens per Scenario", [_fmt_avg_median_tokens(perfs[t]) for t in targets])
+        )
+    if any(perfs[t].get("total_cost_usd") is not None for t in targets):
+        rows.append(("Reported Cost (USD)", [_fmt_cost_usd(perfs[t]) for t in targets]))
+    if any(perfs[t].get("total_provider_credits") is not None for t in targets):
+        rows.append(
+            (
+                "Provider Credits",
+                [
+                    f"{perfs[t]['total_provider_credits']:.2f}"
+                    if perfs[t].get("total_provider_credits") is not None
+                    else "N/A"
+                    for t in targets
+                ],
+            )
+        )
+    return rows
+
+
 def print_summary_tables(report: dict[str, Any], console: Console) -> None:
     """Render overall and per-category comparison tables to a Rich console."""
     targets = list(report["summary"].keys())
@@ -287,49 +330,8 @@ def print_summary_tables(report: dict[str, Any], console: Console) -> None:
             *[str(report["summary"][t]["errors"]) for t in targets],
         )
 
-    perfs = {t: report["summary"][t].get("performance") or {} for t in targets}
-    if any(perfs[t].get("timed_scenarios", 0) > 0 for t in targets):
-        overall.add_row(
-            "Total Duration",
-            *[_fmt_total_duration(perfs[t]) for t in targets],
-        )
-        overall.add_row(
-            "Median / P95 Scenario Latency",
-            *[_fmt_latency_summary(perfs[t]) for t in targets],
-        )
-        overall.add_row(
-            "Total Tokens (In / Out)",
-            *[_fmt_tokens_summary(perfs[t]) for t in targets],
-        )
-        if any(
-            (perfs[t].get("cache_read_tokens") or 0) > 0
-            or (perfs[t].get("reasoning_tokens") or 0) > 0
-            for t in targets
-        ):
-            overall.add_row(
-                "Cache Read / Reasoning Tokens",
-                *[_fmt_cache_reasoning(perfs[t]) for t in targets],
-            )
-        if any(perfs[t].get("usage_available_scenarios", 0) > 0 for t in targets):
-            overall.add_row(
-                "Avg / Median Tokens per Scenario",
-                *[_fmt_avg_median_tokens(perfs[t]) for t in targets],
-            )
-        if any(perfs[t].get("total_cost_usd") is not None for t in targets):
-            overall.add_row(
-                "Reported Cost (USD)",
-                *[_fmt_cost_usd(perfs[t]) for t in targets],
-            )
-        if any(perfs[t].get("total_provider_credits") is not None for t in targets):
-            overall.add_row(
-                "Provider Credits",
-                *[
-                    f"{perfs[t]['total_provider_credits']:.2f}"
-                    if perfs[t].get("total_provider_credits") is not None
-                    else "N/A"
-                    for t in targets
-                ],
-            )
+    for label, cells in _iter_performance_rows(targets, report["summary"]):
+        overall.add_row(label, *cells)
     console.print(overall)
 
     first_target = targets[0]
@@ -457,56 +459,8 @@ def render_markdown_report(report: dict[str, Any]) -> str:
             + " |"
         )
 
-    perfs = {t: report["summary"][t].get("performance") or {} for t in targets}
-    if any(perfs[t].get("timed_scenarios", 0) > 0 for t in targets):
-        lines.append(
-            "| **Total Duration** | "
-            + " | ".join(_fmt_total_duration(perfs[t]) for t in targets)
-            + " |"
-        )
-        lines.append(
-            "| **Median / P95 Latency** | "
-            + " | ".join(_fmt_latency_summary(perfs[t]) for t in targets)
-            + " |"
-        )
-        lines.append(
-            "| **Total Tokens (In / Out)** | "
-            + " | ".join(_fmt_tokens_summary(perfs[t]) for t in targets)
-            + " |"
-        )
-        if any(
-            (perfs[t].get("cache_read_tokens") or 0) > 0
-            or (perfs[t].get("reasoning_tokens") or 0) > 0
-            for t in targets
-        ):
-            lines.append(
-                "| **Cache Read / Reasoning Tokens** | "
-                + " | ".join(_fmt_cache_reasoning(perfs[t]) for t in targets)
-                + " |"
-            )
-        if any(perfs[t].get("usage_available_scenarios", 0) > 0 for t in targets):
-            lines.append(
-                "| **Avg / Median Tokens per Scenario** | "
-                + " | ".join(_fmt_avg_median_tokens(perfs[t]) for t in targets)
-                + " |"
-            )
-        if any(perfs[t].get("total_cost_usd") is not None for t in targets):
-            lines.append(
-                "| **Reported Cost (USD)** | "
-                + " | ".join(_fmt_cost_usd(perfs[t]) for t in targets)
-                + " |"
-            )
-        if any(perfs[t].get("total_provider_credits") is not None for t in targets):
-            lines.append(
-                "| **Provider Credits** | "
-                + " | ".join(
-                    f"{perfs[t]['total_provider_credits']:.2f}"
-                    if perfs[t].get("total_provider_credits") is not None
-                    else "N/A"
-                    for t in targets
-                )
-                + " |"
-            )
+    for label, cells in _iter_performance_rows(targets, report["summary"]):
+        lines.append(f"| **{label}** | " + " | ".join(cells) + " |")
 
     lines.extend(
         [
