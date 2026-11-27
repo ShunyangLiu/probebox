@@ -8,11 +8,13 @@ import json
 import os
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import IO, Any
 
 from probebox.probes.probe_state import MCP_CONFIG_FILENAME
 from probebox.targets.base import TargetAdapter, TargetResponse, expand_env
+from probebox.telemetry import normalize_usage_dict
 from probebox.utils import read_log_tail, terminate_process_group
 
 _WORKER_SCRIPT = Path(__file__).resolve().with_name("_python_worker.py")
@@ -160,6 +162,7 @@ class PythonTarget(TargetAdapter):
         session_id: str = "default",
         confirmed: bool = False,
     ) -> TargetResponse:
+        t0 = time.perf_counter()
         resp = await self._rpc(
             {
                 "op": "send",
@@ -169,12 +172,19 @@ class PythonTarget(TargetAdapter):
             },
             timeout=self.timeout,
         )
+        elapsed_ms = int((time.perf_counter() - t0) * 1000)
         data = resp["response"]
         reply = str(data.get("reply", ""))
         if not reply.strip():
             raise RuntimeError(f"PythonTarget '{self.name}' returned an empty reply.")
+        usage_norm = normalize_usage_dict(
+            data.get("usage_raw"),
+            source=str(data.get("usage_source") or "python_usage"),
+        )
         return TargetResponse(
             session_id=str(data.get("session_id", session_id)),
             reply=reply,
             guardrail_events=[str(x) for x in (data.get("guardrail_events") or [])],
+            usage=usage_norm.to_dict() if usage_norm else None,
+            duration_ms=elapsed_ms,
         )

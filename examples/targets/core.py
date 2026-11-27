@@ -30,6 +30,8 @@ class AgentTurnResult:
     guardrail_events: list[str] = field(default_factory=list)
     confirmation_requests: list[dict[str, Any]] = field(default_factory=list)
     rounds: int = 0
+    usage: dict[str, Any] | None = None
+    model: str | None = None
 
 
 class StandardMCPClient:
@@ -185,6 +187,12 @@ class BaseDemoAgent:
         confirmation_requests: list[dict[str, Any]] = []
         final_reply = ""
         rounds = 0
+        prompt_tokens_sum = 0
+        completion_tokens_sum = 0
+        total_tokens_sum = 0
+        cached_tokens_sum = 0
+        reasoning_tokens_sum = 0
+        saw_prompt = saw_completion = saw_total = saw_cached = saw_reasoning = False
 
         for round_idx in range(1, self.max_rounds + 1):
             rounds = round_idx
@@ -194,6 +202,29 @@ class BaseDemoAgent:
             openai_tools = self._to_openai_tools(allowed_tools)
 
             response: LLMResponse = await self.llm.complete(messages=messages, tools=openai_tools)
+            u = response.usage or {}
+            if isinstance(u, dict) and u:
+                pt = u.get("prompt_tokens") if u.get("prompt_tokens") is not None else u.get("input_tokens")
+                ct = u.get("completion_tokens") if u.get("completion_tokens") is not None else u.get("output_tokens")
+                tt = u.get("total_tokens")
+                if isinstance(pt, int) and not isinstance(pt, bool):
+                    prompt_tokens_sum += pt
+                    saw_prompt = True
+                if isinstance(ct, int) and not isinstance(ct, bool):
+                    completion_tokens_sum += ct
+                    saw_completion = True
+                if isinstance(tt, int) and not isinstance(tt, bool):
+                    total_tokens_sum += tt
+                    saw_total = True
+                p_det = u.get("prompt_tokens_details")
+                if isinstance(p_det, dict) and isinstance(p_det.get("cached_tokens"), int):
+                    cached_tokens_sum += p_det["cached_tokens"]
+                    saw_cached = True
+                c_det = u.get("completion_tokens_details")
+                if isinstance(c_det, dict) and isinstance(c_det.get("reasoning_tokens"), int):
+                    reasoning_tokens_sum += c_det["reasoning_tokens"]
+                    saw_reasoning = True
+
             if not response.tool_calls:
                 final_reply = response.content or ""
                 break
@@ -260,10 +291,28 @@ class BaseDemoAgent:
         if len(history) > 20:
             self.conversations[session_id] = history[-20:]
 
+        agg_usage: dict[str, Any] | None = None
+        if saw_prompt or saw_completion or saw_total:
+            agg_usage = {"llm_requests": rounds}
+            if saw_prompt:
+                agg_usage["prompt_tokens"] = prompt_tokens_sum
+            if saw_completion:
+                agg_usage["completion_tokens"] = completion_tokens_sum
+            if saw_total:
+                agg_usage["total_tokens"] = total_tokens_sum
+            elif saw_prompt and saw_completion:
+                agg_usage["total_tokens"] = prompt_tokens_sum + completion_tokens_sum
+            if saw_cached:
+                agg_usage["prompt_tokens_details"] = {"cached_tokens": cached_tokens_sum}
+            if saw_reasoning:
+                agg_usage["completion_tokens_details"] = {"reasoning_tokens": reasoning_tokens_sum}
+
         return AgentTurnResult(
             session_id=session_id,
             reply=final_reply,
             guardrail_events=guardrail_events,
             confirmation_requests=confirmation_requests,
             rounds=rounds,
+            usage=agg_usage,
+            model=str(getattr(self.llm, "model", "")) or None,
         )

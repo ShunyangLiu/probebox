@@ -84,6 +84,8 @@ def create_http_server(
                         "guardrail_events": result.guardrail_events,
                         "confirmation_requests": result.confirmation_requests,
                         "rounds": result.rounds,
+                        "usage": result.usage,
+                        "model": result.model,
                     },
                 )
                 return

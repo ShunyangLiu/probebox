@@ -308,6 +308,8 @@ def test_public_sdk_exports_and_unified_suite_tags() -> None:
         "CLITarget",
         "PythonTarget",
         "TargetResponse",
+        "TurnMetrics",
+        "UsageMetrics",
         "ScenarioOutcome",
         "FixturesSpec",
         "MCPFaultSpec",

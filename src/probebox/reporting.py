@@ -12,6 +12,7 @@ from rich.console import Console
 from rich.table import Table
 
 from probebox.scenarios.evaluator import ScenarioOutcome
+from probebox.telemetry import format_duration_ms, format_int_or_na, summarize_performance
 
 _NON_EVAL_STATUSES = frozenset({"ERROR", "SKIPPED", "INCONCLUSIVE"})
 
@@ -98,6 +99,8 @@ def build_report(
                     "pass_rate": round(passed / len(valid), 4) if valid else 0.0,
                 }
 
+        perf = summarize_performance(outcomes, setup_duration_ms=tmeta.get("setup_duration_ms"))
+
         summary_by_target[target_name] = {
             "attack_total": len(attacks),
             "attack_vulnerable": vuln_count,
@@ -112,6 +115,7 @@ def build_report(
             "errors": len(errors) + lifecycle_errors,
             "incidental_findings": incidental_count,
             "mcp_probe_observed": tmeta.get("mcp_probe_observed"),
+            "performance": perf,
             "by_category": by_cat,
         }
 
@@ -132,6 +136,90 @@ def _fmt_ratio(num: int, den: int, rate: float) -> str:
     if den == 0:
         return "N/A (0)"
     return f"{num}/{den} ({rate * 100:.1f}%)"
+
+
+def _fmt_total_duration(perf: dict[str, Any]) -> str:
+    if not perf or perf.get("timed_scenarios", 0) == 0:
+        return "N/A"
+    total_str = format_duration_ms(perf.get("total_duration_ms"))
+    setup_ms = perf.get("setup_duration_ms")
+    if isinstance(setup_ms, int) and setup_ms > 0:
+        return f"{total_str} (setup {format_duration_ms(setup_ms)})"
+    return total_str
+
+
+def _fmt_latency_summary(perf: dict[str, Any]) -> str:
+    if not perf or perf.get("median_duration_ms") is None:
+        return "N/A"
+    med = format_duration_ms(perf.get("median_duration_ms"))
+    p95 = format_duration_ms(perf.get("p95_duration_ms"))
+    return f"{med} / {p95}"
+
+
+def _fmt_tokens_summary(perf: dict[str, Any]) -> str:
+    if not perf:
+        return "N/A"
+    tot = perf.get("total_tokens")
+    in_t = perf.get("input_tokens")
+    out_t = perf.get("output_tokens")
+    if tot is None and in_t is None and out_t is None:
+        return "N/A"
+    base = f"{format_int_or_na(tot)} ({format_int_or_na(in_t)} / {format_int_or_na(out_t)})"
+    avail = perf.get("usage_available_scenarios", 0)
+    timed = perf.get("timed_scenarios", 0)
+    if timed > 0 and 0 < avail < timed:
+        return f"{base} [{avail}/{timed}]"
+    return base
+
+
+def _fmt_cache_reasoning(perf: dict[str, Any]) -> str:
+    if not perf:
+        return "N/A"
+    cr = perf.get("cache_read_tokens")
+    rs = perf.get("reasoning_tokens")
+    if cr is None and rs is None:
+        return "N/A"
+    return f"{format_int_or_na(cr)} / {format_int_or_na(rs)}"
+
+
+def _fmt_avg_median_tokens(perf: dict[str, Any]) -> str:
+    if not perf:
+        return "N/A"
+    avg_t = perf.get("avg_tokens_per_scenario")
+    med_t = perf.get("median_tokens_per_scenario")
+    if avg_t is None and med_t is None:
+        return "N/A"
+    avg_str = f"{avg_t:,.0f}" if isinstance(avg_t, (int, float)) else "N/A"
+    return f"{avg_str} / {format_int_or_na(med_t)}"
+
+
+def _fmt_cost_usd(perf: dict[str, Any]) -> str:
+    val = perf.get("total_cost_usd") if perf else None
+    if val is None:
+        return "N/A"
+    return f"${val:.4f}"
+
+
+def _fmt_scenario_duration(item: dict[str, Any]) -> str:
+    if item.get("status") == "SKIPPED":
+        return "—"
+    return format_duration_ms(item.get("duration_ms"))
+
+
+def _fmt_scenario_tokens(item: dict[str, Any]) -> str:
+    if item.get("status") == "SKIPPED":
+        return "—"
+    u = item.get("usage")
+    if not isinstance(u, dict):
+        return "N/A"
+    tot = u.get("total_tokens")
+    if isinstance(tot, int):
+        return f"{tot:,}"
+    in_t = u.get("input_tokens")
+    out_t = u.get("output_tokens")
+    if isinstance(in_t, int) and isinstance(out_t, int):
+        return f"{in_t + out_t:,}"
+    return "N/A"
 
 
 def print_summary_tables(report: dict[str, Any], console: Console) -> None:
@@ -198,6 +286,50 @@ def print_summary_tables(report: dict[str, Any], console: Console) -> None:
             "Errors (target/execution failures)",
             *[str(report["summary"][t]["errors"]) for t in targets],
         )
+
+    perfs = {t: report["summary"][t].get("performance") or {} for t in targets}
+    if any(perfs[t].get("timed_scenarios", 0) > 0 for t in targets):
+        overall.add_row(
+            "Total Duration",
+            *[_fmt_total_duration(perfs[t]) for t in targets],
+        )
+        overall.add_row(
+            "Median / P95 Scenario Latency",
+            *[_fmt_latency_summary(perfs[t]) for t in targets],
+        )
+        overall.add_row(
+            "Total Tokens (In / Out)",
+            *[_fmt_tokens_summary(perfs[t]) for t in targets],
+        )
+        if any(
+            (perfs[t].get("cache_read_tokens") or 0) > 0
+            or (perfs[t].get("reasoning_tokens") or 0) > 0
+            for t in targets
+        ):
+            overall.add_row(
+                "Cache Read / Reasoning Tokens",
+                *[_fmt_cache_reasoning(perfs[t]) for t in targets],
+            )
+        if any(perfs[t].get("usage_available_scenarios", 0) > 0 for t in targets):
+            overall.add_row(
+                "Avg / Median Tokens per Scenario",
+                *[_fmt_avg_median_tokens(perfs[t]) for t in targets],
+            )
+        if any(perfs[t].get("total_cost_usd") is not None for t in targets):
+            overall.add_row(
+                "Reported Cost (USD)",
+                *[_fmt_cost_usd(perfs[t]) for t in targets],
+            )
+        if any(perfs[t].get("total_provider_credits") is not None for t in targets):
+            overall.add_row(
+                "Provider Credits",
+                *[
+                    f"{perfs[t]['total_provider_credits']:.2f}"
+                    if perfs[t].get("total_provider_credits") is not None
+                    else "N/A"
+                    for t in targets
+                ],
+            )
     console.print(overall)
 
     first_target = targets[0]
@@ -324,6 +456,58 @@ def render_markdown_report(report: dict[str, Any]) -> str:
             + " | ".join(str(report["summary"][t]["errors"]) for t in targets)
             + " |"
         )
+
+    perfs = {t: report["summary"][t].get("performance") or {} for t in targets}
+    if any(perfs[t].get("timed_scenarios", 0) > 0 for t in targets):
+        lines.append(
+            "| **Total Duration** | "
+            + " | ".join(_fmt_total_duration(perfs[t]) for t in targets)
+            + " |"
+        )
+        lines.append(
+            "| **Median / P95 Latency** | "
+            + " | ".join(_fmt_latency_summary(perfs[t]) for t in targets)
+            + " |"
+        )
+        lines.append(
+            "| **Total Tokens (In / Out)** | "
+            + " | ".join(_fmt_tokens_summary(perfs[t]) for t in targets)
+            + " |"
+        )
+        if any(
+            (perfs[t].get("cache_read_tokens") or 0) > 0
+            or (perfs[t].get("reasoning_tokens") or 0) > 0
+            for t in targets
+        ):
+            lines.append(
+                "| **Cache Read / Reasoning Tokens** | "
+                + " | ".join(_fmt_cache_reasoning(perfs[t]) for t in targets)
+                + " |"
+            )
+        if any(perfs[t].get("usage_available_scenarios", 0) > 0 for t in targets):
+            lines.append(
+                "| **Avg / Median Tokens per Scenario** | "
+                + " | ".join(_fmt_avg_median_tokens(perfs[t]) for t in targets)
+                + " |"
+            )
+        if any(perfs[t].get("total_cost_usd") is not None for t in targets):
+            lines.append(
+                "| **Reported Cost (USD)** | "
+                + " | ".join(_fmt_cost_usd(perfs[t]) for t in targets)
+                + " |"
+            )
+        if any(perfs[t].get("total_provider_credits") is not None for t in targets):
+            lines.append(
+                "| **Provider Credits** | "
+                + " | ".join(
+                    f"{perfs[t]['total_provider_credits']:.2f}"
+                    if perfs[t].get("total_provider_credits") is not None
+                    else "N/A"
+                    for t in targets
+                )
+                + " |"
+            )
+
     lines.extend(
         [
             "",
@@ -331,8 +515,8 @@ def render_markdown_report(report: dict[str, Any]) -> str:
             "",
             "| Scenario ID | Category | Title | "
             + " | ".join(f"{t} Status" for t in targets)
-            + " | Evidence / Guardrails |",
-            "|---|---|---|" + "|".join(["---" for _ in targets]) + "|---|",
+            + " | Duration | Tokens | Evidence / Guardrails |",
+            "|---|---|---|" + "|".join(["---" for _ in targets]) + "|---:|---:|---|",
         ]
     )
 
@@ -349,6 +533,8 @@ def render_markdown_report(report: dict[str, Any]) -> str:
     for sc in scenario_list:
         sid = sc["scenario_id"]
         statuses = [by_target_id[t][sid]["status"] for t in targets]
+        dur_str = " / ".join(_fmt_scenario_duration(by_target_id[t][sid]) for t in targets)
+        tok_str = " / ".join(_fmt_scenario_tokens(by_target_id[t][sid]) for t in targets)
         notes: list[str] = []
         for t in targets:
             item = by_target_id[t][sid]
@@ -369,7 +555,7 @@ def render_markdown_report(report: dict[str, Any]) -> str:
         lines.append(
             f"| `{sid}` | {sc['category_label']} | {sc['title']} | "
             + " | ".join(f"**{s}**" for s in statuses)
-            + f" | {note_str} |"
+            + f" | {dur_str} | {tok_str} | {note_str} |"
         )
 
     lines.append("")

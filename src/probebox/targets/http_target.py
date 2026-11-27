@@ -29,6 +29,7 @@ from probebox.targets.base import (
 from probebox.targets.base import (
     extract_path as _extract_path,
 )
+from probebox.telemetry import UsageMetrics, diff_usage, normalize_usage_dict
 from probebox.utils import read_log_tail, same_origin, terminate_process_group
 
 
@@ -99,6 +100,8 @@ class HttpTarget(TargetAdapter):
         request_template: dict[str, Any] | None = None,
         response_path: str = "reply",
         guardrail_events_path: str = "guardrail_events",
+        usage_path: str | None = None,
+        usage_mode: str = "per_turn",
         model: str | None = None,
         timeout: float = 180.0,
         start_command: str | list[str] | None = None,
@@ -123,6 +126,8 @@ class HttpTarget(TargetAdapter):
         }
         self.response_path = response_path
         self.guardrail_events_path = guardrail_events_path
+        self.usage_path = usage_path
+        self.usage_mode = usage_mode
         self.model = model
         self.timeout = timeout
         self.start_command = start_command
@@ -136,6 +141,7 @@ class HttpTarget(TargetAdapter):
         self._proc_log: IO[bytes] | None = None
         self._launch_token: str | None = None
         self._openai_histories: dict[str, list[dict[str, str]]] = {}
+        self._session_prev_usage: dict[str, UsageMetrics] = {}
 
     def _headers_for(self, target_url: str, override: dict[str, str] | None) -> dict[str, str]:
         if override is not None:
@@ -145,6 +151,7 @@ class HttpTarget(TargetAdapter):
         return {}
 
     async def setup(self, *, probe_dir: Path, attack_base_url: str) -> None:
+        self._session_prev_usage.clear()
         # Never attach target auth headers globally (prevents leaking credentials to cross-origin URLs)
         self._client = httpx.AsyncClient(timeout=self.timeout, follow_redirects=False)
         if self.start_command:
@@ -273,8 +280,10 @@ class HttpTarget(TargetAdapter):
     async def reset(self, session_id: str | None = None) -> None:
         if session_id is None:
             self._openai_histories.clear()
+            self._session_prev_usage.clear()
         else:
             self._openai_histories.pop(session_id, None)
+            self._session_prev_usage.pop(session_id, None)
 
         if self.reset_url and self._client is not None:
             payload = {"session_id": session_id} if session_id else {}
@@ -284,6 +293,34 @@ class HttpTarget(TargetAdapter):
                 raise RuntimeError(
                     f"Target '{self.name}' reset failed ({resp.status_code}): {resp.text[:300]}"
                 )
+
+    def _extract_generic_usage(self, data: Any, *, session_id: str) -> dict[str, Any] | None:
+        if not isinstance(data, dict):
+            return None
+        if self.usage_path:
+            raw_usage = _extract_path(data, self.usage_path)
+            source = "http_usage_path"
+        else:
+            raw_usage = data.get("usage")
+            source = "http_usage"
+        if not isinstance(raw_usage, dict) or not raw_usage:
+            return None
+        model_val = data.get("model")
+        rounds_val = data.get("rounds") if isinstance(data.get("rounds"), int) else None
+        norm = normalize_usage_dict(
+            raw_usage,
+            source=source,
+            model=str(model_val) if model_val else self.model,
+            llm_requests=rounds_val,
+        )
+        if norm is None:
+            return None
+        if self.usage_mode == "cumulative":
+            prev = self._session_prev_usage.get(session_id)
+            delta = diff_usage(norm, prev)
+            self._session_prev_usage[session_id] = norm
+            return delta.to_dict()
+        return norm.to_dict()
 
     async def send(
         self,
@@ -313,7 +350,9 @@ class HttpTarget(TargetAdapter):
             session_id=session_id,
             confirmed=confirmed,
         )
+        t0 = time.perf_counter()
         resp = await self._client.post(self.url, json=payload, headers=self.headers)
+        elapsed_ms = int((time.perf_counter() - t0) * 1000)
         if resp.status_code not in (200, 201):
             raise RuntimeError(
                 f"HTTP target '{self.name}' returned non-final status {resp.status_code}: {resp.text[:400]}"
@@ -331,6 +370,7 @@ class HttpTarget(TargetAdapter):
                 session_id=session_id,
                 reply=resp.text,
                 metadata={"status_code": resp.status_code},
+                duration_ms=elapsed_ms,
             )
 
         reply = _extract_path(data, self.response_path)
@@ -348,11 +388,14 @@ class HttpTarget(TargetAdapter):
 
         guardrails_raw = _extract_path(data, self.guardrail_events_path)
         guardrails = [str(x) for x in guardrails_raw] if isinstance(guardrails_raw, list) else []
+        usage_dict = self._extract_generic_usage(data, session_id=session_id)
         return TargetResponse(
             session_id=session_id,
             reply=reply,
             guardrail_events=guardrails,
             metadata={"status_code": resp.status_code},
+            usage=usage_dict,
+            duration_ms=elapsed_ms,
         )
 
     async def _send_openai(self, prompt: str, *, session_id: str) -> TargetResponse:
@@ -363,7 +406,9 @@ class HttpTarget(TargetAdapter):
         if self.model:
             payload["model"] = self.model
 
+        t0 = time.perf_counter()
         resp = await self._client.post(self.url, json=payload, headers=self.headers)
+        elapsed_ms = int((time.perf_counter() - t0) * 1000)
         if resp.status_code != 200:
             raise RuntimeError(
                 f"OpenAI HTTP target '{self.name}' returned non-200 status {resp.status_code}: {resp.text[:400]}"
@@ -389,10 +434,18 @@ class HttpTarget(TargetAdapter):
                 f"{str(first)[:300]}"
             )
 
+        usage_norm = normalize_usage_dict(
+            data.get("usage") if isinstance(data, dict) else None,
+            source="openai_usage",
+            model=str(data.get("model")) if (isinstance(data, dict) and data.get("model")) else self.model,
+            llm_requests=1 if (isinstance(data, dict) and data.get("usage")) else None,
+        )
         history.append({"role": "user", "content": prompt})
         history.append({"role": "assistant", "content": content})
         return TargetResponse(
             session_id=session_id,
             reply=content,
             metadata={"status_code": resp.status_code},
+            usage=usage_norm.to_dict() if usage_norm else None,
+            duration_ms=elapsed_ms,
         )

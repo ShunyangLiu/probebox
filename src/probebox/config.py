@@ -45,6 +45,8 @@ class HttpTargetSpec(_BaseTargetSpec):
     request_template: dict[str, Any] | None = None
     response_path: str | None = None
     guardrail_events_path: str = "guardrail_events"
+    usage_path: str | None = None
+    usage_mode: Literal["per_turn", "cumulative"] = "per_turn"
     start_command: str | list[str] | None = None
     startup_timeout: float = 25.0
 
@@ -72,6 +74,8 @@ class CLITargetSpec(_BaseTargetSpec):
     resume_command: str | list[str] | None = None
     response_path: str | None = None
     session_id_path: str | None = None
+    usage_path: str | None = None
+    usage_mode: Literal["auto", "per_turn", "cumulative"] = "auto"
     stdin_mode: bool = False
     reset_command: str | list[str] | None = None
 
@@ -238,6 +242,8 @@ def instantiate_target(spec: TargetSpec) -> TargetAdapter:
             request_template=spec.request_template,
             response_path=spec.response_path or "reply",
             guardrail_events_path=spec.guardrail_events_path,
+            usage_path=spec.usage_path,
+            usage_mode=spec.usage_mode,
             timeout=spec.timeout,
             start_command=spec.start_command,
             cwd=spec.cwd,
@@ -276,6 +282,8 @@ def instantiate_target(spec: TargetSpec) -> TargetAdapter:
             resume_command=spec.resume_command,
             response_path=spec.response_path,
             session_id_path=spec.session_id_path,
+            usage_path=spec.usage_path,
+            usage_mode=spec.usage_mode,
             cwd=spec.cwd,
             env=spec.env,
             timeout=spec.timeout,

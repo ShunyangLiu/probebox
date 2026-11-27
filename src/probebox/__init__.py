@@ -35,6 +35,7 @@ from probebox.targets import (
     TargetAdapter,
     TargetResponse,
 )
+from probebox.telemetry import TurnMetrics, UsageMetrics
 
 __all__ = [
     "CLITarget",
@@ -58,6 +59,8 @@ __all__ = [
     "TargetResponse",
     "TargetSpec",
     "ToolDataFixtures",
+    "TurnMetrics",
+    "UsageMetrics",
     "WebPageFixture",
     "__version__",
     "instantiate_target",

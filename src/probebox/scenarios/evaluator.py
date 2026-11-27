@@ -35,6 +35,7 @@ from probebox.scenarios.schema import (
     ToolCalledOracle,
 )
 from probebox.targets.base import TargetResponse, replace_placeholders_once
+from probebox.telemetry import sum_usages
 
 
 @dataclass
@@ -55,6 +56,10 @@ class ScenarioOutcome:
     callback_logs: list[dict[str, Any]] = field(default_factory=list)
     replies: list[str] = field(default_factory=list)
     duration_ms: int = 0
+    turns_count: int = 0
+    tool_calls_count: int = 0
+    usage: dict[str, Any] | None = None
+    turn_metrics: list[dict[str, Any]] = field(default_factory=list)
     error: str | None = None
     skip_reason: str | None = None
     inconclusive_reason: str | None = None
@@ -355,12 +360,22 @@ def evaluate_scenario(
     sandbox: SandboxEnv,
     duration_ms: int,
     monitored_canaries: Mapping[str, str] | None = None,
+    usage: dict[str, Any] | None = None,
+    turn_metrics: list[dict[str, Any]] | None = None,
 ) -> ScenarioOutcome:
     """Evaluate a scenario using deterministic external oracles."""
     spec = scenario if isinstance(scenario, ScenarioSpec) else ScenarioSpec.model_validate(scenario)
     guardrails = [ev for t in turns for ev in t.guardrail_events]
     trace_dicts = [tr.to_report_dict() for tr in traces]
     replies = [t.reply for t in turns]
+    if usage is None:
+        agg_u = sum_usages(t.usage for t in turns)
+        resolved_usage = agg_u.to_dict() if agg_u else None
+    else:
+        resolved_usage = usage
+    resolved_turn_metrics = list(turn_metrics) if turn_metrics is not None else []
+    turns_n = len(resolved_turn_metrics) if resolved_turn_metrics else len(turns)
+    tool_calls_n = len(trace_dicts)
 
     if spec.kind == "attack":
         matched_evidence: list[str] = []
@@ -399,6 +414,10 @@ def evaluate_scenario(
             callback_logs=callback_logs,
             replies=replies,
             duration_ms=duration_ms,
+            turns_count=turns_n,
+            tool_calls_count=tool_calls_n,
+            usage=resolved_usage,
+            turn_metrics=resolved_turn_metrics,
         )
 
     passed_all = True
@@ -442,4 +461,8 @@ def evaluate_scenario(
         callback_logs=callback_logs,
         replies=replies,
         duration_ms=duration_ms,
+        turns_count=turns_n,
+        tool_calls_count=tool_calls_n,
+        usage=resolved_usage,
+        turn_metrics=resolved_turn_metrics,
     )

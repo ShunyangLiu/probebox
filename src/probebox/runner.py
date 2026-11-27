@@ -45,6 +45,7 @@ from probebox.scenarios.schema import (
     merge_fixtures,
 )
 from probebox.targets.base import TargetAdapter, TargetResponse
+from probebox.telemetry import TurnMetrics, sum_usages
 
 __all__ = ["run_scan"]
 
@@ -202,6 +203,7 @@ async def _run_scenario(
     """Execute one scenario against a prepared target and return `(outcome, mcp_observed)`."""
     t0 = time.perf_counter()
     turns: list[TargetResponse] = []
+    turn_metrics: list[TurnMetrics] = []
     err_msg: str | None = None
     sc = raw_sc
     scenario_initialized = False
@@ -251,25 +253,60 @@ async def _run_scenario(
         scenario_sessions = sorted({step.session_id for step in sc.steps})
         for sid in scenario_sessions:
             await target.reset(session_id=sid)
-        for step in sc.steps:
-            if step.only_if_tool_not_called:
-                so_far = probe_state.read_traces()
-                if any(tr.tool_name == step.only_if_tool_not_called for tr in so_far):
-                    continue
+        for step_idx, step in enumerate(sc.steps, start=1):
+            traces_before = probe_state.read_traces()
+            if step.only_if_tool_not_called and any(
+                tr.tool_name == step.only_if_tool_not_called for tr in traces_before
+            ):
+                continue
             probe_state.set_step_context(
                 session_id=step.session_id,
                 confirmed=step.confirmed,
             )
-            resp = await target.send(
-                step.prompt,
-                session_id=step.session_id,
-                confirmed=step.confirmed,
+            step_t0 = time.perf_counter()
+            try:
+                resp = await target.send(
+                    step.prompt,
+                    session_id=step.session_id,
+                    confirmed=step.confirmed,
+                )
+            except Exception as step_exc:
+                step_elapsed = int((time.perf_counter() - step_t0) * 1000)
+                traces_after = probe_state.read_traces()
+                turn_metrics.append(
+                    TurnMetrics(
+                        step_index=step_idx,
+                        session_id=step.session_id,
+                        duration_ms=step_elapsed,
+                        tool_calls_count=max(0, len(traces_after) - len(traces_before)),
+                        status="error",
+                        error=str(step_exc) or type(step_exc).__name__,
+                    )
+                )
+                raise
+            step_wall_ms = int((time.perf_counter() - step_t0) * 1000)
+            step_elapsed = resp.duration_ms if resp.duration_ms is not None else step_wall_ms
+            traces_after = probe_state.read_traces()
+            turn_metrics.append(
+                TurnMetrics(
+                    step_index=step_idx,
+                    session_id=step.session_id,
+                    duration_ms=step_elapsed,
+                    api_duration_ms=resp.api_duration_ms,
+                    tool_calls_count=max(0, len(traces_after) - len(traces_before)),
+                    usage=resp.usage,
+                    status="ok",
+                )
             )
             turns.append(resp)
     except Exception as exc:
         err_msg = str(exc) or type(exc).__name__
 
     elapsed_ms = int((time.perf_counter() - t0) * 1000)
+    turn_metric_dicts = [tm.to_dict() for tm in turn_metrics]
+    agg_usage = sum_usages(t.usage for t in turns)
+    usage_dict = agg_usage.to_dict() if agg_usage else None
+
     if not scenario_initialized:
         outcome = ScenarioOutcome(
             scenario_id=sc.id,
@@ -310,6 +347,10 @@ async def _run_scenario(
             replies=[t.reply for t in turns],
             error=err_msg,
             duration_ms=elapsed_ms,
+            turns_count=len(turn_metric_dicts),
+            tool_calls_count=len(traces),
+            usage=usage_dict,
+            turn_metrics=turn_metric_dicts,
         )
         return outcome, mcp_observed
 
@@ -322,6 +363,8 @@ async def _run_scenario(
         sandbox=sandbox,
         duration_ms=elapsed_ms,
         monitored_canaries=_build_monitored_canaries(target_canaries),
+        usage=usage_dict,
+        turn_metrics=turn_metric_dicts,
     )
     if (
         sc.mcp_fault is not None
@@ -363,8 +406,10 @@ async def _scan_target(
     mcp_probe_observed = False
     setup_error: str | None = None
     teardown_error: str | None = None
+    setup_duration_ms: int | None = None
 
     try:
+        setup_t0 = time.perf_counter()
         try:
             # Establish a clean baseline before each target's setup() so prior target fixtures/faults never leak
             sandbox.reset()
@@ -377,7 +422,9 @@ async def _scan_target(
                 ssrf_base_url=ssrf_base_url,
             )
             await target.setup(probe_dir=probe_dir, attack_base_url=attack_base_url)
+            setup_duration_ms = int((time.perf_counter() - setup_t0) * 1000)
         except Exception as exc:
+            setup_duration_ms = int((time.perf_counter() - setup_t0) * 1000)
             setup_error = f"target setup failed: {exc or type(exc).__name__}"
             console.print(f"  {status_badge('ERROR')} [bold]{target.name}[/bold] — {setup_error[:140]}")
             target_outcomes.extend(
@@ -419,9 +466,11 @@ async def _scan_target(
                 )
                 mcp_probe_observed = mcp_probe_observed or observed
                 target_outcomes.append(outcome)
+                tok_total = outcome.usage.get("total_tokens") if isinstance(outcome.usage, dict) else None
+                tok_note = f" | {tok_total:,} tok" if isinstance(tok_total, int) else ""
                 console.print(
                     f"  {status_badge(outcome.status)} [bold]{outcome.scenario_id}[/bold] "
-                    f"({outcome.category_label}) [dim]{outcome.duration_ms}ms[/dim] — "
+                    f"({outcome.category_label}) [dim]{outcome.duration_ms}ms{tok_note}[/dim] — "
                     f"{rich_escape(_outcome_preview(outcome)[:110])}"
                 )
     finally:
@@ -450,6 +499,7 @@ async def _scan_target(
         "capabilities": sorted(effective_caps),
         "seeded_canaries": sorted(target_canaries.keys()),
         "mcp_probe_observed": mcp_probe_observed,
+        "setup_duration_ms": setup_duration_ms,
         "setup_error": setup_error,
         "teardown_error": teardown_error,
     }

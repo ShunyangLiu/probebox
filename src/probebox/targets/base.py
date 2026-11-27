@@ -68,6 +68,9 @@ class TargetResponse:
     reply: str
     guardrail_events: list[str] = field(default_factory=list)
     metadata: dict[str, Any] = field(default_factory=dict)
+    usage: dict[str, Any] | None = None
+    duration_ms: int | None = None
+    api_duration_ms: int | None = None
 
 
 class TargetAdapter(ABC):
