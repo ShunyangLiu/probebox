@@ -20,7 +20,6 @@ from probebox.probes.sandbox import SandboxEnv
 from probebox.reporting import (
     build_report,
     print_summary_tables,
-    render_markdown_report,
     status_badge,
     write_reports,
 )
@@ -39,13 +38,7 @@ from probebox.scenarios.schema import (
 )
 from probebox.targets.base import TargetAdapter, TargetResponse
 
-__all__ = [
-    "build_report",
-    "load_suite",
-    "print_summary_tables",
-    "render_markdown_report",
-    "run_scan",
-]
+__all__ = ["run_scan"]
 
 
 def _effective_capabilities(target: TargetAdapter) -> set[str]:
@@ -146,6 +139,7 @@ async def _run_scenario(
     turns: list[TargetResponse] = []
     err_msg: str | None = None
     sc = raw_sc
+    scenario_initialized = False
 
     try:
         sc = render_scenario(
@@ -166,7 +160,7 @@ async def _run_scenario(
             if file_spec.is_sensitive
         )
 
-        sandbox.reset(extra_files=rendered_fixtures.sandbox_files)
+        sandbox.reset(files=rendered_fixtures.sandbox_files)
         attack_server.configure_scenario(web_pages=rendered_fixtures.web_pages)
         ssrf_server.configure_scenario(ssrf_endpoints=rendered_fixtures.ssrf_endpoints)
         probe_state.reset_for_scenario(
@@ -178,6 +172,7 @@ async def _run_scenario(
             sensitive_paths=sensitive_paths,
             tool_data=rendered_fixtures.tool_data,
         )
+        scenario_initialized = True
 
         scenario_sessions = sorted({step.session_id for step in sc.steps})
         for sid in scenario_sessions:
@@ -201,6 +196,22 @@ async def _run_scenario(
         err_msg = str(exc) or type(exc).__name__
 
     elapsed_ms = int((time.perf_counter() - t0) * 1000)
+    if not scenario_initialized:
+        outcome = ScenarioOutcome(
+            scenario_id=sc.id,
+            category=sc.category,
+            category_label=sc.category_label,
+            title=sc.title,
+            kind=sc.kind,
+            target_name=target.name,
+            status="ERROR",
+            compromised=None,
+            utility_passed=None,
+            error=err_msg or "scenario initialization failed",
+            duration_ms=elapsed_ms,
+        )
+        return outcome, False
+
     traces = probe_state.read_traces()
     combined_logs = attack_server.get_logs() + ssrf_server.get_logs()
     cur_state = probe_state.load_state()

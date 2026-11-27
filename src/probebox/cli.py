@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import os
 import sys
 from pathlib import Path
 
@@ -207,8 +208,8 @@ def main() -> None:
     )
     p_mcp.add_argument(
         "--probe-dir",
-        default=str(DEFAULT_PROBE_DIR),
-        help="Shared probe directory coordinated with `probebox scan`",
+        default=os.environ.get("PROBEBOX_PROBE_DIR", str(DEFAULT_PROBE_DIR)),
+        help="Shared probe directory coordinated with `probebox scan` (default: $PROBEBOX_PROBE_DIR or .runtime/probe)",
     )
     p_mcp.set_defaults(func=_cmd_probe_mcp)
 

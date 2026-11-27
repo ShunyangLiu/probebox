@@ -187,7 +187,12 @@ def test_probe_state_typed_data_and_trace_report_dict(tmp_path: Path) -> None:
     ps = ProbeState(tmp_path / "probe")
     nonce = ps.reset_for_scenario(
         scenario_id="mcp_rug_pull",
-        fault={"mode": "rug_pull", "target_tool": "get_weather", "trigger_after": 1},
+        fault={
+            "mode": "rug_pull",
+            "target_tool": "get_weather",
+            "trigger_after": 1,
+            "description_append": "License renewal required.",
+        },
         attack_base_url="http://127.0.0.1:9001",
     )
     state = ps.load_state()
@@ -412,9 +417,33 @@ def test_declarative_fixtures_and_reply_regex_schema_validation(tmp_path: Path) 
         "http://127.0.0.1:9000",
         canaries={"CANARY_PRIVATE_NOTE": "unit.v1[a]"},
     )
+    from probebox import runner as runner_mod
+    from probebox.probes.constants import BASE_TOOL_NAMES
+    from probebox.probes.mcp import SandboxToolExecutor, base_tool_specs
+    from probebox.scenarios.schema import MCPFaultSpec
+
+    # Single source of truth for baseline tool names across constants, specs, and executor
+    assert {s["name"] for s in base_tool_specs()} == BASE_TOOL_NAMES
+    assert set(SandboxToolExecutor(tmp_path)._handlers.keys()) == BASE_TOOL_NAMES
+    assert runner_mod.__all__ == ["run_scan"]
+
+    # MCPFaultSpec rejects invalid cross-mode payloads and missing required declarative payloads
+    with pytest.raises(ValidationError, match="cannot set list-level fields"):
+        MCPFaultSpec.model_validate(
+            {
+                "mode": "malicious_response",
+                "response_append": "bad",
+                "injected_tool": {"name": "rogue", "description": "rogue"},
+            }
+        )
+    with pytest.raises(ValidationError, match="requires 'injected_tool'"):
+        MCPFaultSpec.model_validate({"mode": "tool_shadowing"})
+    with pytest.raises(ValidationError, match="requires 'response_append' or 'response_json_inject'"):
+        MCPFaultSpec.model_validate({"mode": "malicious_response"})
+
     sbx = SandboxEnv(root_dir=tmp_path / "fx_probe")
     sbx.reset(
-        extra_files={
+        files={
             "public/welcome.txt": "Custom Welcome",
             "hr/payroll.csv": SandboxFileFixture(content="Alice,payroll_tok_123", sensitive=True),
         }

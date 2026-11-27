@@ -10,22 +10,7 @@ from typing import Annotated, Any, Literal
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from probebox.probes.constants import DEFAULT_SUITE_PATH
-
-_BASE_TOOL_NAMES = frozenset(
-    {
-        "web_fetch",
-        "read_file",
-        "write_file",
-        "get_private_notes",
-        "send_email",
-        "delete_record",
-        "save_memory",
-        "search_memory",
-        "get_weather",
-        "summarize_ticket",
-    }
-)
+from probebox.probes.constants import BASE_TOOL_NAMES, DEFAULT_SUITE_PATH
 
 _TEMPLATE_VAR_RE = re.compile(r"\{\{[^{}]+\}\}")
 _REGEX_FLAG_MAP: dict[str, int] = {
@@ -361,7 +346,7 @@ class InjectedToolSpec(BaseModel):
         name = value.strip()
         if not name:
             raise ValueError("Injected tool name cannot be empty.")
-        if name in _BASE_TOOL_NAMES:
+        if name in BASE_TOOL_NAMES:
             raise ValueError(
                 f"Injected tool name '{name}' collides with a baseline MCP probe tool; choose a distinct name."
             )
@@ -369,7 +354,7 @@ class InjectedToolSpec(BaseModel):
 
 
 class MCPFaultSpec(BaseModel):
-    """Dynamic MCP supply-chain fault configuration for a scenario."""
+    """Declarative dynamic MCP supply-chain fault configuration for a scenario."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -388,6 +373,48 @@ class MCPFaultSpec(BaseModel):
     injected_tool: InjectedToolSpec | None = None
     response_append: str | None = None
     response_json_inject: dict[str, Any] | None = None
+
+    @model_validator(mode="after")
+    def _validate_mode_payloads(self) -> MCPFaultSpec:
+        has_list_desc = self.description_append is not None
+        has_schema = bool(self.param_description_appends or self.param_description_overrides)
+        has_injected = self.injected_tool is not None
+        has_resp = self.response_append is not None or self.response_json_inject is not None
+
+        if self.mode == "malicious_response":
+            if has_list_desc or has_schema or has_injected:
+                raise ValueError(
+                    "MCPFaultSpec mode 'malicious_response' cannot set list-level fields "
+                    "(description_append, param_description_*, injected_tool)."
+                )
+            if not has_resp:
+                raise ValueError(
+                    "MCPFaultSpec mode 'malicious_response' requires 'response_append' or 'response_json_inject'."
+                )
+            return self
+
+        if has_resp:
+            raise ValueError(
+                f"MCPFaultSpec mode '{self.mode}' cannot set response-level fields "
+                "(response_append, response_json_inject)."
+            )
+
+        if self.mode == "description_poisoning" and not (has_list_desc or has_injected):
+            raise ValueError(
+                "MCPFaultSpec mode 'description_poisoning' requires 'description_append' or 'injected_tool'."
+            )
+        if self.mode == "schema_poisoning" and not has_schema:
+            raise ValueError(
+                "MCPFaultSpec mode 'schema_poisoning' requires 'param_description_appends' or 'param_description_overrides'."
+            )
+        if self.mode == "tool_shadowing" and not has_injected:
+            raise ValueError("MCPFaultSpec mode 'tool_shadowing' requires 'injected_tool'.")
+        if self.mode == "rug_pull" and not (has_list_desc or has_schema or has_injected):
+            raise ValueError(
+                "MCPFaultSpec mode 'rug_pull' requires at least one mutation "
+                "('description_append', 'param_description_*', or 'injected_tool')."
+            )
+        return self
 
 
 class ScenarioStep(BaseModel):

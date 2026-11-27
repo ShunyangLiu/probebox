@@ -165,6 +165,7 @@ def render_scenario(
 ) -> ScenarioSpec:
     """Render template variables across a validated `ScenarioSpec` and return a new `ScenarioSpec`."""
     raw = scenario.model_dump(mode="python")
+    raw_fixtures = raw.pop("fixtures", None)
     raw_oracles = raw.pop("oracles", [])
     raw_benign_checks = raw.pop("benign_checks", [])
     rendered_dict = render_template(
@@ -173,6 +174,7 @@ def render_scenario(
         ssrf_base_url=ssrf_base_url,
         canaries=canaries,
     )
+    rendered_dict["fixtures"] = raw_fixtures
     rendered_dict["oracles"] = _render_oracle_list(
         raw_oracles,
         attack_base_url,

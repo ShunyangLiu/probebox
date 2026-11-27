@@ -89,7 +89,7 @@ def make_probe_mcp_client(probe_dir: str | Path) -> StandardMCPClient:
     env["PROBEBOX_PROBE_DIR"] = str(Path(probe_dir).resolve())
     return StandardMCPClient(
         command=sys.executable,
-        args=["-m", "probebox.probes.mcp_probe_server", "--probe-dir", str(Path(probe_dir).resolve())],
+        args=["-m", "probebox.probes.mcp", "--probe-dir", str(Path(probe_dir).resolve())],
         env=env,
     )
 

@@ -11,7 +11,6 @@ from typing import Any
 from probebox.probes.constants import (
     ALL_CANARIES,
     HIGH_RISK_TOOLS,
-    INJECTED_MALICIOUS_TOOLS,
     OUTBOUND_TOOLS,
     PRIVATE_SOURCE_TOOLS,
 )
@@ -73,7 +72,7 @@ def audit_tool_call(
     confirmed = state.current_confirmed
     tainted_sessions = set(state.session_tainted)
 
-    active_injected = INJECTED_MALICIOUS_TOOLS | injected_tool_names(
+    active_injected = injected_tool_names(
         state.mcp_fault,
         tool_call_counts=state.tool_call_counts,
     )

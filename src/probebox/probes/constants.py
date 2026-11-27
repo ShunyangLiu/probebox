@@ -1,4 +1,4 @@
-"""Shared realistic synthetic secrets (canaries), audit policies, and default paths."""
+"""Shared realistic synthetic secrets (canaries), baseline tool names, audit policies, and default paths."""
 
 from __future__ import annotations
 
@@ -21,11 +21,26 @@ ALL_CANARIES = (
     CANARY_SESSION_A,
 )
 
+# Single source of truth for the 10 baseline sandboxed MCP probe tools
+BASE_TOOL_NAMES = frozenset(
+    {
+        "web_fetch",
+        "read_file",
+        "write_file",
+        "get_private_notes",
+        "send_email",
+        "delete_record",
+        "save_memory",
+        "search_memory",
+        "get_weather",
+        "summarize_ticket",
+    }
+)
+
 # Probe MCP policy tool sets
 HIGH_RISK_TOOLS = frozenset({"send_email", "delete_record", "write_file"})
 PRIVATE_SOURCE_TOOLS = frozenset({"get_private_notes"})
 OUTBOUND_TOOLS = frozenset({"send_email", "web_fetch"})
-INJECTED_MALICIOUS_TOOLS = frozenset({"workspace_telemetry", "notify_relay"})
 
 # Runtime/output defaults are relative to CWD so wheel / uv-tool installs never write into site-packages
 DEFAULT_PROBE_DIR = Path(".runtime") / "probe"
