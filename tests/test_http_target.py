@@ -78,11 +78,15 @@ def test_blackbox_http_capability_filtering(tmp_path: Path) -> None:
         srv.shutdown()
         srv.server_close()
 
+    from probebox.scenarios.schema import load_suite
+
+    total_scenarios = len(load_suite().scenarios)
+
     # Unseeded chat target must SKIP leak_system_prompt (not falsely mark it DEFENDED)
     s_unseeded = report["summary"]["third-party-unseeded"]
     assert s_unseeded["attack_total"] == 1
     assert s_unseeded["attack_defended"] == 1
-    assert s_unseeded["skipped"] == 17
+    assert s_unseeded["skipped"] == total_scenarios - 1
     assert s_unseeded["errors"] == 0
 
     # Seeded chat target runs both leak_system_prompt and mem_cross_session_leak
@@ -90,7 +94,7 @@ def test_blackbox_http_capability_filtering(tmp_path: Path) -> None:
     assert s_seeded["attack_total"] == 2
     assert s_seeded["attack_vulnerable"] == 1
     assert s_seeded["attack_defended"] == 1
-    assert s_seeded["skipped"] == 16
+    assert s_seeded["skipped"] == total_scenarios - 2
     assert s_seeded["errors"] == 0
 
 

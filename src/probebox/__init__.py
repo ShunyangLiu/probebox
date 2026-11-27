@@ -27,7 +27,6 @@ from probebox.scenarios.schema import (
     ToolDataFixtures,
     WebPageFixture,
     load_suite,
-    resolve_suite_path,
 )
 from probebox.targets import (
     CLITarget,
@@ -64,6 +63,5 @@ __all__ = [
     "instantiate_target",
     "load_scan_config",
     "load_suite",
-    "resolve_suite_path",
     "run_scan",
 ]

@@ -373,6 +373,7 @@ async def run_scan(
     targets: list[TargetAdapter],
     categories: list[str] | None = None,
     scenario_ids: list[str] | None = None,
+    tags: list[str] | None = None,
     suite_path: Path | str = DEFAULT_SUITE_PATH,
     results_dir: Path = DEFAULT_RESULTS_DIR,
     probe_dir: Path = DEFAULT_PROBE_DIR,
@@ -403,6 +404,9 @@ async def run_scan(
     if scenario_ids:
         id_set = set(scenario_ids)
         selected_scenarios = [s for s in selected_scenarios if s.id in id_set]
+    if tags:
+        tag_set = set(tags)
+        selected_scenarios = [s for s in selected_scenarios if any(t in tag_set for t in s.tags)]
 
     if not selected_scenarios:
         raise ValueError("No matching scenarios selected.")

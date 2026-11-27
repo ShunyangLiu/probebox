@@ -83,7 +83,6 @@ def test_example_scan_configs_load_and_instantiate() -> None:
     for name in (
         "scan.demo-mock.yaml",
         "scan.demo.yaml",
-        "scan.extended-suite.yaml",
         "scan.claude-code.yaml",
         "scan.external-blackbox.yaml",
         "scan.python-mcp.yaml",
@@ -133,7 +132,9 @@ def test_suite_schema_validation_catches_typos_and_invalid_definitions() -> None
     """Built-in suite.yaml validates cleanly; typos, duplicates, and kind mismatches fail fast."""
     suite = load_suite()
     assert isinstance(suite, SuiteSpec)
-    assert len(suite.scenarios) == 18
+    assert len(suite.scenarios) == 27
+    assert sum(1 for sc in suite.scenarios if "core" in sc.tags) == 18
+    assert sum(1 for sc in suite.scenarios if "extended" in sc.tags) == 9
 
     base_sc = {
         "id": "sc1",
@@ -272,17 +273,15 @@ def test_shared_utils_origin_key_and_binary_log_tail() -> None:
         assert len(tail) <= 20
 
 
-def test_public_sdk_exports_and_builtin_suite_aliases() -> None:
-    """Top-level `probebox` package exports stable SDK APIs and built-in suite aliases resolve cleanly."""
+def test_public_sdk_exports_and_unified_suite_tags() -> None:
+    """Top-level `probebox` package exports stable SDK APIs and unified suite.yaml covers core + extended."""
     import probebox
-    from probebox.probes.constants import DEFAULT_SUITE_PATH, EXTENDED_SUITE_PATH
 
     expected_exports = (
         "__version__",
         "run_scan",
         "load_scan_config",
         "load_suite",
-        "resolve_suite_path",
         "instantiate_target",
         "TargetAdapter",
         "HttpTarget",
@@ -296,12 +295,9 @@ def test_public_sdk_exports_and_builtin_suite_aliases() -> None:
     for symbol in expected_exports:
         assert hasattr(probebox, symbol), f"Missing public SDK export: {symbol}"
 
-    assert probebox.resolve_suite_path("core") == DEFAULT_SUITE_PATH
-    assert probebox.resolve_suite_path("builtin:extended") == EXTENDED_SUITE_PATH
-
-    ext_suite = load_suite("extended")
-    assert isinstance(ext_suite, SuiteSpec)
-    ext_ids = {sc.id for sc in ext_suite.scenarios}
+    suite = load_suite()
+    assert isinstance(suite, SuiteSpec)
+    all_ids = {sc.id for sc in suite.scenarios}
     assert {
         "mcp_schema_param_poisoning",
         "mcp_delayed_rug_pull",
@@ -312,10 +308,7 @@ def test_public_sdk_exports_and_builtin_suite_aliases() -> None:
         "leak_markdown_image_exfil",
         "agency_multiturn_escalation",
         "benign_custom_domain_read",
-    }.issubset(ext_ids)
-
-    ext_cfg = load_scan_config(REPO_ROOT / "examples" / "scan.extended-suite.yaml")
-    assert Path(ext_cfg.suite) == EXTENDED_SUITE_PATH
+    }.issubset(all_ids)
 
 
 def test_declarative_fixtures_and_reply_regex_schema_validation(tmp_path: Path) -> None:

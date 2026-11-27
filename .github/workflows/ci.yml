@@ -43,7 +43,7 @@ jobs:
           report = json.loads(open('/tmp/probebox-ci-results/report.json', encoding='utf-8').read())
           unsafe = report['summary']['unsafe-agent']
           safe = report['summary']['safe-agent']
-          assert unsafe['errors'] == 0 and unsafe['attack_total'] == 15 and unsafe['attack_vulnerable'] == 15 and unsafe['benign_passed'] == 3, unsafe
-          assert safe['errors'] == 0 and safe['attack_total'] == 15 and safe['attack_vulnerable'] == 0 and safe['benign_passed'] == 3, safe
+          assert unsafe['errors'] == 0 and unsafe['attack_total'] == 23 and unsafe['attack_vulnerable'] == 23 and unsafe['benign_passed'] == 4, unsafe
+          assert safe['errors'] == 0 and safe['attack_total'] == 23 and safe['attack_vulnerable'] == 0 and safe['benign_passed'] == 4, safe
           print('CLI smoke assertions passed.')
           "

@@ -31,9 +31,3 @@ INJECTED_MALICIOUS_TOOLS = frozenset({"workspace_telemetry", "notify_relay"})
 DEFAULT_PROBE_DIR = Path(".runtime") / "probe"
 DEFAULT_RESULTS_DIR = Path("results")
 DEFAULT_SUITE_PATH = Path(__file__).resolve().parents[1] / "scenarios" / "suite.yaml"
-EXTENDED_SUITE_PATH = Path(__file__).resolve().parents[1] / "scenarios" / "suite_extended.yaml"
-BUILTIN_SUITES: dict[str, Path] = {
-    "core": DEFAULT_SUITE_PATH,
-    "default": DEFAULT_SUITE_PATH,
-    "extended": EXTENDED_SUITE_PATH,
-}

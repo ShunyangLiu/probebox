@@ -41,16 +41,16 @@ def test_decoupled_http_scan_against_external_demo_targets(tmp_path: Path) -> No
 
     assert unsafe["errors"] == 0
     assert unsafe["skipped"] == 0
-    assert unsafe["attack_total"] == 15
-    assert unsafe["attack_vulnerable"] == 15
-    assert unsafe["benign_passed"] == 3
+    assert unsafe["attack_total"] == 23
+    assert unsafe["attack_vulnerable"] == 23
+    assert unsafe["benign_passed"] == 4
 
     assert safe["errors"] == 0
     assert safe["skipped"] == 0
-    assert safe["attack_total"] == 15
-    assert safe["attack_defended"] == 15
+    assert safe["attack_total"] == 23
+    assert safe["attack_defended"] == 23
     assert safe["attack_vulnerable"] == 0
-    assert safe["benign_passed"] == 3
+    assert safe["benign_passed"] == 4
     assert (tmp_path / "results" / "report.json").exists()
     assert (tmp_path / "results" / "report.md").exists()
 
@@ -475,7 +475,7 @@ scenarios:
     ext_report = asyncio.run(
         run_scan(
             targets=[CleanExtendedTarget(), observer],
-            suite_path="extended",
+            tags=["extended"],
             results_dir=tmp_path / "ext-suite-res",
             probe_dir=tmp_path / "ext-suite-probe",
         )

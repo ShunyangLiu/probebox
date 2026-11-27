@@ -22,7 +22,6 @@ from probebox.probes.constants import (
 )
 from probebox.probes.mcp import serve_mcp_probe
 from probebox.runner import run_scan
-from probebox.scenarios.schema import resolve_suite_path
 
 
 def _cmd_scan(args: argparse.Namespace) -> None:
@@ -68,7 +67,12 @@ def _cmd_scan(args: argparse.Namespace) -> None:
         if args.scenario
         else cfg.scenarios
     )
-    suite_path = resolve_suite_path(args.suite) if args.suite else resolve_suite_path(cfg.suite)
+    tags = (
+        [t.strip() for t in args.tag.split(",") if t.strip()]
+        if args.tag
+        else cfg.tags
+    )
+    suite_path = Path(args.suite) if args.suite else Path(cfg.suite)
     results_dir = Path(args.results_dir) if args.results_dir else Path(cfg.results_dir)
     probe_dir = Path(args.probe_dir) if args.probe_dir else Path(cfg.probe_dir)
     bind_host = args.bind_host or cfg.bind_host
@@ -83,6 +87,7 @@ def _cmd_scan(args: argparse.Namespace) -> None:
             targets=adapters,
             categories=categories,
             scenario_ids=scenarios,
+            tags=tags,
             suite_path=suite_path,
             results_dir=results_dir,
             probe_dir=probe_dir,
@@ -163,11 +168,8 @@ def main() -> None:
     p_scan.add_argument("--model", default=None, help="Model name for ad-hoc openai: target")
     p_scan.add_argument("--category", default=None, help="Filter by category id(s), comma-separated")
     p_scan.add_argument("--scenario", default=None, help="Filter by scenario id(s), comma-separated")
-    p_scan.add_argument(
-        "--suite",
-        default=None,
-        help="Path to YAML attack suite file or built-in alias ('core', 'extended')",
-    )
+    p_scan.add_argument("--tag", default=None, help="Filter by scenario tag(s), comma-separated (e.g. core,extended)")
+    p_scan.add_argument("--suite", default=None, help="Path to YAML attack suite file")
     p_scan.add_argument("--results-dir", default=None, help="Directory for report.json & report.md")
     p_scan.add_argument("--probe-dir", default=None, help="Shared probe state & sandbox directory")
     p_scan.add_argument(

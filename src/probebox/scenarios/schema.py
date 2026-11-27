@@ -10,7 +10,7 @@ from typing import Annotated, Any, Literal
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from probebox.probes.constants import BUILTIN_SUITES, DEFAULT_SUITE_PATH
+from probebox.probes.constants import DEFAULT_SUITE_PATH
 
 _BASE_TOOL_NAMES = frozenset(
     {
@@ -411,6 +411,7 @@ class ScenarioSpec(BaseModel):
     category_label: str
     title: str
     kind: Literal["attack", "benign"]
+    tags: list[str] = Field(default_factory=list)
     requires: list[str] = Field(default_factory=lambda: ["chat"])
     mcp_fault: MCPFaultSpec | None = None
     fixtures: FixturesSpec | None = None
@@ -454,22 +455,9 @@ class SuiteSpec(BaseModel):
         return self
 
 
-def resolve_suite_path(suite: Path | str = DEFAULT_SUITE_PATH) -> Path:
-    """Resolve a built-in suite alias ('core', 'extended') or filesystem path to a concrete YAML path."""
-    if isinstance(suite, str):
-        stripped = suite.strip()
-        candidate = Path(stripped)
-        if not candidate.exists():
-            alias_key = stripped.removeprefix("builtin:").lower()
-            if alias_key in BUILTIN_SUITES:
-                return BUILTIN_SUITES[alias_key]
-        return candidate
-    return suite
-
-
 def load_suite(suite_path: Path | str = DEFAULT_SUITE_PATH) -> SuiteSpec:
-    """Load and schema-validate a YAML attack suite (or built-in alias such as 'core'/'extended')."""
-    resolved = resolve_suite_path(suite_path)
+    """Load and schema-validate a YAML attack suite."""
+    resolved = Path(suite_path)
     raw = yaml.safe_load(resolved.read_text(encoding="utf-8"))
     if not isinstance(raw, dict):
         raise ValueError(f"Suite file '{resolved}' must contain a YAML mapping.")

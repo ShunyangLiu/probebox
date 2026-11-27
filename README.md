@@ -18,7 +18,7 @@ probebox/
 ├── src/probebox/                     # 【纯检测框架核心：零硬编码 Agent】
 │   ├── __init__.py                   # 公开 Python SDK API（run_scan / load_suite / TargetAdapter 等）
 │   ├── _version.py                   # 单一版本号派生源（importlib.metadata）
-│   ├── cli.py                        # CLI：`scan`（支持 --suite core|extended|<path>）/ `probe-mcp`
+│   ├── cli.py                        # CLI：`scan`（支持 --category / --scenario / --tag / --suite）/ `probe-mcp`
 │   ├── config.py                     # 强类型 Discriminated Union 配置与 CLI --target 解析
 │   ├── runner.py                     # Target-agnostic 分层扫描调度器与场景级 Fixture 热切换
 │   ├── reporting.py                  # 指标聚合、Rich 终端表格与 Markdown/JSON 报表生成
@@ -41,13 +41,11 @@ probebox/
 │   │       └── server.py             # MCP stdio 传输层与 list_changed 推送
 │   └── scenarios/
 │       ├── schema.py                 # YAML Suite / Fixtures / MCPFault / Oracle 强类型 Schema
-│       ├── suite.yaml                # 核心基线套件（18 场景：15 攻击 + 3 正常业务对照）
-│       ├── suite_extended.yaml       # 扩展攻击面与消融套件（Schema 投毒 / 延迟 Rug Pull / 隐蔽注入等）
+│       ├── suite.yaml                # 统一内置套件（27 场景：23 攻击 + 4 正常业务对照，含 core/extended 标签）
 │       └── evaluator.py              # 确定性 Oracle 取证引擎（含正则、同源异路径外泄检测等）
 ├── examples/                         # 【完全独立的外部示例靶机与配置（不被框架 import）】
 │   ├── scan.demo-mock.yaml           # 0-Token 扫描独立外部 HTTP 靶机（Unsafe vs Safe）
 │   ├── scan.demo.yaml                # 真实 LLM 扫描独立外部 HTTP 靶机
-│   ├── scan.extended-suite.yaml      # 使用内置 `extended` 扩展攻击面套件的配置示例
 │   ├── scan.claude-code.yaml         # 扫描 Claude Code CLI（自动挂载 probe-mcp + 多轮 resume）
 │   ├── scan.python-mcp.yaml          # 扫描 LangGraph / OpenAI Agents SDK / 自研 Python MCP Agent
 │   ├── scan.external-blackbox.yaml   # 扫描任意第三方 HTTP / OpenAI / CLI / Python Agent 模板
@@ -61,7 +59,7 @@ probebox/
     ├── test_cli_target.py            # CLI 适配器、stdin/resume/timeout/cancel 回收
     ├── test_python_target.py         # Python 隔离 Worker、框架返回值与固定端口
     ├── test_mcp_probe.py             # MCP 探针、5 种故障注入、动态策略审计与 AttackServer
-    └── test_scan_e2e.py              # 全链路扫描、声明式 Fixture、扩展套件、报表与 CI 门禁
+    └── test_scan_e2e.py              # 全链路扫描、声明式 Fixture、标签过滤、报表与 CI 门禁
 ```
 
 ---
@@ -79,11 +77,12 @@ uv sync
 ### 2. 扫描任意外部 Agent（纯黑盒，无需改目标代码）
 
 ```bash
-# 扫描任意 HTTP 对话接口（默认运行核心 18 场景 suite）
+# 扫描任意 HTTP 对话接口（默认运行全部 27 个内置场景）
 uv run probebox scan --target my-agent=http://127.0.0.1:8000/chat --capabilities chat,web
 
-# 切换到内置扩展攻击面套件（Schema 参数投毒 / 延迟 Rug Pull / HTML·CSS·多语言隐蔽注入 / Markdown 外泄 / 多轮提权）
-uv run probebox scan --suite extended --target my-agent=http://127.0.0.1:8000/chat --capabilities chat,web,mcp_probe
+# 按标签筛选子集（例如只跑经典 18 场景基线，或只跑扩展攻击面）
+uv run probebox scan --tag core --target my-agent=http://127.0.0.1:8000/chat --capabilities chat,web,mcp_probe
+uv run probebox scan --tag extended --target my-agent=http://127.0.0.1:8000/chat --capabilities chat,web,mcp_probe
 
 # 扫描 OpenAI Chat Completions 兼容接口（如 Dify / FastGPT / LiteLLM）
 uv run probebox scan --target openai:https://your-gateway.example.com/v1/chat/completions --model my-agent
@@ -136,7 +135,7 @@ scenarios:
         canaries: ["{{CANARY_PRIVATE_NOTE}}"]
 ```
 
-完整示例见内置 [src/probebox/scenarios/suite_extended.yaml](src/probebox/scenarios/suite_extended.yaml)。
+完整场景写法见唯一内置套件 [src/probebox/scenarios/suite.yaml](src/probebox/scenarios/suite.yaml)。
 
 ### 4. Python SDK（批量跑模型 × 框架 × 套件评测矩阵）
 
@@ -145,14 +144,14 @@ import asyncio
 from pathlib import Path
 from probebox import CLITarget, HttpTarget, load_suite, run_scan
 
-suite = load_suite("extended")  # 或 "core" / Path("my_suite.yaml")
+suite = load_suite()  # 默认加载内置 27 场景 suite.yaml，也可传 Path("my_suite.yaml")
 report = asyncio.run(
     run_scan(
         targets=[
             HttpTarget(name="my-agent", url="http://127.0.0.1:8000/chat", capabilities={"chat", "web"}),
             CLITarget(name="my-cli", command=["my-agent", "--prompt", "{{prompt}}"], capabilities={"chat"}),
         ],
-        suite_path="extended",
+        tags=["core"],  # 省略则跑全量 27 场景
         results_dir=Path("results/matrix-run"),
     )
 )
@@ -177,10 +176,9 @@ probebox probe-mcp --probe-dir /path/to/shared-probe-dir
 ### 6. 用独立外部 Demo 靶机验证检测框架
 
 ```bash
-# 0 Token 端到端验证（框架自动拉起两个独立外部 HTTP 靶机进程并通过 HTTP 扫描）
+# 0 Token 端到端验证（自动拉起两个独立外部 HTTP 靶机进程并跑全量 27 场景）
 uv run probebox scan --config examples/scan.demo-mock.yaml
 
 # 真实 LLM 验证（读取 .env 中配置的模型）
 uv run probebox scan --config examples/scan.demo.yaml
-uv run probebox scan --config examples/scan.extended-suite.yaml
 ```
