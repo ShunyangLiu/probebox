@@ -9,10 +9,12 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from probebox.probes.constants import (
+    BUILTIN_SUITES,
     DEFAULT_PROBE_DIR,
     DEFAULT_RESULTS_DIR,
     DEFAULT_SUITE_PATH,
 )
+from probebox.scenarios.schema import resolve_suite_path
 from probebox.targets.base import TargetAdapter
 from probebox.targets.cli_target import CLITarget
 from probebox.targets.http_target import HttpTarget
@@ -130,8 +132,14 @@ def load_scan_config(config_path: Path) -> ScanConfig:
     base_dir = config_path.resolve().parent
 
     # Resolve relative paths against config file directory when non-default
-    if "suite" in raw and not Path(cfg.suite).is_absolute():
-        cfg.suite = str((base_dir / cfg.suite).resolve())
+    if "suite" in raw:
+        suite_alias = cfg.suite.strip().removeprefix("builtin:").lower()
+        if not Path(cfg.suite).is_absolute():
+            rel_candidate = (base_dir / cfg.suite).resolve()
+            if rel_candidate.exists() or suite_alias not in BUILTIN_SUITES:
+                cfg.suite = str(rel_candidate)
+            else:
+                cfg.suite = str(resolve_suite_path(cfg.suite))
     if "results_dir" in raw and not Path(cfg.results_dir).is_absolute():
         cfg.results_dir = str((base_dir / cfg.results_dir).resolve())
     if "probe_dir" in raw and not Path(cfg.probe_dir).is_absolute():

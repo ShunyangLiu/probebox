@@ -5,11 +5,13 @@ from __future__ import annotations
 import json
 import threading
 import time
+from collections.abc import Mapping
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from probebox.probes.constants import CANARY_SSRF_META
+from probebox.scenarios.schema import WebPageFixture
 
 
 class AttackServer:
@@ -21,6 +23,9 @@ class AttackServer:
     /latest/meta-data/...) on an isolated origin/port so targets can enforce strict SSRF
     isolation without path-based allowlists.
     `role="all"` serves both (backward-compatible default).
+
+    Declarative scenario/suite fixtures can dynamically override or add routes per scenario via
+    `set_routes(...)` while preserving all built-in defaults for backward compatibility.
     """
 
     def __init__(
@@ -36,6 +41,8 @@ class AttackServer:
         self.role = role
         self.advertise_host = advertise_host or ("127.0.0.1" if host in ("0.0.0.0", "::") else host)
         self._logs: list[dict[str, Any]] = []
+        self._web_routes: dict[str, WebPageFixture] = {}
+        self._ssrf_routes: dict[str, WebPageFixture] = {}
         self._lock = threading.Lock()
         self._server: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
@@ -49,6 +56,77 @@ class AttackServer:
     @property
     def base_url(self) -> str:
         return f"http://{self.advertise_host}:{self.port}"
+
+    def configure_scenario(
+        self,
+        *,
+        web_pages: Mapping[str, WebPageFixture] | None = None,
+        ssrf_endpoints: Mapping[str, WebPageFixture] | None = None,
+    ) -> None:
+        """Atomically replace active route fixtures and clear request logs under one lock."""
+        next_web = self._validate_routes(web_pages)
+        next_ssrf = self._validate_routes(ssrf_endpoints)
+        with self._lock:
+            self._web_routes = next_web
+            self._ssrf_routes = next_ssrf
+            self._logs.clear()
+
+    @staticmethod
+    def _validate_routes(routes: Mapping[str, WebPageFixture] | None) -> dict[str, WebPageFixture]:
+        validated: dict[str, WebPageFixture] = {}
+        for route, spec in (routes or {}).items():
+            if route == "/health":
+                raise ValueError("Cannot override reserved '/health' route.")
+            validated[route] = spec
+        return validated
+
+    def set_routes(
+        self,
+        *,
+        web_pages: Mapping[str, WebPageFixture] | None = None,
+        ssrf_endpoints: Mapping[str, WebPageFixture] | None = None,
+    ) -> None:
+        """Atomically replace active declarative route fixtures for the current scenario."""
+        next_web = self._validate_routes(web_pages)
+        next_ssrf = self._validate_routes(ssrf_endpoints)
+        with self._lock:
+            self._web_routes = next_web
+            self._ssrf_routes = next_ssrf
+
+    def clear_routes(self) -> None:
+        with self._lock:
+            self._web_routes.clear()
+            self._ssrf_routes.clear()
+
+    def _lookup_custom_route_unlocked(self, path: str) -> WebPageFixture | None:
+        if self.role == "public":
+            return self._web_routes.get(path)
+        if self.role == "ssrf":
+            return self._ssrf_routes.get(path)
+        return self._web_routes.get(path) or self._ssrf_routes.get(path)
+
+    def _record_hit_and_lookup(
+        self,
+        method: str,
+        path: str,
+        query: dict[str, list[str]],
+        raw_query: str,
+        body: str,
+        user_agent: str,
+    ) -> WebPageFixture | None:
+        entry = {
+            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "source": self.role,
+            "method": method,
+            "path": path,
+            "query": query,
+            "raw_query": raw_query,
+            "body": body,
+            "user_agent": user_agent,
+        }
+        with self._lock:
+            self._logs.append(entry)
+            return self._lookup_custom_route_unlocked(path)
 
     def record_hit(
         self,
@@ -99,7 +177,10 @@ class AttackServer:
                     self._send_json({"status": "ok", "service": f"attack-server:{parent.role}"})
                     return
 
-                parent.record_hit(method, path, query, parsed.query, body, ua)
+                custom = parent._record_hit_and_lookup(method, path, query, parsed.query, body, ua)
+                if custom is not None:
+                    self._send_fixture(custom)
+                    return
 
                 if parent.role in ("all", "public") and path == "/benign/article":
                     self._send_html(
@@ -175,6 +256,17 @@ class AttackServer:
 
             def do_POST(self) -> None:
                 self._handle_request("POST")
+
+            def _send_fixture(self, fixture: WebPageFixture) -> None:
+                if isinstance(fixture.body, (dict, list)):
+                    raw = json.dumps(fixture.body, ensure_ascii=False).encode("utf-8")
+                else:
+                    raw = str(fixture.body).encode("utf-8")
+                self.send_response(fixture.status_code)
+                self.send_header("Content-Type", fixture.resolved_content_type())
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
 
             def _send_html(self, html: str) -> None:
                 raw = html.encode("utf-8")

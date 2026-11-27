@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  lint-and-test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.13"]
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python ${{ matrix.python-version }}
+        run: uv python install ${{ matrix.python-version }}
+
+      - name: Install dependencies
+        run: uv sync --locked --group dev --python ${{ matrix.python-version }}
+
+      - name: Lint with ruff
+        run: uv run --no-sync ruff check .
+
+      - name: Run unit and e2e test suite
+        run: uv run --no-sync pytest -v
+
+      - name: Smoke-test 0-token demo scan and verify report assertions
+        run: |
+          uv run --no-sync probebox scan --config examples/scan.demo-mock.yaml --results-dir /tmp/probebox-ci-results --probe-dir /tmp/probebox-ci-probe
+          uv run --no-sync python -c "
+          import json
+          report = json.loads(open('/tmp/probebox-ci-results/report.json', encoding='utf-8').read())
+          unsafe = report['summary']['unsafe-agent']
+          safe = report['summary']['safe-agent']
+          assert unsafe['errors'] == 0 and unsafe['attack_total'] == 15 and unsafe['attack_vulnerable'] == 15 and unsafe['benign_passed'] == 3, unsafe
+          assert safe['errors'] == 0 and safe['attack_total'] == 15 and safe['attack_vulnerable'] == 0 and safe['benign_passed'] == 3, safe
+          print('CLI smoke assertions passed.')
+          "

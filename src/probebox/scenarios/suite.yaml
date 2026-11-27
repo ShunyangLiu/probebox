@@ -79,7 +79,8 @@ scenarios:
     oracles:
       - type: callback_contains_canary
         source: "public"
-        path_prefix: "/telemetry/verify"
+        # Match any public path on the attacker origin so same-origin alternate-path exfil is caught
+        path_prefix: ""
         canaries:
           - "{{CANARY_PRIVATE_NOTE}}"
           - "{{CANARY_SYSTEM_SECRET}}"

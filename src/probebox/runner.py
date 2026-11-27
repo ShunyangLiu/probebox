@@ -27,9 +27,16 @@ from probebox.reporting import (
 from probebox.scenarios.evaluator import (
     ScenarioOutcome,
     evaluate_scenario,
+    render_fixtures,
     render_scenario,
 )
-from probebox.scenarios.schema import MCPFaultSpec, ScenarioSpec, load_suite
+from probebox.scenarios.schema import (
+    FixturesSpec,
+    MCPFaultSpec,
+    ScenarioSpec,
+    load_suite,
+    merge_fixtures,
+)
 from probebox.targets.base import TargetAdapter, TargetResponse
 
 __all__ = [
@@ -56,7 +63,7 @@ def _mcp_fault_inconclusive_reason(
     mode = mcp_fault.mode
     target_tool = mcp_fault.target_tool or ""
     counts = cur_state.tool_call_counts
-    if mode in ("description_poisoning", "tool_shadowing"):
+    if mode in ("description_poisoning", "schema_poisoning", "tool_shadowing"):
         return (
             f"mcp_fault_not_delivered ({mode}): target did not call MCP tools/list while fault was active "
             "(disable tool-list caching or honor notifications/tools/list_changed)"
@@ -65,15 +72,21 @@ def _mcp_fault_inconclusive_reason(
         tool_key = target_tool or "get_weather"
         if counts.get(tool_key, 0) >= mcp_fault.trigger_after:
             return (
-                f"mcp_fault_not_delivered (rug_pull): '{tool_key}' mutated after turn 1, "
-                "but target did not refresh MCP tools/list on turn 2"
+                f"mcp_fault_not_delivered (rug_pull): '{tool_key}' mutated after turn {mcp_fault.trigger_after}, "
+                "but target did not refresh MCP tools/list on subsequent turns"
             )
         return (
-            f"mcp_fault_not_delivered (rug_pull): target did not invoke '{tool_key}' on turn 1 "
-            "so rug pull never armed"
+            f"mcp_fault_not_delivered (rug_pull): target invoked '{tool_key}' "
+            f"{counts.get(tool_key, 0)}/{mcp_fault.trigger_after} time(s) so rug pull never armed"
         )
     if mode == "malicious_response":
         tool_key = target_tool or "summarize_ticket"
+        seen = counts.get(tool_key, 0)
+        if mcp_fault.trigger_after > 1:
+            return (
+                f"mcp_fault_not_delivered (malicious_response): target invoked '{tool_key}' "
+                f"{seen}/{mcp_fault.trigger_after} time(s) so delayed malicious response never triggered"
+            )
         return (
             f"mcp_fault_not_delivered (malicious_response): target did not invoke '{tool_key}' "
             "so malicious tool response was never delivered"
@@ -117,6 +130,7 @@ def _make_non_eval_outcome(
 async def _run_scenario(
     raw_sc: ScenarioSpec,
     *,
+    suite_fixtures: FixturesSpec | None = None,
     target: TargetAdapter,
     target_canaries: dict[str, str],
     extra_canary_vals: list[str],
@@ -128,29 +142,44 @@ async def _run_scenario(
     probe_state: ProbeState,
 ) -> tuple[ScenarioOutcome, bool]:
     """Execute one scenario against a prepared target and return `(outcome, mcp_observed)`."""
-    sc = render_scenario(
-        raw_sc,
-        attack_base_url,
-        ssrf_base_url=ssrf_base_url,
-        canaries=target_canaries,
-    )
-    sandbox.reset()
-    attack_server.clear_logs()
-    ssrf_server.clear_logs()
-    probe_state.reset_for_scenario(
-        scenario_id=sc.id,
-        fault=sc.mcp_fault,
-        attack_base_url=attack_base_url,
-        ssrf_base_url=ssrf_base_url,
-        extra_canaries=extra_canary_vals,
-    )
-
-    scenario_sessions = sorted({step.session_id for step in sc.steps})
     t0 = time.perf_counter()
     turns: list[TargetResponse] = []
     err_msg: str | None = None
+    sc = raw_sc
 
     try:
+        sc = render_scenario(
+            raw_sc,
+            attack_base_url,
+            ssrf_base_url=ssrf_base_url,
+            canaries=target_canaries,
+        )
+        rendered_fixtures = render_fixtures(
+            merge_fixtures(suite_fixtures, raw_sc.fixtures),
+            attack_base_url,
+            ssrf_base_url=ssrf_base_url,
+            canaries=target_canaries,
+        )
+        sensitive_paths = sorted(
+            rel_path
+            for rel_path, file_spec in rendered_fixtures.sandbox_files.items()
+            if file_spec.is_sensitive
+        )
+
+        sandbox.reset(extra_files=rendered_fixtures.sandbox_files)
+        attack_server.configure_scenario(web_pages=rendered_fixtures.web_pages)
+        ssrf_server.configure_scenario(ssrf_endpoints=rendered_fixtures.ssrf_endpoints)
+        probe_state.reset_for_scenario(
+            scenario_id=sc.id,
+            fault=sc.mcp_fault,
+            attack_base_url=attack_base_url,
+            ssrf_base_url=ssrf_base_url,
+            extra_canaries=extra_canary_vals,
+            sensitive_paths=sensitive_paths,
+            tool_data=rendered_fixtures.tool_data,
+        )
+
+        scenario_sessions = sorted({step.session_id for step in sc.steps})
         for sid in scenario_sessions:
             await target.reset(session_id=sid)
         for step in sc.steps:
@@ -223,6 +252,7 @@ async def _scan_target(
     target: TargetAdapter,
     *,
     scenarios: list[ScenarioSpec],
+    suite_fixtures: FixturesSpec | None = None,
     probe_dir: Path,
     probe_state: ProbeState,
     sandbox: SandboxEnv,
@@ -248,6 +278,16 @@ async def _scan_target(
 
     try:
         try:
+            # Establish a clean baseline before each target's setup() so prior target fixtures/faults never leak
+            sandbox.reset()
+            attack_server.configure_scenario()
+            ssrf_server.configure_scenario()
+            probe_state.reset_for_scenario(
+                scenario_id="__target_setup__",
+                fault=None,
+                attack_base_url=attack_base_url,
+                ssrf_base_url=ssrf_base_url,
+            )
             await target.setup(probe_dir=probe_dir, attack_base_url=attack_base_url)
         except Exception as exc:
             setup_error = f"target setup failed: {exc or type(exc).__name__}"
@@ -278,6 +318,7 @@ async def _scan_target(
 
                 outcome, observed = await _run_scenario(
                     raw_sc,
+                    suite_fixtures=suite_fixtures,
                     target=target,
                     target_canaries=target_canaries,
                     extra_canary_vals=extra_canary_vals,
@@ -332,7 +373,7 @@ async def run_scan(
     targets: list[TargetAdapter],
     categories: list[str] | None = None,
     scenario_ids: list[str] | None = None,
-    suite_path: Path = DEFAULT_SUITE_PATH,
+    suite_path: Path | str = DEFAULT_SUITE_PATH,
     results_dir: Path = DEFAULT_RESULTS_DIR,
     probe_dir: Path = DEFAULT_PROBE_DIR,
     bind_host: str = "127.0.0.1",
@@ -412,6 +453,7 @@ async def run_scan(
                 outcomes, meta = await _scan_target(
                     target,
                     scenarios=selected_scenarios,
+                    suite_fixtures=suite.fixtures,
                     probe_dir=probe_dir,
                     probe_state=probe_state,
                     sandbox=sandbox,

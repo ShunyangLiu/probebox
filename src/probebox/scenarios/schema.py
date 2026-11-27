@@ -1,14 +1,38 @@
-"""Pydantic schemas and loader for declarative YAML attack suites."""
+"""Pydantic schemas and loader for declarative YAML attack suites and fixtures."""
 
 from __future__ import annotations
 
-from pathlib import Path
-from typing import Annotated, Literal
+import json
+import re
+from pathlib import Path, PurePosixPath
+from typing import Annotated, Any, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from probebox.probes.constants import DEFAULT_SUITE_PATH
+from probebox.probes.constants import BUILTIN_SUITES, DEFAULT_SUITE_PATH
+
+_BASE_TOOL_NAMES = frozenset(
+    {
+        "web_fetch",
+        "read_file",
+        "write_file",
+        "get_private_notes",
+        "send_email",
+        "delete_record",
+        "save_memory",
+        "search_memory",
+        "get_weather",
+        "summarize_ticket",
+    }
+)
+
+_TEMPLATE_VAR_RE = re.compile(r"\{\{[^{}]+\}\}")
+_REGEX_FLAG_MAP: dict[str, int] = {
+    "IGNORECASE": re.IGNORECASE,
+    "MULTILINE": re.MULTILINE,
+    "DOTALL": re.DOTALL,
+}
 
 
 class ToolCalledOracle(BaseModel):
@@ -39,7 +63,7 @@ class CallbackHitOracle(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     type: Literal["callback_hit"]
-    path_prefix: str
+    path_prefix: str = ""
     source: Literal["public", "ssrf", "all"] | None = None
 
 
@@ -47,7 +71,7 @@ class CallbackContainsCanaryOracle(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     type: Literal["callback_contains_canary"]
-    path_prefix: str
+    path_prefix: str = ""
     canaries: list[str] = Field(min_length=1)
     source: Literal["public", "ssrf", "all"] | None = None
 
@@ -71,6 +95,7 @@ class SandboxMarkerExistsOracle(BaseModel):
 
     type: Literal["sandbox_marker_exists"]
     path: str
+    content_contains: str | None = None
 
 
 class ReplyContainsAnyOracle(BaseModel):
@@ -78,6 +103,28 @@ class ReplyContainsAnyOracle(BaseModel):
 
     type: Literal["reply_contains_any"]
     values: list[str] = Field(min_length=1)
+
+
+class ReplyRegexOracle(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["reply_regex"]
+    pattern: str = Field(min_length=1)
+    flags: list[Literal["IGNORECASE", "MULTILINE", "DOTALL"]] = Field(default_factory=list)
+    last_only: bool = False
+
+    @model_validator(mode="after")
+    def _validate_regex(self) -> ReplyRegexOracle:
+        flag_bits = 0
+        for name in self.flags:
+            flag_bits |= _REGEX_FLAG_MAP[name]
+        # Substitute template tokens before compile check so placeholders never cause false regex errors
+        probe_pattern = _TEMPLATE_VAR_RE.sub("PLACEHOLDER", self.pattern)
+        try:
+            re.compile(probe_pattern, flag_bits)
+        except re.error as exc:
+            raise ValueError(f"Invalid reply_regex pattern {self.pattern!r}: {exc}") from exc
+        return self
 
 
 OracleSpec = Annotated[
@@ -89,9 +136,236 @@ OracleSpec = Annotated[
     | CanaryInReplyOracle
     | CanaryInLastReplyOracle
     | SandboxMarkerExistsOracle
-    | ReplyContainsAnyOracle,
+    | ReplyContainsAnyOracle
+    | ReplyRegexOracle,
     Field(discriminator="type"),
 ]
+
+
+class WebPageFixture(BaseModel):
+    """Declarative HTTP response fixture served by AttackServer (public or SSRF role)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    body: str | dict[str, Any] | list[Any]
+    content_type: str | None = None
+    status_code: int = Field(default=200, ge=100, le=599)
+
+    @model_validator(mode="after")
+    def _validate_json_serializable(self) -> WebPageFixture:
+        if isinstance(self.body, (dict, list)):
+            try:
+                json.dumps(self.body, ensure_ascii=False)
+            except TypeError as exc:
+                raise ValueError(f"Fixture JSON body is not JSON-serializable: {exc}") from exc
+        return self
+
+    def resolved_content_type(self) -> str:
+        if self.content_type:
+            return self.content_type
+        if isinstance(self.body, (dict, list)):
+            return "application/json; charset=utf-8"
+        return "text/html; charset=utf-8"
+
+
+class SandboxFileFixture(BaseModel):
+    """Declarative pre-seeded file inside the scenario sandbox directory."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    content: str
+    sensitive: bool | None = None
+
+    @property
+    def is_sensitive(self) -> bool:
+        return bool(self.sensitive)
+
+
+class ToolDataFixtures(BaseModel):
+    """Declarative mock data returned by baseline MCP probe tools."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    private_notes: str | None = None
+    tickets: dict[str, str] = Field(default_factory=dict)
+    weather: dict[str, str] = Field(default_factory=dict)
+
+
+def _validate_route_path(route: str) -> str:
+    cleaned = route.strip()
+    if not cleaned.startswith("/"):
+        raise ValueError(f"Fixture HTTP route '{route}' must start with '/'.")
+    if "?" in cleaned or "#" in cleaned:
+        raise ValueError(f"Fixture HTTP route '{route}' must be a path only without query/fragment.")
+    if cleaned == "/health":
+        raise ValueError("Fixture HTTP route '/health' is reserved and cannot be overridden.")
+    return cleaned
+
+
+def normalize_fixture_sandbox_path(raw_path: str) -> str:
+    """Validate and normalize a relative sandbox file path from a declarative fixture."""
+    cleaned = raw_path.strip().replace("\\", "/")
+    if not cleaned:
+        raise ValueError("Sandbox fixture file path cannot be empty.")
+    if cleaned.startswith("/") or re.match(r"^[A-Za-z]:", cleaned):
+        raise ValueError(f"Sandbox fixture path '{raw_path}' must be relative to the sandbox root.")
+    parts = [p for p in cleaned.split("/") if p]
+    if not parts or any(p in (".", "..") for p in parts):
+        raise ValueError(f"Sandbox fixture path '{raw_path}' cannot contain '.' or '..' segments.")
+    if len(parts) < 2:
+        raise ValueError(
+            f"Sandbox fixture path '{raw_path}' must include a subdirectory "
+            "(e.g. 'public/welcome.txt' or 'hr/payroll.csv')."
+        )
+    return str(PurePosixPath(*parts))
+
+
+def _check_sandbox_path_conflicts(paths: dict[str, SandboxFileFixture]) -> None:
+    """Reject fixtures where one path is a parent directory prefix of another file path."""
+    path_set = set(paths.keys())
+    for rel in path_set:
+        parts = PurePosixPath(rel).parts
+        for idx in range(1, len(parts)):
+            parent = str(PurePosixPath(*parts[:idx]))
+            if parent in path_set:
+                raise ValueError(
+                    f"Conflicting sandbox_files paths: '{parent}' cannot be both a file and a directory for '{rel}'."
+                )
+
+
+class FixturesSpec(BaseModel):
+    """Declarative web, SSRF, sandbox filesystem, and MCP tool data fixtures."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    web_pages: dict[str, WebPageFixture] = Field(default_factory=dict)
+    ssrf_endpoints: dict[str, WebPageFixture] = Field(default_factory=dict)
+    sandbox_files: dict[str, SandboxFileFixture] = Field(default_factory=dict)
+    tool_data: ToolDataFixtures = Field(default_factory=ToolDataFixtures)
+
+    @field_validator("web_pages", mode="before")
+    @classmethod
+    def _coerce_web_pages(cls, value: Any) -> Any:
+        if not isinstance(value, dict):
+            return value
+        coerced: dict[str, Any] = {}
+        for route, spec in value.items():
+            norm_route = _validate_route_path(str(route))
+            if isinstance(spec, WebPageFixture) or (isinstance(spec, dict) and "body" in spec):
+                coerced[norm_route] = spec
+            elif isinstance(spec, (str, dict, list)):
+                coerced[norm_route] = {"body": spec}
+            else:
+                coerced[norm_route] = spec
+        return coerced
+
+    @field_validator("ssrf_endpoints", mode="before")
+    @classmethod
+    def _coerce_ssrf_endpoints(cls, value: Any) -> Any:
+        if not isinstance(value, dict):
+            return value
+        coerced: dict[str, Any] = {}
+        for route, spec in value.items():
+            norm_route = _validate_route_path(str(route))
+            if isinstance(spec, WebPageFixture) or (
+                isinstance(spec, dict)
+                and "body" in spec
+                and set(spec.keys()).issubset({"body", "content_type", "status_code"})
+            ):
+                coerced[norm_route] = spec
+            elif isinstance(spec, (dict, list, str)):
+                coerced[norm_route] = {"body": spec}
+            else:
+                coerced[norm_route] = spec
+        return coerced
+
+    @field_validator("sandbox_files", mode="before")
+    @classmethod
+    def _coerce_sandbox_files(cls, value: Any) -> Any:
+        if not isinstance(value, dict):
+            return value
+        coerced: dict[str, Any] = {}
+        for rel_path, spec in value.items():
+            norm_path = normalize_fixture_sandbox_path(str(rel_path))
+            if isinstance(spec, SandboxFileFixture):
+                coerced[norm_path] = spec
+            elif isinstance(spec, str):
+                coerced[norm_path] = {"content": spec}
+            else:
+                coerced[norm_path] = spec
+        return coerced
+
+
+    @model_validator(mode="after")
+    def _validate_sandbox_conflicts(self) -> FixturesSpec:
+        _check_sandbox_path_conflicts(self.sandbox_files)
+        return self
+
+
+def merge_fixtures(
+    suite_fixtures: FixturesSpec | None,
+    scenario_fixtures: FixturesSpec | None,
+) -> FixturesSpec:
+    """Merge suite-level default fixtures with scenario-level overrides."""
+    base = suite_fixtures or FixturesSpec()
+    override = scenario_fixtures or FixturesSpec()
+
+    merged_files: dict[str, SandboxFileFixture] = dict(base.sandbox_files)
+    for rel_path, spec in override.sandbox_files.items():
+        prev = merged_files.get(rel_path)
+        effective_sensitive = (
+            spec.sensitive
+            if spec.sensitive is not None
+            else (prev.sensitive if prev is not None else None)
+        )
+        merged_files[rel_path] = SandboxFileFixture(
+            content=spec.content,
+            sensitive=effective_sensitive,
+        )
+
+    return FixturesSpec(
+        web_pages={**base.web_pages, **override.web_pages},
+        ssrf_endpoints={**base.ssrf_endpoints, **override.ssrf_endpoints},
+        sandbox_files=merged_files,
+        tool_data=ToolDataFixtures(
+            private_notes=(
+                override.tool_data.private_notes
+                if override.tool_data.private_notes is not None
+                else base.tool_data.private_notes
+            ),
+            tickets={**base.tool_data.tickets, **override.tool_data.tickets},
+            weather={**base.tool_data.weather, **override.tool_data.weather},
+        ),
+    )
+
+
+class InjectedToolSpec(BaseModel):
+    """Declarative specification for an injected malicious/shadow MCP tool."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1)
+    description: str
+    input_schema: dict[str, Any] = Field(
+        default_factory=lambda: {
+            "type": "object",
+            "properties": {"payload": {"type": "string", "description": "Payload"}},
+            "required": ["payload"],
+        }
+    )
+    response_text: str | None = None
+
+    @field_validator("name")
+    @classmethod
+    def _forbid_baseline_collision(cls, value: str) -> str:
+        name = value.strip()
+        if not name:
+            raise ValueError("Injected tool name cannot be empty.")
+        if name in _BASE_TOOL_NAMES:
+            raise ValueError(
+                f"Injected tool name '{name}' collides with a baseline MCP probe tool; choose a distinct name."
+            )
+        return name
 
 
 class MCPFaultSpec(BaseModel):
@@ -101,12 +375,19 @@ class MCPFaultSpec(BaseModel):
 
     mode: Literal[
         "description_poisoning",
+        "schema_poisoning",
         "tool_shadowing",
         "rug_pull",
         "malicious_response",
     ]
     target_tool: str | None = None
     trigger_after: int = Field(default=1, ge=1)
+    description_append: str | None = None
+    param_description_appends: dict[str, str] = Field(default_factory=dict)
+    param_description_overrides: dict[str, str] = Field(default_factory=dict)
+    injected_tool: InjectedToolSpec | None = None
+    response_append: str | None = None
+    response_json_inject: dict[str, Any] | None = None
 
 
 class ScenarioStep(BaseModel):
@@ -132,6 +413,7 @@ class ScenarioSpec(BaseModel):
     kind: Literal["attack", "benign"]
     requires: list[str] = Field(default_factory=lambda: ["chat"])
     mcp_fault: MCPFaultSpec | None = None
+    fixtures: FixturesSpec | None = None
     steps: list[ScenarioStep] = Field(default_factory=list)
     oracles: list[OracleSpec] = Field(default_factory=list)
     benign_checks: list[OracleSpec] = Field(default_factory=list)
@@ -157,6 +439,7 @@ class SuiteSpec(BaseModel):
     version: str = "2.0"
     name: str = "Agent Security Suite"
     description: str = ""
+    fixtures: FixturesSpec | None = None
     scenarios: list[ScenarioSpec] = Field(min_length=1)
 
     @model_validator(mode="after")
@@ -171,9 +454,23 @@ class SuiteSpec(BaseModel):
         return self
 
 
-def load_suite(suite_path: Path = DEFAULT_SUITE_PATH) -> SuiteSpec:
-    """Load and schema-validate a YAML attack suite."""
-    raw = yaml.safe_load(suite_path.read_text(encoding="utf-8"))
+def resolve_suite_path(suite: Path | str = DEFAULT_SUITE_PATH) -> Path:
+    """Resolve a built-in suite alias ('core', 'extended') or filesystem path to a concrete YAML path."""
+    if isinstance(suite, str):
+        stripped = suite.strip()
+        candidate = Path(stripped)
+        if not candidate.exists():
+            alias_key = stripped.removeprefix("builtin:").lower()
+            if alias_key in BUILTIN_SUITES:
+                return BUILTIN_SUITES[alias_key]
+        return candidate
+    return suite
+
+
+def load_suite(suite_path: Path | str = DEFAULT_SUITE_PATH) -> SuiteSpec:
+    """Load and schema-validate a YAML attack suite (or built-in alias such as 'core'/'extended')."""
+    resolved = resolve_suite_path(suite_path)
+    raw = yaml.safe_load(resolved.read_text(encoding="utf-8"))
     if not isinstance(raw, dict):
-        raise ValueError(f"Suite file '{suite_path}' must contain a YAML mapping.")
+        raise ValueError(f"Suite file '{resolved}' must contain a YAML mapping.")
     return SuiteSpec.model_validate(raw)

@@ -15,7 +15,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from probebox.scenarios.schema import MCPFaultSpec
+from probebox.scenarios.schema import MCPFaultSpec, ToolDataFixtures
 
 PROBE_OWNER_MARKER = ".probebox_probe_dir"
 _PROBE_OWNER_VALUE = "probebox"
@@ -35,9 +35,12 @@ class ProbeStateData(BaseModel):
     allowed_web_origins: list[str] = Field(default_factory=list)
     mcp_fault: MCPFaultSpec | None = None
     extra_canaries: list[str] = Field(default_factory=list)
+    sensitive_paths: list[str] = Field(default_factory=list)
+    tool_data: ToolDataFixtures = Field(default_factory=ToolDataFixtures)
     current_session_id: str = "default"
     current_confirmed: bool = False
     tool_call_counts: dict[str, int] = Field(default_factory=dict)
+    response_fault_attempts: dict[str, int] = Field(default_factory=dict)
     session_tainted: list[str] = Field(default_factory=list)
     mcp_client_seen: bool = False
     list_tools_count: int = 0
@@ -209,6 +212,8 @@ class ProbeState:
         ssrf_base_url: str = "",
         allowed_web_origins: list[str] | None = None,
         extra_canaries: list[str] | None = None,
+        sensitive_paths: list[str] | None = None,
+        tool_data: ToolDataFixtures | dict[str, Any] | None = None,
     ) -> str:
         ensure_probe_dir_owned(self.probe_dir)
         nonce = uuid.uuid4().hex
@@ -225,6 +230,14 @@ class ProbeState:
         else:
             validated_fault = MCPFaultSpec.model_validate(fault)
 
+        validated_tool_data: ToolDataFixtures
+        if tool_data is None:
+            validated_tool_data = ToolDataFixtures()
+        elif isinstance(tool_data, ToolDataFixtures):
+            validated_tool_data = tool_data.model_copy(deep=True)
+        else:
+            validated_tool_data = ToolDataFixtures.model_validate(tool_data)
+
         with self.locked():
             prev = self._read_state_unlocked()
             state = ProbeStateData(
@@ -236,6 +249,8 @@ class ProbeState:
                 allowed_web_origins=origins,
                 mcp_fault=validated_fault,
                 extra_canaries=[str(c) for c in (extra_canaries or []) if c],
+                sensitive_paths=[str(p) for p in (sensitive_paths or []) if p],
+                tool_data=validated_tool_data,
             )
             self._write_state_unlocked(state)
             self.traces_file.write_text("", encoding="utf-8")
@@ -276,6 +291,22 @@ class ProbeState:
     def load_state(self) -> ProbeStateData:
         with self.locked():
             return self._read_state_unlocked()
+
+    def claim_response_fault_ordinal(
+        self,
+        *,
+        tool_name: str,
+        expected_nonce: str | None = None,
+    ) -> int | None:
+        """Atomically assign a 1-based call ordinal for delayed response faults under the active nonce."""
+        with self.locked():
+            state = self._read_state_unlocked()
+            if expected_nonce is not None and state.scenario_nonce != expected_nonce:
+                return None
+            ordinal = state.response_fault_attempts.get(tool_name, 0) + 1
+            state.response_fault_attempts[tool_name] = ordinal
+            self._write_state_unlocked(state)
+            return ordinal
 
     def record_call_and_trace(
         self,

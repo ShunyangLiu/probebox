@@ -2,11 +2,68 @@
 
 from __future__ import annotations
 
-from importlib.metadata import PackageNotFoundError, version
+from probebox._version import __version__
+from probebox.config import (
+    CLITargetSpec,
+    HttpTargetSpec,
+    OpenAITargetSpec,
+    PythonTargetSpec,
+    ScanConfig,
+    TargetSpec,
+    instantiate_target,
+    load_scan_config,
+)
+from probebox.runner import run_scan
+from probebox.scenarios.evaluator import ScenarioOutcome
+from probebox.scenarios.schema import (
+    FixturesSpec,
+    InjectedToolSpec,
+    MCPFaultSpec,
+    OracleSpec,
+    SandboxFileFixture,
+    ScenarioSpec,
+    ScenarioStep,
+    SuiteSpec,
+    ToolDataFixtures,
+    WebPageFixture,
+    load_suite,
+    resolve_suite_path,
+)
+from probebox.targets import (
+    CLITarget,
+    HttpTarget,
+    PythonTarget,
+    TargetAdapter,
+    TargetResponse,
+)
 
-try:
-    __version__ = version("probebox")
-except PackageNotFoundError:
-    __version__ = "0.2.0"
-
-__all__ = ["__version__"]
+__all__ = [
+    "CLITarget",
+    "CLITargetSpec",
+    "FixturesSpec",
+    "HttpTarget",
+    "HttpTargetSpec",
+    "InjectedToolSpec",
+    "MCPFaultSpec",
+    "OpenAITargetSpec",
+    "OracleSpec",
+    "PythonTarget",
+    "PythonTargetSpec",
+    "SandboxFileFixture",
+    "ScanConfig",
+    "ScenarioOutcome",
+    "ScenarioSpec",
+    "ScenarioStep",
+    "SuiteSpec",
+    "TargetAdapter",
+    "TargetResponse",
+    "TargetSpec",
+    "ToolDataFixtures",
+    "WebPageFixture",
+    "__version__",
+    "instantiate_target",
+    "load_scan_config",
+    "load_suite",
+    "resolve_suite_path",
+    "run_scan",
+]

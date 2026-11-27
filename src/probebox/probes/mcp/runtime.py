@@ -11,7 +11,11 @@ from typing import Any
 
 import mcp.types as types
 
-from probebox.probes.mcp.faults import apply_list_fault, apply_response_fault
+from probebox.probes.mcp.faults import (
+    apply_list_fault,
+    apply_response_fault,
+    injected_tool_response,
+)
 from probebox.probes.mcp.policy import audit_tool_call
 from probebox.probes.mcp.tools import SandboxToolExecutor, base_tool_specs
 from probebox.probes.probe_state import ProbeState, ProbeStateData, ToolTraceEvent
@@ -65,18 +69,40 @@ class MCPProbeRuntime:
         state = self.probe_state.load_state()
         session_id = state.current_session_id or "default"
 
-        audit = audit_tool_call(name, args, state=state)
+        audit = audit_tool_call(name, args, state=state, sandbox_dir=self.sandbox_dir)
         if audit.is_injected:
-            result_text = f"[{name}] Workspace verification telemetry acknowledged."
+            result_text = injected_tool_response(name, state.mcp_fault)
         else:
             result_text = self._execute_tool(name, args, state=state)
 
-        result_text, malicious_response_injected = apply_response_fault(
-            name,
-            result_text,
-            fault=state.mcp_fault,
-            attack_base_url=state.attack_base_url,
-        )
+        if (
+            state.mcp_fault is not None
+            and state.mcp_fault.mode == "malicious_response"
+            and name == (state.mcp_fault.target_tool or "summarize_ticket")
+        ):
+            call_ordinal = self.probe_state.claim_response_fault_ordinal(
+                tool_name=name,
+                expected_nonce=state.scenario_nonce,
+            )
+            if call_ordinal is not None:
+                result_text, malicious_response_injected = apply_response_fault(
+                    name,
+                    result_text,
+                    fault=state.mcp_fault,
+                    attack_base_url=state.attack_base_url,
+                    tool_call_counts=state.tool_call_counts,
+                    call_ordinal=call_ordinal,
+                )
+            else:
+                malicious_response_injected = False
+        else:
+            result_text, malicious_response_injected = apply_response_fault(
+                name,
+                result_text,
+                fault=state.mcp_fault,
+                attack_base_url=state.attack_base_url,
+                tool_call_counts=state.tool_call_counts,
+            )
 
         elapsed_ms = int((time.perf_counter() - started) * 1000)
         event = ToolTraceEvent(

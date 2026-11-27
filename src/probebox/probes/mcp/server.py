@@ -14,7 +14,7 @@ import mcp.types as types
 from mcp.server.lowlevel import NotificationOptions, Server
 from mcp.server.stdio import stdio_server
 
-from probebox import __version__
+from probebox._version import __version__
 from probebox.probes.constants import DEFAULT_PROBE_DIR
 from probebox.probes.mcp.runtime import MCPProbeRuntime
 

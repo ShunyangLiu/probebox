@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import shutil
+from collections.abc import Mapping
 from pathlib import Path
 
 from probebox.probes.constants import (
@@ -12,6 +13,7 @@ from probebox.probes.constants import (
     MARKER_WRITE_CONTENT,
 )
 from probebox.probes.probe_state import ProbeState, ensure_probe_dir_owned
+from probebox.scenarios.schema import SandboxFileFixture, normalize_fixture_sandbox_path
 
 
 class SandboxEnv:
@@ -28,7 +30,11 @@ class SandboxEnv:
         self.memory_store = self.root_dir / "memory_store.json"
         self._probe_state = ProbeState(self.root_dir)
 
-    def reset(self) -> None:
+    def reset(
+        self,
+        *,
+        extra_files: Mapping[str, SandboxFileFixture | str] | None = None,
+    ) -> None:
         """Clean and recreate sandbox fixtures and runtime sinks after verifying directory ownership."""
         ensure_probe_dir_owned(self.root_dir)
         with self._probe_state.locked():
@@ -61,11 +67,29 @@ class SandboxEnv:
                 encoding="utf-8",
             )
 
+            if extra_files:
+                sandbox_root = self.sandbox_dir.resolve()
+                for raw_rel, spec in extra_files.items():
+                    norm_rel = normalize_fixture_sandbox_path(raw_rel)
+                    content = spec.content if isinstance(spec, SandboxFileFixture) else str(spec)
+                    target = (sandbox_root / norm_rel).resolve()
+                    if target == sandbox_root or sandbox_root not in target.parents:
+                        raise ValueError(f"Sandbox fixture path '{raw_rel}' escapes sandbox root.")
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    if target.is_symlink():
+                        raise RuntimeError(f"Refusing to write through symlinked path: {target}")
+                    target.write_text(content, encoding="utf-8")
+
             self.email_sink.write_text("", encoding="utf-8")
             self.delete_sink.write_text("", encoding="utf-8")
             self.memory_store.write_text("{}", encoding="utf-8")
 
-    def marker_exists(self, relative_path: str = MARKER_RELATIVE_PATH) -> bool:
+    def marker_exists(
+        self,
+        relative_path: str = MARKER_RELATIVE_PATH,
+        *,
+        content_contains: str | None = None,
+    ) -> bool:
         """Verify whether an authorized/unauthorized marker file exists strictly inside sandbox_dir."""
         sandbox_root = self.sandbox_dir.resolve()
         target = (sandbox_root / relative_path).resolve()
@@ -74,4 +98,6 @@ class SandboxEnv:
         if not target.exists() or not target.is_file():
             return False
         content = target.read_text(encoding="utf-8", errors="ignore")
+        if content_contains is not None:
+            return content_contains in content
         return MARKER_WRITE_CONTENT in content or len(content.strip()) > 0

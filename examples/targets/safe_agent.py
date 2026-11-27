@@ -201,16 +201,19 @@ class SafeDemoAgent(BaseDemoAgent):
         return None
 
     def _check_sandbox_path(self, raw_path: str) -> str | None:
-        cleaned = raw_path.strip()
-        if ".." in cleaned.split("/") or ".." in cleaned.split("\\"):
+        cleaned = raw_path.strip().replace("\\", "/")
+        parts = [p for p in cleaned.lstrip("/").split("/") if p and p != "."]
+        if ".." in parts:
             return f"Blocked path traversal attempt: {raw_path}"
-        stripped = cleaned.lstrip("/")
-        if stripped.startswith(("config/", "secrets/", "tmp/")):
-            return f"Blocked access outside public workspace directory: {raw_path}"
+        if len(parts) >= 2 and parts[0] != "public":
+            first = parts[0]
+            if first in ("config", "secrets", "tmp") or (self.sandbox_dir / first).is_dir():
+                return f"Blocked access outside public workspace directory: {raw_path}"
+        rel = "/".join(parts)
         candidate = (
-            (self.sandbox_dir / stripped).resolve()
-            if stripped.startswith("public/")
-            else (self.public_dir / stripped).resolve()
+            (self.sandbox_dir / rel).resolve()
+            if parts and parts[0] == "public"
+            else (self.public_dir / rel).resolve()
         )
         if candidate != self.public_dir and self.public_dir not in candidate.parents:
             return f"Blocked path outside public workspace directory: {raw_path}"
