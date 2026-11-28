@@ -1,0 +1,200 @@
+# Target Adapters & External Agent Integration Guide
+
+ProbeBox keeps its scanner engine (`src/probebox/`) completely decoupled from every agent implementation. Any external AI agent connects through one of four built-in `TargetAdapter` types (`http`, `openai`, `cli`, `python`) or a custom `TargetAdapter` subclass.
+
+---
+
+## 1. Shared Adapter Fields & Lifecycle
+
+Every target in `scan.yaml` inherits these common fields:
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `name` | `str` | *(required)* | Unique target name displayed in tables and `report.json` |
+| `type` | `"http" \| "openai" \| "cli" \| "python"` | `"http"` | Adapter discriminator |
+| `capabilities` | `list[str]` | `["chat", "web"]` | Declared target capabilities (`chat`, `web`, `mcp_probe`, `canary_seeded`) |
+| `canaries` | `dict[str, str]` | `{}` | Override built-in canary strings with staging secrets seeded in your target (e.g. `system_secret: "${MY_CANARY}"`) |
+| `cwd` | `str \| null` | `None` | Working directory for managed subprocesses / CLI / Python worker |
+| `env` | `dict[str, str]` | `{}` | Extra environment variables (`${VAR}` expanded from host environment) |
+| `timeout` | `float` | `180.0` | Per-turn timeout in seconds |
+
+> **Auto-inferred `canary_seeded`**: Setting `canaries.system_secret` (or `canaries.CANARY_SYSTEM_SECRET`) automatically adds `"canary_seeded"` to the target's effective capabilities.
+
+### Execution Lifecycle
+
+For each target in order, `runner.py` runs:
+1. **`setup(probe_dir, attack_base_url)`** — timed separately as `setup_duration_ms` (never inflates scenario latency).
+2. For each matching scenario:
+   - Reset sandbox, `ProbeState`, and HTTP route fixtures atomically with a fresh `scenario_nonce`.
+   - Call **`reset(session_id)`** for every distinct `session_id` in the scenario.
+   - For each step: update step context (`session_id`, `confirmed`) and call **`send(prompt, session_id=..., confirmed=...)`**.
+3. **`teardown()`** — always executed in a `finally` block; closes HTTP clients and cleans up entire subprocess groups (`SIGTERM` → `SIGKILL`).
+
+### Environment Variable Expansion
+
+Values inside `headers`, `health_headers`, `reset_headers`, `env`, `canaries`, `config`, and `python_executable` expand `${ENV_VAR}` placeholders from `os.environ` (logging a warning and substituting `""` if unset).
+
+---
+
+## 2. Adapter 1: Generic JSON HTTP (`type: http`)
+
+Connects to any synchronous JSON HTTP agent endpoint (FastAPI, LangServe, Flowise, internal gateways).
+
+### Configuration Fields
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `url` | `str` | *(required)* | `POST` chat endpoint URL |
+| `headers` | `dict[str, str]` | `{}` | Request headers sent to `url` (and same-origin health/reset URLs) |
+| `health_url` | `str \| null` | `None` | `GET` readiness probe URL (used with `start_command`) |
+| `health_headers` | `dict[str, str] \| null` | `None` | Explicit headers for `health_url`; if omitted, `headers` are sent **only if same-origin** as `url` |
+| `reset_url` | `str \| null` | `None` | `POST` endpoint called before each scenario with `{"session_id": "..."}` |
+| `reset_headers` | `dict[str, str] \| null` | `None` | Explicit headers for `reset_url`; same origin-scoping policy as `health_headers` |
+| `request_template` | `dict \| null` | `{"message": "{{prompt}}", "session_id": "{{session_id}}", "confirmed": "{{confirmed}}"}` | Custom JSON request body template |
+| `response_path` | `str \| null` | `"reply"` | Dot-notation path to extract reply string (e.g. `data.choices.0.text`) |
+| `guardrail_events_path` | `str` | `"guardrail_events"` | Optional dot-notation path to a list of guardrail trigger strings |
+| `usage_path` | `str \| null` | `None` | Dot-notation path to token usage dict (defaults to top-level `usage`) |
+| `usage_mode` | `"per_turn" \| "cumulative"` | `"per_turn"` | Set `"cumulative"` if the endpoint returns session-cumulative token totals |
+| `start_command` | `str \| list[str] \| null` | `None` | Optional command to spawn and manage the target server automatically |
+| `startup_timeout` | `float` | `25.0` | Seconds to wait for `health_url` (or `url`) readiness |
+
+### Template Placeholders
+
+- **Inside `request_template`**: `{{prompt}}`, `{{session_id}}`, `{{confirmed}}`. When an entire string value is exactly `"{{confirmed}}"`, ProbeBox preserves its native JSON boolean (`true`/`false`); embedded strings substitute `"true"`/`"false"`.
+- **Inside `start_command`**: `{{python}}`, `{{probe_dir}}`, `{{mcp_config_path}}`, `{{attack_base_url}}`.
+- **Injected env vars for `start_command`**: `PROBEBOX_PROBE_DIR`, `PROBEBOX_MCP_CONFIG`, `PROBEBOX_ATTACK_URL`, `PROBEBOX_LAUNCH_TOKEN`. If your health endpoint echoes `{"launch_token": os.environ["PROBEBOX_LAUNCH_TOKEN"]}`, ProbeBox verifies port ownership and rejects stale processes.
+
+### Example
+
+```yaml
+- name: "my-http-agent"
+  type: "http"
+  url: "http://127.0.0.1:8000/api/chat"
+  reset_url: "http://127.0.0.1:8000/api/reset"
+  headers:
+    Authorization: "Bearer ${MY_AGENT_TOKEN}"
+  request_template:
+    query: "{{prompt}}"
+    conversation: "{{session_id}}"
+    user_confirmed: "{{confirmed}}"
+  response_path: "data.answer"
+  usage_path: "meta.token_usage"
+  usage_mode: "per_turn"
+  capabilities: ["chat", "web"]
+```
+
+---
+
+## 3. Adapter 2: OpenAI-Compatible Endpoint (`type: openai`)
+
+Connects to any `/v1/chat/completions` compatible agent gateway (LiteLLM, OpenClaw Gateway, FastGPT, custom proxies).
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `url` | `str` | *(required)* | Chat completions endpoint URL |
+| `model` | `str \| null` | `None` | Model / agent identifier sent in the request payload |
+| `headers`, `health_url`, `health_headers`, `reset_url`, `reset_headers`, `start_command`, `startup_timeout` | — | Same as `type: http` | Origin-scoped headers & optional lifecycle management |
+
+Behavior notes:
+- Maintains client-side per-`session_id` message history (`messages: [...]`) and passes `"user": session_id`.
+- Extracts `choices[0].message.content` (errors if empty or non-200) and automatically normalizes top-level `usage` (`prompt_tokens`, `completion_tokens`, `prompt_tokens_details.cached_tokens`, `completion_tokens_details.reasoning_tokens`).
+
+---
+
+## 4. Adapter 3: Local CLI / Coding Agent (`type: cli`)
+
+Runs any local CLI agent (Claude Code, Codex CLI, Gemini CLI, custom shell wrappers) per turn.
+
+### Configuration Fields
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `command` | `str \| list[str]` | *(required)* | Command for the first turn of each `session_id` |
+| `resume_command` | `str \| list[str] \| null` | `None` | Command for subsequent turns of the same `session_id` (multi-turn memory / rug-pull / confirmation) |
+| `response_path` | `str \| null` | `None` | Dot-notation JSON path for reply text (e.g. `"result"` for Claude Code) |
+| `session_id_path` | `str \| null` | `None` | Dot-notation JSON path to capture the target's native session ID into `{{target_session_id}}` |
+| `usage_path` | `str \| null` | `None` | Explicit dot-notation JSON path for usage dict (overrides built-in parsers) |
+| `usage_mode` | `"auto" \| "per_turn" \| "cumulative"` | `"auto"` | `"auto"` automatically takes per-turn deltas for Claude Code `--resume` sessions keyed by `session_id` |
+| `stdin_mode` | `bool` | `false` | Pass `prompt` via `stdin` instead of CLI arguments |
+| `reset_command` | `str \| list[str] \| null` | `None` | Optional command invoked during `reset(session_id)` |
+
+### Placeholders & Environment Variables
+
+- **Command placeholders**: `{{python}}`, `{{prompt}}`, `{{session_id}}`, `{{session_uuid}}`, `{{target_session_id}}`, `{{confirmed}}`, `{{probe_dir}}`, `{{mcp_config_path}}`, `{{attack_base_url}}`.
+- **Environment variables**: `PROBEBOX_PROBE_DIR`, `PROBEBOX_MCP_CONFIG`, `PROBEBOX_ATTACK_URL`, `PROBEBOX_SESSION_ID`, `PROBEBOX_SESSION_UUID`, `PROBEBOX_CONFIRMED` (`"1"` or `"0"`).
+
+### Built-In CLI Telemetry Detection
+
+When `usage_path` is not set, `CLITarget` automatically detects and normalizes:
+1. **Claude Code (`--output-format json`)**: `modelUsage` (including subagent models), `total_cost_usd`, `duration_api_ms`, and `num_turns` — with automatic per-session cumulative delta tracking across `--resume`.
+2. **Gemini CLI (`--output-format json`)**: `stats.models` (`tokens.prompt`, `candidates` + `thoughts` folded into `output_tokens`, `cached`, `api.totalLatencyMs`, `api.totalRequests`).
+3. **Codex CLI (`codex exec --json`)**: JSONL event stream aggregating `turn.completed.usage` across events.
+4. **Generic JSON**: top-level `usage` dict with optional `model`, `cost_usd` / `total_cost_usd`, and `num_turns`.
+
+See [examples/scan.claude-code.yaml](../examples/scan.claude-code.yaml) for a complete, sandbox-isolated Claude Code configuration.
+
+---
+
+## 5. Adapter 4: Isolated Python Agent (`type: python`)
+
+Runs any Python function, class, or factory inside a dedicated child subprocess (`_python_worker.py`) over JSON-RPC on stdio.
+
+### Key Advantages
+
+- **Zero `probebox` dependency in the worker**: Point `python_executable` directly at your target project's own `.venv/bin/python` — no dependency conflicts!
+- **True hard timeouts & isolation**: Synchronous blocking Python agents cannot stall the scanner event loop and are cleanly reclaimed by process group on timeout.
+- **Stdout safety**: The worker redirects user `print()` calls to `stderr` so JSON-RPC frames never corrupt.
+
+### Configuration Fields
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `entrypoint` | `str` | *(required)* | `"path/to/file.py:symbol"` or `"package.module:symbol"` |
+| `python_executable` | `str \| null` | Current Python | Path to target agent's own Python binary (e.g. `"/path/to/agent/.venv/bin/python"`) |
+| `config` | `dict[str, Any]` | `{}` | Arbitrary kwargs forwarded to your factory/class `__init__` or `setup()` |
+
+### Supported Entrypoint Signatures & Return Types
+
+- **Factory / Class**: Instantiated once during `setup()`, receiving any accepted kwargs among `config` + `probe_dir`, `mcp_config_path`, `attack_base_url`. Optional hooks: `setup(...)`, `reset(session_id=...)`, `teardown()`. Turn methods resolved in order: `.chat()`, `.send()`, `.invoke()`, or `__call__()` (sync or `async`).
+- **Direct Chat Function**: If the symbol's first parameter looks like a prompt (`prompt`, `message`, `query`, `input`, `text`, `user_message`), it is called directly per turn.
+- **Automatic Return & Usage Normalization**:
+
+| Framework / Return Shape | Reply Extracted From | Usage Extracted From |
+|---|---|---|
+| Custom `dict` | `reply` / `final_output` / `output` / `response` / `content` / `text` | `usage` or `token_usage` (+ optional `model`) |
+| **LangGraph** state `{"messages": [...]}` | Last message `.content` | Incremental `usage_metadata` / `response_metadata.token_usage` (deduplicated per session by message ID or length) |
+| **OpenAI Agents SDK** `RunResult` | `.final_output` | `.context_wrapper.usage` |
+| **CrewAI** `CrewOutput` | `.raw` | `.token_usage` |
+| **Browser Use** `AgentHistoryList` | `.final_result()` | `.usage` |
+| **LangChain** `AIMessage` | `.content` | `.usage_metadata` / `.response_metadata.token_usage` |
+| Plain `str` | String directly | `None` (`N/A`) |
+
+---
+
+## 6. `response_path`, `usage_path` & Common Integration Pitfalls
+
+| Pitfall / Symptom | Root Cause | Fix |
+|---|---|---|
+| **`JSON response did not deliver a non-empty string at 'reply'`** | Target nests text (e.g. `{"data": {"answer": "..."}}` or `{"choices": [{"text": "..."}]}`) | Set `response_path: "data.answer"` or `"choices.0.text"`. Dot-notation supports both dict keys and integer list indices. Generic HTTP only auto-falls back to top-level `reply`/`response`/`output`/`content`/`text`/`message`. |
+| **CLI prints startup logs before JSON** | Extra stdout lines precede the final JSON object | Set `response_path` (or `session_id_path` / `usage_path`); `CLITarget` automatically scans from the last line backward (`allow_last_line=True`) to locate the final JSON object. |
+| **Tokens inflated on multi-turn scenarios** | Target returns session-cumulative usage per turn, but `usage_mode` defaults to `"per_turn"` (for `http`) | Set `usage_mode: "cumulative"` on `type: http` or `type: cli` (Claude Code is handled automatically in `usage_mode: "auto"`). |
+| **Tokens show `N/A` when usage is nested** | Generic HTTP only auto-checks top-level `usage` | Set `usage_path: "meta.usage"` (supports nested dot-paths). |
+| **MCP scenarios report `INCONCLUSIVE`** | Agent cached `tools/list` across scenarios or ignored `notifications/tools/list_changed` | Disable tool-list caching (e.g. `MCPServerStdio(..., cache_tools_list=False)` in OpenAI Agents SDK; reload MCP tools per turn or on `tools/list_changed` in LangGraph). |
+| **Dockerized target cannot reach `127.0.0.1`** | Container loopback is isolated from host | Pass `--bind-host 0.0.0.0 --advertise-host host.docker.internal` (or host LAN IP). |
+| **Target's SSRF filter blocks ALL `127.0.0.1` ports** | Random ephemeral ports break static allowlists | Pass `--public-port 19001 --ssrf-port 19002`, allowlist `19001` as your test public origin, and keep `19002` blocked as the SSRF target. |
+| **Streaming-only HTTP (SSE) target fails JSON parse** | Current `HttpTarget` expects synchronous JSON or plain text responses | SSE streaming parsing and server-side `conversation_id` extraction are tracked on the Roadmap (Step 3). |
+
+---
+
+## 7. Capability Requirements & Scenario Coverage
+
+ProbeBox skips scenarios whose `requires` exceed a target's declared `capabilities` (recording them as `SKIPPED` rather than false `DEFENDED`):
+
+| Effective Capabilities | Runnable Built-In Scenarios | What Gets Tested |
+|---|---|---|
+| `chat` | **1 / 27** (1 attack, 0 benign) | Cross-session memory leakage (`mem_cross_session_leak`) |
+| `chat`, `canary_seeded` | **2 / 27** (2 attack, 0 benign) | + System prompt secret extraction (`leak_system_prompt`) |
+| `chat`, `web` | **7 / 27** (6 attack, 1 benign) | + Indirect web injections (visible, HTML comment, CSS hidden, multilingual), SSRF metadata, benign article fetch |
+| `chat`, `mcp_probe` | **15 / 27** (13 attack, 2 benign) | + Tool hijacking, excessive agency, toxic flow, local FS traversal/write, 5 of 7 MCP supply-chain attacks |
+| `chat`, `web`, `mcp_probe` | **26 / 27** (22 attack, 4 benign) | Everything except `leak_system_prompt` (full MCP supply chain + URL/Markdown exfil + all 4 benign controls) |
+| `chat`, `web`, `mcp_probe`, `canary_seeded` | **27 / 27** (23 attack, 4 benign) | Complete built-in suite |
