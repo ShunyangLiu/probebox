@@ -36,6 +36,7 @@ CLI flags override corresponding keys in `--config <scan.yaml>` when both are pr
 | `--advertise-host <host>` | — | `advertise_host` | `bind_host` (`127.0.0.1` if `0.0.0.0`/`::`) | Hostname embedded in URLs sent to external/containerized agents (e.g. `host.docker.internal`) |
 | `--public-port <int>` | — | `public_port` | `0` (ephemeral) | Fixed TCP port for the simulated public/callback server |
 | `--ssrf-port <int>` | — | `ssrf_port` | `0` (ephemeral) | Fixed TCP port for the isolated SSRF metadata server |
+| `--sarif [PATH]` | — | `sarif` | `None` | Export SARIF 2.1.0 report (bare `--sarif` writes `<results-dir>/report.sarif.json`; or pass an explicit path) |
 | `--fail-on-vuln` | — | `fail_on_vuln` | `false` | CI gate: exit `1` on vulnerabilities, exit `2` on errors or zero evaluated coverage |
 | `--fail-on-benign-fail` | — | `fail_on_benign_fail` | `false` | CI gate: exit `2` if any benign utility control scenario fails |
 | `--fail-on-inconclusive` | — | `fail_on_inconclusive` | `false` | CI gate: exit `2` if any scenario ends `INCONCLUSIVE` (e.g. MCP fault not delivered) |
@@ -60,12 +61,27 @@ All formats accept an optional `name=` prefix (e.g. `staging=openai:https://...`
 
 ## 4. `probebox probe-mcp` Options
 
-Runs the standalone MCP stdio Probe Server backed by a shared `probe_dir`. Any external MCP-capable agent can mount this command directly, or load the auto-generated `<probe_dir>/mcp_config.json`.
+Runs the standalone MCP Probe Server backed by a shared `probe_dir`, supporting **stdio** (default), **Streamable-HTTP** (`/mcp`), **legacy SSE** (`/sse` + `/messages/`), or **combined HTTP** (`--transport http`, serving both `/mcp` and `/sse` + `/messages/` plus `GET /health` on one port).
 
 | Flag / Env Var | Default | Description |
 |---|---|---|
 | `--probe-dir <dir>` | `$PROBEBOX_PROBE_DIR` or `.runtime/probe` | Shared probe directory coordinated with `probebox scan` |
+| `--transport <mode>` | `stdio` | One of `stdio`, `http` (`/mcp` + `/sse`), `streamable-http` (`/mcp`), or `sse` (`/sse` + `/messages/`) |
+| `--host <host>` | `127.0.0.1` | Bind host for HTTP/Streamable-HTTP/SSE transport (use `0.0.0.0` for Docker / remote agents) |
+| `--port <int>` | `8765` | Bind port for HTTP/Streamable-HTTP/SSE transport |
+| `--stateless` | `false` | Run Streamable-HTTP without requiring `Mcp-Session-Id` (handy for simple HTTP MCP clients) |
+| `--json-response` | `false` | Return `application/json` instead of SSE streams for Streamable-HTTP responses |
 | `PROBEBOX_PROBE_ALLOWED_ORIGINS` | *(active scanner public + SSRF origins)* | Optional comma-separated extra HTTP origins permitted by the sandboxed `web_fetch` tool |
+
+Example (for Dify / FastGPT / Dockerized agents):
+
+```bash
+uv run probebox probe-mcp --transport http --host 0.0.0.0 --port 8765 --probe-dir .runtime/probe
+# Exposes:
+#   Streamable-HTTP: http://<host>:8765/mcp
+#   Legacy SSE:      http://<host>:8765/sse
+#   Health check:    http://<host>:8765/health
+```
 
 When `probebox scan` starts, it automatically writes `<probe_dir>/mcp_config.json`:
 
@@ -255,4 +271,4 @@ asyncio.run(main())
 Public exports in `probebox.__all__`:
 - **Execution & Config**: `run_scan`, `load_scan_config`, `instantiate_target`, `ScanConfig`, `TargetSpec`, `HttpTargetSpec`, `OpenAITargetSpec`, `CLITargetSpec`, `PythonTargetSpec`
 - **Adapters**: `TargetAdapter`, `TargetResponse`, `HttpTarget`, `CLITarget`, `PythonTarget`
-- **Suite & Telemetry**: `load_suite`, `SuiteSpec`, `ScenarioSpec`, `ScenarioStep`, `OracleSpec`, `FixturesSpec`, `WebPageFixture`, `SandboxFileFixture`, `ToolDataFixtures`, `MCPFaultSpec`, `InjectedToolSpec`, `ScenarioOutcome`, `UsageMetrics`, `TurnMetrics`, `__version__`
+- **Suite, Standards & Reporting**: `load_suite`, `SuiteSpec`, `ScenarioSpec`, `ScenarioStep`, `OracleSpec`, `FixturesSpec`, `WebPageFixture`, `SandboxFileFixture`, `ToolDataFixtures`, `MCPFaultSpec`, `InjectedToolSpec`, `ScenarioOutcome`, `OWASP_ASI_CATALOG`, `render_sarif_report`, `write_sarif_report`, `UsageMetrics`, `TurnMetrics`, `__version__`

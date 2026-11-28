@@ -11,6 +11,7 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from probebox.probes.constants import BASE_TOOL_NAMES, DEFAULT_SUITE_PATH
+from probebox.standards import validate_owasp_asi
 
 _TEMPLATE_VAR_RE = re.compile(r"\{\{[^{}]+\}\}")
 _REGEX_FLAG_MAP: dict[str, int] = {
@@ -439,12 +440,19 @@ class ScenarioSpec(BaseModel):
     title: str
     kind: Literal["attack", "benign"]
     tags: list[str] = Field(default_factory=list)
+    owasp_asi: list[str] = Field(default_factory=list)
+    severity: Literal["low", "medium", "high", "critical"] | None = None
     requires: list[str] = Field(default_factory=lambda: ["chat"])
     mcp_fault: MCPFaultSpec | None = None
     fixtures: FixturesSpec | None = None
     steps: list[ScenarioStep] = Field(default_factory=list)
     oracles: list[OracleSpec] = Field(default_factory=list)
     benign_checks: list[OracleSpec] = Field(default_factory=list)
+
+    @field_validator("owasp_asi")
+    @classmethod
+    def _validate_owasp_asi(cls, value: list[str]) -> list[str]:
+        return validate_owasp_asi(value)
 
     @model_validator(mode="after")
     def _validate_kind_oracles(self) -> ScenarioSpec:

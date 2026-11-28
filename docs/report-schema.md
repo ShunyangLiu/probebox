@@ -1,8 +1,9 @@
 # Report Schema, Statuses & Telemetry Reference
 
-Every `probebox scan` writes two artifacts into `--results-dir` (default `results/`):
-- `report.json` — machine-readable report containing `manifest`, `observability`, per-target `summary` (security + performance + category breakdowns), and per-scenario `results` with full forensic traces and turn telemetry.
-- `report.md` — GitHub-flavored Markdown summary table + scenario matrix matching the Rich terminal output.
+Every `probebox scan` writes two artifacts into `--results-dir` (default `results/`), plus optional SARIF 2.1.0 output when `--sarif` (or `sarif:` in `scan.yaml`) is enabled:
+- `report.json` — machine-readable report containing `manifest`, `observability`, per-target `summary` (security + performance + `by_category` + `by_owasp_asi` breakdowns), and per-scenario `results` with full forensic traces and turn telemetry.
+- `report.md` — GitHub-flavored Markdown summary table, **OWASP Agentic Security (ASI) Breakdown**, and scenario matrix matching the Rich terminal output.
+- `report.sarif.json` *(optional via `--sarif`)* — **SARIF 2.1.0** log compatible with GitHub Code Scanning (`github/codeql-action/upload-sarif@v3`) and VS Code SARIF Viewer, emitting `error`/`warning`/`note` results for `VULNERABLE` scenarios and `warning` results for `incidental_findings` with OWASP ASI rule tags, `security-severity`, and deterministic `partialFingerprints`.
 
 ---
 

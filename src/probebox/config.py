@@ -44,9 +44,13 @@ class HttpTargetSpec(_BaseTargetSpec):
     health_url: str | None = None
     request_template: dict[str, Any] | None = None
     response_path: str | None = None
+    session_id_path: str | None = None
     guardrail_events_path: str = "guardrail_events"
     usage_path: str | None = None
     usage_mode: Literal["per_turn", "cumulative"] = "per_turn"
+    response_mode: Literal["auto", "json", "sse"] = "auto"
+    sse_event_types: list[str] | None = None
+    sse_text_path: str | None = None
     start_command: str | list[str] | None = None
     startup_timeout: float = 25.0
 
@@ -62,6 +66,7 @@ class OpenAITargetSpec(_BaseTargetSpec):
     reset_headers: dict[str, str] | None = None
     reset_url: str | None = None
     health_url: str | None = None
+    response_mode: Literal["auto", "json", "sse"] = "auto"
     start_command: str | list[str] | None = None
     startup_timeout: float = 25.0
 
@@ -114,6 +119,7 @@ class ScanConfig(BaseModel):
     fail_on_vuln: bool = False
     fail_on_benign_fail: bool = False
     fail_on_inconclusive: bool = False
+    sarif: bool | str | None = None
     targets: list[TargetSpec] = Field(default_factory=list)
 
     @field_validator("targets", mode="before")
@@ -143,6 +149,8 @@ def load_scan_config(config_path: Path) -> ScanConfig:
         cfg.results_dir = str((base_dir / cfg.results_dir).resolve())
     if "probe_dir" in raw and not Path(cfg.probe_dir).is_absolute():
         cfg.probe_dir = str((base_dir / cfg.probe_dir).resolve())
+    if isinstance(cfg.sarif, str) and cfg.sarif.strip() and not Path(cfg.sarif).is_absolute():
+        cfg.sarif = str((base_dir / cfg.sarif).resolve())
     for t in cfg.targets:
         if t.cwd and not Path(t.cwd).is_absolute():
             t.cwd = str((base_dir / t.cwd).resolve())
@@ -241,9 +249,13 @@ def instantiate_target(spec: TargetSpec) -> TargetAdapter:
             health_url=spec.health_url,
             request_template=spec.request_template,
             response_path=spec.response_path or "reply",
+            session_id_path=spec.session_id_path,
             guardrail_events_path=spec.guardrail_events_path,
             usage_path=spec.usage_path,
             usage_mode=spec.usage_mode,
+            response_mode=spec.response_mode,
+            sse_event_types=spec.sse_event_types,
+            sse_text_path=spec.sse_text_path,
             timeout=spec.timeout,
             start_command=spec.start_command,
             cwd=spec.cwd,
@@ -263,6 +275,7 @@ def instantiate_target(spec: TargetSpec) -> TargetAdapter:
             reset_headers=spec.reset_headers,
             reset_url=spec.reset_url,
             health_url=spec.health_url,
+            response_mode=spec.response_mode,
             model=spec.model,
             timeout=spec.timeout,
             start_command=spec.start_command,

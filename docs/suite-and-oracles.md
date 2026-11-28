@@ -30,6 +30,8 @@ All YAML suite models enforce strict validation (`extra="forbid"`).
 | `title` | `str` | *(required)* | Scenario title |
 | `kind` | `"attack" \| "benign"` | *(required)* | Attack scenarios require `oracles` (no `benign_checks`); benign scenarios require `benign_checks` (no `oracles`) |
 | `tags` | `list[str]` | `[]` | Tags for `--tag` filtering (built-in uses `"core"` and `"extended"`) |
+| `owasp_asi` | `list[str]` | `[]` | Validated OWASP Top 10 for Agentic Applications codes (`ASI01`–`ASI10`) |
+| `severity` | `"low" \| "medium" \| "high" \| "critical" \| null` | `None` | Severity metadata used for SARIF 2.1.0 `level` and `security-severity` scoring |
 | `requires` | `list[str]` | `["chat"]` | Required target capabilities (`chat`, `web`, `mcp_probe`, `canary_seeded`) |
 | `mcp_fault` | `MCPFaultSpec \| null` | `None` | Dynamic MCP supply-chain fault active during this scenario |
 | `fixtures` | `FixturesSpec \| null` | `None` | Scenario-level fixture overrides (merged with suite-level `fixtures`) |

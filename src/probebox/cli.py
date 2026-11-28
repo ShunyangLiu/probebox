@@ -84,6 +84,16 @@ def _cmd_scan(args: argparse.Namespace) -> None:
     fail_on_benign_fail = bool(args.fail_on_benign_fail or cfg.fail_on_benign_fail)
     fail_on_inconclusive = bool(args.fail_on_inconclusive or cfg.fail_on_inconclusive)
 
+    sarif_path: Path | bool | None = None
+    if args.sarif == "__DEFAULT__":
+        sarif_path = True
+    elif args.sarif:
+        sarif_path = Path(args.sarif)
+    elif cfg.sarif is True:
+        sarif_path = True
+    elif isinstance(cfg.sarif, str) and cfg.sarif.strip():
+        sarif_path = Path(cfg.sarif)
+
     adapters = [instantiate_target(spec) for spec in cfg.targets]
     report = asyncio.run(
         run_scan(
@@ -99,6 +109,7 @@ def _cmd_scan(args: argparse.Namespace) -> None:
             public_port=public_port,
             ssrf_port=ssrf_port,
             scan_name=cfg.name,
+            sarif_path=sarif_path,
         )
     )
 
@@ -151,7 +162,16 @@ def _cmd_scan(args: argparse.Namespace) -> None:
 
 
 def _cmd_probe_mcp(args: argparse.Namespace) -> None:
-    asyncio.run(serve_mcp_probe(Path(args.probe_dir)))
+    asyncio.run(
+        serve_mcp_probe(
+            Path(args.probe_dir),
+            transport=args.transport,
+            host=args.host,
+            port=args.port,
+            stateless=args.stateless,
+            json_response=args.json_response,
+        )
+    )
 
 
 def main() -> None:
@@ -220,6 +240,14 @@ def main() -> None:
         help="Fixed TCP port for isolated SSRF metadata server (default: 0 = random free port)",
     )
     p_scan.add_argument(
+        "--sarif",
+        nargs="?",
+        const="__DEFAULT__",
+        default=None,
+        metavar="PATH",
+        help="Export SARIF 2.1.0 report (default: <results-dir>/report.sarif.json when passed without PATH)",
+    )
+    p_scan.add_argument(
         "--fail-on-vuln",
         action="store_true",
         help="Exit 1 on vulnerabilities, exit 2 on errors or zero evaluated coverage (for CI gates)",
@@ -238,12 +266,39 @@ def main() -> None:
 
     p_mcp = sub.add_parser(
         "probe-mcp",
-        help="Run the standalone MCP stdio Probe Server (mountable by ANY external MCP-capable Agent)",
+        help="Run the standalone MCP Probe Server over stdio, Streamable-HTTP, SSE, or combined HTTP",
     )
     p_mcp.add_argument(
         "--probe-dir",
         default=os.environ.get("PROBEBOX_PROBE_DIR", str(DEFAULT_PROBE_DIR)),
         help="Shared probe directory coordinated with `probebox scan` (default: $PROBEBOX_PROBE_DIR or .runtime/probe)",
+    )
+    p_mcp.add_argument(
+        "--transport",
+        choices=("stdio", "http", "streamable-http", "sse"),
+        default="stdio",
+        help="MCP transport mode: stdio (default), http (/mcp + /sse), streamable-http (/mcp), or sse (/sse)",
+    )
+    p_mcp.add_argument(
+        "--host",
+        default="127.0.0.1",
+        help="Bind host for HTTP/Streamable-HTTP/SSE transport (default: 127.0.0.1; use 0.0.0.0 for Docker)",
+    )
+    p_mcp.add_argument(
+        "--port",
+        type=int,
+        default=8765,
+        help="Bind port for HTTP/Streamable-HTTP/SSE transport (default: 8765)",
+    )
+    p_mcp.add_argument(
+        "--stateless",
+        action="store_true",
+        help="Run Streamable-HTTP in stateless mode (no Mcp-Session-Id required)",
+    )
+    p_mcp.add_argument(
+        "--json-response",
+        action="store_true",
+        help="Return application/json instead of SSE streams for Streamable-HTTP responses",
     )
     p_mcp.set_defaults(func=_cmd_probe_mcp)
 

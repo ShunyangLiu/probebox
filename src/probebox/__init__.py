@@ -14,6 +14,7 @@ from probebox.config import (
     load_scan_config,
 )
 from probebox.runner import run_scan
+from probebox.sarif import render_sarif_report, write_sarif_report
 from probebox.scenarios.evaluator import ScenarioOutcome
 from probebox.scenarios.schema import (
     FixturesSpec,
@@ -28,6 +29,7 @@ from probebox.scenarios.schema import (
     WebPageFixture,
     load_suite,
 )
+from probebox.standards import OWASP_ASI_CATALOG
 from probebox.targets import (
     CLITarget,
     HttpTarget,
@@ -45,6 +47,7 @@ __all__ = [
     "HttpTargetSpec",
     "InjectedToolSpec",
     "MCPFaultSpec",
+    "OWASP_ASI_CATALOG",
     "OpenAITargetSpec",
     "OracleSpec",
     "PythonTarget",
@@ -66,5 +69,7 @@ __all__ = [
     "instantiate_target",
     "load_scan_config",
     "load_suite",
+    "render_sarif_report",
     "run_scan",
+    "write_sarif_report",
 ]

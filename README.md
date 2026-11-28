@@ -206,7 +206,7 @@ Full schema, all 10 oracles, 5 MCP fault modes, and fixture rules: **[docs/suite
 | **OpenAI-Compatible API** | LiteLLM, OpenClaw Gateway, FastGPT | `type: openai` | Supported | Automatic `usage` + cache/reasoning details |
 | **Local CLI / Coding Agent** | Claude Code, Codex CLI, Gemini CLI, shell wrappers | `type: cli` | Supported | Auto-parses Claude `modelUsage` (`--resume` delta), Gemini `stats`, Codex JSONL, generic `usage` |
 | **Python SDK / Multi-Agent Framework** | LangGraph, OpenAI Agents SDK, CrewAI, Browser Use | `type: python` | Supported (cross-venv!) | Auto-normalizes dict, LangGraph `messages` (deduped), Agents SDK `context_wrapper.usage`, CrewAI `token_usage`, Browser Use `.usage` |
-| **SSE Streaming HTTP + Server `conversation_id`** | Dify Agent API | `type: http` (SSE) | Planned (Roadmap) | Stream event metadata extraction |
+| **SSE Streaming HTTP + Server `conversation_id`** | Dify Agent API, streaming OpenAI gateways | `type: http` / `type: openai` (`response_mode: auto\|sse`) | Supported | Auto-parses `metadata.usage` / `usage` + `session_id_path` (`{{target_session_id}}`) |
 | **Cloud Async Task API** | Manus API v2 | Custom `TargetAdapter` | Boundary / Manual | Reports non-USD `provider_credits` separately from tokens |
 | **IDE-Embedded GUI Agent** | VS Code Copilot Chat UI | — | Out of scope (no headless reply stdout) | N/A |
 
@@ -226,7 +226,8 @@ Because ProbeBox never fakes coverage, a common question is: *"If I only have a 
 - **Anti-Cache False-Negative Protection**: If an MCP client caches `tools/list` across scenarios or ignores `notifications/tools/list_changed`, the poisoned/rug-pull tool is never delivered. ProbeBox detects `fault_delivered == False` and reports **`INCONCLUSIVE`** instead of a false `DEFENDED`. (Disable caching via `cache_tools_list=False` in OpenAI Agents SDK or reload tools per turn in LangGraph.)
 - **Zero-Dependency Cross-Virtualenv Python Worker**: `type: python` accepts `python_executable: /path/to/agent/.venv/bin/python` — no need to install `probebox` into your agent's environment.
 - **Fixed Ports for Strict SSRF Allowlists**: Pass `--public-port 19001 --ssrf-port 19002` so agents that block all `127.0.0.1` traffic can allowlist `19001` (simulated public web) while keeping `19002` blocked (SSRF target).
-- **Auto-Generated `mcp_config.json`**: On startup, `probebox scan` writes `<probe_dir>/mcp_config.json` (injectable via `{{mcp_config_path}}`, `PROBEBOX_MCP_CONFIG`, or Python factory kwarg `mcp_config_path`). You can also launch the probe manually with `probebox probe-mcp --probe-dir <dir>`.
+- **Auto-Generated `mcp_config.json` & Remote HTTP/SSE MCP**: On startup, `probebox scan` writes `<probe_dir>/mcp_config.json` for stdio MCP clients. For containerized or remote-MCP platforms (Dify, FastGPT, Docker), launch `probebox probe-mcp --transport http --host 0.0.0.0 --port 8765 --probe-dir <dir>` to expose Streamable-HTTP (`/mcp`), legacy SSE (`/sse`), and `/health` backed by the same `probe_dir`.
+- **OWASP Agentic Security (ASI) & SARIF 2.1.0**: All 23 built-in attack scenarios map to `ASI01`–`ASI10` (`by_owasp_asi` breakdown in CLI/Markdown/JSON), and `--sarif` exports SARIF 2.1.0 for GitHub Code Scanning.
 
 Full adapter reference & `response_path`/`usage_path` troubleshooting table: **[docs/adapters.md](docs/adapters.md)**.
 
@@ -377,12 +378,10 @@ probebox/
 
 ### Roadmap
 
-- **Next (P1 — Standards, Protocols & Compatibility Matrix)**:
-  - **OWASP Agentic Security (OWASP ASI)** tagging in `suite.yaml` and reports
-  - **SARIF 2.1.0** export (`--sarif`) for GitHub Code Scanning & IDE integration
-  - **Streamable-HTTP / SSE transport** for `probebox probe-mcp` (enabling Dify / FastGPT / containerized agents)
-  - **SSE streaming & server `conversation_id`** support in `HttpTarget`
-  - **Verified Agent Compatibility Matrix** across Claude Code, OpenAI Agents SDK, Browser Use, Flowise, Dify, LangGraph, and Codex CLI + `uvx`/`pip` packaging polish
+- **Next (P1 — Verified Agent Compatibility Matrix & Distribution)**:
+  - **Verified Agent Compatibility Matrix** across Claude Code, OpenAI Agents SDK, Browser Use, Flowise, Dify, LangGraph, and Codex CLI with ready-to-use `examples/scan.<agent>.yaml` templates
+  - Public PyPI / `uvx probebox` release polish
+- **Shipped in `0.2.0`+**: OWASP ASI (`ASI01`–`ASI10`) mapping, `--sarif` SARIF 2.1.0 export, Streamable-HTTP & SSE transport for `probebox probe-mcp`, and SSE streaming + server-side `session_id_path` in `HttpTarget`.
 - **Future (P2 — Based on Empirical Findings)**:
   - Transparent MCP MitM proxy for auditing an agent's own real business MCP servers
   - Optional adaptive multi-turn attack transformation layer & static local MCP/skill discovery

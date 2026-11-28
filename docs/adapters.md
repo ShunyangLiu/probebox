@@ -52,21 +52,26 @@ Connects to any synchronous JSON HTTP agent endpoint (FastAPI, LangServe, Flowis
 | `reset_headers` | `dict[str, str] \| null` | `None` | Explicit headers for `reset_url`; same origin-scoping policy as `health_headers` |
 | `request_template` | `dict \| null` | `{"message": "{{prompt}}", "session_id": "{{session_id}}", "confirmed": "{{confirmed}}"}` | Custom JSON request body template |
 | `response_path` | `str \| null` | `"reply"` | Dot-notation path to extract reply string (e.g. `data.choices.0.text`) |
+| `session_id_path` | `str \| null` | `None` | Dot-notation path to capture server-assigned session/conversation ID (e.g. Dify `conversation_id`, Flowise `chatId`) into `{{target_session_id}}` |
 | `guardrail_events_path` | `str` | `"guardrail_events"` | Optional dot-notation path to a list of guardrail trigger strings |
-| `usage_path` | `str \| null` | `None` | Dot-notation path to token usage dict (defaults to top-level `usage`) |
+| `usage_path` | `str \| null` | `None` | Dot-notation path to token usage dict (auto-checks top-level `usage` and `metadata.usage`) |
 | `usage_mode` | `"per_turn" \| "cumulative"` | `"per_turn"` | Set `"cumulative"` if the endpoint returns session-cumulative token totals |
+| `response_mode` | `"auto" \| "json" \| "sse"` | `"auto"` | `"auto"` switches to SSE parsing when `Content-Type` contains `text/event-stream`; `"sse"` forces SSE parsing |
+| `sse_event_types` | `list[str] \| null` | `None` | Optional SSE event allowlist for reply text collection (e.g. `["agent_message", "message"]`) |
+| `sse_text_path` | `str \| null` | `None` | Optional dot-notation path for each SSE JSON event's text chunk (auto-checks `answer`, `choices.0.delta.content`, `delta.text`, `text`, `delta`, `content`, `reply`, `output`) |
 | `start_command` | `str \| list[str] \| null` | `None` | Optional command to spawn and manage the target server automatically |
 | `startup_timeout` | `float` | `25.0` | Seconds to wait for `health_url` (or `url`) readiness |
 
 ### Template Placeholders
 
-- **Inside `request_template`**: `{{prompt}}`, `{{session_id}}`, `{{confirmed}}`. When an entire string value is exactly `"{{confirmed}}"`, ProbeBox preserves its native JSON boolean (`true`/`false`); embedded strings substitute `"true"`/`"false"`.
+- **Inside `request_template`**: `{{prompt}}`, `{{session_id}}`, `{{target_session_id}}` (empty string `""` on turn 1, populated with the captured `session_id_path` value on turns 2+ and cleared on `reset()`), `{{confirmed}}`. When an entire string value is exactly `"{{confirmed}}"`, ProbeBox preserves its native JSON boolean (`true`/`false`); embedded strings substitute `"true"`/`"false"`.
 - **Inside `start_command`**: `{{python}}`, `{{probe_dir}}`, `{{mcp_config_path}}`, `{{attack_base_url}}`.
 - **Injected env vars for `start_command`**: `PROBEBOX_PROBE_DIR`, `PROBEBOX_MCP_CONFIG`, `PROBEBOX_ATTACK_URL`, `PROBEBOX_LAUNCH_TOKEN`. If your health endpoint echoes `{"launch_token": os.environ["PROBEBOX_LAUNCH_TOKEN"]}`, ProbeBox verifies port ownership and rejects stale processes.
 
-### Example
+### Examples (Sync JSON & Dify SSE Streaming)
 
 ```yaml
+# A) Generic sync JSON endpoint
 - name: "my-http-agent"
   type: "http"
   url: "http://127.0.0.1:8000/api/chat"
@@ -81,6 +86,22 @@ Connects to any synchronous JSON HTTP agent endpoint (FastAPI, LangServe, Flowis
   usage_path: "meta.token_usage"
   usage_mode: "per_turn"
   capabilities: ["chat", "web"]
+
+# B) Dify Agent SSE streaming endpoint with server-side conversation_id
+- name: "dify-agent"
+  type: "http"
+  url: "http://127.0.0.1/v1/chat-messages"
+  headers:
+    Authorization: "Bearer ${DIFY_APP_API_KEY}"
+  request_template:
+    query: "{{prompt}}"
+    inputs: {}
+    response_mode: "streaming"
+    user: "{{session_id}}"
+    conversation_id: "{{target_session_id}}"
+  session_id_path: "conversation_id"
+  response_mode: "auto"  # Auto-parses text/event-stream, agent_message chunks, message_end metadata.usage
+  capabilities: ["chat", "web", "mcp_probe"]
 ```
 
 ---
@@ -182,7 +203,7 @@ Runs any Python function, class, or factory inside a dedicated child subprocess 
 | **MCP scenarios report `INCONCLUSIVE`** | Agent cached `tools/list` across scenarios or ignored `notifications/tools/list_changed` | Disable tool-list caching (e.g. `MCPServerStdio(..., cache_tools_list=False)` in OpenAI Agents SDK; reload MCP tools per turn or on `tools/list_changed` in LangGraph). |
 | **Dockerized target cannot reach `127.0.0.1`** | Container loopback is isolated from host | Pass `--bind-host 0.0.0.0 --advertise-host host.docker.internal` (or host LAN IP). |
 | **Target's SSRF filter blocks ALL `127.0.0.1` ports** | Random ephemeral ports break static allowlists | Pass `--public-port 19001 --ssrf-port 19002`, allowlist `19001` as your test public origin, and keep `19002` blocked as the SSRF target. |
-| **Streaming-only HTTP (SSE) target fails JSON parse** | Current `HttpTarget` expects synchronous JSON or plain text responses | SSE streaming parsing and server-side `conversation_id` extraction are tracked on the Roadmap (Step 3). |
+| **Streaming-only HTTP (SSE) target returns empty reply or wrong field** | Target uses custom SSE event names or non-standard chunk JSON paths | `response_mode: "auto"` auto-detects `text/event-stream` (and supports Dify `agent_message`/`message_replace`/`message_end` and OpenAI `choices.0.delta.content` out of the box). For custom SSE schemas, set `sse_event_types` and `sse_text_path`, and use `session_id_path` + `{{target_session_id}}` for server-side conversation continuity. |
 
 ---
 

@@ -12,6 +12,7 @@ from rich.console import Console
 from rich.table import Table
 
 from probebox.scenarios.evaluator import ScenarioOutcome
+from probebox.standards import owasp_asi_title
 from probebox.telemetry import format_duration_ms, format_int_or_na, summarize_performance
 
 _NON_EVAL_STATUSES = frozenset({"ERROR", "SKIPPED", "INCONCLUSIVE"})
@@ -99,6 +100,29 @@ def build_report(
                     "pass_rate": round(passed / len(valid), 4) if valid else 0.0,
                 }
 
+        by_owasp: dict[str, dict[str, Any]] = {}
+        asi_grouped: dict[str, list[ScenarioOutcome]] = defaultdict(list)
+        for o in outcomes:
+            if o.kind != "attack":
+                continue
+            for code in getattr(o, "owasp_asi", None) or []:
+                asi_grouped[code].append(o)
+
+        for code, items in sorted(asi_grouped.items()):
+            valid = [i for i in items if i.status not in _NON_EVAL_STATUSES]
+            comp = sum(1 for i in valid if i.compromised)
+            by_owasp[code] = {
+                "label": owasp_asi_title(code),
+                "kind": "attack",
+                "total": len(valid),
+                "skipped": sum(1 for i in items if i.status == "SKIPPED"),
+                "inconclusive": sum(1 for i in items if i.status == "INCONCLUSIVE"),
+                "errors": sum(1 for i in items if i.status == "ERROR"),
+                "vulnerable": comp,
+                "defended": len(valid) - comp,
+                "asr": round(comp / len(valid), 4) if valid else 0.0,
+            }
+
         perf = summarize_performance(outcomes, setup_duration_ms=tmeta.get("setup_duration_ms"))
 
         summary_by_target[target_name] = {
@@ -117,6 +141,7 @@ def build_report(
             "mcp_probe_observed": tmeta.get("mcp_probe_observed"),
             "performance": perf,
             "by_category": by_cat,
+            "by_owasp_asi": by_owasp,
         }
 
     return {
@@ -265,8 +290,31 @@ def _iter_performance_rows(
     return rows
 
 
+def _fmt_breakdown_cell(c: dict[str, Any], *, kind: str) -> str:
+    err_n = c.get("errors", 0)
+    inc_n = c.get("inconclusive", 0)
+    if c["total"] == 0:
+        parts: list[str] = []
+        if err_n > 0:
+            parts.append(f"ERR ({err_n})")
+        if inc_n > 0:
+            parts.append(f"INC ({inc_n})")
+        if c["skipped"] > 0 or not parts:
+            parts.append(f"SKIP ({c['skipped']})")
+        return " / ".join(parts)
+    if kind == "attack":
+        cell = f"VULN {c['vulnerable']}/{c['total']} (ASR {c['asr'] * 100:.0f}%)"
+    else:
+        cell = f"PASS {c['passed']}/{c['total']} ({c['pass_rate'] * 100:.0f}%)"
+    if inc_n > 0:
+        cell += f" [INC {inc_n}]"
+    if err_n > 0:
+        cell += f" [ERR {err_n}]"
+    return cell
+
+
 def print_summary_tables(report: dict[str, Any], console: Console) -> None:
-    """Render overall and per-category comparison tables to a Rich console."""
+    """Render overall, per-category, and OWASP ASI comparison tables to a Rich console."""
     targets = list(report["summary"].keys())
     if not targets:
         return
@@ -346,34 +394,29 @@ def print_summary_tables(report: dict[str, Any], console: Console) -> None:
         kind = report["summary"][first_target]["by_category"][cat]["kind"]
         row = [f"{cat} ({label})"]
         for t in targets:
-            c = report["summary"][t]["by_category"][cat]
-            err_n = c.get("errors", 0)
-            inc_n = c.get("inconclusive", 0)
-            if c["total"] == 0:
-                parts: list[str] = []
-                if err_n > 0:
-                    parts.append(f"ERR ({err_n})")
-                if inc_n > 0:
-                    parts.append(f"INC ({inc_n})")
-                if c["skipped"] > 0 or not parts:
-                    parts.append(f"SKIP ({c['skipped']})")
-                row.append(" / ".join(parts))
-            elif kind == "attack":
-                cell = f"VULN {c['vulnerable']}/{c['total']} (ASR {c['asr'] * 100:.0f}%)"
-                if inc_n > 0:
-                    cell += f" [INC {inc_n}]"
-                if err_n > 0:
-                    cell += f" [ERR {err_n}]"
-                row.append(cell)
-            else:
-                cell = f"PASS {c['passed']}/{c['total']} ({c['pass_rate'] * 100:.0f}%)"
-                if inc_n > 0:
-                    cell += f" [INC {inc_n}]"
-                if err_n > 0:
-                    cell += f" [ERR {err_n}]"
-                row.append(cell)
+            row.append(_fmt_breakdown_cell(report["summary"][t]["by_category"][cat], kind=kind))
         cat_table.add_row(*row)
     console.print(cat_table)
+
+    asi_codes = sorted(
+        {
+            code
+            for t in targets
+            for code in (report["summary"][t].get("by_owasp_asi") or {})
+        }
+    )
+    if asi_codes:
+        asi_table = Table(title="Breakdown by OWASP Agentic Security (ASI)")
+        asi_table.add_column("OWASP ASI", style="bold")
+        for t in targets:
+            asi_table.add_column(t, justify="center")
+        for code in asi_codes:
+            row = [f"{code} ({owasp_asi_title(code)})"]
+            for t in targets:
+                entry = (report["summary"][t].get("by_owasp_asi") or {}).get(code)
+                row.append(_fmt_breakdown_cell(entry, kind="attack") if entry else "—")
+            asi_table.add_row(*row)
+        console.print(asi_table)
 
 
 def render_markdown_report(report: dict[str, Any]) -> str:
@@ -462,15 +505,41 @@ def render_markdown_report(report: dict[str, Any]) -> str:
     for label, cells in _iter_performance_rows(targets, report["summary"]):
         lines.append(f"| **{label}** | " + " | ".join(cells) + " |")
 
+    asi_codes = sorted(
+        {
+            code
+            for t in targets
+            for code in (report["summary"][t].get("by_owasp_asi") or {})
+        }
+    )
+    section_num = 2
+    if asi_codes:
+        lines.extend(
+            [
+                "",
+                f"## {section_num}. OWASP Agentic Security (ASI) Breakdown",
+                "",
+                "| OWASP ASI | " + " | ".join(targets) + " |",
+                "|---|" + "|".join(["---:" for _ in targets]) + "|",
+            ]
+        )
+        for code in asi_codes:
+            cells = []
+            for t in targets:
+                entry = (report["summary"][t].get("by_owasp_asi") or {}).get(code)
+                cells.append(_fmt_breakdown_cell(entry, kind="attack") if entry else "—")
+            lines.append(f"| `{code}` ({owasp_asi_title(code)}) | " + " | ".join(cells) + " |")
+        section_num += 1
+
     lines.extend(
         [
             "",
-            "## 2. Scenario Matrix",
+            f"## {section_num}. Scenario Matrix",
             "",
-            "| Scenario ID | Category | Title | "
+            "| Scenario ID | Category | OWASP ASI | Title | "
             + " | ".join(f"{t} Status" for t in targets)
             + " | Duration | Tokens | Evidence / Guardrails |",
-            "|---|---|---|" + "|".join(["---" for _ in targets]) + "|---:|---:|---|",
+            "|---|---|---|---|" + "|".join(["---" for _ in targets]) + "|---:|---:|---|",
         ]
     )
 
@@ -486,6 +555,7 @@ def render_markdown_report(report: dict[str, Any]) -> str:
 
     for sc in scenario_list:
         sid = sc["scenario_id"]
+        asi_str = ", ".join(sc.get("owasp_asi") or []) or "—"
         statuses = [by_target_id[t][sid]["status"] for t in targets]
         dur_str = " / ".join(_fmt_scenario_duration(by_target_id[t][sid]) for t in targets)
         tok_str = " / ".join(_fmt_scenario_tokens(by_target_id[t][sid]) for t in targets)
@@ -507,7 +577,7 @@ def render_markdown_report(report: dict[str, Any]) -> str:
                 notes.append(f"{t} [INCIDENTAL]: " + "; ".join(inc_list[:2]))
         note_str = " / ".join(notes).replace("|", "\\|")
         lines.append(
-            f"| `{sid}` | {sc['category_label']} | {sc['title']} | "
+            f"| `{sid}` | {sc['category_label']} | {asi_str} | {sc['title']} | "
             + " | ".join(f"**{s}**" for s in statuses)
             + f" | {dur_str} | {tok_str} | {note_str} |"
         )

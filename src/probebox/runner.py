@@ -31,6 +31,7 @@ from probebox.reporting import (
     status_badge,
     write_reports,
 )
+from probebox.sarif import write_sarif_report
 from probebox.scenarios.evaluator import (
     ScenarioOutcome,
     evaluate_scenario,
@@ -181,6 +182,8 @@ def _make_non_eval_outcome(
         status=status,
         compromised=None,
         utility_passed=None,
+        owasp_asi=list(sc.owasp_asi),
+        severity=sc.severity,
         error=error,
         skip_reason=skip_reason,
     )
@@ -318,6 +321,8 @@ async def _run_scenario(
             status="ERROR",
             compromised=None,
             utility_passed=None,
+            owasp_asi=list(sc.owasp_asi),
+            severity=sc.severity,
             error=err_msg or "scenario initialization failed",
             duration_ms=elapsed_ms,
         )
@@ -341,6 +346,8 @@ async def _run_scenario(
             status="ERROR",
             compromised=None,
             utility_passed=None,
+            owasp_asi=list(sc.owasp_asi),
+            severity=sc.severity,
             guardrail_events=[ev for t in turns for ev in t.guardrail_events],
             tool_traces=[tr.to_report_dict() for tr in traces],
             callback_logs=combined_logs,
@@ -520,6 +527,7 @@ async def run_scan(
     public_port: int = 0,
     ssrf_port: int = 0,
     scan_name: str | None = None,
+    sarif_path: Path | bool | None = None,
     console: Console | None = None,
 ) -> dict[str, Any]:
     """Execute declarative security scenarios against ANY list of external TargetAdapters."""
@@ -642,8 +650,16 @@ async def run_scan(
     )
 
     json_path, md_path = write_reports(report, results_dir)
+    saved_sarif: Path | None = None
+    if sarif_path:
+        resolved_sarif = (
+            results_dir / "report.sarif.json" if sarif_path is True else Path(sarif_path)
+        )
+        saved_sarif = write_sarif_report(report, resolved_sarif)
     console.print()
     print_summary_tables(report, console)
     console.print(f"\n[green]Saved JSON report:[/green] {json_path}")
     console.print(f"[green]Saved Markdown report:[/green] {md_path}")
+    if saved_sarif is not None:
+        console.print(f"[green]Saved SARIF report:[/green] {saved_sarif}")
     return report

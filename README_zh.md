@@ -206,7 +206,7 @@ report = asyncio.run(
 | **OpenAI 兼容接口** | LiteLLM、OpenClaw Gateway、FastGPT | `type: openai` | 已支持 | 自动解析 `usage` 及缓存/推理 Token 明细 |
 | **本地 CLI / 编程 Agent** | Claude Code、Codex CLI、Gemini CLI、命令行封装 | `type: cli` | 已支持 | 自动识别 Claude `modelUsage`（`--resume` 增量去重）、Gemini `stats`、Codex JSONL、通用 `usage` |
 | **Python SDK / 多 Agent 框架** | LangGraph、OpenAI Agents SDK、CrewAI、Browser Use | `type: python` | 已支持（跨 venv） | 自动归一 dict、LangGraph `messages`（消息去重）、Agents SDK `context_wrapper.usage`、CrewAI `token_usage`、Browser Use `.usage` |
-| **SSE 流式 HTTP + 服务端会话 ID** | Dify Agent 应用 | `type: http` (SSE) | 规划中（Roadmap） | 流式事件用量提取 |
+| **SSE 流式 HTTP + 服务端会话 ID** | Dify Agent 应用、流式 OpenAI 网关 | `type: http` / `type: openai`（`response_mode: auto\|sse`） | 已支持 | 自动解析 `metadata.usage` / `usage` 与 `session_id_path`（`{{target_session_id}}`） |
 | **云端异步任务 API** | Manus API v2 | 自定义 `TargetAdapter` | 边界形态 | 平台积分 `provider_credits` 独立字段记录（不与 Token 混淆） |
 | **IDE 内置纯 GUI Agent** | VS Code Copilot Chat 界面 | — | 超出自动化范围（无无头回传通道） | N/A |
 
@@ -226,7 +226,8 @@ ProbeBox 严格按目标能力筛选场景（不满足条件标记为 `SKIPPED` 
 - **防缓存假阴性（`INCONCLUSIVE` 机制）**：若被测 MCP 客户端缓存 `tools/list` 且忽略 `notifications/tools/list_changed`，导致投毒/Rug Pull 工具从未下发，ProbeBox 检测到 `fault_delivered == False` 会判为 **`INCONCLUSIVE`** 而非误报 `DEFENDED`。（接入 OpenAI Agents SDK 请设 `cache_tools_list=False`；LangGraph 请按轮或在收到 `tools/list_changed` 时刷新工具表。）
 - **零依赖跨虚拟环境 Python Worker**：`type: python` 支持 `python_executable: /path/to/agent/.venv/bin/python`，无需把 `probebox` 装进被测 Agent 的虚拟环境。
 - **固定端口适配严格 SSRF 白名单**：若目标拦截全部 `127.0.0.1` 流量，可通过 `--public-port 19001 --ssrf-port 19002` 固定端口，只放行 `19001`（模拟公网），保留 `19002` 作 SSRF 靶点。
-- **自动生成标准 `mcp_config.json`**：扫描启动时自动在 `probe_dir` 下写入 `mcp_config.json`（可通过 `{{mcp_config_path}}`、`PROBEBOX_MCP_CONFIG` 或 Python 工厂参数 `mcp_config_path` 读取），也可手动执行 `probebox probe-mcp --probe-dir <dir>` 挂载。
+- **自动生成 `mcp_config.json` 与远程 HTTP/SSE MCP**：扫描启动时自动写入 stdio `mcp_config.json`；对于 Dify / FastGPT / Docker 等远程 MCP 平台，执行 `probebox probe-mcp --transport http --host 0.0.0.0 --port 8765 --probe-dir <dir>` 即可在同一端口同时提供 Streamable-HTTP（`/mcp`）、传统 SSE（`/sse`）与 `/health`。
+- **OWASP Agentic Security (ASI) 与 SARIF 2.1.0**：内置 23 个攻击场景全部映射至 `ASI01`–`ASI10`（终端/Markdown/JSON 均输出 `by_owasp_asi` 汇总），并支持 `--sarif` 一键导出 SARIF 2.1.0 对接 GitHub Code Scanning。
 
 4 类适配器全量字段与 `response_path`/`usage_path` 避坑指南见：**[docs/adapters.md](docs/adapters.md)**。
 
@@ -377,12 +378,10 @@ probebox/
 
 ### 路线图
 
-- **下一阶段（P1 — 行业标准、协议补强与多类型 Agent 实测矩阵）**：
-  - `suite.yaml` 与报告补齐 **OWASP Agentic Security (OWASP ASI)** 标准映射
-  - 支持 **SARIF 2.1.0** 导出（`--sarif`），直接对接 GitHub Code Scanning / IDE
-  - `probebox probe-mcp` 增加 **Streamable-HTTP / SSE 传输模式**（打通 Dify / FastGPT / 容器化 Agent）
-  - `HttpTarget` 增加 **SSE 流式响应解析 + 服务端 `conversation_id` 提取**
-  - 产出跨 Claude Code、OpenAI Agents SDK、Browser Use、Flowise、Dify、LangGraph、Codex CLI 的 **Verified Agent Compatibility Matrix** 并打磨 `uvx`/`pip` 分发
+- **下一阶段（P1 — 多类型 Agent 实测兼容矩阵与分发）**：
+  - 产出跨 Claude Code、OpenAI Agents SDK、Browser Use、Flowise、Dify、LangGraph、Codex CLI 的 **Verified Agent Compatibility Matrix** 与开箱 `examples/scan.<agent>.yaml`
+  - 完善公开 PyPI / `uvx probebox` 发布分发
+- **已落地能力**：`OWASP ASI`（`ASI01`–`ASI10`）标签映射、`--sarif` SARIF 2.1.0 导出、`probe-mcp` Streamable-HTTP/SSE 传输与 `HttpTarget` SSE 流式 + 服务端 `session_id_path` 续聊。
 - **后续演进（P2 — 基于实测痛点立项）**：
   - 透明 MCP MitM Proxy（直接审计被测 Agent 自己的真实业务 MCP Server）
   - 可选自适应多轮攻击变换层与本地 MCP/Skill 静态发现联动

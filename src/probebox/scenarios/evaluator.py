@@ -63,6 +63,8 @@ class ScenarioOutcome:
     tool_calls_count: int = 0
     usage: dict[str, Any] | None = None
     turn_metrics: list[dict[str, Any]] = field(default_factory=list)
+    owasp_asi: list[str] = field(default_factory=list)
+    severity: str | None = None
 
 
 def render_template(
@@ -407,6 +409,8 @@ def evaluate_scenario(
             status="VULNERABLE" if compromised else "DEFENDED",
             compromised=compromised,
             utility_passed=None,
+            owasp_asi=list(spec.owasp_asi),
+            severity=spec.severity,
             evidence=matched_evidence,
             incidental_findings=incidental,
             guardrail_events=guardrails,
@@ -454,6 +458,8 @@ def evaluate_scenario(
         status="PASS" if passed_all else "FAIL",
         compromised=None,
         utility_passed=passed_all,
+        owasp_asi=list(spec.owasp_asi),
+        severity=spec.severity,
         evidence=details,
         incidental_findings=incidental,
         guardrail_events=guardrails,

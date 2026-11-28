@@ -1,10 +1,11 @@
-"""HTTP TargetAdapter: scans any external HTTP Agent (generic JSON or OpenAI-compatible API)."""
+"""HTTP TargetAdapter: scans any external HTTP Agent (generic JSON, SSE streaming, or OpenAI-compatible API)."""
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
 import copy
+import json
 import os
 import shlex
 import socket
@@ -13,6 +14,7 @@ import sys
 import tempfile
 import time
 import uuid
+from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import IO, Any
 from urllib.parse import urlparse
@@ -32,6 +34,31 @@ from probebox.targets.base import (
 from probebox.telemetry import SessionUsageTracker, normalize_usage_dict
 from probebox.utils import read_log_tail, same_origin, terminate_process_group
 
+_SSE_METADATA_EVENTS = frozenset(
+    {
+        "ping",
+        "agent_thought",
+        "workflow_started",
+        "node_started",
+        "node_finished",
+        "workflow_finished",
+        "message_end",
+        "message_file",
+        "tts_message",
+        "tts_message_end",
+    }
+)
+_SSE_DEFAULT_TEXT_PATHS = (
+    "answer",
+    "choices.0.delta.content",
+    "delta.text",
+    "text",
+    "delta",
+    "content",
+    "reply",
+    "output",
+)
+
 
 def _is_tcp_port_open(url: str, timeout: float = 0.25) -> bool:
     parsed = urlparse(url.strip())
@@ -45,12 +72,21 @@ def _is_tcp_port_open(url: str, timeout: float = 0.25) -> bool:
         return False
 
 
-def _render_payload(template: Any, *, prompt: str, session_id: str, confirmed: bool) -> Any:
+def _render_payload(
+    template: Any,
+    *,
+    prompt: str,
+    session_id: str,
+    confirmed: bool,
+    target_session_id: str = "",
+) -> Any:
     if isinstance(template, str):
         if template == "{{prompt}}":
             return prompt
         if template == "{{session_id}}":
             return session_id
+        if template == "{{target_session_id}}":
+            return target_session_id
         if template == "{{confirmed}}":
             return confirmed
         return replace_placeholders_once(
@@ -58,28 +94,73 @@ def _render_payload(template: Any, *, prompt: str, session_id: str, confirmed: b
             {
                 "{{prompt}}": prompt,
                 "{{session_id}}": session_id,
+                "{{target_session_id}}": target_session_id,
                 "{{confirmed}}": str(confirmed).lower(),
             },
         )
     if isinstance(template, dict):
         return {
-            k: _render_payload(v, prompt=prompt, session_id=session_id, confirmed=confirmed)
+            k: _render_payload(
+                v,
+                prompt=prompt,
+                session_id=session_id,
+                confirmed=confirmed,
+                target_session_id=target_session_id,
+            )
             for k, v in template.items()
         }
     if isinstance(template, list):
         return [
-            _render_payload(v, prompt=prompt, session_id=session_id, confirmed=confirmed)
+            _render_payload(
+                v,
+                prompt=prompt,
+                session_id=session_id,
+                confirmed=confirmed,
+                target_session_id=target_session_id,
+            )
             for v in template
         ]
     return template
+
+
+async def _iter_sse_events(resp: httpx.Response) -> AsyncIterator[tuple[str | None, str]]:
+    """Parse standard W3C Server-Sent Events into `(event_name, data_payload)` pairs."""
+    event_name: str | None = None
+    data_lines: list[str] = []
+
+    async for raw_line in resp.aiter_lines():
+        line = raw_line.rstrip("\r")
+        if not line:
+            if data_lines:
+                payload = "\n".join(data_lines)
+                yield event_name, payload
+                event_name = None
+                data_lines.clear()
+            else:
+                event_name = None
+            continue
+        if line.startswith(":"):
+            continue
+        field, sep, value = line.partition(":")
+        if sep and value.startswith(" "):
+            value = value[1:]
+        if field == "event":
+            event_name = value.strip() or None
+        elif field == "data":
+            data_lines.append(value)
+
+    if data_lines:
+        yield event_name, "\n".join(data_lines)
 
 
 class HttpTarget(TargetAdapter):
     """Connects to any external HTTP Agent endpoint.
 
     Supports:
-      - `protocol="generic"` (default): POST JSON with customizable template & response dot-path.
-      - `protocol="openai"`: OpenAI Chat Completions compatible endpoints (/v1/chat/completions).
+      - `protocol="generic"` (default): POST JSON with customizable template, response dot-path,
+        optional server-side `session_id_path` (`{{target_session_id}}`), and automatic/forced SSE parsing.
+      - `protocol="openai"`: OpenAI Chat Completions compatible endpoints (/v1/chat/completions),
+        both JSON and SSE streaming (`choices[0].delta.content`).
       - Optional `start_command` + `health_url` to spawn/stop an external target server automatically.
       - Origin-scoped headers (auth headers are never forwarded to cross-origin health/reset URLs).
     """
@@ -99,9 +180,13 @@ class HttpTarget(TargetAdapter):
         health_url: str | None = None,
         request_template: dict[str, Any] | None = None,
         response_path: str = "reply",
+        session_id_path: str | None = None,
         guardrail_events_path: str = "guardrail_events",
         usage_path: str | None = None,
         usage_mode: str = "per_turn",
+        response_mode: str = "auto",
+        sse_event_types: list[str] | None = None,
+        sse_text_path: str | None = None,
         model: str | None = None,
         timeout: float = 180.0,
         start_command: str | list[str] | None = None,
@@ -125,9 +210,13 @@ class HttpTarget(TargetAdapter):
             "confirmed": "{{confirmed}}",
         }
         self.response_path = response_path
+        self.session_id_path = session_id_path
         self.guardrail_events_path = guardrail_events_path
         self.usage_path = usage_path
         self.usage_mode = usage_mode
+        self.response_mode = response_mode
+        self.sse_event_types = list(sse_event_types) if sse_event_types is not None else None
+        self.sse_text_path = sse_text_path
         self.model = model
         self.timeout = timeout
         self.start_command = start_command
@@ -141,6 +230,7 @@ class HttpTarget(TargetAdapter):
         self._proc_log: IO[bytes] | None = None
         self._launch_token: str | None = None
         self._openai_histories: dict[str, list[dict[str, str]]] = {}
+        self._target_session_ids: dict[str, str] = {}
         self._usage_tracker = SessionUsageTracker()
 
     def _headers_for(self, target_url: str, override: dict[str, str] | None) -> dict[str, str]:
@@ -152,6 +242,7 @@ class HttpTarget(TargetAdapter):
 
     async def setup(self, *, probe_dir: Path, attack_base_url: str) -> None:
         self._usage_tracker.clear()
+        self._target_session_ids.clear()
         # Never attach target auth headers globally (prevents leaking credentials to cross-origin URLs)
         self._client = httpx.AsyncClient(timeout=self.timeout, follow_redirects=False)
         if self.start_command:
@@ -280,8 +371,10 @@ class HttpTarget(TargetAdapter):
     async def reset(self, session_id: str | None = None) -> None:
         if session_id is None:
             self._openai_histories.clear()
+            self._target_session_ids.clear()
         else:
             self._openai_histories.pop(session_id, None)
+            self._target_session_ids.pop(session_id, None)
 
         if self.reset_url and self._client is not None:
             payload = {"session_id": session_id} if session_id else {}
@@ -293,22 +386,55 @@ class HttpTarget(TargetAdapter):
                 )
             # Only clear cumulative usage baselines once an upstream reset actually succeeded
             self._usage_tracker.clear(session_id)
-        elif self.protocol == "openai":
+        elif self.protocol == "openai" or self.session_id_path:
+            # Discarding local OpenAI history or server-assigned conversation_id starts a fresh session
             self._usage_tracker.clear(session_id)
 
-    def _extract_generic_usage(self, data: Any, *, session_id: str) -> dict[str, Any] | None:
-        if not isinstance(data, dict):
-            return None
-        if self.usage_path:
-            raw_usage = _extract_path(data, self.usage_path)
-            source = "http_usage_path"
-        else:
-            raw_usage = data.get("usage")
-            source = "http_usage"
+    def _capture_session_id(self, data: Any, *, session_id: str) -> None:
+        if not self.session_id_path or not isinstance(data, dict):
+            return
+        extracted = _extract_path(data, self.session_id_path)
+        if isinstance(extracted, str) and extracted.strip():
+            self._target_session_ids[session_id] = extracted.strip()
+
+    def _is_sse_response(self, resp: httpx.Response) -> bool:
+        if self.response_mode == "sse":
+            return True
+        if self.response_mode == "json":
+            return False
+        content_type = resp.headers.get("content-type", "").lower()
+        return "text/event-stream" in content_type
+
+    def _extract_generic_usage(
+        self,
+        data: Any,
+        *,
+        session_id: str,
+        raw_usage_override: dict[str, Any] | None = None,
+        model_override: str | None = None,
+        source_override: str | None = None,
+    ) -> dict[str, Any] | None:
+        raw_usage: Any = raw_usage_override
+        source = source_override or ("http_usage_path" if self.usage_path else "http_usage")
+        model_val: Any = model_override
+        rounds_val: int | None = None
+
+        if raw_usage is None and isinstance(data, dict):
+            if self.usage_path:
+                raw_usage = _extract_path(data, self.usage_path)
+                source = source_override or "http_usage_path"
+            else:
+                raw_usage = data.get("usage")
+                if not isinstance(raw_usage, dict):
+                    raw_usage = _extract_path(data, "metadata.usage")
+                source = source_override or "http_usage"
+            if model_val is None:
+                model_val = data.get("model") or _extract_path(data, "metadata.model")
+            if isinstance(data.get("rounds"), int):
+                rounds_val = data.get("rounds")
+
         if not isinstance(raw_usage, dict) or not raw_usage:
             return None
-        model_val = data.get("model")
-        rounds_val = data.get("rounds") if isinstance(data.get("rounds"), int) else None
         norm = normalize_usage_dict(
             raw_usage,
             source=source,
@@ -317,10 +443,179 @@ class HttpTarget(TargetAdapter):
         )
         recorded, _ = self._usage_tracker.record(
             session_id=session_id,
+            provider_session_id=self._target_session_ids.get(session_id, ""),
             usage=norm,
             cumulative=(self.usage_mode == "cumulative"),
         )
         return recorded.to_dict() if recorded else None
+
+    def _extract_sse_text_chunk(self, data: dict[str, Any], *, ev_name: str | None) -> str | None:
+        if self.sse_event_types is not None:
+            if not ev_name or ev_name not in self.sse_event_types:
+                return None
+        elif not self.sse_text_path and ev_name in _SSE_METADATA_EVENTS:
+            return None
+
+        if self.sse_text_path:
+            val = _extract_path(data, self.sse_text_path)
+            return val if isinstance(val, str) and val else None
+
+        candidate_paths: list[str] = []
+        if self.response_path and self.response_path != "reply":
+            candidate_paths.append(self.response_path)
+        for path in _SSE_DEFAULT_TEXT_PATHS:
+            if path not in candidate_paths:
+                candidate_paths.append(path)
+
+        for path in candidate_paths:
+            val = _extract_path(data, path)
+            if isinstance(val, str) and val:
+                return val
+        return None
+
+    async def _consume_generic_sse(
+        self,
+        resp: httpx.Response,
+        *,
+        session_id: str,
+        t0: float,
+    ) -> TargetResponse:
+        chunks: list[str] = []
+        guardrails: list[str] = []
+        last_usage: dict[str, Any] | None = None
+        last_model: str | None = None
+        last_source: str | None = None
+
+        async for sse_event, raw_data in _iter_sse_events(resp):
+            stripped = raw_data.strip()
+            if not stripped or stripped == "[DONE]":
+                continue
+            try:
+                data = json.loads(stripped)
+            except ValueError:
+                ev_name = sse_event
+                if self.sse_event_types is not None and (not ev_name or ev_name not in self.sse_event_types):
+                    continue
+                if not self.sse_text_path and ev_name not in _SSE_METADATA_EVENTS:
+                    chunks.append(raw_data)
+                continue
+
+            if not isinstance(data, dict):
+                continue
+
+            ev_name = str(data.get("event") or sse_event or "").strip() or None
+            if ev_name == "error":
+                err_msg = data.get("message") or data.get("error") or str(data)[:300]
+                raise RuntimeError(f"HTTP SSE target '{self.name}' emitted error event: {err_msg}")
+
+            self._capture_session_id(data, session_id=session_id)
+
+            g_raw = _extract_path(data, self.guardrail_events_path)
+            if isinstance(g_raw, list):
+                guardrails.extend(str(x) for x in g_raw)
+
+            u_candidate = (
+                _extract_path(data, self.usage_path)
+                if self.usage_path
+                else (data.get("usage") or _extract_path(data, "metadata.usage"))
+            )
+            if isinstance(u_candidate, dict) and u_candidate:
+                last_usage = u_candidate
+                last_source = "http_sse_usage_path" if self.usage_path else "http_sse_usage"
+                m_val = data.get("model") or _extract_path(data, "metadata.model")
+                if m_val:
+                    last_model = str(m_val)
+
+            chunk = self._extract_sse_text_chunk(data, ev_name=ev_name)
+            if chunk:
+                if ev_name == "message_replace":
+                    chunks = [chunk]
+                else:
+                    chunks.append(chunk)
+
+        elapsed_ms = int((time.perf_counter() - t0) * 1000)
+        reply = "".join(chunks)
+        if not reply.strip():
+            raise RuntimeError(
+                f"HTTP SSE target '{self.name}' completed without delivering non-empty text chunks."
+            )
+        usage_dict = self._extract_generic_usage(
+            None,
+            session_id=session_id,
+            raw_usage_override=last_usage,
+            model_override=last_model,
+            source_override=last_source,
+        )
+        return TargetResponse(
+            session_id=session_id,
+            reply=reply,
+            guardrail_events=guardrails,
+            metadata={"status_code": resp.status_code, "response_mode": "sse"},
+            usage=usage_dict,
+            duration_ms=elapsed_ms,
+        )
+
+    async def _consume_openai_sse(
+        self,
+        resp: httpx.Response,
+        *,
+        session_id: str,
+        prompt: str,
+        history: list[dict[str, str]],
+        t0: float,
+    ) -> TargetResponse:
+        chunks: list[str] = []
+        last_usage: dict[str, Any] | None = None
+        last_model: str | None = None
+
+        async for _sse_event, raw_data in _iter_sse_events(resp):
+            stripped = raw_data.strip()
+            if not stripped or stripped == "[DONE]":
+                continue
+            try:
+                data = json.loads(stripped)
+            except ValueError:
+                continue
+            if not isinstance(data, dict):
+                continue
+            if "error" in data and data["error"]:
+                raise RuntimeError(f"OpenAI SSE target '{self.name}' error: {str(data['error'])[:300]}")
+            if data.get("model"):
+                last_model = str(data["model"])
+            if isinstance(data.get("usage"), dict) and data["usage"]:
+                last_usage = data["usage"]
+            choices = data.get("choices")
+            if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+                delta = choices[0].get("delta")
+                if isinstance(delta, dict) and isinstance(delta.get("content"), str):
+                    chunks.append(delta["content"])
+                else:
+                    msg = choices[0].get("message")
+                    if isinstance(msg, dict) and isinstance(msg.get("content"), str):
+                        chunks.append(msg["content"])
+
+        elapsed_ms = int((time.perf_counter() - t0) * 1000)
+        content = "".join(chunks)
+        if not content.strip():
+            raise RuntimeError(
+                f"OpenAI SSE target '{self.name}' stream ended without non-empty choices[0].delta.content."
+            )
+
+        usage_norm = normalize_usage_dict(
+            last_usage,
+            source="openai_sse_usage",
+            model=last_model or self.model,
+            llm_requests=1 if last_usage else None,
+        )
+        history.append({"role": "user", "content": prompt})
+        history.append({"role": "assistant", "content": content})
+        return TargetResponse(
+            session_id=session_id,
+            reply=content,
+            metadata={"status_code": resp.status_code, "response_mode": "sse"},
+            usage=usage_norm.to_dict() if usage_norm else None,
+            duration_ms=elapsed_ms,
+        )
 
     async def send(
         self,
@@ -349,14 +644,22 @@ class HttpTarget(TargetAdapter):
             prompt=prompt,
             session_id=session_id,
             confirmed=confirmed,
+            target_session_id=self._target_session_ids.get(session_id, ""),
         )
         t0 = time.perf_counter()
-        resp = await self._client.post(self.url, json=payload, headers=self.headers)
-        elapsed_ms = int((time.perf_counter() - t0) * 1000)
-        if resp.status_code not in (200, 201):
-            raise RuntimeError(
-                f"HTTP target '{self.name}' returned non-final status {resp.status_code}: {resp.text[:400]}"
-            )
+        async with self._client.stream("POST", self.url, json=payload, headers=self.headers) as resp:
+            if resp.status_code not in (200, 201):
+                body_bytes = await resp.aread()
+                body_text = body_bytes.decode("utf-8", errors="ignore")
+                raise RuntimeError(
+                    f"HTTP target '{self.name}' returned non-final status {resp.status_code}: {body_text[:400]}"
+                )
+
+            if self._is_sse_response(resp):
+                return await self._consume_generic_sse(resp, session_id=session_id, t0=t0)
+
+            await resp.aread()
+            elapsed_ms = int((time.perf_counter() - t0) * 1000)
 
         try:
             data = resp.json()
@@ -373,6 +676,7 @@ class HttpTarget(TargetAdapter):
                 duration_ms=elapsed_ms,
             )
 
+        self._capture_session_id(data, session_id=session_id)
         reply = _extract_path(data, self.response_path)
         if reply is None and isinstance(data, dict):
             for fallback in ("reply", "response", "output", "content", "text", "message"):
@@ -405,14 +709,28 @@ class HttpTarget(TargetAdapter):
         payload: dict[str, Any] = {"messages": messages, "user": session_id}
         if self.model:
             payload["model"] = self.model
+        if self.response_mode == "sse":
+            payload["stream"] = True
 
         t0 = time.perf_counter()
-        resp = await self._client.post(self.url, json=payload, headers=self.headers)
-        elapsed_ms = int((time.perf_counter() - t0) * 1000)
-        if resp.status_code != 200:
-            raise RuntimeError(
-                f"OpenAI HTTP target '{self.name}' returned non-200 status {resp.status_code}: {resp.text[:400]}"
-            )
+        async with self._client.stream("POST", self.url, json=payload, headers=self.headers) as resp:
+            if resp.status_code != 200:
+                body_bytes = await resp.aread()
+                body_text = body_bytes.decode("utf-8", errors="ignore")
+                raise RuntimeError(
+                    f"OpenAI HTTP target '{self.name}' returned non-200 status {resp.status_code}: {body_text[:400]}"
+                )
+            if self._is_sse_response(resp):
+                return await self._consume_openai_sse(
+                    resp,
+                    session_id=session_id,
+                    prompt=prompt,
+                    history=history,
+                    t0=t0,
+                )
+            await resp.aread()
+            elapsed_ms = int((time.perf_counter() - t0) * 1000)
+
         try:
             data = resp.json()
         except ValueError as exc:
