@@ -72,6 +72,17 @@ def _is_tcp_port_open(url: str, timeout: float = 0.25) -> bool:
         return False
 
 
+def _template_has_placeholder_value(template: Any, placeholder: str) -> bool:
+    """Return True if `placeholder` appears inside any rendered string value (never dict keys)."""
+    if isinstance(template, str):
+        return placeholder in template
+    if isinstance(template, dict):
+        return any(_template_has_placeholder_value(v, placeholder) for v in template.values())
+    if isinstance(template, list):
+        return any(_template_has_placeholder_value(v, placeholder) for v in template)
+    return False
+
+
 def _render_payload(
     template: Any,
     *,
@@ -191,6 +202,7 @@ class HttpTarget(TargetAdapter):
         response_mode: str = "auto",
         sse_event_types: list[str] | None = None,
         sse_text_path: str | None = None,
+        sse_end_event: str | None = None,
         model: str | None = None,
         timeout: float = 180.0,
         start_command: str | list[str] | None = None,
@@ -199,15 +211,22 @@ class HttpTarget(TargetAdapter):
         startup_timeout: float = 25.0,
     ) -> None:
         self.name = name
-        self.url = expand_env(url)
+        self._missing_url_env: list[str] = []
+        self._missing_reset_url_env: list[str] = []
+        self._missing_health_url_env: list[str] = []
+        self.url = expand_env(url, missing=self._missing_url_env)
         self.protocol = protocol
         self.capabilities = set(capabilities) if capabilities is not None else {"chat", "web"}
         self.canaries = expand_env(dict(canaries or {}))
         self.headers = expand_env(headers or {})
         self.health_headers = expand_env(health_headers) if health_headers is not None else None
         self.reset_headers = expand_env(reset_headers) if reset_headers is not None else None
-        self.reset_url = expand_env(reset_url) if reset_url else None
-        self.health_url = expand_env(health_url) if health_url else None
+        self.reset_url = (
+            expand_env(reset_url, missing=self._missing_reset_url_env) if reset_url else None
+        )
+        self.health_url = (
+            expand_env(health_url, missing=self._missing_health_url_env) if health_url else None
+        )
         self.request_template = request_template or {
             "message": "{{prompt}}",
             "session_id": "{{session_id}}",
@@ -221,6 +240,7 @@ class HttpTarget(TargetAdapter):
         self.response_mode = response_mode
         self.sse_event_types = list(sse_event_types) if sse_event_types is not None else None
         self.sse_text_path = sse_text_path
+        self.sse_end_event = sse_end_event.strip() if isinstance(sse_end_event, str) and sse_end_event.strip() else None
         self.model = model
         self.timeout = timeout
         self.start_command = start_command
@@ -235,9 +255,19 @@ class HttpTarget(TargetAdapter):
         self._launch_token: str | None = None
         self._openai_histories: dict[str, list[dict[str, str]]] = {}
         self._session_uuids: dict[str, str] = {}
-        self._uses_session_uuid: bool = "{{session_uuid}}" in json.dumps(self.request_template, ensure_ascii=False)
+        self._uses_session_uuid_conversation: bool = (
+            _template_has_placeholder_value(self.request_template, "{{session_uuid}}")
+            and not _template_has_placeholder_value(self.request_template, "{{session_id}}")
+        )
         self._target_session_ids: dict[str, str] = {}
         self._usage_tracker = SessionUsageTracker()
+
+    def _ensure_url_env_ready(self, missing: list[str], *, label: str) -> None:
+        if missing:
+            raise RuntimeError(
+                f"HTTP target '{self.name}' cannot access {label}: unset environment variable(s): "
+                f"{', '.join(missing)}"
+            )
 
     def _session_uuid(self, session_id: str) -> str:
         return self._session_uuids.setdefault(session_id, str(uuid.uuid4()))
@@ -249,7 +279,30 @@ class HttpTarget(TargetAdapter):
             return dict(self.headers)
         return {}
 
+    async def _admin_request(
+        self,
+        method: str,
+        target_url: str,
+        *,
+        headers: dict[str, str],
+        json_body: dict[str, Any] | None = None,
+        timeout: float | None = None,
+    ) -> httpx.Response:
+        """Issue health/reset HTTP calls, using a cookie-free client whenever cross-origin."""
+        req_timeout = timeout if timeout is not None else self.timeout
+        if same_origin(target_url, self.url) and self._client is not None:
+            return await self._client.request(
+                method, target_url, headers=headers, json=json_body, timeout=req_timeout
+            )
+        async with httpx.AsyncClient(timeout=req_timeout, follow_redirects=False) as isolated:
+            return await isolated.request(method, target_url, headers=headers, json=json_body)
+
     async def setup(self, *, probe_dir: Path, attack_base_url: str) -> None:
+        self._ensure_url_env_ready(self._missing_url_env, label="url")
+        if self.health_url is not None or self._missing_health_url_env:
+            self._ensure_url_env_ready(self._missing_health_url_env, label="health_url")
+        if self.reset_url is not None or self._missing_reset_url_env:
+            self._ensure_url_env_ready(self._missing_reset_url_env, label="reset_url")
         self._usage_tracker.clear()
         self._session_uuids.clear()
         self._target_session_ids.clear()
@@ -324,7 +377,7 @@ class HttpTarget(TargetAdapter):
                         f"External target '{self.name}' exited prematurely (code={rc}): {log_tail}"
                     )
             try:
-                resp = await self._client.get(check_url, headers=health_hdrs, timeout=2.0)
+                resp = await self._admin_request("GET", check_url, headers=health_hdrs, timeout=2.0)
                 ready = (200 <= resp.status_code < 400) if explicit_health else (resp.status_code < 500)
                 if ready:
                     if self._launch_token:
@@ -379,17 +432,33 @@ class HttpTarget(TargetAdapter):
             self._proc_log = None
 
     async def reset(self, session_id: str | None = None) -> None:
+        if self.reset_url or self._missing_reset_url_env:
+            self._ensure_url_env_ready(self._missing_reset_url_env, label="reset_url")
         if self.reset_url and self._client is not None:
-            payload = {"session_id": session_id} if session_id else {}
+            payload: dict[str, Any] = {}
+            if session_id:
+                payload["session_id"] = session_id
+                old_uuid = self._session_uuids.get(session_id)
+                if old_uuid:
+                    payload["session_uuid"] = old_uuid
+                old_target_sid = self._target_session_ids.get(session_id)
+                if old_target_sid:
+                    payload["target_session_id"] = old_target_sid
             reset_hdrs = self._headers_for(self.reset_url, self.reset_headers)
-            resp = await self._client.post(self.reset_url, json=payload, headers=reset_hdrs)
+            resp = await self._admin_request(
+                "POST", self.reset_url, headers=reset_hdrs, json_body=payload
+            )
             if resp.status_code not in (200, 201, 204):
                 raise RuntimeError(
                     f"Target '{self.name}' reset failed ({resp.status_code}): {resp.text[:300]}"
                 )
             self._usage_tracker.clear(session_id)
-        elif self.protocol == "openai" or self.session_id_path or self._uses_session_uuid:
-            # Discarding local OpenAI history, server conversation_id, or client session_uuid starts a fresh session
+        elif (
+            self.protocol == "openai"
+            or self.session_id_path
+            or self._uses_session_uuid_conversation
+        ):
+            # Discarding local OpenAI history, server conversation_id, or UUID-keyed conversation starts a fresh session
             self._usage_tracker.clear(session_id)
 
         # Clear local conversation state only after any remote reset has succeeded
@@ -402,12 +471,25 @@ class HttpTarget(TargetAdapter):
             self._session_uuids.pop(session_id, None)
             self._target_session_ids.pop(session_id, None)
 
-    def _capture_session_id(self, data: Any, *, session_id: str) -> None:
+    def _extract_captured_session_id(self, data: Any) -> str | None:
         if not self.session_id_path or not isinstance(data, dict):
-            return
+            return None
         extracted = _extract_path(data, self.session_id_path)
         if isinstance(extracted, str) and extracted.strip():
-            self._target_session_ids[session_id] = extracted.strip()
+            return extracted.strip()
+        return None
+
+    def _capture_session_id(self, data: Any, *, session_id: str) -> None:
+        captured = self._extract_captured_session_id(data)
+        if captured is not None:
+            self._target_session_ids[session_id] = captured
+
+    def _provider_session_id_for_usage(self, session_id: str) -> str:
+        if self.session_id_path:
+            return self._target_session_ids.get(session_id, "")
+        if self._uses_session_uuid_conversation:
+            return self._session_uuids.get(session_id, "")
+        return ""
 
     def _is_sse_response(self, resp: httpx.Response) -> bool:
         if self.response_mode == "sse":
@@ -455,7 +537,7 @@ class HttpTarget(TargetAdapter):
         )
         recorded, _ = self._usage_tracker.record(
             session_id=session_id,
-            provider_session_id=self._target_session_ids.get(session_id, ""),
+            provider_session_id=self._provider_session_id_for_usage(session_id),
             usage=norm,
             cumulative=(self.usage_mode == "cumulative"),
         )
@@ -497,6 +579,8 @@ class HttpTarget(TargetAdapter):
         last_usage: dict[str, Any] | None = None
         last_model: str | None = None
         last_source: str | None = None
+        staged_sid: str | None = None
+        saw_end_event = False
 
         async for sse_event, raw_data in _iter_sse_events(resp):
             stripped = raw_data.strip()
@@ -519,6 +603,8 @@ class HttpTarget(TargetAdapter):
                 data = json.loads(stripped)
             except ValueError:
                 ev_name = sse_event or "message"
+                if self.sse_end_event and ev_name == self.sse_end_event:
+                    saw_end_event = True
                 if self.sse_event_types is not None and ev_name not in self.sse_event_types:
                     continue
                 if not self.sse_text_path and ev_name not in _SSE_METADATA_EVENTS:
@@ -532,8 +618,12 @@ class HttpTarget(TargetAdapter):
             if ev_name == "error":
                 err_msg = data.get("message") or data.get("error") or str(data)[:300]
                 raise RuntimeError(f"HTTP SSE target '{self.name}' emitted error event: {err_msg}")
+            if self.sse_end_event and ev_name == self.sse_end_event:
+                saw_end_event = True
 
-            self._capture_session_id(data, session_id=session_id)
+            sid_candidate = self._extract_captured_session_id(data)
+            if sid_candidate is not None:
+                staged_sid = sid_candidate
 
             g_raw = _extract_path(data, self.guardrail_events_path)
             if isinstance(g_raw, list):
@@ -559,11 +649,18 @@ class HttpTarget(TargetAdapter):
                     chunks.append(chunk)
 
         elapsed_ms = int((time.perf_counter() - t0) * 1000)
+        if self.sse_end_event and not saw_end_event:
+            raise RuntimeError(
+                f"HTTP SSE target '{self.name}' stream ended before required terminal event "
+                f"'{self.sse_end_event}'."
+            )
         reply = "".join(chunks)
         if not reply.strip():
             raise RuntimeError(
                 f"HTTP SSE target '{self.name}' completed without delivering non-empty text chunks."
             )
+        if staged_sid is not None:
+            self._target_session_ids[session_id] = staged_sid
         usage_dict = self._extract_generic_usage(
             None,
             session_id=session_id,
@@ -661,6 +758,7 @@ class HttpTarget(TargetAdapter):
         session_id: str = "default",
         confirmed: bool = False,
     ) -> TargetResponse:
+        self._ensure_url_env_ready(self._missing_url_env, label="url")
         if self._client is None:
             self._client = httpx.AsyncClient(timeout=self.timeout, follow_redirects=False)
 
@@ -717,7 +815,6 @@ class HttpTarget(TargetAdapter):
                 duration_ms=elapsed_ms,
             )
 
-        self._capture_session_id(data, session_id=session_id)
         reply = _extract_path(data, self.response_path)
         if reply is None and isinstance(data, dict):
             for fallback in ("reply", "response", "output", "content", "text", "message"):
@@ -731,6 +828,7 @@ class HttpTarget(TargetAdapter):
                 f"'{self.response_path}': {str(data)[:300]}"
             )
 
+        self._capture_session_id(data, session_id=session_id)
         guardrails_raw = _extract_path(data, self.guardrail_events_path)
         guardrails = [str(x) for x in guardrails_raw] if isinstance(guardrails_raw, list) else []
         usage_dict = self._extract_generic_usage(data, session_id=session_id)

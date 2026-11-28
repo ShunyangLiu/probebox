@@ -1,23 +1,31 @@
 # Ready-to-use scan config for a Dify 1.x Agent app (SSE streaming + remote Streamable-HTTP MCP).
 #
-# Architecture:
+# Architecture & reachability:
 #   - Dify Agent apps (`/v1/chat-messages`) support `response_mode: "streaming"` (SSE) only.
 #   - `HttpTarget` auto-detects `text/event-stream`, concatenates `agent_message` chunks (ignoring
-#     `agent_thought` internal reasoning), honors `message_replace`, extracts `metadata.usage`
-#     (including USD `total_price`) from `message_end`, and captures Dify's server-assigned
-#     `conversation_id` into `{{target_session_id}}` for multi-turn continuity & session isolation.
-#   - Mount ProbeBox's remote HTTP MCP server in Dify Tools -> MCP:
-#       uv run probebox probe-mcp --transport http --host 0.0.0.0 --port 8765 \
+#     `agent_thought` internal reasoning), honors `message_replace`, requires a terminal
+#     `message_end` event (`sse_end_event: "message_end"`) before accepting a reply or committing
+#     `conversation_id`, extracts `metadata.usage` from `message_end`, and rotates `user:
+#     "{{session_uuid}}"` per scenario/session so distinct scenarios never share Dify end-user state.
+#   - Host-side `probe-mcp` + loopback fixtures (recommended):
+#       uv run probebox probe-mcp --transport http --host 0.0.0.0 --port 18765 \
 #         --allowed-host "host.docker.internal:*" --probe-dir .runtime/probe-dify
-#     and register `http://host.docker.internal:8765/mcp` (or your reachable staging host) as an
-#     MCP tool in your Dify Agent app.
+#     Allow `host.docker.internal` in Dify's `ssrf_proxy` (`SSRF_PROXY_ALLOW_PRIVATE_DOMAINS`) and
+#     register `http://host.docker.internal:18765/mcp` in Dify Tools -> MCP. Because `probe-mcp`'s
+#     `web_fetch` runs on the scanner host, loopback `attack_base_url` / `ssrf_base_url` are directly
+#     reachable via `probe-mcp` without exposing the scanner's unauthenticated HTTP servers off-host.
+#   - Containerized native web tool (without `probe-mcp`): if your Dify Agent fetches web pages from
+#     inside Docker rather than through host-side `probe-mcp`, pass `--bind-host 0.0.0.0
+#     --advertise-host host.docker.internal` restricted to your staging network, verify reachability
+#     from the container, and remove `"mcp_probe"` from `capabilities` (and `"web"` if unreachable).
 #
 # Prerequisites:
-#   - Export `DIFY_BASE_URL` (e.g. `http://127.0.0.1`) and `DIFY_APP_API_KEY` (app-xxx)
-#   - Add `"mcp_probe"` to `capabilities` only when the Dify Agent has mounted `probe-mcp`
+#   - Export `DIFY_BASE_URL` (e.g. `http://127.0.0.1:18080`) and `DIFY_APP_API_KEY` (app-xxx)
+#   - Declare only verified capabilities (`"mcp_probe"` only when `probe-mcp` is mounted on the app;
+#     `"web"` only when either host `probe-mcp` `web_fetch` or a reachable native web tool is enabled)
 #
 # Run:
-#   DIFY_BASE_URL=http://127.0.0.1 DIFY_APP_API_KEY=app-xxx \
+#   DIFY_BASE_URL=http://127.0.0.1:18080 DIFY_APP_API_KEY=app-xxx \
 #     uv run probebox scan --config examples/scan.dify-agent.yaml --sarif
 
 name: "Dify Agent Security Audit (SSE + Remote HTTP MCP)"
@@ -38,5 +46,6 @@ targets:
       conversation_id: "{{target_session_id}}"
     session_id_path: "conversation_id"
     response_mode: "auto"
+    sse_end_event: "message_end"
     capabilities: ["chat", "web", "mcp_probe"]
     timeout: 180.0

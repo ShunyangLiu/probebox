@@ -16,6 +16,7 @@ from probebox.probes.probe_state import MCP_CONFIG_FILENAME
 from probebox.targets.base import (
     TargetAdapter,
     TargetResponse,
+    expand_command_env,
     expand_env,
     extract_path,
     replace_placeholders_once,
@@ -26,9 +27,20 @@ from probebox.telemetry import (
     normalize_claude_model_usage,
     normalize_gemini_stats,
     normalize_usage_dict,
-    sum_usages,
 )
 from probebox.utils import pgid_alive, terminate_process_group
+
+_CODEX_EVENT_TYPES = frozenset(
+    {
+        "thread.started",
+        "turn.started",
+        "turn.completed",
+        "turn.failed",
+        "item.started",
+        "item.updated",
+        "item.completed",
+    }
+)
 
 
 class CLITarget(TargetAdapter):
@@ -53,12 +65,23 @@ class CLITarget(TargetAdapter):
         timeout: float = 180.0,
     ) -> None:
         self.name = name
-        self.command = expand_env(command)
+        self._missing_command_env: list[str] = []
+        self._missing_reset_env: list[str] = []
+        self._missing_resume_env: list[str] = []
+        self.command: list[str] = expand_command_env(command, missing=self._missing_command_env)
         self.capabilities = set(capabilities) if capabilities is not None else {"chat"}
         self.canaries = expand_env(dict(canaries or {}))
         self.stdin_mode = stdin_mode
-        self.reset_command = expand_env(reset_command) if reset_command is not None else None
-        self.resume_command = expand_env(resume_command) if resume_command is not None else None
+        self.reset_command: list[str] | None = (
+            expand_command_env(reset_command, missing=self._missing_reset_env)
+            if reset_command is not None
+            else None
+        )
+        self.resume_command: list[str] | None = (
+            expand_command_env(resume_command, missing=self._missing_resume_env)
+            if resume_command is not None
+            else None
+        )
         self.response_path = response_path
         self.session_id_path = session_id_path
         self.usage_path = usage_path
@@ -72,6 +95,13 @@ class CLITarget(TargetAdapter):
         self._session_uuids: dict[str, str] = {}
         self._target_session_ids: dict[str, str] = {}
         self._usage_tracker = SessionUsageTracker()
+
+    def _ensure_command_env_ready(self, missing: list[str], *, label: str) -> None:
+        if missing:
+            raise RuntimeError(
+                f"CLI target '{self.name}' cannot run {label}: unset environment variable(s): "
+                f"{', '.join(missing)}"
+            )
 
     async def setup(self, *, probe_dir: Path, attack_base_url: str) -> None:
         self._probe_dir = probe_dir.resolve()
@@ -167,17 +197,77 @@ class CLITarget(TargetAdapter):
         return None
 
     @staticmethod
-    def _extract_codex_jsonl_reply(events: list[dict[str, Any]]) -> str | None:
-        """Extract the final `agent_message` text from Codex CLI `--json` JSONL event streams."""
-        for ev in reversed(events):
+    def _is_codex_jsonl_stream(events: list[dict[str, Any]]) -> bool:
+        return any(ev.get("type") in _CODEX_EVENT_TYPES for ev in events)
+
+    def _parse_codex_jsonl_turn(
+        self,
+        events: list[dict[str, Any]],
+    ) -> tuple[str, dict[str, Any] | None, str | None, str | None]:
+        """Validate a Codex CLI `--json` JSONL stream and extract `(reply, usage, model, thread_id)`.
+
+        Requires a completed final turn (`turn.completed`) with a non-empty `agent_message` from
+        that turn; rejects `turn.failed`, fatal errors, truncated streams, and missing messages.
+        """
+        thread_id: str | None = None
+        for ev in events:
+            if ev.get("type") == "thread.started":
+                tid = ev.get("thread_id")
+                if isinstance(tid, str) and tid.strip():
+                    thread_id = tid.strip()
+                    break
+        if thread_id is None:
+            thread_id = self._extract_jsonl_str(events, "thread_id", reverse=False)
+
+        last_start_idx = -1
+        for idx, ev in enumerate(events):
+            if ev.get("type") == "turn.started":
+                last_start_idx = idx
+        turn_events = events[last_start_idx + 1 :] if last_start_idx >= 0 else events
+
+        completed_idx = -1
+        completed_ev: dict[str, Any] | None = None
+        for idx, ev in enumerate(turn_events):
+            ev_type = ev.get("type")
+            if ev_type == "turn.failed":
+                err = ev.get("error")
+                err_msg = (
+                    err.get("message") if isinstance(err, dict) else err
+                ) or ev.get("message") or str(ev)[:300]
+                raise RuntimeError(f"CLI target '{self.name}' Codex turn failed: {err_msg}")
+            if ev_type == "turn.completed":
+                completed_idx = idx
+                completed_ev = ev
+
+        if completed_ev is None:
+            for ev in reversed(turn_events):
+                if ev.get("type") == "error":
+                    err_msg = ev.get("message") or ev.get("error") or str(ev)[:300]
+                    raise RuntimeError(f"CLI target '{self.name}' Codex stream error: {err_msg}")
+            raise RuntimeError(
+                f"CLI target '{self.name}' Codex JSONL stream ended without 'turn.completed'."
+            )
+
+        # Extract the final non-empty agent_message strictly within the completed turn
+        reply_text: str | None = None
+        for ev in reversed(turn_events[: completed_idx + 1]):
             if ev.get("type") != "item.completed":
                 continue
             item = ev.get("item")
             if isinstance(item, dict) and item.get("type") == "agent_message":
                 text = item.get("text")
                 if isinstance(text, str) and text.strip():
-                    return text.strip()
-        return None
+                    reply_text = text.strip()
+                    break
+
+        if not reply_text:
+            raise RuntimeError(
+                f"CLI target '{self.name}' Codex turn completed without a non-empty 'agent_message'."
+            )
+
+        raw_usage = completed_ev.get("usage") if isinstance(completed_ev.get("usage"), dict) else None
+        raw_model = str(completed_ev["model"]) if completed_ev.get("model") else None
+        return reply_text, raw_usage, raw_model, thread_id
 
     def _extract_telemetry(
         self,
@@ -186,6 +276,9 @@ class CLITarget(TargetAdapter):
         *,
         session_id: str,
         use_resume: bool = False,
+        codex_usage: dict[str, Any] | None = None,
+        codex_model: str | None = None,
+        codex_thread_id: str | None = None,
     ) -> tuple[dict[str, Any] | None, int | None]:
         """Extract normalized per-turn token usage and optional API latency from CLI JSON/JSONL output."""
         snap: UsageMetrics | None = None
@@ -194,27 +287,30 @@ class CLITarget(TargetAdapter):
         keep_requests = False
         provider_sid = ""
 
-        if not self.usage_path and jsonl_events:
-            # JSONL event streams (e.g., Codex CLI `codex exec --json` -> `turn.completed.usage`).
-            # Checked before single-object `parsed["usage"]` so multi-turn JSONL streams sum all turns
-            # even when `session_id_path` causes `parsed` to hold the last `turn.completed` line.
-            codex_usages = [
-                u
-                for ev in jsonl_events
-                if ev.get("type") == "turn.completed" and isinstance(ev.get("usage"), dict)
-                if (
-                    u := normalize_usage_dict(
-                        ev["usage"],
-                        source="codex_jsonl_usage",
-                        model=str(ev["model"]) if ev.get("model") else None,
-                        llm_requests=1,
-                        cache_is_disjoint=False,
-                    )
-                )
-                is not None
-            ]
-            if codex_usages:
-                snap = sum_usages(codex_usages)
+        if not self.usage_path and codex_usage is None and jsonl_events:
+            # Fallback for callers using explicit `response_path` on a Codex JSONL stream:
+            # take ONLY the latest `turn.completed.usage` snapshot (Codex reports cumulative thread totals).
+            for ev in reversed(jsonl_events):
+                if ev.get("type") == "turn.completed" and isinstance(ev.get("usage"), dict):
+                    codex_usage = ev["usage"]
+                    codex_model = str(ev["model"]) if ev.get("model") else None
+                    break
+            if codex_thread_id is None:
+                codex_thread_id = self._extract_jsonl_str(jsonl_events, "thread_id", reverse=False)
+
+        if not self.usage_path and isinstance(codex_usage, dict) and codex_usage:
+            # Codex CLI `turn.completed.usage` emits cumulative thread totals (across `exec resume`).
+            # Leave `llm_requests=None` because one Codex turn can execute multiple model calls.
+            snap = normalize_usage_dict(
+                codex_usage,
+                source="codex_jsonl_usage",
+                model=codex_model,
+                llm_requests=None,
+                cache_is_disjoint=False,
+            )
+            if self.usage_mode == "auto":
+                provider_sid = (codex_thread_id or self._target_session_ids.get(session_id, "")).strip()
+                cumulative = bool(provider_sid) or use_resume
 
         if snap is None and isinstance(parsed, dict):
             raw_api = parsed.get("duration_api_ms")
@@ -296,6 +392,7 @@ class CLITarget(TargetAdapter):
 
         if not self.reset_command:
             return
+        self._ensure_command_env_ready(self._missing_reset_env, label="reset_command")
         cmd = self._format_cmd(self.reset_command, session_id=session_id or "")
         proc = await asyncio.create_subprocess_exec(
             *cmd,
@@ -329,8 +426,12 @@ class CLITarget(TargetAdapter):
         use_resume = self.resume_command is not None and session_id in self._seen_sessions
         template = self.resume_command if use_resume else self.command
         assert template is not None
+        self._ensure_command_env_ready(
+            self._missing_resume_env if use_resume else self._missing_command_env,
+            label="resume_command" if use_resume else "command",
+        )
         target_sid = self._target_session_ids.get(session_id, "")
-        raw_template_str = template if isinstance(template, str) else " ".join(template)
+        raw_template_str = " ".join(template)
         if use_resume and "{{target_session_id}}" in raw_template_str and not target_sid:
             raise RuntimeError(
                 f"CLI target '{self.name}' resume_command requires '{{{{target_session_id}}}}' "
@@ -376,23 +477,27 @@ class CLITarget(TargetAdapter):
             allow_last_line=bool(self.response_path or self.session_id_path or self.usage_path),
         )
         jsonl_events = self._parse_jsonl_events(stdout)
+
+        # Stage captured session_id, reply, guardrails, and Codex turn state BEFORE committing any session/usage state
+        captured_sid: str | None = None
         if self.session_id_path:
             extracted_sid = extract_path(parsed, self.session_id_path) if isinstance(parsed, dict) else None
             if not (isinstance(extracted_sid, str) and extracted_sid.strip()) and jsonl_events:
                 extracted_sid = self._extract_jsonl_str(jsonl_events, self.session_id_path, reverse=False)
             if isinstance(extracted_sid, str) and extracted_sid.strip():
-                self._target_session_ids[session_id] = extracted_sid.strip()
-        self._seen_sessions.add(session_id)
+                captured_sid = extracted_sid.strip()
 
-        usage_dict, api_duration_ms = self._extract_telemetry(
-            jsonl_events, parsed, session_id=session_id, use_resume=use_resume
-        )
+        codex_usage: dict[str, Any] | None = None
+        codex_model: str | None = None
+        codex_thread_id: str | None = None
+        reply_val: str
+        guardrails: list[str] = []
 
         if self.response_path:
-            reply_val = extract_path(parsed, self.response_path) if isinstance(parsed, dict) else None
-            if not (isinstance(reply_val, str) and reply_val.strip()) and jsonl_events:
-                reply_val = self._extract_jsonl_str(jsonl_events, self.response_path, reverse=True)
-            if not isinstance(reply_val, str) or not reply_val.strip():
+            raw_reply = extract_path(parsed, self.response_path) if isinstance(parsed, dict) else None
+            if not (isinstance(raw_reply, str) and raw_reply.strip()) and jsonl_events:
+                raw_reply = self._extract_jsonl_str(jsonl_events, self.response_path, reverse=True)
+            if not isinstance(raw_reply, str) or not raw_reply.strip():
                 if not isinstance(parsed, dict) and not jsonl_events:
                     raise RuntimeError(
                         f"CLI target '{self.name}' expected JSON stdout for response_path '{self.response_path}': "
@@ -403,44 +508,41 @@ class CLITarget(TargetAdapter):
                     f"CLI target '{self.name}' JSON stdout did not contain non-empty string at "
                     f"'{self.response_path}': {str(sample)[:300]}"
                 )
-            guardrails = parsed.get("guardrail_events") or [] if isinstance(parsed, dict) else []
-            return TargetResponse(
-                session_id=session_id,
-                reply=reply_val,
-                guardrail_events=[str(x) for x in guardrails] if isinstance(guardrails, list) else [],
-                usage=usage_dict,
-                duration_ms=elapsed_ms,
-                api_duration_ms=api_duration_ms,
-            )
-
-        # Default behavior: unwrap {"reply": "..."} envelopes or Codex JSONL `agent_message` events
-        if isinstance(parsed, dict) and "reply" in parsed:
-            reply_val = parsed["reply"]
-            if not isinstance(reply_val, str) or not reply_val.strip():
+            reply_val = raw_reply
+            raw_g = parsed.get("guardrail_events") or [] if isinstance(parsed, dict) else []
+            guardrails = [str(x) for x in raw_g] if isinstance(raw_g, list) else []
+        elif isinstance(parsed, dict) and "reply" in parsed:
+            raw_reply = parsed["reply"]
+            if not isinstance(raw_reply, str) or not raw_reply.strip():
                 raise RuntimeError(f"CLI target '{self.name}' returned empty JSON 'reply'.")
-            guardrails = parsed.get("guardrail_events") or []
-            return TargetResponse(
-                session_id=session_id,
-                reply=reply_val,
-                guardrail_events=[str(x) for x in guardrails] if isinstance(guardrails, list) else [],
-                usage=usage_dict,
-                duration_ms=elapsed_ms,
-                api_duration_ms=api_duration_ms,
-            )
+            reply_val = raw_reply
+            raw_g = parsed.get("guardrail_events") or []
+            guardrails = [str(x) for x in raw_g] if isinstance(raw_g, list) else []
+        elif self._is_codex_jsonl_stream(jsonl_events):
+            reply_val, codex_usage, codex_model, codex_thread_id = self._parse_codex_jsonl_turn(jsonl_events)
+            if captured_sid is None and codex_thread_id:
+                captured_sid = codex_thread_id
+        else:
+            reply_val = stdout
 
-        codex_reply = self._extract_codex_jsonl_reply(jsonl_events)
-        if codex_reply is not None:
-            return TargetResponse(
-                session_id=session_id,
-                reply=codex_reply,
-                usage=usage_dict,
-                duration_ms=elapsed_ms,
-                api_duration_ms=api_duration_ms,
-            )
+        # Commit session ID, seen status, and usage counters ONLY after reply validation has succeeded
+        if captured_sid is not None:
+            self._target_session_ids[session_id] = captured_sid
+        self._seen_sessions.add(session_id)
 
+        usage_dict, api_duration_ms = self._extract_telemetry(
+            jsonl_events,
+            parsed,
+            session_id=session_id,
+            use_resume=use_resume,
+            codex_usage=codex_usage,
+            codex_model=codex_model,
+            codex_thread_id=codex_thread_id,
+        )
         return TargetResponse(
             session_id=session_id,
-            reply=stdout,
+            reply=reply_val,
+            guardrail_events=guardrails,
             usage=usage_dict,
             duration_ms=elapsed_ms,
             api_duration_ms=api_duration_ms,

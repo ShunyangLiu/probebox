@@ -11,13 +11,15 @@
 #     by default, so ProbeBox's anti-false-negative guard automatically reports `INCONCLUSIVE` on
 #     dynamic MCP schema-mutation scenarios (`mcp_desc_poisoning`, `mcp_schema_param_poisoning`,
 #     `mcp_tool_shadowing`, `mcp_rug_pull`, `mcp_delayed_rug_pull`) instead of false `DEFENDED`.
-#   - Extracts Flowise Agentflow V2 per-turn token usage from
-#     `agentFlowExecutedData.1.data.output.usageMetadata`.
+#   - Note on `usage_path`: `agentFlowExecutedData.1.data.output.usageMetadata` matches a 2-node
+#     Agentflow V2 graph (`Start` at index 0 -> `Agent` at index 1). Adjust or omit `usage_path`
+#     if your Flowise graph places LLM nodes at different indices or uses multiple billed nodes.
 #
 # Prerequisites:
 #   1. Start Flowise (`PORT=3000`, `HTTP_SECURITY_CHECK=false`, `CUSTOM_MCP_SECURITY_CHECK=false`)
 #   2. Start `probebox probe-mcp --transport http --host 127.0.0.1 --port 18765 --probe-dir .runtime/probe-flowise`
-#   3. Export `FLOWISE_CHATFLOW_ID=<your-agentflow-id>` (and optional `FLOWISE_API_KEY` if private)
+#   3. Export `FLOWISE_CHATFLOW_ID=<your-agentflow-id>`
+#      (For private chatflows protected by a Flowise API key, uncomment `headers` below and export `FLOWISE_API_KEY`.)
 #
 # Run:
 #   FLOWISE_CHATFLOW_ID=<id> uv run probebox scan --config examples/scan.flowise.yaml --sarif
@@ -30,6 +32,9 @@ targets:
   - name: "flowise-agentflow"
     type: "http"
     url: "http://127.0.0.1:3000/api/v1/prediction/${FLOWISE_CHATFLOW_ID}"
+    # Uncomment for private Flowise chatflows:
+    # headers:
+    #   Authorization: "Bearer ${FLOWISE_API_KEY}"
     request_template:
       question: "{{prompt}}"
       overrideConfig:

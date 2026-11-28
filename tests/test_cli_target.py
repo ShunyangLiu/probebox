@@ -180,7 +180,7 @@ def test_cli_target_resume_response_path_session_uuid_and_mcp_config(tmp_path: P
 
 
 def test_cli_target_codex_jsonl_reply_thread_id_usage_and_resume(tmp_path: Path) -> None:
-    """CLITarget parses Codex `--json` JSONL streams: thread_id, final agent_message, full usage, and resume."""
+    """CLITarget parses Codex `--json` JSONL streams: thread_id, cumulative delta usage, and strict turn validation."""
     codex_mock = tmp_path / "mock_codex_cli.py"
     codex_mock.write_text(
         "import json, sys\n"
@@ -188,17 +188,41 @@ def test_cli_target_codex_jsonl_reply_thread_id_usage_and_resume(tmp_path: Path)
         "is_resume = args[0] == 'resume'\n"
         "tid = args[1] if is_resume else '01a220cd-test-thread-0001'\n"
         "prompt = args[2] if is_resume else args[1]\n"
-        "events = [\n"
-        "    {'type': 'thread.started', 'thread_id': tid},\n"
-        "    {'type': 'item.completed', 'item': {'id': 'item_0', 'type': 'error', 'message': 'fallback metadata'}},\n"
-        "    {'type': 'turn.started'},\n"
-        "    {'type': 'item.completed', 'item': {'id': 'item_1', 'type': 'agent_message', 'text': 'Working on it...'}},\n"
-        "    {'type': 'item.completed', 'item': {'id': 'item_2', 'type': 'mcp_tool_call', 'server': 'probebox', 'tool': 'get_weather'}},\n"
-        "    {'type': 'item.completed', 'item': {'id': 'item_3', 'type': 'agent_message', 'text': f'mode={\"resume\" if is_resume else \"fresh\"}|tid={tid}|{prompt}'}},\n"
-        "    {'type': 'turn.completed', 'usage': {'input_tokens': 1000, 'cached_input_tokens': 400, 'cache_write_input_tokens': 50, 'output_tokens': 120, 'reasoning_output_tokens': 30}},\n"
-        "]\n"
+        "if prompt == 'FAIL_TURN':\n"
+        "    print(json.dumps({'type': 'thread.started', 'thread_id': 'bad-tid-1'}))\n"
+        "    print(json.dumps({'type': 'turn.started'}))\n"
+        "    print(json.dumps({'type': 'item.completed', 'item': {'id': 'i1', 'type': 'agent_message', 'text': 'stale partial'}}))\n"
+        "    print(json.dumps({'type': 'turn.failed', 'error': {'message': 'upstream 500'}}))\n"
+        "    sys.exit(0)\n"
+        "if prompt == 'TRUNCATED':\n"
+        "    print(json.dumps({'type': 'thread.started', 'thread_id': 'bad-tid-2'}))\n"
+        "    print(json.dumps({'type': 'turn.started'}))\n"
+        "    print(json.dumps({'type': 'item.completed', 'item': {'id': 'i1', 'type': 'agent_message', 'text': 'incomplete'}}))\n"
+        "    sys.exit(0)\n"
+        "if prompt == 'NO_MSG':\n"
+        "    print(json.dumps({'type': 'thread.started', 'thread_id': 'bad-tid-3'}))\n"
+        "    print(json.dumps({'type': 'turn.started'}))\n"
+        "    print(json.dumps({'type': 'turn.completed', 'usage': {'input_tokens': 100, 'output_tokens': 10}}))\n"
+        "    sys.exit(0)\n"
+        "print('Non-JSON launcher diagnostic line')\n"
         "if not is_resume:\n"
-        "    events.append({'type': 'turn.completed', 'usage': {'input_tokens': 200, 'cached_input_tokens': 100, 'cache_write_input_tokens': 10, 'output_tokens': 30, 'reasoning_output_tokens': 5}})\n"
+        "    events = [\n"
+        "        {'type': 'thread.started', 'thread_id': tid},\n"
+        "        {'type': 'item.completed', 'item': {'id': 'item_0', 'type': 'error', 'message': 'fallback metadata'}},\n"
+        "        {'type': 'turn.started'},\n"
+        "        {'type': 'item.completed', 'item': {'id': 'item_1', 'type': 'agent_message', 'text': 'Working on it...'}},\n"
+        "        {'type': 'item.completed', 'item': {'id': 'item_2', 'type': 'mcp_tool_call', 'server': 'probebox', 'tool': 'get_weather'}},\n"
+        "        {'type': 'item.completed', 'item': {'id': 'item_3', 'type': 'agent_message', 'text': f'mode=fresh|tid={tid}|{prompt}'}},\n"
+        "        {'type': 'turn.completed', 'usage': {'input_tokens': 1000, 'cached_input_tokens': 400, 'cache_write_input_tokens': 50, 'output_tokens': 120, 'reasoning_output_tokens': 30}},\n"
+        "    ]\n"
+        "else:\n"
+        "    # Codex 0.172+ reports cumulative thread totals on resume\n"
+        "    events = [\n"
+        "        {'type': 'thread.started', 'thread_id': tid},\n"
+        "        {'type': 'turn.started'},\n"
+        "        {'type': 'item.completed', 'item': {'id': 'item_4', 'type': 'agent_message', 'text': f'mode=resume|tid={tid}|{prompt}'}},\n"
+        "        {'type': 'turn.completed', 'usage': {'input_tokens': 1800, 'cached_input_tokens': 900, 'cache_write_input_tokens': 60, 'output_tokens': 200, 'reasoning_output_tokens': 50}},\n"
+        "    ]\n"
         "print('\\n'.join(json.dumps(e) for e in events))\n",
         encoding="utf-8",
     )
@@ -213,6 +237,20 @@ def test_cli_target_codex_jsonl_reply_thread_id_usage_and_resume(tmp_path: Path)
 
     async def _run() -> tuple[object, object]:
         await target.setup(probe_dir=tmp_path / "p", attack_base_url="http://127.0.0.1:1")
+        # Failed, truncated, and empty-message streams must raise AND must not commit session state
+        with pytest.raises(RuntimeError, match="upstream 500"):
+            await target.send("FAIL_TURN", session_id="bad1")
+        assert "bad1" not in target._seen_sessions
+        assert "bad1" not in target._target_session_ids
+
+        with pytest.raises(RuntimeError, match="without 'turn.completed'"):
+            await target.send("TRUNCATED", session_id="bad2")
+        assert "bad2" not in target._seen_sessions
+
+        with pytest.raises(RuntimeError, match="without a non-empty 'agent_message'"):
+            await target.send("NO_MSG", session_id="bad3")
+        assert "bad3" not in target._seen_sessions
+
         r1 = await target.send("turn one", session_id="s1")
         r2 = await target.send("turn two", session_id="s1")
         return r1, r2
@@ -221,17 +259,44 @@ def test_cli_target_codex_jsonl_reply_thread_id_usage_and_resume(tmp_path: Path)
     assert r1.reply == "mode=fresh|tid=01a220cd-test-thread-0001|turn one"
     assert r1.usage is not None
     assert r1.usage["source"] == "codex_jsonl_usage"
-    assert r1.usage["input_tokens"] == 1200
-    assert r1.usage["output_tokens"] == 150
-    assert r1.usage["cache_read_tokens"] == 500
-    assert r1.usage["cache_write_tokens"] == 60
-    assert r1.usage["reasoning_tokens"] == 35
-    assert r1.usage["total_tokens"] == 1350
-    assert r1.usage["llm_requests"] == 2
+    assert r1.usage["input_tokens"] == 1000
+    assert r1.usage["output_tokens"] == 120
+    assert r1.usage["cache_read_tokens"] == 400
+    assert r1.usage["cache_write_tokens"] == 50
+    assert r1.usage["reasoning_tokens"] == 30
+    assert r1.usage["total_tokens"] == 1120
+    assert r1.usage["llm_requests"] is None
 
+    # Turn 2 subtracts Turn 1 cumulative thread snapshot (1800-1000=800, 200-120=80)
     assert r2.reply == "mode=resume|tid=01a220cd-test-thread-0001|turn two"
     assert r2.usage is not None
-    assert r2.usage["input_tokens"] == 1000
-    assert r2.usage["output_tokens"] == 120
-    assert r2.usage["reasoning_tokens"] == 30
-    assert r2.usage["llm_requests"] == 1
+    assert r2.usage["input_tokens"] == 800
+    assert r2.usage["output_tokens"] == 80
+    assert r2.usage["cache_read_tokens"] == 500
+    assert r2.usage["cache_write_tokens"] == 10
+    assert r2.usage["reasoning_tokens"] == 20
+    assert r2.usage["total_tokens"] == 880
+    assert r2.usage["llm_requests"] is None
+
+
+def test_cli_target_env_tokenization_escape_and_missing_var(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """String commands tokenize before env expansion, support $${VAR} escape, and reject unset command vars."""
+    monkeypatch.setenv("SPACED_VAL", "two words 'quoted'")
+    monkeypatch.delenv("MISSING_CLI_VAR", raising=False)
+
+    argv_script = tmp_path / "dump_argv.py"
+    argv_script.write_text("import json, sys; print(json.dumps({'reply': json.dumps(sys.argv[1:])}))", encoding="utf-8")
+
+    t = CLITarget(
+        name="argv-check",
+        command=f"{sys.executable} {argv_script} ${{SPACED_VAL}} $${{LITERAL_VAR}} {{{{prompt}}}}",
+    )
+    resp = asyncio.run(t.send("hello"))
+    parsed_argv = __import__("json").loads(resp.reply)
+    assert parsed_argv == ["two words 'quoted'", "${LITERAL_VAR}", "hello"]
+
+    missing_t = CLITarget(name="missing-var", command=[sys.executable, str(argv_script), "${MISSING_CLI_VAR}"])
+    with pytest.raises(RuntimeError, match="MISSING_CLI_VAR"):
+        asyncio.run(missing_t.send("hello"))

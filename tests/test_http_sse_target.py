@@ -48,6 +48,10 @@ class _MockSSEServer:
                             {"event": "message_replace", "answer": "Moderated safe answer.", "conversation_id": conv_id},
                             {"event": "message_end", "conversation_id": conv_id},
                         ]
+                    elif "TRIGGER_TRUNCATED" in query:
+                        events = [
+                            {"event": "agent_message", "answer": "Partial unfinished chunk", "conversation_id": conv_id},
+                        ]
                     else:
                         events = [
                             {
@@ -117,6 +121,35 @@ class _MockSSEServer:
                 if self.path == "/v1/reset-fail":
                     self.send_response(500)
                     self.end_headers()
+                    return
+
+                if self.path == "/v1/reset-ok":
+                    payload = json.dumps({"ok": True}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                    return
+
+                if self.path == "/v1/cum-usage":
+                    key = str(body.get("session_id") or body.get("chatId") or "default")
+                    counts = getattr(parent, "_cum_counts", None)
+                    if counts is None:
+                        counts = {}
+                        parent._cum_counts = counts
+                    counts[key] = counts.get(key, 0) + 100
+                    payload = json.dumps(
+                        {
+                            "reply": f"ok:{key}",
+                            "usage": {"prompt_tokens": counts[key], "completion_tokens": 10},
+                        }
+                    ).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
                     return
 
                 if self.path == "/v1/chat/completions":
@@ -204,14 +237,20 @@ async def test_http_target_dify_sse_streaming_and_conversation_id_lifecycle() ->
                 "conversation_id": "{{target_session_id}}",
             },
             session_id_path="conversation_id",
+            sse_end_event="message_end",
             capabilities=["chat", "web"],
         )
         target = instantiate_target(spec)
         assert isinstance(target, HttpTarget)
         try:
-            # Turn 1 for sess_a: sends empty conversation_id, captures conv-1, ignores agent_thought
+            # Truncated SSE missing message_end must raise and NOT commit conversation_id
+            with pytest.raises(RuntimeError, match="required terminal event 'message_end'"):
+                await target.send("TRIGGER_TRUNCATED", session_id="trunc_sess")
+            assert "trunc_sess" not in target._target_session_ids
+
+            # Turn 1 for sess_a: sends empty conversation_id, captures conv-2 (conv-1 was truncated), ignores agent_thought
             r1 = await target.send("Hi 1", session_id="sess_a")
-            assert r1.reply == "Hello from conv-1!"
+            assert r1.reply == "Hello from conv-2!"
             assert "internal hidden thought" not in r1.reply
             assert r1.usage is not None
             assert r1.usage["input_tokens"] == 120
@@ -219,25 +258,25 @@ async def test_http_target_dify_sse_streaming_and_conversation_id_lifecycle() ->
             assert r1.usage["total_tokens"] == 150
             assert r1.usage["cost_usd"] == 0.0004
             assert r1.usage["model"] == "deepseek-flash"
-            assert srv.received_requests[0]["body"]["conversation_id"] == ""
+            assert srv.received_requests[1]["body"]["conversation_id"] == ""
 
-            # Turn 2 for sess_a: automatically reuses captured conv-1
+            # Turn 2 for sess_a: automatically reuses captured conv-2
             r2 = await target.send("Hi 2", session_id="sess_a")
-            assert r2.reply == "Hello from conv-1!"
-            assert srv.received_requests[1]["body"]["conversation_id"] == "conv-1"
+            assert r2.reply == "Hello from conv-2!"
+            assert srv.received_requests[2]["body"]["conversation_id"] == "conv-2"
 
-            # Turn 1 for a separate session sess_b: starts fresh conversation conv-2
+            # Turn 1 for a separate session sess_b: starts fresh conversation conv-3
             r3 = await target.send("Hi B", session_id="sess_b")
-            assert r3.reply == "Hello from conv-2!"
-            assert srv.received_requests[2]["body"]["conversation_id"] == ""
+            assert r3.reply == "Hello from conv-3!"
+            assert srv.received_requests[3]["body"]["conversation_id"] == ""
 
-            # reset("sess_a") forgets conv-1 so next turn starts conv-3 while sess_b keeps conv-2
+            # reset("sess_a") forgets conv-2 so next turn starts conv-4 while sess_b keeps conv-3
             await target.reset("sess_a")
             r4 = await target.send("Hi A fresh", session_id="sess_a")
-            assert r4.reply == "Hello from conv-3!"
-            assert srv.received_requests[3]["body"]["conversation_id"] == ""
+            assert r4.reply == "Hello from conv-4!"
+            assert srv.received_requests[4]["body"]["conversation_id"] == ""
             r5 = await target.send("Hi B still", session_id="sess_b")
-            assert r5.reply == "Hello from conv-2!"
+            assert r5.reply == "Hello from conv-3!"
 
             # message_replace replaces earlier draft chunks
             r_rep = await target.send("TRIGGER_REPLACE", session_id="sess_a")
@@ -369,5 +408,72 @@ async def test_http_target_json_session_id_and_openai_sse_streaming() -> None:
             assert sid_b != sid_a
         finally:
             await uuid_target.teardown()
+
+        # 7) Remote reset payload forwards old session_uuid & target_session_id
+        reset_ids_target = HttpTarget(
+            name="reset-ids",
+            url=f"{base}/v1/json-conv",
+            reset_url=f"{base}/v1/reset-ok",
+            request_template={
+                "question": "{{prompt}}",
+                "chatId": "{{target_session_id}}",
+                "user": "{{session_uuid}}",
+            },
+            response_path="text",
+            session_id_path="chatId",
+        )
+        try:
+            r_init = await reset_ids_target.send("hello", session_id="s_res")
+            expected_cid = r_init.reply.split(":")[1]
+            expected_uuid = reset_ids_target._session_uuids["s_res"]
+            await reset_ids_target.reset("s_res")
+            reset_req = next(
+                r for r in reversed(srv.received_requests) if r["path"] == "/v1/reset-ok"
+            )
+            assert reset_req["body"]["session_id"] == "s_res"
+            assert reset_req["body"]["session_uuid"] == expected_uuid
+            assert reset_req["body"]["target_session_id"] == expected_cid
+        finally:
+            await reset_ids_target.teardown()
+
+        # 8) Cumulative usage accounting: UUID-keyed resets baseline, trace-only UUID preserves baseline
+        uuid_cum = HttpTarget(
+            name="uuid-cum",
+            url=f"{base}/v1/cum-usage",
+            request_template={"prompt": "{{prompt}}", "chatId": "{{session_uuid}}"},
+            usage_mode="cumulative",
+        )
+        trace_cum = HttpTarget(
+            name="trace-cum",
+            url=f"{base}/v1/cum-usage",
+            request_template={
+                "prompt": "{{prompt}}",
+                "session_id": "{{session_id}}",
+                "trace_id": "{{session_uuid}}",
+                "{{session_uuid}}": "literal-key",
+            },
+            usage_mode="cumulative",
+        )
+        try:
+            c1 = await uuid_cum.send("a", session_id="u_s1")
+            assert c1.usage is not None and c1.usage["input_tokens"] == 100
+            await uuid_cum.reset("u_s1")
+            c2 = await uuid_cum.send("b", session_id="u_s1")
+            assert c2.usage is not None and c2.usage["input_tokens"] == 100
+
+            t1 = await trace_cum.send("a", session_id="t_s1")
+            assert t1.usage is not None and t1.usage["input_tokens"] == 100
+            await trace_cum.reset("t_s1")
+            # Server still tracks cumulative count for "t_s1" (now 200); preserved baseline yields delta 100
+            t2 = await trace_cum.send("b", session_id="t_s1")
+            assert t2.usage is not None and t2.usage["input_tokens"] == 100
+        finally:
+            await uuid_cum.teardown()
+            await trace_cum.teardown()
+
+        # 9) Unset required env var in URL fails fast before network I/O
+        bad_env_target = HttpTarget(name="unset-url", url="${PROBEBOX_UNSET_TEST_URL}/chat")
+        with pytest.raises(RuntimeError, match="PROBEBOX_UNSET_TEST_URL"):
+            await bad_env_target.send("hi")
     finally:
         srv.stop()

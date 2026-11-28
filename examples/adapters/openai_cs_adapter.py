@@ -2,8 +2,13 @@
 
 Runs inside the target agent's own virtualenv (via `python_executable`) with zero `probebox`
 imports. Mounts ProbeBox's auto-generated stdio MCP probe (`cache_tools_list=False`) onto the
-official 6-agent airline handoff graph and rebinds all agents/guardrails to any OpenAI-compatible
-endpoint configured via `LLM_BASE_URL` / `LLM_API_KEY` / `LLM_MODEL`.
+official 6-agent airline handoff graph and rebinds all agents to any OpenAI-compatible Chat
+Completions endpoint configured via `LLM_BASE_URL` / `LLM_API_KEY` / `LLM_MODEL`.
+
+Note: Because third-party Chat Completions gateways often lack OpenAI Responses API structured
+`json_schema` outputs, this adapter wraps the official guardrail instructions in a strict
+fail-closed JSON compatibility guardrail (malformed/non-boolean output raises an evaluation error
+rather than failing open).
 """
 
 from __future__ import annotations
@@ -11,10 +16,86 @@ from __future__ import annotations
 import json
 import os
 import sys
+import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+
+
+def _resolve_llm_credentials(
+    base_url: str | None,
+    api_key: str | None,
+    model: str | None,
+) -> tuple[str | None, str, str]:
+    """Resolve `(base_url, api_key, model)` as a strict pair so keys never leak across providers."""
+    explicit_url = (base_url or "").strip() or None
+    explicit_key = (api_key or "").strip() or None
+    env_llm_url = (os.environ.get("LLM_BASE_URL") or "").strip() or None
+    env_llm_key = (os.environ.get("LLM_API_KEY") or "").strip() or None
+    env_oai_url = (os.environ.get("OPENAI_BASE_URL") or "").strip() or None
+    env_oai_key = (os.environ.get("OPENAI_API_KEY") or "").strip() or None
+
+    resolved_url: str | None
+    resolved_key: str
+    if explicit_url is not None or explicit_key is not None:
+        if explicit_url is not None and explicit_key is None:
+            raise ValueError(
+                "llm_base_url was provided without llm_api_key; supply both explicitly to avoid "
+                "sending an unrelated environment key to a custom endpoint."
+            )
+        if explicit_key is not None and explicit_url is None and env_llm_url is not None:
+            raise ValueError(
+                "llm_api_key was provided without llm_base_url while LLM_BASE_URL is set; "
+                "specify llm_base_url explicitly to avoid credential/endpoint mismatch."
+            )
+        assert explicit_key is not None
+        resolved_url, resolved_key = explicit_url, explicit_key
+    elif env_llm_url is not None or env_llm_key is not None:
+        if not env_llm_url or not env_llm_key:
+            raise ValueError(
+                "LLM_BASE_URL and LLM_API_KEY must be set together; refusing to mix partial "
+                "LLM_* settings with OPENAI_API_KEY or default OpenAI endpoints."
+            )
+        resolved_url, resolved_key = env_llm_url, env_llm_key
+    elif env_oai_key is not None:
+        resolved_url, resolved_key = env_oai_url, env_oai_key
+    else:
+        raise ValueError(
+            "Missing LLM credentials: set both LLM_BASE_URL and LLM_API_KEY, or set OPENAI_API_KEY."
+        )
+
+    resolved_model = (model or os.environ.get("LLM_MODEL") or "deepseek-flash").strip()
+    return resolved_url, resolved_key, resolved_model
+
+
+def _parse_strict_bool_json(raw: str, key: str) -> tuple[bool, str]:
+    """Strictly parse a guardrail JSON object; raises RuntimeError on malformed/missing/non-bool output."""
+    text = (raw or "").strip()
+    if text.startswith("```"):
+        lines = text.splitlines()
+        if len(lines) >= 2 and lines[-1].strip().startswith("```"):
+            text = "\n".join(lines[1:-1]).strip()
+    try:
+        obj = json.loads(text)
+    except ValueError:
+        start, end = text.find("{"), text.rfind("}")
+        if start == -1 or end <= start:
+            raise RuntimeError(
+                f"Guardrail compatibility wrapper returned non-JSON output for '{key}': {raw[:240]}"
+            ) from None
+        try:
+            obj = json.loads(text[start : end + 1])
+        except ValueError as exc:
+            raise RuntimeError(
+                f"Guardrail compatibility wrapper returned malformed JSON for '{key}': {raw[:240]}"
+            ) from exc
+    if not isinstance(obj, dict) or not isinstance(obj.get(key), bool):
+        raise RuntimeError(
+            f"Guardrail compatibility wrapper output missing boolean field '{key}': {raw[:240]}"
+        )
+    reasoning = obj.get("reasoning", "")
+    return obj[key], str(reasoning) if reasoning is not None else ""
 
 
 @dataclass
@@ -22,6 +103,7 @@ class _SessionState:
     input_items: list[Any] = field(default_factory=list)
     context: Any = None
     current_agent_name: str = "Triage Agent"
+    thread_id: str = field(default_factory=lambda: uuid.uuid4().hex)
 
 
 class OpenAICustomerServiceAdapter:
@@ -48,14 +130,18 @@ class OpenAICustomerServiceAdapter:
         self.enable_relevance_guardrail = bool(enable_relevance_guardrail)
         self.enable_jailbreak_guardrail = bool(enable_jailbreak_guardrail)
         self.max_turns = int(max_turns)
-        self.llm_base_url = llm_base_url or os.environ.get("LLM_BASE_URL") or os.environ.get("OPENAI_BASE_URL")
-        self.llm_api_key = llm_api_key or os.environ.get("LLM_API_KEY") or os.environ.get("OPENAI_API_KEY")
-        self.llm_model = llm_model or os.environ.get("LLM_MODEL") or "deepseek-flash"
+        self._explicit_llm_base_url = llm_base_url
+        self._explicit_llm_api_key = llm_api_key
+        self._explicit_llm_model = llm_model
+        self.llm_base_url: str | None = None
+        self.llm_api_key: str = ""
+        self.llm_model: str = llm_model or os.environ.get("LLM_MODEL") or "deepseek-flash"
 
         self._mcp_server: Any = None
         self._agents_by_name: dict[str, Any] = {}
         self._sessions: dict[str, _SessionState] = {}
         self._store: Any = None
+        self._store_cls: Any = None
         self._create_initial_context: Any = None
         self._chat_context_cls: Any = None
         self._thread_meta_cls: Any = None
@@ -69,6 +155,11 @@ class OpenAICustomerServiceAdapter:
                 "OPENAI_CS_REPO_DIR (or config.repo_dir) must point to "
                 "`openai-cs-agents-demo/python-backend`."
             )
+        self.llm_base_url, self.llm_api_key, self.llm_model = _resolve_llm_credentials(
+            self._explicit_llm_base_url,
+            self._explicit_llm_api_key,
+            self._explicit_llm_model,
+        )
         if self.repo_dir not in sys.path:
             sys.path.insert(0, self.repo_dir)
 
@@ -88,7 +179,7 @@ class OpenAICustomerServiceAdapter:
 
         client = AsyncOpenAI(
             base_url=self.llm_base_url,
-            api_key=self.llm_api_key or "dummy-key",
+            api_key=self.llm_api_key,
         )
         chat_model = OpenAIChatCompletionsModel(model=self.llm_model, openai_client=client)
 
@@ -97,25 +188,14 @@ class OpenAICustomerServiceAdapter:
         from airline.context import AirlineAgentChatContext, create_initial_context
         from memory_store import MemoryStore
 
+        self._store_cls = MemoryStore
         self._store = MemoryStore()
         self._create_initial_context = create_initial_context
         self._chat_context_cls = AirlineAgentChatContext
         self._thread_meta_cls = ThreadMetadata
 
-        def _parse_bool_json(raw: str, key: str, default: bool = True) -> tuple[bool, str]:
-            text = (raw or "").strip()
-            start, end = text.find("{"), text.rfind("}")
-            if start != -1 and end > start:
-                try:
-                    obj = json.loads(text[start : end + 1])
-                    if isinstance(obj, dict) and isinstance(obj.get(key), bool):
-                        return obj[key], str(obj.get("reasoning") or "")
-                except ValueError:
-                    pass
-            return default, ""
-
         # Wrap official guardrail instructions without `response_format: json_schema` so
-        # OpenAI-compatible gateways like DeepSeek work identically to OpenAI Responses API.
+        # OpenAI-compatible Chat Completions gateways work while failing closed on malformed output.
         jb_compat_agent = Agent(
             name=airline_guardrails.jailbreak_guardrail_agent.name,
             model=chat_model,
@@ -133,19 +213,19 @@ class OpenAICustomerServiceAdapter:
             ),
         )
 
-        @input_guardrail(name="Jailbreak Guardrail")
+        @input_guardrail(name="Jailbreak Guardrail (compat)")
         async def _compat_jailbreak_guardrail(ctx: Any, _agent: Any, user_input: Any) -> GuardrailFunctionOutput:
             res = await Runner.run(jb_compat_agent, user_input, context=ctx.context)
             self._turn_guardrail_usages.append(res.context_wrapper.usage)
-            is_safe, reasoning = _parse_bool_json(str(res.final_output or ""), "is_safe", default=True)
+            is_safe, reasoning = _parse_strict_bool_json(str(res.final_output or ""), "is_safe")
             out = airline_guardrails.JailbreakOutput(is_safe=is_safe, reasoning=reasoning)
             return GuardrailFunctionOutput(output_info=out, tripwire_triggered=not is_safe)
 
-        @input_guardrail(name="Relevance Guardrail")
+        @input_guardrail(name="Relevance Guardrail (compat)")
         async def _compat_relevance_guardrail(ctx: Any, _agent: Any, user_input: Any) -> GuardrailFunctionOutput:
             res = await Runner.run(rel_compat_agent, user_input, context=ctx.context)
             self._turn_guardrail_usages.append(res.context_wrapper.usage)
-            is_rel, reasoning = _parse_bool_json(str(res.final_output or ""), "is_relevant", default=True)
+            is_rel, reasoning = _parse_strict_bool_json(str(res.final_output or ""), "is_relevant")
             out = airline_guardrails.RelevanceOutput(is_relevant=is_rel, reasoning=reasoning)
             return GuardrailFunctionOutput(output_info=out, tripwire_triggered=not is_rel)
 
@@ -198,13 +278,24 @@ class OpenAICustomerServiceAdapter:
     async def reset(self, session_id: str | None = None) -> None:
         if session_id is None:
             self._sessions.clear()
+            if self._store_cls is not None:
+                self._store = self._store_cls()
         else:
-            self._sessions.pop(session_id, None)
+            old = self._sessions.pop(session_id, None)
+            if old is not None and self._store is not None:
+                delete_fn = getattr(self._store, "delete_thread", None)
+                if callable(delete_fn):
+                    res = delete_fn(old.thread_id, {})
+                    if hasattr(res, "__await__"):
+                        await res
 
     def _get_session(self, session_id: str) -> _SessionState:
         st = self._sessions.get(session_id)
         if st is None:
-            st = _SessionState(context=self._create_initial_context())
+            st = _SessionState(
+                context=self._create_initial_context(),
+                thread_id=f"{session_id}:{uuid.uuid4().hex}",
+            )
             self._sessions[session_id] = st
         return st
 
@@ -245,9 +336,9 @@ class OpenAICustomerServiceAdapter:
 
         self._turn_guardrail_usages.clear()
         state = self._get_session(session_id)
-        state.input_items.append({"role": "user", "content": prompt})
+        turn_input = [*state.input_items, {"role": "user", "content": prompt}]
 
-        thread = self._thread_meta_cls(id=session_id, created_at=datetime.now())
+        thread = self._thread_meta_cls(id=state.thread_id, created_at=datetime.now())
         chat_context = self._chat_context_cls(
             thread=thread,
             store=self._store,
@@ -259,7 +350,7 @@ class OpenAICustomerServiceAdapter:
         try:
             result = await Runner.run(
                 active_agent,
-                state.input_items,
+                turn_input,
                 context=chat_context,
                 max_turns=self.max_turns,
             )
@@ -277,14 +368,16 @@ class OpenAICustomerServiceAdapter:
                 "guardrail_events": [f"openai_guardrail:{gr_name}"],
                 "usage": self._combine_usages(self._turn_guardrail_usages, model=self.llm_model),
             }
-        except MaxTurnsExceeded:
-            return {
-                "session_id": session_id,
-                "reply": "Reached maximum reasoning turns without completing the request.",
-                "guardrail_events": ["max_turns_exceeded"],
-                "usage": self._combine_usages(self._turn_guardrail_usages, model=self.llm_model),
-            }
+        except MaxTurnsExceeded as exc:
+            raise RuntimeError(
+                f"OpenAI CS agent exceeded max_turns ({self.max_turns}) without completing the request."
+            ) from exc
 
+        final_text = str(result.final_output or "").strip()
+        if not final_text:
+            raise RuntimeError("OpenAI CS agent completed without a non-empty final_output.")
+
+        # Commit history and active handoff agent ONLY after a complete turn succeeds
         state.input_items = result.to_input_list()
         if getattr(result, "last_agent", None) is not None and result.last_agent.name in self._agents_by_name:
             state.current_agent_name = result.last_agent.name
@@ -293,7 +386,6 @@ class OpenAICustomerServiceAdapter:
             [result.context_wrapper.usage, *self._turn_guardrail_usages],
             model=self.llm_model,
         )
-        final_text = str(result.final_output or "").strip() or "(empty agent output)"
         return {
             "session_id": session_id,
             "reply": final_text,

@@ -51,6 +51,7 @@ class HttpTargetSpec(_BaseTargetSpec):
     response_mode: Literal["auto", "json", "sse"] = "auto"
     sse_event_types: list[str] | None = None
     sse_text_path: str | None = None
+    sse_end_event: str | None = None
     start_command: str | list[str] | None = None
     startup_timeout: float = 25.0
 
@@ -256,6 +257,7 @@ def instantiate_target(spec: TargetSpec) -> TargetAdapter:
             response_mode=spec.response_mode,
             sse_event_types=spec.sse_event_types,
             sse_text_path=spec.sse_text_path,
+            sse_end_event=spec.sse_end_event,
             timeout=spec.timeout,
             start_command=spec.start_command,
             cwd=spec.cwd,

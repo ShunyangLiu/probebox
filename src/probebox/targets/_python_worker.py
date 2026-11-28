@@ -124,21 +124,21 @@ def _extract_usage_items(
                 return [u], "python_dict_usage"
         msgs = res.get("messages")
         if isinstance(msgs, list) and msgs:
-            has_ids = any(_message_id(m) is not None for m in msgs)
-            if has_ids:
-                seen = seen_msg_ids.setdefault(session_id, set())
-                new_msgs = []
-                for m in msgs:
-                    mid = _message_id(m)
-                    if mid is not None:
-                        if mid in seen:
-                            continue
-                        seen.add(mid)
+            seen = seen_msg_ids.setdefault(session_id, set())
+            prev_n = seen_msg_counts.get(session_id, 0)
+            if len(msgs) < prev_n:
+                prev_n = 0
+            new_msgs = []
+            for idx, m in enumerate(msgs):
+                mid = _message_id(m)
+                if mid is not None:
+                    if mid in seen:
+                        continue
+                    seen.add(mid)
                     new_msgs.append(m)
-            else:
-                prev_n = seen_msg_counts.get(session_id, 0)
-                new_msgs = msgs[prev_n:] if len(msgs) >= prev_n else msgs
-                seen_msg_counts[session_id] = len(msgs)
+                elif idx >= prev_n:
+                    new_msgs.append(m)
+            seen_msg_counts[session_id] = len(msgs)
             items = [rec for m in new_msgs if (rec := _extract_message_usage_record(m)) is not None]
             if items:
                 return items, "langgraph_messages_usage"

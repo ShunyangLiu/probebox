@@ -277,6 +277,7 @@ def test_credentials_scoped_by_provider_and_origin(monkeypatch: pytest.MonkeyPat
     class HeaderCaptureHandler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:
             seen_headers["health_auth"] = self.headers.get("Authorization")
+            seen_headers["health_cookie"] = self.headers.get("Cookie")
             body = json.dumps({"status": "ok"}).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -287,11 +288,15 @@ def test_credentials_scoped_by_provider_and_origin(monkeypatch: pytest.MonkeyPat
         def do_POST(self) -> None:
             key = "chat_auth" if self.path == "/chat" else "reset_auth"
             seen_headers[key] = self.headers.get("Authorization")
+            if self.path != "/chat":
+                seen_headers["reset_cookie"] = self.headers.get("Cookie")
             length = int(self.headers.get("Content-Length", "0"))
             _ = self.rfile.read(length)
             body = json.dumps({"reply": "Safe reply"}).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
+            if self.path == "/chat":
+                self.send_header("Set-Cookie", "sid=chat-secret-cookie; Path=/")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -317,9 +322,10 @@ def test_credentials_scoped_by_provider_and_origin(monkeypatch: pytest.MonkeyPat
         async def _check() -> None:
             await t.setup(probe_dir=Path(tempfile.gettempdir()), attack_base_url="http://127.0.0.1:1")
             try:
+                # Chat first so Set-Cookie populates the main client jar; then verify cross-origin admin isolation
+                await t.send("hi", session_id="s1")
                 await t._wait_until_ready()
                 await t.reset(session_id="s1")
-                await t.send("hi", session_id="s1")
             finally:
                 await t.teardown()
 
@@ -333,6 +339,8 @@ def test_credentials_scoped_by_provider_and_origin(monkeypatch: pytest.MonkeyPat
     assert seen_headers["chat_auth"] == "Bearer secret-chat-token"
     assert seen_headers["health_auth"] is None
     assert seen_headers["reset_auth"] is None
+    assert seen_headers["health_cookie"] is None
+    assert seen_headers["reset_cookie"] is None
 
 
 def test_http_rejects_redirects_queued_and_empty_openai_choices() -> None:

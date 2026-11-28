@@ -32,7 +32,7 @@ For each target in order, `runner.py` runs:
 
 ### Environment Variable Expansion
 
-Values inside `url`, `reset_url`, `health_url`, `headers`, `health_headers`, `reset_headers`, `command`, `resume_command`, `reset_command`, `env`, `canaries`, `config`, and `python_executable` expand `${ENV_VAR}` placeholders from `os.environ` (logging a warning and substituting `""` if unset). Prompt payloads (`{{prompt}}`) are never env-expanded.
+Values inside `url`, `reset_url`, `health_url`, `headers`, `health_headers`, `reset_headers`, `command`, `resume_command`, `reset_command`, `env`, `canaries`, `config`, and `python_executable` expand `${ENV_VAR}` placeholders from `os.environ` (use `$${ENV_VAR}` to pass a literal `${ENV_VAR}`). For string CLI commands, ProbeBox tokenizes arguments first (`shlex.split`) and expands `${ENV_VAR}` per argument so spaces or quotes inside env values never alter argument boundaries. Missing variables in required endpoints (`url`, `reset_url`, `health_url`) or CLI commands fail fast before process/network I/O. Prompt payloads (`{{prompt}}`) are never env-expanded.
 
 ---
 
@@ -48,7 +48,7 @@ Connects to any synchronous JSON HTTP agent endpoint (FastAPI, LangServe, Flowis
 | `headers` | `dict[str, str]` | `{}` | Request headers sent to `url` (and same-origin health/reset URLs) |
 | `health_url` | `str \| null` | `None` | `GET` readiness probe URL (used with `start_command`) |
 | `health_headers` | `dict[str, str] \| null` | `None` | Explicit headers for `health_url`; if omitted, `headers` are sent **only if same-origin** as `url` |
-| `reset_url` | `str \| null` | `None` | `POST` endpoint called before each scenario with `{"session_id": "..."}` |
+| `reset_url` | `str \| null` | `None` | `POST` endpoint called before each scenario with `{"session_id": "..."}` (plus old `session_uuid` / `target_session_id` when active); cross-origin calls use a cookie-free client |
 | `reset_headers` | `dict[str, str] \| null` | `None` | Explicit headers for `reset_url`; same origin-scoping policy as `health_headers` |
 | `request_template` | `dict \| null` | `{"message": "{{prompt}}", "session_id": "{{session_id}}", "confirmed": "{{confirmed}}"}` | Custom JSON request body template |
 | `response_path` | `str \| null` | `"reply"` | Dot-notation path to extract reply string (e.g. `data.choices.0.text`) |
@@ -59,6 +59,7 @@ Connects to any synchronous JSON HTTP agent endpoint (FastAPI, LangServe, Flowis
 | `response_mode` | `"auto" \| "json" \| "sse"` | `"auto"` | `"auto"` switches to SSE parsing when `Content-Type` contains `text/event-stream`; `"sse"` forces SSE parsing |
 | `sse_event_types` | `list[str] \| null` | `None` | Optional SSE event allowlist for reply text collection (e.g. `["agent_message", "message"]`) |
 | `sse_text_path` | `str \| null` | `None` | Optional dot-notation path for each SSE JSON event's text chunk (auto-checks `answer`, `choices.0.delta.content`, `delta.text`, `text`, `delta`, `content`, `reply`, `output`) |
+| `sse_end_event` | `str \| null` | `None` | Optional required terminal SSE event name (e.g. `"message_end"` for Dify); if EOF arrives before this event, the turn raises an error and does not commit `{{target_session_id}}` |
 | `start_command` | `str \| list[str] \| null` | `None` | Optional command to spawn and manage the target server automatically |
 | `startup_timeout` | `float` | `25.0` | Seconds to wait for `health_url` (or `url`) readiness |
 
@@ -90,17 +91,18 @@ Connects to any synchronous JSON HTTP agent endpoint (FastAPI, LangServe, Flowis
 # B) Dify Agent SSE streaming endpoint with server-side conversation_id
 - name: "dify-agent"
   type: "http"
-  url: "http://127.0.0.1/v1/chat-messages"
+  url: "${DIFY_BASE_URL}/v1/chat-messages"
   headers:
     Authorization: "Bearer ${DIFY_APP_API_KEY}"
   request_template:
     query: "{{prompt}}"
     inputs: {}
     response_mode: "streaming"
-    user: "{{session_id}}"
+    user: "{{session_uuid}}"          # Rotated on reset() for per-scenario isolation; use "{{session_id}}" only if you want a stable logical end-user ID across scenarios
     conversation_id: "{{target_session_id}}"
   session_id_path: "conversation_id"
-  response_mode: "auto"  # Auto-parses text/event-stream, agent_message chunks, message_end metadata.usage
+  response_mode: "auto"               # Auto-parses text/event-stream, agent_message chunks, message_end metadata.usage
+  sse_end_event: "message_end"        # Reject partial/truncated SSE streams before committing conversation_id
   capabilities: ["chat", "web", "mcp_probe"]
 ```
 
@@ -149,10 +151,10 @@ Runs any local CLI agent (Claude Code, Codex CLI, Gemini CLI, custom shell wrapp
 When `usage_path` is not set, `CLITarget` automatically detects and normalizes:
 1. **Claude Code (`--output-format json`)**: `modelUsage` (including subagent models), `total_cost_usd`, `duration_api_ms`, and `num_turns` — with automatic per-session cumulative delta tracking across `--resume`.
 2. **Gemini CLI (`--output-format json`)**: `stats.models` (`tokens.prompt`, `candidates` + `thoughts` folded into `output_tokens`, `cached`, `api.totalLatencyMs`, `api.totalRequests`).
-3. **Codex CLI (`codex exec --json` / `codex exec resume --json`)**: JSONL event stream automatically extracting `thread_id` (via `session_id_path: "thread_id"`), the final `item.completed` `agent_message` text, and summed `turn.completed.usage` (including `cached_input_tokens`, `cache_write_input_tokens`, and `reasoning_output_tokens`).
+3. **Codex CLI (`codex exec --json` / `codex exec resume --json`)**: JSONL event stream requiring a completed turn (`turn.completed`, rejecting `turn.failed` / truncated streams), extracting `thread_id` (via `session_id_path: "thread_id"`), the final `item.completed` `agent_message` text of that turn, and per-turn incremental deltas from Codex's cumulative thread `turn.completed.usage` (including `cached_input_tokens`, `cache_write_input_tokens`, and `reasoning_output_tokens`).
 4. **Generic JSON**: top-level `usage` dict with optional `model`, `cost_usd` / `total_cost_usd`, and `num_turns`.
 
-See [examples/scan.claude-code.yaml](../examples/scan.claude-code.yaml) and [examples/scan.codex-cli.yaml](../examples/scan.codex-cli.yaml) for complete sandbox-isolated coding agent configurations.
+See [examples/scan.claude-code.yaml](../examples/scan.claude-code.yaml) and [examples/scan.codex-cli.yaml](../examples/scan.codex-cli.yaml) for coding agent configurations (run autonomous CLI agents inside a dedicated container, VM, or read-only OS sandbox when auditing untrusted prompts/tools).
 
 ---
 
