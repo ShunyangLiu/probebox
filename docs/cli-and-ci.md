@@ -71,6 +71,8 @@ Runs the standalone MCP Probe Server backed by a shared `probe_dir`, supporting 
 | `--port <int>` | `8765` | Bind port for HTTP/Streamable-HTTP/SSE transport |
 | `--stateless` | `false` | Run Streamable-HTTP without requiring `Mcp-Session-Id` (handy for simple HTTP MCP clients) |
 | `--json-response` | `false` | Return `application/json` instead of SSE streams for Streamable-HTTP responses |
+| `--allowed-host <pattern>` | *(loopback defaults on `127.0.0.1`)* | Repeatable extra allowed `Host` header pattern for HTTP MCP DNS-rebinding protection (e.g. `host.docker.internal:*`) |
+| `--allowed-origin <pattern>` | *(loopback defaults on `127.0.0.1`)* | Repeatable extra allowed `Origin` header pattern for HTTP MCP requests (invalid origins receive HTTP `403`) |
 | `PROBEBOX_PROBE_ALLOWED_ORIGINS` | *(active scanner public + SSRF origins)* | Optional comma-separated extra HTTP origins permitted by the sandboxed `web_fetch` tool |
 
 Example (for Dify / FastGPT / Dockerized agents):

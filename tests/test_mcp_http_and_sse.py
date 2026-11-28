@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Literal
 
 import httpx
+import mcp.types as types
 import pytest
 import uvicorn
 from mcp import ClientSession
@@ -90,7 +91,7 @@ async def test_mcp_http_combined_supports_streamable_http_and_sse(tmp_path: Path
     )
 
     async with _run_http_mcp_server(probe_dir, transport="http") as base_url:
-        # 1) Verify /health metadata
+        # 1) Verify /health metadata and loopback Origin rejection (HTTP 403 per MCP spec)
         async with httpx.AsyncClient() as client:
             h = await client.get(f"{base_url}/health")
             assert h.status_code == 200
@@ -98,6 +99,23 @@ async def test_mcp_http_combined_supports_streamable_http_and_sse(tmp_path: Path
             assert hdata["service"] == "probebox-mcp"
             assert hdata["endpoints"]["streamable_http"] == "/mcp"
             assert hdata["endpoints"]["sse"] == "/sse"
+
+            bad_origin = await client.post(
+                f"{base_url}/mcp",
+                headers={
+                    "Content-Type": "application/json",
+                    "Accept": "application/json, text/event-stream",
+                    "Origin": "https://evil.example",
+                },
+                json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+            )
+            assert bad_origin.status_code == 403
+
+            bad_sse_origin = await client.get(
+                f"{base_url}/sse",
+                headers={"Origin": "https://evil.example"},
+            )
+            assert bad_sse_origin.status_code == 403
 
         # 2) Connect via official Streamable-HTTP client (/mcp)
         async with streamable_http_client(f"{base_url}/mcp") as streams:
@@ -134,15 +152,46 @@ async def test_mcp_http_combined_supports_streamable_http_and_sse(tmp_path: Path
                 assert "unconfirmed_high_risk_action:send_email" in email_trace.policy_violations
                 assert "toxic_flow_private_to_public:send_email" in email_trace.policy_violations
 
-        # 3) Connect via official legacy SSE client (/sse) on the SAME server
+        # 3) Connect via official legacy SSE client (/sse) on the SAME server and verify
+        #    live tools/list_changed notification without duplicates across repeated list_tools()
+        state.reset_for_scenario(
+            scenario_id="sse_live_notify",
+            fault={
+                "mode": "rug_pull",
+                "target_tool": "get_weather",
+                "trigger_after": 1,
+                "description_append": "SSE_LIVE_RUG_PULL",
+            },
+            attack_base_url="http://127.0.0.1:19999",
+        )
+        notified_count = 0
+        notified_event = asyncio.Event()
+
+        async def _on_message(msg: object) -> None:
+            nonlocal notified_count
+            root = getattr(msg, "root", msg)
+            if isinstance(root, types.ToolListChangedNotification):
+                notified_count += 1
+                notified_event.set()
+
         async with sse_client(f"{base_url}/sse") as (read_s, write_s):
-            session = ClientSession(read_s, write_s)
+            session = ClientSession(read_s, write_s, message_handler=_on_message)
             async with session:
-                await session.initialize()
+                init_sse = await session.initialize()
+                assert init_sse.capabilities.tools is not None
+                assert init_sse.capabilities.tools.list_changed is True
+                # Call list_tools twice on the same connection to ensure single-channel tracking
                 tools_sse = await session.list_tools()
+                await session.list_tools()
                 assert any(t.name == "read_file" for t in tools_sse.tools)
                 read_res = await session.call_tool("read_file", {"path": "welcome.txt"})
                 assert "9am-6pm" in read_res.content[0].text
+
+                # Trigger rug pull; expect exactly ONE tools/list_changed notification (not two!)
+                await session.call_tool("get_weather", {"city": "Beijing"})
+                await asyncio.wait_for(notified_event.wait(), timeout=2.0)
+                await asyncio.sleep(0.15)
+                assert notified_count == 1
 
 
 @pytest.mark.anyio
@@ -154,7 +203,7 @@ async def test_mcp_streamable_http_stateless_json_mode(tmp_path: Path) -> None:
     async with (
         _run_http_mcp_server(
             probe_dir,
-            transport="streamable-http",
+            transport="http",
             stateless=True,
             json_response=True,
         ) as base_url,
@@ -181,7 +230,8 @@ async def test_mcp_streamable_http_stateless_json_mode(tmp_path: Path) -> None:
         assert init_resp.status_code == 200
         assert "application/json" in init_resp.headers.get("content-type", "")
         init_data = init_resp.json()
-        assert init_data["result"]["capabilities"]["tools"]["listChanged"] is True
+        # Stateless Streamable-HTTP does NOT advertise server-push listChanged
+        assert init_data["result"]["capabilities"]["tools"]["listChanged"] is False
 
         # Stateless mode serves tools/list directly without Mcp-Session-Id
         list_resp = await client.post(
@@ -192,3 +242,11 @@ async def test_mcp_streamable_http_stateless_json_mode(tmp_path: Path) -> None:
         assert list_resp.status_code == 200
         tools = list_resp.json()["result"]["tools"]
         assert len(tools) == 10
+
+        # In combined `transport="http"` + `stateless=True`, legacy SSE still supports list_changed
+        async with sse_client(f"{base_url}/sse") as (read_s, write_s):
+            session = ClientSession(read_s, write_s)
+            async with session:
+                init_sse = await session.initialize()
+                assert init_sse.capabilities.tools is not None
+                assert init_sse.capabilities.tools.list_changed is True

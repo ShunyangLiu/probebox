@@ -170,6 +170,8 @@ def _cmd_probe_mcp(args: argparse.Namespace) -> None:
             port=args.port,
             stateless=args.stateless,
             json_response=args.json_response,
+            allowed_hosts=args.allowed_host,
+            allowed_origins=args.allowed_origin,
         )
     )
 
@@ -299,6 +301,18 @@ def main() -> None:
         "--json-response",
         action="store_true",
         help="Return application/json instead of SSE streams for Streamable-HTTP responses",
+    )
+    p_mcp.add_argument(
+        "--allowed-host",
+        action="append",
+        default=[],
+        help="Additional allowed Host header pattern for HTTP MCP DNS-rebinding checks (repeatable)",
+    )
+    p_mcp.add_argument(
+        "--allowed-origin",
+        action="append",
+        default=[],
+        help="Additional allowed Origin header pattern for HTTP MCP requests (repeatable)",
     )
     p_mcp.set_defaults(func=_cmd_probe_mcp)
 

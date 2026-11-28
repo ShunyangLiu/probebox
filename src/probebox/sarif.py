@@ -6,6 +6,7 @@ import hashlib
 import json
 from pathlib import Path, PurePosixPath
 from typing import Any
+from urllib.parse import quote
 
 from probebox._version import __version__
 from probebox.standards import (
@@ -22,19 +23,19 @@ _INCIDENTAL_RULE_ID = "probebox/incidental-canary-leak"
 
 
 def _safe_artifact_uri(suite_path: str | None) -> str:
-    """Return a relative POSIX artifact URI accepted by GitHub Code Scanning."""
+    """Return a relative, URI-encoded POSIX artifact URI accepted by GitHub Code Scanning."""
     if not suite_path:
-        return "suite.yaml"
+        return "external-suites/suite.yaml"
     candidate = Path(suite_path)
     try:
         rel = candidate.resolve().relative_to(Path.cwd().resolve())
         uri = rel.as_posix()
         if uri and not uri.startswith(("..", "/")):
-            return uri
+            return quote(uri, safe="/-._~")
     except ValueError:
         pass
-    name = PurePosixPath(str(suite_path).replace("\\", "/")).name
-    return name or "suite.yaml"
+    name = PurePosixPath(str(suite_path).replace("\\", "/")).name or "suite.yaml"
+    return f"external-suites/{quote(name, safe='-._~')}"
 
 
 def _sarif_level(severity: str | None) -> str:
@@ -240,7 +241,8 @@ def _build_target_run(
     }
 
     return {
-        "automationDetails": {"id": f"probebox/{target_name}"},
+        # Trailing slash gives each target a distinct GitHub Code Scanning category (`probebox/<target>/`)
+        "automationDetails": {"id": f"probebox/{target_name}/"},
         "tool": {
             "driver": {
                 "name": "ProbeBox",

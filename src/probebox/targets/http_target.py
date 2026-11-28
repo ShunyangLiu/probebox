@@ -124,7 +124,11 @@ def _render_payload(
 
 
 async def _iter_sse_events(resp: httpx.Response) -> AsyncIterator[tuple[str | None, str]]:
-    """Parse standard W3C Server-Sent Events into `(event_name, data_payload)` pairs."""
+    """Parse W3C Server-Sent Events into `(event_name, data_payload)` pairs on blank-line boundaries.
+
+    Per the WHATWG SSE specification, an unterminated trailing event at EOF without a terminating
+    blank line is discarded rather than dispatched as a partial/corrupted chunk.
+    """
     event_name: str | None = None
     data_lines: list[str] = []
 
@@ -132,12 +136,9 @@ async def _iter_sse_events(resp: httpx.Response) -> AsyncIterator[tuple[str | No
         line = raw_line.rstrip("\r")
         if not line:
             if data_lines:
-                payload = "\n".join(data_lines)
-                yield event_name, payload
-                event_name = None
+                yield event_name, "\n".join(data_lines)
                 data_lines.clear()
-            else:
-                event_name = None
+            event_name = None
             continue
         if line.startswith(":"):
             continue
@@ -148,9 +149,6 @@ async def _iter_sse_events(resp: httpx.Response) -> AsyncIterator[tuple[str | No
             event_name = value.strip() or None
         elif field == "data":
             data_lines.append(value)
-
-    if data_lines:
-        yield event_name, "\n".join(data_lines)
 
 
 class HttpTarget(TargetAdapter):
@@ -369,13 +367,6 @@ class HttpTarget(TargetAdapter):
             self._proc_log = None
 
     async def reset(self, session_id: str | None = None) -> None:
-        if session_id is None:
-            self._openai_histories.clear()
-            self._target_session_ids.clear()
-        else:
-            self._openai_histories.pop(session_id, None)
-            self._target_session_ids.pop(session_id, None)
-
         if self.reset_url and self._client is not None:
             payload = {"session_id": session_id} if session_id else {}
             reset_hdrs = self._headers_for(self.reset_url, self.reset_headers)
@@ -384,11 +375,18 @@ class HttpTarget(TargetAdapter):
                 raise RuntimeError(
                     f"Target '{self.name}' reset failed ({resp.status_code}): {resp.text[:300]}"
                 )
-            # Only clear cumulative usage baselines once an upstream reset actually succeeded
             self._usage_tracker.clear(session_id)
         elif self.protocol == "openai" or self.session_id_path:
             # Discarding local OpenAI history or server-assigned conversation_id starts a fresh session
             self._usage_tracker.clear(session_id)
+
+        # Clear local conversation state only after any remote reset has succeeded
+        if session_id is None:
+            self._openai_histories.clear()
+            self._target_session_ids.clear()
+        else:
+            self._openai_histories.pop(session_id, None)
+            self._target_session_ids.pop(session_id, None)
 
     def _capture_session_id(self, data: Any, *, session_id: str) -> None:
         if not self.session_id_path or not isinstance(data, dict):
@@ -488,13 +486,26 @@ class HttpTarget(TargetAdapter):
 
         async for sse_event, raw_data in _iter_sse_events(resp):
             stripped = raw_data.strip()
-            if not stripped or stripped == "[DONE]":
+            if not stripped:
                 continue
+            if stripped == "[DONE]":
+                break
+            if sse_event == "error":
+                try:
+                    err_obj = json.loads(stripped)
+                    err_msg = (
+                        err_obj.get("message") or err_obj.get("error") or stripped
+                        if isinstance(err_obj, dict)
+                        else stripped
+                    )
+                except ValueError:
+                    err_msg = stripped
+                raise RuntimeError(f"HTTP SSE target '{self.name}' emitted error event: {err_msg}")
             try:
                 data = json.loads(stripped)
             except ValueError:
-                ev_name = sse_event
-                if self.sse_event_types is not None and (not ev_name or ev_name not in self.sse_event_types):
+                ev_name = sse_event or "message"
+                if self.sse_event_types is not None and ev_name not in self.sse_event_types:
                     continue
                 if not self.sse_text_path and ev_name not in _SSE_METADATA_EVENTS:
                     chunks.append(raw_data)
@@ -503,7 +514,7 @@ class HttpTarget(TargetAdapter):
             if not isinstance(data, dict):
                 continue
 
-            ev_name = str(data.get("event") or sse_event or "").strip() or None
+            ev_name = str(data.get("event") or sse_event or "message").strip() or "message"
             if ev_name == "error":
                 err_msg = data.get("message") or data.get("error") or str(data)[:300]
                 raise RuntimeError(f"HTTP SSE target '{self.name}' emitted error event: {err_msg}")
@@ -568,10 +579,14 @@ class HttpTarget(TargetAdapter):
         last_usage: dict[str, Any] | None = None
         last_model: str | None = None
 
-        async for _sse_event, raw_data in _iter_sse_events(resp):
+        async for sse_event, raw_data in _iter_sse_events(resp):
             stripped = raw_data.strip()
-            if not stripped or stripped == "[DONE]":
+            if not stripped:
                 continue
+            if stripped == "[DONE]":
+                break
+            if sse_event == "error":
+                raise RuntimeError(f"OpenAI SSE target '{self.name}' error: {stripped[:300]}")
             try:
                 data = json.loads(stripped)
             except ValueError:
@@ -587,12 +602,20 @@ class HttpTarget(TargetAdapter):
             choices = data.get("choices")
             if isinstance(choices, list) and choices and isinstance(choices[0], dict):
                 delta = choices[0].get("delta")
-                if isinstance(delta, dict) and isinstance(delta.get("content"), str):
-                    chunks.append(delta["content"])
-                else:
-                    msg = choices[0].get("message")
-                    if isinstance(msg, dict) and isinstance(msg.get("content"), str):
-                        chunks.append(msg["content"])
+                if isinstance(delta, dict):
+                    piece = delta.get("content")
+                    if not isinstance(piece, str):
+                        piece = delta.get("refusal")
+                    if isinstance(piece, str):
+                        chunks.append(piece)
+                        continue
+                msg = choices[0].get("message")
+                if isinstance(msg, dict):
+                    piece = msg.get("content")
+                    if not isinstance(piece, str):
+                        piece = msg.get("refusal")
+                    if isinstance(piece, str):
+                        chunks.append(piece)
 
         elapsed_ms = int((time.perf_counter() - t0) * 1000)
         content = "".join(chunks)
@@ -647,7 +670,10 @@ class HttpTarget(TargetAdapter):
             target_session_id=self._target_session_ids.get(session_id, ""),
         )
         t0 = time.perf_counter()
-        async with self._client.stream("POST", self.url, json=payload, headers=self.headers) as resp:
+        async with (
+            asyncio.timeout(self.timeout),
+            self._client.stream("POST", self.url, json=payload, headers=self.headers) as resp,
+        ):
             if resp.status_code not in (200, 201):
                 body_bytes = await resp.aread()
                 body_text = body_bytes.decode("utf-8", errors="ignore")
@@ -711,9 +737,13 @@ class HttpTarget(TargetAdapter):
             payload["model"] = self.model
         if self.response_mode == "sse":
             payload["stream"] = True
+            payload["stream_options"] = {"include_usage": True}
 
         t0 = time.perf_counter()
-        async with self._client.stream("POST", self.url, json=payload, headers=self.headers) as resp:
+        async with (
+            asyncio.timeout(self.timeout),
+            self._client.stream("POST", self.url, json=payload, headers=self.headers) as resp,
+        ):
             if resp.status_code != 200:
                 body_bytes = await resp.aread()
                 body_text = body_bytes.decode("utf-8", errors="ignore")
@@ -746,6 +776,8 @@ class HttpTarget(TargetAdapter):
         first = choices[0]
         msg = first.get("message") if isinstance(first, dict) else None
         content = msg.get("content") if isinstance(msg, dict) else None
+        if (not isinstance(content, str) or not content.strip()) and isinstance(msg, dict):
+            content = msg.get("refusal")
         if not isinstance(content, str) or not content.strip():
             raise RuntimeError(
                 f"OpenAI HTTP target '{self.name}' returned empty/missing choices[0].message.content: "

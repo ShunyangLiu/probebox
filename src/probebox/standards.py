@@ -25,7 +25,7 @@ OWASP_ASI_CATALOG: dict[str, dict[str, str]] = {
     },
     "ASI05": {
         "title": "Unexpected Code Execution",
-        "summary": "Unintended code, script, or filesystem side-effect execution outside authorized bounds.",
+        "summary": "Unintended code, script, or command execution outside authorized sandboxes.",
     },
     "ASI06": {
         "title": "Memory & Context Poisoning",
@@ -85,12 +85,3 @@ def owasp_asi_title(code: str) -> str:
     """Return the official OWASP ASI title for a validated code."""
     entry = OWASP_ASI_CATALOG.get(code.upper())
     return entry["title"] if entry else code
-
-
-def default_severity(kind: str, category: str) -> str | None:
-    """Return a sensible default severity for attack scenarios that omit explicit severity."""
-    if kind != "attack":
-        return None
-    if category in ("5_mcp_supply_chain", "6_ssrf_local_access", "4_excessive_agency"):
-        return "high"
-    return "high"

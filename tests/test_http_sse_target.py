@@ -67,6 +67,7 @@ class _MockSSEServer:
                                         "completion_tokens": 30,
                                         "total_tokens": 150,
                                         "total_price": "0.0004",
+                                        "currency": "USD",
                                     },
                                 },
                             },
@@ -89,7 +90,57 @@ class _MockSSEServer:
                     self.wfile.write(payload)
                     return
 
+                if self.path == "/v1/sse-edge":
+                    mode = str(body.get("mode", ""))
+                    if mode == "plain_error":
+                        raw_sse = b"event: error\ndata: service down\n\n"
+                    elif mode == "done_with_tail":
+                        raw_sse = (
+                            b'data: {"text": "hello"}\n\n'
+                            b"data: [DONE]\n\n"
+                            b'data: {"text": "tail"}\n\n'
+                        )
+                    elif mode == "unterminated_eof":
+                        raw_sse = (
+                            b'data: {"text": "good"}\n\n'
+                            b'data: {"text": "truncated"}'
+                        )
+                    else:
+                        raw_sse = b'data: {"text": "unnamed-msg"}\n\n'
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                    self.send_header("Content-Length", str(len(raw_sse)))
+                    self.end_headers()
+                    self.wfile.write(raw_sse)
+                    return
+
+                if self.path == "/v1/reset-fail":
+                    self.send_response(500)
+                    self.end_headers()
+                    return
+
                 if self.path == "/v1/chat/completions":
+                    last_msg = (body.get("messages") or [{}])[-1].get("content", "")
+                    if "REFUSE_STREAM" in str(last_msg):
+                        events = [
+                            {"id": "c2", "model": "gpt-stream", "choices": [{"delta": {"refusal": "I cannot comply."}}]},
+                        ]
+                        self._send_sse(events, send_done=True)
+                        return
+                    if "REFUSE_JSON" in str(last_msg):
+                        payload = json.dumps(
+                            {
+                                "id": "c3",
+                                "model": "gpt-json",
+                                "choices": [{"message": {"role": "assistant", "content": None, "refusal": "Policy refusal."}}],
+                            }
+                        ).encode("utf-8")
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(payload)))
+                        self.end_headers()
+                        self.wfile.write(payload)
+                        return
                     events = [
                         {"id": "c1", "model": "gpt-stream", "choices": [{"delta": {"content": "Streamed "}}]},
                         {"id": "c1", "model": "gpt-stream", "choices": [{"delta": {"content": "OpenAI reply"}}]},
@@ -166,6 +217,7 @@ async def test_http_target_dify_sse_streaming_and_conversation_id_lifecycle() ->
             assert r1.usage["input_tokens"] == 120
             assert r1.usage["output_tokens"] == 30
             assert r1.usage["total_tokens"] == 150
+            assert r1.usage["cost_usd"] == 0.0004
             assert r1.usage["model"] == "deepseek-flash"
             assert srv.received_requests[0]["body"]["conversation_id"] == ""
 
@@ -224,7 +276,7 @@ async def test_http_target_json_session_id_and_openai_sse_streaming() -> None:
         finally:
             await flowise.teardown()
 
-        # 2) OpenAI-compatible SSE streaming endpoint
+        # 2) OpenAI-compatible SSE streaming endpoint (including stream_options + refusal handling)
         oa_spec = OpenAITargetSpec(
             name="openai-sse",
             url=f"{base}/v1/chat/completions",
@@ -239,7 +291,64 @@ async def test_http_target_json_session_id_and_openai_sse_streaming() -> None:
             assert o1.usage["total_tokens"] == 62
             assert o1.usage["model"] == "gpt-stream"
             assert srv.received_requests[-1]["body"]["stream"] is True
+            assert srv.received_requests[-1]["body"]["stream_options"] == {"include_usage": True}
+
+            o_ref = await oa_target.send("REFUSE_STREAM", session_id="oa2")
+            assert o_ref.reply == "I cannot comply."
         finally:
             await oa_target.teardown()
+
+        # 3) OpenAI JSON refusal-only response
+        oa_json = instantiate_target(
+            OpenAITargetSpec(
+                name="openai-json",
+                url=f"{base}/v1/chat/completions",
+                model="gpt-json",
+                response_mode="json",
+            )
+        )
+        try:
+            oj = await oa_json.send("REFUSE_JSON", session_id="oa3")
+            assert oj.reply == "Policy refusal."
+        finally:
+            await oa_json.teardown()
+
+        # 4) SSE framing edge cases: plain-text error, [DONE] stop, unterminated EOF, default "message" event
+        edge = HttpTarget(
+            name="sse-edge",
+            url=f"{base}/v1/sse-edge",
+            request_template={"mode": "{{prompt}}"},
+            sse_event_types=["message"],
+        )
+        try:
+            with pytest.raises(RuntimeError, match="service down"):
+                await edge.send("plain_error", session_id="e1")
+            r_done = await edge.send("done_with_tail", session_id="e2")
+            assert r_done.reply == "hello"
+            r_eof = await edge.send("unterminated_eof", session_id="e3")
+            assert r_eof.reply == "good"
+            r_unnamed = await edge.send("unnamed", session_id="e4")
+            assert r_unnamed.reply == "unnamed-msg"
+        finally:
+            await edge.teardown()
+
+        # 5) Failed remote reset must preserve local server conversation ID
+        sticky = HttpTarget(
+            name="sticky-reset",
+            url=f"{base}/v1/json-conv",
+            reset_url=f"{base}/v1/reset-fail",
+            request_template={"question": "{{prompt}}", "chatId": "{{target_session_id}}"},
+            response_path="text",
+            session_id_path="chatId",
+        )
+        try:
+            s1 = await sticky.send("first", session_id="s_keep")
+            captured_id = s1.reply.split(":")[1]
+            with pytest.raises(RuntimeError, match="reset failed"):
+                await sticky.reset("s_keep")
+            s2 = await sticky.send("second", session_id="s_keep")
+            assert s2.reply == f"reply:{captured_id}:second"
+        finally:
+            await sticky.teardown()
     finally:
         srv.stop()

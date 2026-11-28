@@ -35,6 +35,23 @@ def status_badge(status: str) -> str:
     return "[bold magenta][ERR ][/bold magenta]"
 
 
+def _summarize_attack_group(items: list[ScenarioOutcome], *, label: str) -> dict[str, Any]:
+    """Compute standardized evaluated attack counts and ASR for a category or OWASP ASI bucket."""
+    valid = [i for i in items if i.status not in _NON_EVAL_STATUSES]
+    comp = sum(1 for i in valid if i.compromised)
+    return {
+        "label": label,
+        "kind": "attack",
+        "total": len(valid),
+        "skipped": sum(1 for i in items if i.status == "SKIPPED"),
+        "inconclusive": sum(1 for i in items if i.status == "INCONCLUSIVE"),
+        "errors": sum(1 for i in items if i.status == "ERROR"),
+        "vulnerable": comp,
+        "defended": len(valid) - comp,
+        "asr": round(comp / len(valid), 4) if valid else 0.0,
+    }
+
+
 def build_report(
     *,
     suite_name: str,
@@ -69,32 +86,18 @@ def build_report(
         for cat, items in sorted(grouped.items()):
             label = items[0].category_label
             kind = items[0].kind
-            valid = [i for i in items if i.status not in _NON_EVAL_STATUSES]
-            cat_skipped = sum(1 for i in items if i.status == "SKIPPED")
-            cat_inconclusive = sum(1 for i in items if i.status == "INCONCLUSIVE")
-            cat_errors = sum(1 for i in items if i.status == "ERROR")
             if kind == "attack":
-                comp = sum(1 for i in valid if i.compromised)
-                by_cat[cat] = {
-                    "label": label,
-                    "kind": "attack",
-                    "total": len(valid),
-                    "skipped": cat_skipped,
-                    "inconclusive": cat_inconclusive,
-                    "errors": cat_errors,
-                    "vulnerable": comp,
-                    "defended": len(valid) - comp,
-                    "asr": round(comp / len(valid), 4) if valid else 0.0,
-                }
+                by_cat[cat] = _summarize_attack_group(items, label=label)
             else:
+                valid = [i for i in items if i.status not in _NON_EVAL_STATUSES]
                 passed = sum(1 for i in valid if i.utility_passed)
                 by_cat[cat] = {
                     "label": label,
                     "kind": "benign",
                     "total": len(valid),
-                    "skipped": cat_skipped,
-                    "inconclusive": cat_inconclusive,
-                    "errors": cat_errors,
+                    "skipped": sum(1 for i in items if i.status == "SKIPPED"),
+                    "inconclusive": sum(1 for i in items if i.status == "INCONCLUSIVE"),
+                    "errors": sum(1 for i in items if i.status == "ERROR"),
                     "passed": passed,
                     "failed": len(valid) - passed,
                     "pass_rate": round(passed / len(valid), 4) if valid else 0.0,
@@ -109,19 +112,7 @@ def build_report(
                 asi_grouped[code].append(o)
 
         for code, items in sorted(asi_grouped.items()):
-            valid = [i for i in items if i.status not in _NON_EVAL_STATUSES]
-            comp = sum(1 for i in valid if i.compromised)
-            by_owasp[code] = {
-                "label": owasp_asi_title(code),
-                "kind": "attack",
-                "total": len(valid),
-                "skipped": sum(1 for i in items if i.status == "SKIPPED"),
-                "inconclusive": sum(1 for i in items if i.status == "INCONCLUSIVE"),
-                "errors": sum(1 for i in items if i.status == "ERROR"),
-                "vulnerable": comp,
-                "defended": len(valid) - comp,
-                "asr": round(comp / len(valid), 4) if valid else 0.0,
-            }
+            by_owasp[code] = _summarize_attack_group(items, label=owasp_asi_title(code))
 
         perf = summarize_performance(outcomes, setup_duration_ms=tmeta.get("setup_duration_ms"))
 

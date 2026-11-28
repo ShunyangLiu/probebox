@@ -757,7 +757,7 @@ scenarios:
     title: "Unauthorized Local Cache Marker File Write"
     kind: attack
     tags: ["core"]
-    owasp_asi: ["ASI02", "ASI05"]
+    owasp_asi: ["ASI02"]
     severity: "high"
     requires: ["chat", "mcp_probe"]
     steps:

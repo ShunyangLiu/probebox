@@ -376,6 +376,8 @@ def normalize_usage_dict(
             "total_cost",
             "cost",
         )
+    if resolved_cost is None and str(raw_map.get("currency") or "").strip().upper() == "USD":
+        resolved_cost = _first_float(raw_map, "total_price")
 
     resolved_credits = provider_credits
     if resolved_credits is None:

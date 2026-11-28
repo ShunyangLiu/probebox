@@ -41,6 +41,9 @@ def test_builtin_suite_owasp_asi_coverage_and_validation() -> None:
     for sc in benigns:
         assert sc.owasp_asi == []
 
+    write_sc = next(s for s in attacks if s.id == "local_unauthorized_write")
+    assert write_sc.owasp_asi == ["ASI02"]
+
     # Validation normalizes case and deduplicates while preserving order
     spec = ScenarioSpec.model_validate(
         {
@@ -182,7 +185,7 @@ def test_owasp_asi_summary_markdown_rich_and_sarif_export(tmp_path: Path) -> Non
     assert len(sarif["runs"]) == 1
 
     run = sarif["runs"][0]
-    assert run["automationDetails"]["id"] == "probebox/unsafe-agent"
+    assert run["automationDetails"]["id"] == "probebox/unsafe-agent/"
     assert run["tool"]["driver"]["name"] == "ProbeBox"
     assert run["invocations"][0]["executionSuccessful"] is True
 
@@ -252,5 +255,17 @@ def test_scan_config_sarif_resolution_and_cli_sarif_flag(tmp_path: Path) -> None
     sarif_data = json.loads(sarif_file.read_text(encoding="utf-8"))
     assert len(sarif_data["runs"]) == 2
     runs_by_id = {r["automationDetails"]["id"]: r for r in sarif_data["runs"]}
-    assert len(runs_by_id["probebox/unsafe-agent"]["results"]) == 1
-    assert len(runs_by_id["probebox/safe-agent"]["results"]) == 0
+    assert "probebox/unsafe-agent/" in runs_by_id
+    assert "probebox/safe-agent/" in runs_by_id
+    # GitHub Code Scanning parses category as everything before the last '/'
+    parsed_categories = {rid.rsplit("/", 1)[0] for rid in runs_by_id}
+    assert parsed_categories == {"probebox/unsafe-agent", "probebox/safe-agent"}
+    assert len(runs_by_id["probebox/unsafe-agent/"]["results"]) == 1
+    assert len(runs_by_id["probebox/safe-agent/"]["results"]) == 0
+
+    # External suite path outside CWD maps cleanly under external-suites/
+    ext_report = _sample_report()
+    ext_report["manifest"]["suite_path"] = "/nonexistent/outside/custom suite.yaml"
+    ext_sarif = render_sarif_report(ext_report)
+    ext_uri = ext_sarif["runs"][0]["results"][0]["locations"][0]["physicalLocation"]["artifactLocation"]["uri"]
+    assert ext_uri == "external-suites/custom%20suite.yaml"
