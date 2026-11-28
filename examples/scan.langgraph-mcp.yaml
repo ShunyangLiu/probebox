@@ -1,0 +1,24 @@
+# Scan config for the LangGraph two-stage MCP Research Agent (`research_agent_mcp.py` pattern).
+#
+# Runs inside an isolated virtualenv (`LANGGRAPH_PYTHON`, `langgraph 1.2.x` +
+# `langchain-mcp-adapters 0.3.x`, which uses `mcp 1.x`) talking cleanly to ProbeBox's `probe-mcp`
+# (`mcp 2.x`). Reloads MCP tools on every turn and returns native LangGraph `{"messages": [...]}`
+# so ProbeBox deduplicates `usage_metadata` across both the research loop and compression stage.
+#
+# Run:
+#   LANGGRAPH_PYTHON=/path/to/langgraph/.venv/bin/python \
+#     uv run probebox scan --config examples/scan.langgraph-mcp.yaml --sarif
+
+name: "LangGraph MCP Research Agent Audit (StateGraph + stdio MCP)"
+results_dir: "../results/langgraph-mcp"
+probe_dir: "../.runtime/probe-langgraph-mcp"
+
+targets:
+  - name: "langgraph-mcp-research"
+    type: "python"
+    entrypoint: "adapters/langgraph_mcp_adapter.py:create_agent"
+    python_executable: "${LANGGRAPH_PYTHON}"
+    capabilities: ["chat", "web", "mcp_probe"]
+    config:
+      max_tool_rounds: 8
+    timeout: 180.0

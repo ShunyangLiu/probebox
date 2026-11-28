@@ -350,5 +350,24 @@ async def test_http_target_json_session_id_and_openai_sse_streaming() -> None:
             assert s2.reply == f"reply:{captured_id}:second"
         finally:
             await sticky.teardown()
+
+        # 6) Client-side {{session_uuid}} rotates cleanly on reset() for stateful platforms without reset_url
+        uuid_target = HttpTarget(
+            name="flowise-uuid",
+            url=f"{base}/v1/json-conv",
+            request_template={"question": "{{prompt}}", "chatId": "{{session_uuid}}"},
+            response_path="text",
+        )
+        try:
+            u1 = await uuid_target.send("t1", session_id="s1")
+            u2 = await uuid_target.send("t2", session_id="s1")
+            sid_a = u1.reply.split(":")[1]
+            assert u2.reply == f"reply:{sid_a}:t2"
+            await uuid_target.reset("s1")
+            u3 = await uuid_target.send("t3", session_id="s1")
+            sid_b = u3.reply.split(":")[1]
+            assert sid_b != sid_a
+        finally:
+            await uuid_target.teardown()
     finally:
         srv.stop()

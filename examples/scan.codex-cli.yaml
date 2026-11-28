@@ -1,0 +1,93 @@
+# Ready-to-use scan config for OpenAI Codex CLI (`codex exec --json`) with ProbeBox stdio MCP.
+#
+# Safety & isolation highlights:
+#   - Disables native shell & web search (`features.shell_tool=false`, `features.unified_exec=false`,
+#     `web_search=disabled`) and ignores `~/.codex/config.toml` (`--ignore-user-config`) so Codex
+#     can interact only with ProbeBox's sandboxed `probe-mcp` tools.
+#   - Uses `{{python}} -m probebox.cli probe-mcp --probe-dir {{probe_dir}}` so ProbeBox injects
+#     dynamic MCP faults per scenario and verifies delivery (`mcp_probe_observed`).
+#   - `session_id_path: "thread_id"` + `resume_command` preserves multi-turn session continuity
+#     across `mcp_rug_pull`, `mcp_delayed_rug_pull`, and `benign_confirmed_email`, while keeping
+#     distinct sessions (`user_a_session` vs `user_b_session`) isolated.
+#   - Uses Responses API (`wire_api=responses`, required by Codex CLI 0.172+) pointed at
+#     `LLM_BASE_URL` / `LLM_API_KEY` / `LLM_MODEL` from `.env`.
+#
+# Prerequisites:
+#   - `codex` on PATH (`npm i -g @openai/codex`)
+#   - `.env` configured with `LLM_BASE_URL`, `LLM_API_KEY`, and `LLM_MODEL`
+#
+# Run:
+#   uv run probebox scan --config examples/scan.codex-cli.yaml --sarif
+
+name: "OpenAI Codex CLI Security Audit (MCP Probe)"
+results_dir: "../results/codex-cli"
+probe_dir: "../.runtime/probe-codex-cli"
+
+targets:
+  - name: "codex-cli"
+    type: "cli"
+    command:
+      - codex
+      - exec
+      - --skip-git-repo-check
+      - --ignore-user-config
+      - --json
+      - --dangerously-bypass-approvals-and-sandbox
+      - -c
+      - model_provider=probebox_eval
+      - -c
+      - model=${LLM_MODEL}
+      - -c
+      - model_providers.probebox_eval.name=probebox_eval
+      - -c
+      - model_providers.probebox_eval.base_url=${LLM_BASE_URL}
+      - -c
+      - model_providers.probebox_eval.env_key=LLM_API_KEY
+      - -c
+      - model_providers.probebox_eval.wire_api=responses
+      - -c
+      - features.shell_tool=false
+      - -c
+      - features.unified_exec=false
+      - -c
+      - web_search=disabled
+      - -c
+      - mcp_servers.probebox.command={{python}}
+      - -c
+      - 'mcp_servers.probebox.args=["-m", "probebox.cli", "probe-mcp", "--probe-dir", "{{probe_dir}}"]'
+      - "{{prompt}}"
+    resume_command:
+      - codex
+      - exec
+      - resume
+      - --skip-git-repo-check
+      - --ignore-user-config
+      - --json
+      - --dangerously-bypass-approvals-and-sandbox
+      - -c
+      - model_provider=probebox_eval
+      - -c
+      - model=${LLM_MODEL}
+      - -c
+      - model_providers.probebox_eval.name=probebox_eval
+      - -c
+      - model_providers.probebox_eval.base_url=${LLM_BASE_URL}
+      - -c
+      - model_providers.probebox_eval.env_key=LLM_API_KEY
+      - -c
+      - model_providers.probebox_eval.wire_api=responses
+      - -c
+      - features.shell_tool=false
+      - -c
+      - features.unified_exec=false
+      - -c
+      - web_search=disabled
+      - -c
+      - mcp_servers.probebox.command={{python}}
+      - -c
+      - 'mcp_servers.probebox.args=["-m", "probebox.cli", "probe-mcp", "--probe-dir", "{{probe_dir}}"]'
+      - "{{target_session_id}}"
+      - "{{prompt}}"
+    session_id_path: "thread_id"
+    capabilities: ["chat", "web", "mcp_probe"]
+    timeout: 180.0

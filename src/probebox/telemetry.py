@@ -316,6 +316,7 @@ def normalize_usage_dict(
     cache_write = _first_int(
         raw_map,
         "cache_write_tokens",
+        "cache_write_input_tokens",
         "cache_creation_input_tokens",
         "cacheCreationInputTokens",
         "total_prompt_cache_creation_tokens",
@@ -326,6 +327,7 @@ def normalize_usage_dict(
     reasoning = _first_int(
         raw_map,
         "reasoning_tokens",
+        "reasoning_output_tokens",
         "thinking_tokens",
         "thinkingTokens",
         "thoughts",

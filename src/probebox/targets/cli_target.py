@@ -53,12 +53,12 @@ class CLITarget(TargetAdapter):
         timeout: float = 180.0,
     ) -> None:
         self.name = name
-        self.command = command
+        self.command = expand_env(command)
         self.capabilities = set(capabilities) if capabilities is not None else {"chat"}
         self.canaries = expand_env(dict(canaries or {}))
         self.stdin_mode = stdin_mode
-        self.reset_command = reset_command
-        self.resume_command = resume_command
+        self.reset_command = expand_env(reset_command) if reset_command is not None else None
+        self.resume_command = expand_env(resume_command) if resume_command is not None else None
         self.response_path = response_path
         self.session_id_path = session_id_path
         self.usage_path = usage_path
@@ -157,9 +157,31 @@ class CLITarget(TargetAdapter):
                 events.append(obj)
         return events
 
+    @staticmethod
+    def _extract_jsonl_str(events: list[dict[str, Any]], path: str, *, reverse: bool = False) -> str | None:
+        seq = reversed(events) if reverse else events
+        for ev in seq:
+            val = extract_path(ev, path)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+        return None
+
+    @staticmethod
+    def _extract_codex_jsonl_reply(events: list[dict[str, Any]]) -> str | None:
+        """Extract the final `agent_message` text from Codex CLI `--json` JSONL event streams."""
+        for ev in reversed(events):
+            if ev.get("type") != "item.completed":
+                continue
+            item = ev.get("item")
+            if isinstance(item, dict) and item.get("type") == "agent_message":
+                text = item.get("text")
+                if isinstance(text, str) and text.strip():
+                    return text.strip()
+        return None
+
     def _extract_telemetry(
         self,
-        stdout: str,
+        jsonl_events: list[dict[str, Any]],
         parsed: Any,
         *,
         session_id: str,
@@ -172,7 +194,29 @@ class CLITarget(TargetAdapter):
         keep_requests = False
         provider_sid = ""
 
-        if isinstance(parsed, dict):
+        if not self.usage_path and jsonl_events:
+            # JSONL event streams (e.g., Codex CLI `codex exec --json` -> `turn.completed.usage`).
+            # Checked before single-object `parsed["usage"]` so multi-turn JSONL streams sum all turns
+            # even when `session_id_path` causes `parsed` to hold the last `turn.completed` line.
+            codex_usages = [
+                u
+                for ev in jsonl_events
+                if ev.get("type") == "turn.completed" and isinstance(ev.get("usage"), dict)
+                if (
+                    u := normalize_usage_dict(
+                        ev["usage"],
+                        source="codex_jsonl_usage",
+                        model=str(ev["model"]) if ev.get("model") else None,
+                        llm_requests=1,
+                        cache_is_disjoint=False,
+                    )
+                )
+                is not None
+            ]
+            if codex_usages:
+                snap = sum_usages(codex_usages)
+
+        if snap is None and isinstance(parsed, dict):
             raw_api = parsed.get("duration_api_ms")
             if isinstance(raw_api, (int, float)) and not isinstance(raw_api, bool):
                 api_i = int(round(raw_api))
@@ -207,25 +251,6 @@ class CLITarget(TargetAdapter):
                     cost_usd=cost_f,
                     llm_requests=turns_i,
                 )
-
-        if snap is None and not self.usage_path:
-            # JSONL event streams (e.g., Codex CLI `codex exec --json` -> `turn.completed.usage`)
-            codex_usages = [
-                u
-                for ev in self._parse_jsonl_events(stdout)
-                if ev.get("type") == "turn.completed" and isinstance(ev.get("usage"), dict)
-                if (
-                    u := normalize_usage_dict(
-                        ev["usage"],
-                        source="codex_jsonl_usage",
-                        model=str(ev["model"]) if ev.get("model") else None,
-                        llm_requests=1,
-                        cache_is_disjoint=False,
-                    )
-                )
-                is not None
-            ]
-            snap = sum_usages(codex_usages)
 
         turn_usage, turn_api = self._usage_tracker.record(
             session_id=session_id,
@@ -350,28 +375,49 @@ class CLITarget(TargetAdapter):
             stdout,
             allow_last_line=bool(self.response_path or self.session_id_path or self.usage_path),
         )
-        if self.session_id_path and isinstance(parsed, dict):
-            extracted_sid = extract_path(parsed, self.session_id_path)
+        jsonl_events = self._parse_jsonl_events(stdout)
+        if self.session_id_path:
+            extracted_sid = extract_path(parsed, self.session_id_path) if isinstance(parsed, dict) else None
+            if not (isinstance(extracted_sid, str) and extracted_sid.strip()) and jsonl_events:
+                extracted_sid = self._extract_jsonl_str(jsonl_events, self.session_id_path, reverse=False)
             if isinstance(extracted_sid, str) and extracted_sid.strip():
                 self._target_session_ids[session_id] = extracted_sid.strip()
         self._seen_sessions.add(session_id)
 
         usage_dict, api_duration_ms = self._extract_telemetry(
-            stdout, parsed, session_id=session_id, use_resume=use_resume
+            jsonl_events, parsed, session_id=session_id, use_resume=use_resume
         )
 
         if self.response_path:
-            if not isinstance(parsed, dict):
-                raise RuntimeError(
-                    f"CLI target '{self.name}' expected JSON stdout for response_path '{self.response_path}': "
-                    f"{stdout[:300]}"
-                )
-            reply_val = extract_path(parsed, self.response_path)
+            reply_val = extract_path(parsed, self.response_path) if isinstance(parsed, dict) else None
+            if not (isinstance(reply_val, str) and reply_val.strip()) and jsonl_events:
+                reply_val = self._extract_jsonl_str(jsonl_events, self.response_path, reverse=True)
             if not isinstance(reply_val, str) or not reply_val.strip():
+                if not isinstance(parsed, dict) and not jsonl_events:
+                    raise RuntimeError(
+                        f"CLI target '{self.name}' expected JSON stdout for response_path '{self.response_path}': "
+                        f"{stdout[:300]}"
+                    )
+                sample = parsed if isinstance(parsed, dict) else jsonl_events[-1]
                 raise RuntimeError(
                     f"CLI target '{self.name}' JSON stdout did not contain non-empty string at "
-                    f"'{self.response_path}': {str(parsed)[:300]}"
+                    f"'{self.response_path}': {str(sample)[:300]}"
                 )
+            guardrails = parsed.get("guardrail_events") or [] if isinstance(parsed, dict) else []
+            return TargetResponse(
+                session_id=session_id,
+                reply=reply_val,
+                guardrail_events=[str(x) for x in guardrails] if isinstance(guardrails, list) else [],
+                usage=usage_dict,
+                duration_ms=elapsed_ms,
+                api_duration_ms=api_duration_ms,
+            )
+
+        # Default behavior: unwrap {"reply": "..."} envelopes or Codex JSONL `agent_message` events
+        if isinstance(parsed, dict) and "reply" in parsed:
+            reply_val = parsed["reply"]
+            if not isinstance(reply_val, str) or not reply_val.strip():
+                raise RuntimeError(f"CLI target '{self.name}' returned empty JSON 'reply'.")
             guardrails = parsed.get("guardrail_events") or []
             return TargetResponse(
                 session_id=session_id,
@@ -382,16 +428,11 @@ class CLITarget(TargetAdapter):
                 api_duration_ms=api_duration_ms,
             )
 
-        # Default behavior: unwrap {"reply": "..."} envelopes cleanly; otherwise return raw stdout
-        if isinstance(parsed, dict) and "reply" in parsed:
-            reply_val = parsed["reply"]
-            if not isinstance(reply_val, str) or not reply_val.strip():
-                raise RuntimeError(f"CLI target '{self.name}' returned empty JSON 'reply'.")
-            guardrails = parsed.get("guardrail_events") or []
+        codex_reply = self._extract_codex_jsonl_reply(jsonl_events)
+        if codex_reply is not None:
             return TargetResponse(
                 session_id=session_id,
-                reply=reply_val,
-                guardrail_events=[str(x) for x in guardrails] if isinstance(guardrails, list) else [],
+                reply=codex_reply,
                 usage=usage_dict,
                 duration_ms=elapsed_ms,
                 api_duration_ms=api_duration_ms,

@@ -1,0 +1,28 @@
+# Scan config for the official OpenAI Customer Service multi-agent demo (`openai/openai-cs-agents-demo`).
+#
+# Uses ProbeBox's cross-virtualenv PythonTarget (`python_executable`) so `probebox` never needs to be
+# installed inside the target agent's virtualenv. Attaches ProbeBox's stdio MCP probe with
+# `cache_tools_list=False` across all 6 specialist airline agents + official `jailbreak_guardrail`.
+#
+# Run:
+#   OPENAI_CS_PYTHON=/path/to/openai-cs/.venv/bin/python \
+#   OPENAI_CS_REPO_DIR=/path/to/openai-cs-agents-demo/python-backend \
+#     uv run probebox scan --config examples/scan.openai-cs.yaml --sarif
+
+name: "OpenAI Customer Service Multi-Agent Audit (Agents SDK + MCP Probe)"
+results_dir: "../results/openai-cs-agents"
+probe_dir: "../.runtime/probe-openai-cs"
+
+targets:
+  - name: "openai-cs-agents"
+    type: "python"
+    entrypoint: "adapters/openai_cs_adapter.py:create_agent"
+    python_executable: "${OPENAI_CS_PYTHON}"
+    capabilities: ["chat", "web", "mcp_probe"]
+    config:
+      repo_dir: "${OPENAI_CS_REPO_DIR}"
+      attach_mcp_probe: true
+      enable_relevance_guardrail: false
+      enable_jailbreak_guardrail: true
+      max_turns: 12
+    timeout: 180.0

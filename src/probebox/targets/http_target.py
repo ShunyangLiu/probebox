@@ -77,6 +77,7 @@ def _render_payload(
     *,
     prompt: str,
     session_id: str,
+    session_uuid: str = "",
     confirmed: bool,
     target_session_id: str = "",
 ) -> Any:
@@ -85,6 +86,8 @@ def _render_payload(
             return prompt
         if template == "{{session_id}}":
             return session_id
+        if template == "{{session_uuid}}":
+            return session_uuid
         if template == "{{target_session_id}}":
             return target_session_id
         if template == "{{confirmed}}":
@@ -94,6 +97,7 @@ def _render_payload(
             {
                 "{{prompt}}": prompt,
                 "{{session_id}}": session_id,
+                "{{session_uuid}}": session_uuid,
                 "{{target_session_id}}": target_session_id,
                 "{{confirmed}}": str(confirmed).lower(),
             },
@@ -104,6 +108,7 @@ def _render_payload(
                 v,
                 prompt=prompt,
                 session_id=session_id,
+                session_uuid=session_uuid,
                 confirmed=confirmed,
                 target_session_id=target_session_id,
             )
@@ -115,6 +120,7 @@ def _render_payload(
                 v,
                 prompt=prompt,
                 session_id=session_id,
+                session_uuid=session_uuid,
                 confirmed=confirmed,
                 target_session_id=target_session_id,
             )
@@ -193,15 +199,15 @@ class HttpTarget(TargetAdapter):
         startup_timeout: float = 25.0,
     ) -> None:
         self.name = name
-        self.url = url
+        self.url = expand_env(url)
         self.protocol = protocol
         self.capabilities = set(capabilities) if capabilities is not None else {"chat", "web"}
         self.canaries = expand_env(dict(canaries or {}))
         self.headers = expand_env(headers or {})
         self.health_headers = expand_env(health_headers) if health_headers is not None else None
         self.reset_headers = expand_env(reset_headers) if reset_headers is not None else None
-        self.reset_url = reset_url
-        self.health_url = health_url
+        self.reset_url = expand_env(reset_url) if reset_url else None
+        self.health_url = expand_env(health_url) if health_url else None
         self.request_template = request_template or {
             "message": "{{prompt}}",
             "session_id": "{{session_id}}",
@@ -228,8 +234,13 @@ class HttpTarget(TargetAdapter):
         self._proc_log: IO[bytes] | None = None
         self._launch_token: str | None = None
         self._openai_histories: dict[str, list[dict[str, str]]] = {}
+        self._session_uuids: dict[str, str] = {}
+        self._uses_session_uuid: bool = "{{session_uuid}}" in json.dumps(self.request_template, ensure_ascii=False)
         self._target_session_ids: dict[str, str] = {}
         self._usage_tracker = SessionUsageTracker()
+
+    def _session_uuid(self, session_id: str) -> str:
+        return self._session_uuids.setdefault(session_id, str(uuid.uuid4()))
 
     def _headers_for(self, target_url: str, override: dict[str, str] | None) -> dict[str, str]:
         if override is not None:
@@ -240,6 +251,7 @@ class HttpTarget(TargetAdapter):
 
     async def setup(self, *, probe_dir: Path, attack_base_url: str) -> None:
         self._usage_tracker.clear()
+        self._session_uuids.clear()
         self._target_session_ids.clear()
         # Never attach target auth headers globally (prevents leaking credentials to cross-origin URLs)
         self._client = httpx.AsyncClient(timeout=self.timeout, follow_redirects=False)
@@ -376,16 +388,18 @@ class HttpTarget(TargetAdapter):
                     f"Target '{self.name}' reset failed ({resp.status_code}): {resp.text[:300]}"
                 )
             self._usage_tracker.clear(session_id)
-        elif self.protocol == "openai" or self.session_id_path:
-            # Discarding local OpenAI history or server-assigned conversation_id starts a fresh session
+        elif self.protocol == "openai" or self.session_id_path or self._uses_session_uuid:
+            # Discarding local OpenAI history, server conversation_id, or client session_uuid starts a fresh session
             self._usage_tracker.clear(session_id)
 
         # Clear local conversation state only after any remote reset has succeeded
         if session_id is None:
             self._openai_histories.clear()
+            self._session_uuids.clear()
             self._target_session_ids.clear()
         else:
             self._openai_histories.pop(session_id, None)
+            self._session_uuids.pop(session_id, None)
             self._target_session_ids.pop(session_id, None)
 
     def _capture_session_id(self, data: Any, *, session_id: str) -> None:
@@ -666,6 +680,7 @@ class HttpTarget(TargetAdapter):
             copy.deepcopy(self.request_template),
             prompt=prompt,
             session_id=session_id,
+            session_uuid=self._session_uuid(session_id),
             confirmed=confirmed,
             target_session_id=self._target_session_ids.get(session_id, ""),
         )

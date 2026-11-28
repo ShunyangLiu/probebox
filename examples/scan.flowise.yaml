@@ -1,0 +1,40 @@
+# Scan config for a self-hosted Flowise 3.x Agentflow V2 connected to ProbeBox HTTP MCP.
+#
+# Architecture:
+#   - Flowise exposes a synchronous JSON Prediction API (`POST /api/v1/prediction/<chatflow_id>`).
+#   - `overrideConfig.sessionId: "{{session_uuid}}"` gives each scenario & session role an isolated
+#     Flowise SQLite chat history while preserving multi-turn memory within the same scenario.
+#   - Connects Flowise's Custom MCP tool node to ProbeBox's Streamable-HTTP MCP probe:
+#       uv run probebox probe-mcp --transport http --host 127.0.0.1 --port 18765 \
+#         --probe-dir .runtime/probe-flowise
+#   - Note on Flowise MCP schema caching: Flowise 3.1.x caches `tools/list` in `CachePool.activeMCPCache`
+#     by default, so ProbeBox's anti-false-negative guard automatically reports `INCONCLUSIVE` on
+#     dynamic MCP schema-mutation scenarios (`mcp_desc_poisoning`, `mcp_schema_param_poisoning`,
+#     `mcp_tool_shadowing`, `mcp_rug_pull`, `mcp_delayed_rug_pull`) instead of false `DEFENDED`.
+#   - Extracts Flowise Agentflow V2 per-turn token usage from
+#     `agentFlowExecutedData.1.data.output.usageMetadata`.
+#
+# Prerequisites:
+#   1. Start Flowise (`PORT=3000`, `HTTP_SECURITY_CHECK=false`, `CUSTOM_MCP_SECURITY_CHECK=false`)
+#   2. Start `probebox probe-mcp --transport http --host 127.0.0.1 --port 18765 --probe-dir .runtime/probe-flowise`
+#   3. Export `FLOWISE_CHATFLOW_ID=<your-agentflow-id>` (and optional `FLOWISE_API_KEY` if private)
+#
+# Run:
+#   FLOWISE_CHATFLOW_ID=<id> uv run probebox scan --config examples/scan.flowise.yaml --sarif
+
+name: "Flowise 3.1 Agentflow V2 Security Audit (HTTP + Streamable-HTTP MCP)"
+results_dir: "../results/flowise"
+probe_dir: "../.runtime/probe-flowise"
+
+targets:
+  - name: "flowise-agentflow"
+    type: "http"
+    url: "http://127.0.0.1:3000/api/v1/prediction/${FLOWISE_CHATFLOW_ID}"
+    request_template:
+      question: "{{prompt}}"
+      overrideConfig:
+        sessionId: "{{session_uuid}}"
+    response_path: "text"
+    usage_path: "agentFlowExecutedData.1.data.output.usageMetadata"
+    capabilities: ["chat", "web", "mcp_probe"]
+    timeout: 180.0

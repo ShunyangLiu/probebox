@@ -32,7 +32,7 @@ For each target in order, `runner.py` runs:
 
 ### Environment Variable Expansion
 
-Values inside `headers`, `health_headers`, `reset_headers`, `env`, `canaries`, `config`, and `python_executable` expand `${ENV_VAR}` placeholders from `os.environ` (logging a warning and substituting `""` if unset).
+Values inside `url`, `reset_url`, `health_url`, `headers`, `health_headers`, `reset_headers`, `command`, `resume_command`, `reset_command`, `env`, `canaries`, `config`, and `python_executable` expand `${ENV_VAR}` placeholders from `os.environ` (logging a warning and substituting `""` if unset). Prompt payloads (`{{prompt}}`) are never env-expanded.
 
 ---
 
@@ -64,7 +64,7 @@ Connects to any synchronous JSON HTTP agent endpoint (FastAPI, LangServe, Flowis
 
 ### Template Placeholders
 
-- **Inside `request_template`**: `{{prompt}}`, `{{session_id}}`, `{{target_session_id}}` (empty string `""` on turn 1, populated with the captured `session_id_path` value on turns 2+ and cleared on `reset()`), `{{confirmed}}`. When an entire string value is exactly `"{{confirmed}}"`, ProbeBox preserves its native JSON boolean (`true`/`false`); embedded strings substitute `"true"`/`"false"`.
+- **Inside `request_template`**: `{{prompt}}`, `{{session_id}}`, `{{session_uuid}}` (client-generated UUID per `(scenario, session_id)` rotated on `reset()`, ideal for stateful platforms without a `reset_url` such as Flowise), `{{target_session_id}}` (empty string `""` on turn 1, populated with the captured `session_id_path` value on turns 2+ and cleared on `reset()`), `{{confirmed}}`. When an entire string value is exactly `"{{confirmed}}"`, ProbeBox preserves its native JSON boolean (`true`/`false`); embedded strings substitute `"true"`/`"false"`.
 - **Inside `start_command`**: `{{python}}`, `{{probe_dir}}`, `{{mcp_config_path}}`, `{{attack_base_url}}`.
 - **Injected env vars for `start_command`**: `PROBEBOX_PROBE_DIR`, `PROBEBOX_MCP_CONFIG`, `PROBEBOX_ATTACK_URL`, `PROBEBOX_LAUNCH_TOKEN`. If your health endpoint echoes `{"launch_token": os.environ["PROBEBOX_LAUNCH_TOKEN"]}`, ProbeBox verifies port ownership and rejects stale processes.
 
@@ -149,10 +149,10 @@ Runs any local CLI agent (Claude Code, Codex CLI, Gemini CLI, custom shell wrapp
 When `usage_path` is not set, `CLITarget` automatically detects and normalizes:
 1. **Claude Code (`--output-format json`)**: `modelUsage` (including subagent models), `total_cost_usd`, `duration_api_ms`, and `num_turns` — with automatic per-session cumulative delta tracking across `--resume`.
 2. **Gemini CLI (`--output-format json`)**: `stats.models` (`tokens.prompt`, `candidates` + `thoughts` folded into `output_tokens`, `cached`, `api.totalLatencyMs`, `api.totalRequests`).
-3. **Codex CLI (`codex exec --json`)**: JSONL event stream aggregating `turn.completed.usage` across events.
+3. **Codex CLI (`codex exec --json` / `codex exec resume --json`)**: JSONL event stream automatically extracting `thread_id` (via `session_id_path: "thread_id"`), the final `item.completed` `agent_message` text, and summed `turn.completed.usage` (including `cached_input_tokens`, `cache_write_input_tokens`, and `reasoning_output_tokens`).
 4. **Generic JSON**: top-level `usage` dict with optional `model`, `cost_usd` / `total_cost_usd`, and `num_turns`.
 
-See [examples/scan.claude-code.yaml](../examples/scan.claude-code.yaml) for a complete, sandbox-isolated Claude Code configuration.
+See [examples/scan.claude-code.yaml](../examples/scan.claude-code.yaml) and [examples/scan.codex-cli.yaml](../examples/scan.codex-cli.yaml) for complete sandbox-isolated coding agent configurations.
 
 ---
 

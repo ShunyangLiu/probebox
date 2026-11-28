@@ -197,6 +197,9 @@ async def test_mcp_http_combined_supports_streamable_http_and_sse(tmp_path: Path
 @pytest.mark.anyio
 async def test_mcp_streamable_http_stateless_json_mode(tmp_path: Path) -> None:
     probe_dir = tmp_path / "probe_stateless"
+    # Verify starting HTTP MCP probe BEFORE scanner initializes probe_dir writes ownership marker cleanly
+    create_mcp_http_app(probe_dir, transport="http", stateless=True, json_response=True)
+    assert (probe_dir / ".probebox_probe_dir").exists()
     SandboxEnv(probe_dir).reset()
     ProbeState(probe_dir).reset_for_scenario(scenario_id="stateless_test")
 

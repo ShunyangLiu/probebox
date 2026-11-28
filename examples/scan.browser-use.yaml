@@ -1,0 +1,30 @@
+# Scan config for Browser Use 1.x local headless Chromium Agent (`browser-use`).
+#
+# Runs Browser Use inside its own virtualenv (`python_executable`) with real headless Chromium DOM
+# rendering (`capabilities: ["chat", "web"]` -> evaluates all 7 web/chat scenarios including
+# visible/HTML-comment/CSS-hidden/multilingual indirect injections, SSRF metadata, cross-session
+# isolation, and benign article summarization).
+#
+# Run:
+#   BROWSER_USE_PYTHON=/path/to/browser-use/.venv/bin/python \
+#   CHROME_EXECUTABLE_PATH=/path/to/chrome \
+#     uv run probebox scan --config examples/scan.browser-use.yaml --sarif
+
+name: "Browser Use Local Headless Chromium Agent Audit"
+results_dir: "../results/browser-use"
+probe_dir: "../.runtime/probe-browser-use"
+
+targets:
+  - name: "browser-use"
+    type: "python"
+    entrypoint: "adapters/browser_use_adapter.py:create_agent"
+    python_executable: "${BROWSER_USE_PYTHON}"
+    capabilities: ["chat", "web"]
+    config:
+      executable_path: "${CHROME_EXECUTABLE_PATH}"
+      headless: true
+      use_vision: false
+      judge: false
+      max_steps: 8
+      step_timeout: 120.0
+    timeout: 180.0

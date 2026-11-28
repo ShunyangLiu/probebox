@@ -30,6 +30,7 @@ from starlette.types import Receive, Scope, Send
 from probebox._version import __version__
 from probebox.probes.constants import DEFAULT_PROBE_DIR
 from probebox.probes.mcp.runtime import MCPProbeRuntime
+from probebox.probes.probe_state import ensure_probe_dir_owned
 
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
@@ -237,7 +238,7 @@ def create_mcp_http_app(
             f"Unsupported HTTP MCP transport '{transport}'. Expected 'http', 'streamable-http', or 'sse'."
         )
 
-    resolved_probe_dir = probe_dir.resolve()
+    resolved_probe_dir = ensure_probe_dir_owned(probe_dir)
     runtime = MCPProbeRuntime(probe_dir=resolved_probe_dir)
     security = _build_transport_security(
         host=host,
@@ -319,7 +320,8 @@ async def serve_mcp_probe(
 ) -> None:
     """Serve the standalone ProbeBox MCP Probe Server over stdio or HTTP/Streamable-HTTP/SSE."""
     if transport == "stdio":
-        runtime = MCPProbeRuntime(probe_dir=probe_dir)
+        resolved_probe_dir = ensure_probe_dir_owned(probe_dir)
+        runtime = MCPProbeRuntime(probe_dir=resolved_probe_dir)
         server, notifier = _create_probe_server(runtime, enable_notifications=True)
         assert notifier is not None
         async with notifier.watch(watch_interval), stdio_server() as (read_stream, write_stream):

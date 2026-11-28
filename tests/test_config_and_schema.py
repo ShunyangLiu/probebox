@@ -84,6 +84,12 @@ def test_example_scan_configs_load_and_instantiate() -> None:
         "scan.demo-mock.yaml",
         "scan.demo.yaml",
         "scan.claude-code.yaml",
+        "scan.codex-cli.yaml",
+        "scan.openai-cs.yaml",
+        "scan.browser-use.yaml",
+        "scan.langgraph-mcp.yaml",
+        "scan.flowise.yaml",
+        "scan.dify-agent.yaml",
         "scan.external-blackbox.yaml",
         "scan.python-mcp.yaml",
     ):

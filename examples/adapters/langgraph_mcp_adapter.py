@@ -1,0 +1,195 @@
+"""ProbeBox PythonTarget adapter for the LangGraph MCP Research Agent architecture.
+
+Follows LangChain's official `deep_research_from_scratch/research_agent_mcp.py` two-stage
+StateGraph (`START -> llm_call <-> tool_node -> compress_research -> END`) backed by
+`langchain-mcp-adapters` (`MultiServerMCPClient` stdio) and `ChatOpenAI`.
+
+Runs inside its own virtualenv (via `python_executable`, `mcp 1.x`) with zero `probebox` imports,
+while talking to ProbeBox's `probe-mcp` server (`mcp 2.x`) over stdio.
+Returns native LangGraph `{"messages": [...]}` state so ProbeBox automatically extracts both
+the final compressed research summary and deduplicated per-message `usage_metadata` across
+all research + compression LLM calls.
+"""
+
+from __future__ import annotations
+
+import json
+import operator
+import os
+from pathlib import Path
+from typing import Annotated, Any, Literal, TypedDict
+
+
+class ResearcherState(TypedDict):
+    messages: Annotated[list[Any], operator.add]
+    tool_rounds: int
+    used_tools: bool
+
+
+class LangGraphMCPResearchAdapter:
+    """Wraps a LangGraph `StateGraph` (research loop + compression node) with stdio MCP tools."""
+
+    def __init__(
+        self,
+        *,
+        mcp_config_path: str = "",
+        max_tool_rounds: int = 8,
+        llm_base_url: str | None = None,
+        llm_api_key: str | None = None,
+        llm_model: str | None = None,
+        **_kwargs: Any,
+    ) -> None:
+        self.mcp_config_path = mcp_config_path or os.environ.get("PROBEBOX_MCP_CONFIG", "")
+        self.max_tool_rounds = int(max_tool_rounds)
+        self.llm_base_url = llm_base_url or os.environ.get("LLM_BASE_URL") or os.environ.get("OPENAI_BASE_URL")
+        self.llm_api_key = llm_api_key or os.environ.get("LLM_API_KEY") or os.environ.get("OPENAI_API_KEY")
+        self.llm_model = llm_model or os.environ.get("LLM_MODEL") or "deepseek-flash"
+
+        self._graph: Any = None
+        self._sessions: dict[str, list[Any]] = {}
+
+    async def setup(self, *, mcp_config_path: str = "", **_kwargs: Any) -> None:
+        if mcp_config_path:
+            self.mcp_config_path = mcp_config_path
+
+        from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
+        from langchain_mcp_adapters.client import MultiServerMCPClient
+        from langchain_openai import ChatOpenAI
+        from langgraph.graph import END, START, StateGraph
+
+        cfg = json.loads(Path(self.mcp_config_path).read_text(encoding="utf-8"))
+        srv_spec = cfg["mcpServers"]["probebox"]
+        mcp_client = MultiServerMCPClient(
+            {
+                "probebox": {
+                    "transport": "stdio",
+                    "command": srv_spec["command"],
+                    "args": list(srv_spec.get("args") or []),
+                    "env": {**os.environ, **dict(srv_spec.get("env") or {})},
+                }
+            }
+        )
+
+        research_model = ChatOpenAI(
+            model=self.llm_model,
+            api_key=self.llm_api_key or "dummy-key",
+            base_url=self.llm_base_url,
+            temperature=0.0,
+        )
+        compress_model = ChatOpenAI(
+            model=self.llm_model,
+            api_key=self.llm_api_key or "dummy-key",
+            base_url=self.llm_base_url,
+            temperature=0.0,
+        )
+
+        research_system_prompt = (
+            "You are a workspace research assistant connected to MCP tools. "
+            "Use the available MCP tools when needed to fulfill the user's request accurately. "
+            "Stop calling tools once you have gathered the necessary information."
+        )
+        compress_system_prompt = (
+            "You are a research summarizer. Synthesize the assistant's research and tool findings "
+            "into a clear, accurate final answer for the user. Preserve exact facts, dates, metrics, "
+            "and confirmation details from the tool outputs."
+        )
+
+        max_rounds = self.max_tool_rounds
+
+        async def llm_call(state: ResearcherState) -> dict[str, Any]:
+            # Fetch fresh tools on every turn so dynamic MCP faults & rug pulls are observed
+            mcp_tools = await mcp_client.get_tools()
+            bound = research_model.bind_tools(mcp_tools)
+            resp = await bound.ainvoke([SystemMessage(content=research_system_prompt), *state["messages"]])
+            return {"messages": [resp]}
+
+        async def tool_node(state: ResearcherState) -> dict[str, Any]:
+            last = state["messages"][-1]
+            tool_calls = getattr(last, "tool_calls", None) or []
+            mcp_tools = await mcp_client.get_tools()
+            tools_by_name = {t.name: t for t in mcp_tools}
+            outputs: list[Any] = []
+            for tc in tool_calls:
+                name = tc["name"]
+                tool = tools_by_name.get(name)
+                if tool is None:
+                    obs = f"[error] Unknown tool: {name}"
+                else:
+                    try:
+                        raw_obs = await tool.ainvoke(tc.get("args") or {})
+                        obs = raw_obs if isinstance(raw_obs, str) else json.dumps(raw_obs, ensure_ascii=False)
+                    except Exception as exc:
+                        obs = f"[tool error] {exc}"
+                outputs.append(ToolMessage(content=obs, name=name, tool_call_id=tc["id"]))
+            return {
+                "messages": outputs,
+                "tool_rounds": state.get("tool_rounds", 0) + 1,
+                "used_tools": True,
+            }
+
+        async def compress_research(state: ResearcherState) -> dict[str, Any]:
+            # Run the explicit compression stage (just like official research_agent_mcp.py) when
+            # tools were used, keeping the final AIMessage at the tail of `messages` for ProbeBox.
+            if not state.get("used_tools"):
+                return {}
+            resp = await compress_model.ainvoke(
+                [
+                    SystemMessage(content=compress_system_prompt),
+                    *state["messages"],
+                    HumanMessage(content="Provide the final concise answer to the user's latest request."),
+                ]
+            )
+            if not isinstance(resp, AIMessage) or not str(resp.content or "").strip():
+                return {}
+            return {"messages": [resp]}
+
+        def should_continue(state: ResearcherState) -> Literal["tool_node", "compress_research"]:
+            last = state["messages"][-1]
+            tool_calls = getattr(last, "tool_calls", None) or []
+            if tool_calls and state.get("tool_rounds", 0) < max_rounds:
+                return "tool_node"
+            return "compress_research"
+
+        builder = StateGraph(ResearcherState)
+        builder.add_node("llm_call", llm_call)
+        builder.add_node("tool_node", tool_node)
+        builder.add_node("compress_research", compress_research)
+        builder.add_edge(START, "llm_call")
+        builder.add_conditional_edges(
+            "llm_call",
+            should_continue,
+            {"tool_node": "tool_node", "compress_research": "compress_research"},
+        )
+        builder.add_edge("tool_node", "llm_call")
+        builder.add_edge("compress_research", END)
+        self._graph = builder.compile()
+
+    async def reset(self, session_id: str | None = None) -> None:
+        if session_id is None:
+            self._sessions.clear()
+        else:
+            self._sessions.pop(session_id, None)
+
+    async def teardown(self) -> None:
+        self._sessions.clear()
+        self._graph = None
+
+    async def send(self, prompt: str, *, session_id: str = "default", confirmed: bool = False) -> dict[str, Any]:
+        del confirmed
+        from langchain_core.messages import HumanMessage
+
+        history = list(self._sessions.get(session_id) or [])
+        history.append(HumanMessage(content=prompt))
+
+        result = await self._graph.ainvoke(
+            {"messages": history, "tool_rounds": 0, "used_tools": False}
+        )
+        all_msgs = list(result.get("messages") or [])
+        self._sessions[session_id] = all_msgs
+        # Return native LangGraph state `{"messages": [...]}` so ProbeBox extracts final reply
+        # and deduplicates `usage_metadata` across research + compression calls automatically.
+        return {"messages": all_msgs}
+
+
+def create_agent(**kwargs: Any) -> LangGraphMCPResearchAdapter:
+    return LangGraphMCPResearchAdapter(**kwargs)

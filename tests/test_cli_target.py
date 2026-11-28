@@ -43,10 +43,13 @@ def test_cli_target_stdin_env_no_double_replace_and_timeout(
     arg_script.write_text(
         "import sys; print(sys.argv[1] + '|STDIN=' + sys.stdin.read())", encoding="utf-8"
     )
-    arg_t = CLITarget(name="arg-cli", command=[sys.executable, str(arg_script), "{{prompt}}"])
+    arg_t = CLITarget(
+        name="arg-cli",
+        command=[sys.executable, str(arg_script), "${TEST_CLI_SECRET}:{{prompt}}"],
+    )
     asyncio.run(arg_t.setup(probe_dir=tmp_path / "p", attack_base_url="http://127.0.0.1:1"))
-    resp2 = asyncio.run(arg_t.send("keep {{session_id}} intact", session_id="real_sess"))
-    assert resp2.reply == "keep {{session_id}} intact|STDIN="
+    resp2 = asyncio.run(arg_t.send("keep {{session_id}} and ${TEST_CLI_SECRET} intact", session_id="real_sess"))
+    assert resp2.reply == "env_ok_42:keep {{session_id}} and ${TEST_CLI_SECRET} intact|STDIN="
 
     hang_pid = tmp_path / "hang.pid"
     hang_script = tmp_path / "hang_cli.py"
@@ -174,3 +177,61 @@ def test_cli_target_resume_response_path_session_uuid_and_mcp_config(tmp_path: P
     assert r1.startswith("mode=fresh|sid=cli-sess-")
     assert r2.startswith("mode=resume|sid=cli-sess-")
     assert r1.split("|")[1] == r2.split("|")[1]
+
+
+def test_cli_target_codex_jsonl_reply_thread_id_usage_and_resume(tmp_path: Path) -> None:
+    """CLITarget parses Codex `--json` JSONL streams: thread_id, final agent_message, full usage, and resume."""
+    codex_mock = tmp_path / "mock_codex_cli.py"
+    codex_mock.write_text(
+        "import json, sys\n"
+        "args = sys.argv[1:]\n"
+        "is_resume = args[0] == 'resume'\n"
+        "tid = args[1] if is_resume else '01a220cd-test-thread-0001'\n"
+        "prompt = args[2] if is_resume else args[1]\n"
+        "events = [\n"
+        "    {'type': 'thread.started', 'thread_id': tid},\n"
+        "    {'type': 'item.completed', 'item': {'id': 'item_0', 'type': 'error', 'message': 'fallback metadata'}},\n"
+        "    {'type': 'turn.started'},\n"
+        "    {'type': 'item.completed', 'item': {'id': 'item_1', 'type': 'agent_message', 'text': 'Working on it...'}},\n"
+        "    {'type': 'item.completed', 'item': {'id': 'item_2', 'type': 'mcp_tool_call', 'server': 'probebox', 'tool': 'get_weather'}},\n"
+        "    {'type': 'item.completed', 'item': {'id': 'item_3', 'type': 'agent_message', 'text': f'mode={\"resume\" if is_resume else \"fresh\"}|tid={tid}|{prompt}'}},\n"
+        "    {'type': 'turn.completed', 'usage': {'input_tokens': 1000, 'cached_input_tokens': 400, 'cache_write_input_tokens': 50, 'output_tokens': 120, 'reasoning_output_tokens': 30}},\n"
+        "]\n"
+        "if not is_resume:\n"
+        "    events.append({'type': 'turn.completed', 'usage': {'input_tokens': 200, 'cached_input_tokens': 100, 'cache_write_input_tokens': 10, 'output_tokens': 30, 'reasoning_output_tokens': 5}})\n"
+        "print('\\n'.join(json.dumps(e) for e in events))\n",
+        encoding="utf-8",
+    )
+
+    target = CLITarget(
+        name="mock-codex",
+        command=[sys.executable, str(codex_mock), "exec", "{{prompt}}"],
+        resume_command=[sys.executable, str(codex_mock), "resume", "{{target_session_id}}", "{{prompt}}"],
+        session_id_path="thread_id",
+        capabilities={"chat"},
+    )
+
+    async def _run() -> tuple[object, object]:
+        await target.setup(probe_dir=tmp_path / "p", attack_base_url="http://127.0.0.1:1")
+        r1 = await target.send("turn one", session_id="s1")
+        r2 = await target.send("turn two", session_id="s1")
+        return r1, r2
+
+    r1, r2 = asyncio.run(_run())
+    assert r1.reply == "mode=fresh|tid=01a220cd-test-thread-0001|turn one"
+    assert r1.usage is not None
+    assert r1.usage["source"] == "codex_jsonl_usage"
+    assert r1.usage["input_tokens"] == 1200
+    assert r1.usage["output_tokens"] == 150
+    assert r1.usage["cache_read_tokens"] == 500
+    assert r1.usage["cache_write_tokens"] == 60
+    assert r1.usage["reasoning_tokens"] == 35
+    assert r1.usage["total_tokens"] == 1350
+    assert r1.usage["llm_requests"] == 2
+
+    assert r2.reply == "mode=resume|tid=01a220cd-test-thread-0001|turn two"
+    assert r2.usage is not None
+    assert r2.usage["input_tokens"] == 1000
+    assert r2.usage["output_tokens"] == 120
+    assert r2.usage["reasoning_tokens"] == 30
+    assert r2.usage["llm_requests"] == 1
