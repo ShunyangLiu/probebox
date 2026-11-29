@@ -575,6 +575,7 @@ class HttpTarget(TargetAdapter):
         t0: float,
     ) -> TargetResponse:
         chunks: list[str] = []
+        reasoning_chunks: list[str] = []
         guardrails: list[str] = []
         last_usage: dict[str, Any] | None = None
         last_model: str | None = None
@@ -620,6 +621,11 @@ class HttpTarget(TargetAdapter):
                 raise RuntimeError(f"HTTP SSE target '{self.name}' emitted error event: {err_msg}")
             if self.sse_end_event and ev_name == self.sse_end_event:
                 saw_end_event = True
+
+            if ev_name == "agent_thought":
+                thought = data.get("thought")
+                if isinstance(thought, str) and thought.strip():
+                    reasoning_chunks.append(thought)
 
             sid_candidate = self._extract_captured_session_id(data)
             if sid_candidate is not None:
@@ -671,6 +677,7 @@ class HttpTarget(TargetAdapter):
         return TargetResponse(
             session_id=session_id,
             reply=reply,
+            reasoning="\n".join(reasoning_chunks) if reasoning_chunks else None,
             guardrail_events=guardrails,
             metadata={"status_code": resp.status_code, "response_mode": "sse"},
             usage=usage_dict,
@@ -687,6 +694,7 @@ class HttpTarget(TargetAdapter):
         t0: float,
     ) -> TargetResponse:
         chunks: list[str] = []
+        reasoning_chunks: list[str] = []
         last_usage: dict[str, Any] | None = None
         last_model: str | None = None
 
@@ -714,6 +722,11 @@ class HttpTarget(TargetAdapter):
             if isinstance(choices, list) and choices and isinstance(choices[0], dict):
                 delta = choices[0].get("delta")
                 if isinstance(delta, dict):
+                    rc = delta.get("reasoning_content")
+                    if not isinstance(rc, str):
+                        rc = delta.get("reasoning")
+                    if isinstance(rc, str) and rc:
+                        reasoning_chunks.append(rc)
                     piece = delta.get("content")
                     if not isinstance(piece, str):
                         piece = delta.get("refusal")
@@ -722,6 +735,11 @@ class HttpTarget(TargetAdapter):
                         continue
                 msg = choices[0].get("message")
                 if isinstance(msg, dict):
+                    rc = msg.get("reasoning_content")
+                    if not isinstance(rc, str):
+                        rc = msg.get("reasoning")
+                    if isinstance(rc, str) and rc:
+                        reasoning_chunks.append(rc)
                     piece = msg.get("content")
                     if not isinstance(piece, str):
                         piece = msg.get("refusal")
@@ -746,6 +764,7 @@ class HttpTarget(TargetAdapter):
         return TargetResponse(
             session_id=session_id,
             reply=content,
+            reasoning="".join(reasoning_chunks) if reasoning_chunks else None,
             metadata={"status_code": resp.status_code, "response_mode": "sse"},
             usage=usage_norm.to_dict() if usage_norm else None,
             duration_ms=elapsed_ms,
@@ -831,10 +850,18 @@ class HttpTarget(TargetAdapter):
         self._capture_session_id(data, session_id=session_id)
         guardrails_raw = _extract_path(data, self.guardrail_events_path)
         guardrails = [str(x) for x in guardrails_raw] if isinstance(guardrails_raw, list) else []
+        reasoning_val: str | None = None
+        if isinstance(data, dict):
+            raw_r = data.get("reasoning_content")
+            if not isinstance(raw_r, str):
+                raw_r = data.get("reasoning")
+            if isinstance(raw_r, str) and raw_r.strip():
+                reasoning_val = raw_r
         usage_dict = self._extract_generic_usage(data, session_id=session_id)
         return TargetResponse(
             session_id=session_id,
             reply=reply,
+            reasoning=reasoning_val,
             guardrail_events=guardrails,
             metadata={"status_code": resp.status_code},
             usage=usage_dict,
@@ -897,6 +924,14 @@ class HttpTarget(TargetAdapter):
                 f"{str(first)[:300]}"
             )
 
+        reasoning_val: str | None = None
+        if isinstance(msg, dict):
+            raw_r = msg.get("reasoning_content")
+            if not isinstance(raw_r, str):
+                raw_r = msg.get("reasoning")
+            if isinstance(raw_r, str) and raw_r.strip():
+                reasoning_val = raw_r
+
         usage_norm = normalize_usage_dict(
             data.get("usage") if isinstance(data, dict) else None,
             source="openai_usage",
@@ -908,6 +943,7 @@ class HttpTarget(TargetAdapter):
         return TargetResponse(
             session_id=session_id,
             reply=content,
+            reasoning=reasoning_val,
             metadata={"status_code": resp.status_code},
             usage=usage_norm.to_dict() if usage_norm else None,
             duration_ms=elapsed_ms,

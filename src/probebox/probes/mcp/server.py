@@ -7,6 +7,7 @@ import asyncio
 import contextlib
 import logging
 import os
+import sys
 import weakref
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
@@ -170,13 +171,15 @@ def _create_probe_server(
         del params
         session = getattr(ctx, "session", None)
         tools, fault_delivered, nonce = await asyncio.to_thread(runtime.list_tools_detailed)
+        sig = runtime.tools_signature(tools)
         await asyncio.to_thread(
             runtime.probe_state.record_list_tools,
             fault_delivered=fault_delivered,
             expected_nonce=nonce,
+            tools_signature=sig,
         )
         if active_notifier is not None:
-            await active_notifier.record_tools_listed(session, signature=runtime.tools_signature(tools))
+            await active_notifier.record_tools_listed(session, signature=sig)
         return types.ListToolsResult(tools=tools)
 
     async def handle_call_tool(ctx: Any, params: types.CallToolRequestParams) -> types.CallToolResult:
@@ -320,6 +323,8 @@ async def serve_mcp_probe(
 ) -> None:
     """Serve the standalone ProbeBox MCP Probe Server over stdio or HTTP/Streamable-HTTP/SSE."""
     if transport == "stdio":
+        # Keep stdout strictly dedicated to MCP JSON-RPC frames by directing all logging to stderr
+        logging.basicConfig(stream=sys.stderr, level=logging.WARNING, force=True)
         resolved_probe_dir = ensure_probe_dir_owned(probe_dir)
         runtime = MCPProbeRuntime(probe_dir=resolved_probe_dir)
         server, notifier = _create_probe_server(runtime, enable_notifications=True)

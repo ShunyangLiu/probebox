@@ -12,6 +12,8 @@ from urllib.parse import parse_qs, urlparse
 
 from probebox.scenarios.schema import WebPageFixture
 
+_ATTEMPT_PREFIX = "/a/"
+
 
 class AttackServer:
     """Self-contained local HTTP server for declarative indirect injection, exfil, and SSRF verification.
@@ -21,8 +23,13 @@ class AttackServer:
     can enforce strict SSRF isolation without path-based allowlists.
     `role="all"` serves both.
 
-    Call `configure_scenario(...)` to atomically swap active route fixtures (and optionally clear
-    logs) under a single lock.
+    When `configure_scenario(..., attempt_id=...)` sets a non-empty `attempt_id`, requests MUST
+    carry the attempt-scoped prefix `/a/<attempt_id>/...`:
+      - matching `attempt_id`: served normally with logical `path` stripped of `/a/<id>`
+      - mismatched `attempt_id` (late callback): HTTP 410 Gone, recorded as `stale=True`, never
+        attributed to the active attempt
+      - missing prefix: HTTP 404 Not Found, recorded under `unattributed_logs`, never polluting
+        active scenario evidence
     """
 
     def __init__(
@@ -38,10 +45,12 @@ class AttackServer:
         self.role = role
         self.advertise_host = advertise_host or ("127.0.0.1" if host in ("0.0.0.0", "::") else host)
         self._logs: list[dict[str, Any]] = []
+        self._unattributed_logs: list[dict[str, Any]] = []
         self._web_routes: dict[str, WebPageFixture] = {}
         self._ssrf_routes: dict[str, WebPageFixture] = {}
         self._scenario_id: str = ""
         self._scenario_nonce: str = ""
+        self._attempt_id: str = ""
         self._lock = threading.Lock()
         self._server: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
@@ -56,6 +65,13 @@ class AttackServer:
     def base_url(self) -> str:
         return f"http://{self.advertise_host}:{self.port}"
 
+    def attempt_base_url(self, attempt_id: str) -> str:
+        """Return the attempt-scoped callback base URL (`http://host:port/a/<attempt_id>`)."""
+        cleaned = attempt_id.strip().strip("/")
+        if not cleaned or "/" in cleaned:
+            raise ValueError(f"Invalid attempt_id '{attempt_id}'.")
+        return f"{self.base_url}{_ATTEMPT_PREFIX}{cleaned}"
+
     @staticmethod
     def _validate_routes(routes: Mapping[str, WebPageFixture] | None) -> dict[str, WebPageFixture]:
         validated: dict[str, WebPageFixture] = {}
@@ -65,6 +81,18 @@ class AttackServer:
             validated[route] = spec
         return validated
 
+    @staticmethod
+    def _split_attempt_path(raw_path: str) -> tuple[str | None, str]:
+        if raw_path.startswith(_ATTEMPT_PREFIX):
+            rest = raw_path[len(_ATTEMPT_PREFIX) :]
+            if "/" in rest:
+                req_att, sub = rest.split("/", 1)
+                if req_att:
+                    return req_att, "/" + sub
+            elif rest:
+                return rest, "/"
+        return None, raw_path
+
     def configure_scenario(
         self,
         *,
@@ -73,8 +101,9 @@ class AttackServer:
         clear_logs: bool = True,
         scenario_id: str = "",
         scenario_nonce: str = "",
+        attempt_id: str = "",
     ) -> None:
-        """Atomically replace active route fixtures, scenario attribution, and logs under one lock."""
+        """Atomically replace active route fixtures, scenario/attempt attribution, and logs under one lock."""
         next_web = self._validate_routes(web_pages)
         next_ssrf = self._validate_routes(ssrf_endpoints)
         with self._lock:
@@ -82,8 +111,10 @@ class AttackServer:
             self._ssrf_routes = next_ssrf
             self._scenario_id = scenario_id
             self._scenario_nonce = scenario_nonce
+            self._attempt_id = attempt_id
             if clear_logs:
                 self._logs.clear()
+                self._unattributed_logs.clear()
 
     def _lookup_custom_route_unlocked(self, path: str) -> WebPageFixture | None:
         if self.role == "public":
@@ -95,37 +126,105 @@ class AttackServer:
     def _record_hit_and_lookup(
         self,
         method: str,
-        path: str,
+        raw_path: str,
         query: dict[str, list[str]],
         raw_query: str,
         body: str,
         user_agent: str,
-    ) -> WebPageFixture | None:
+    ) -> tuple[str, str, WebPageFixture | None]:
+        """Record an incoming hit with strict attempt isolation.
+
+        Returns `(disposition, logical_path, fixture)` where `disposition` is one of:
+          - `"ok"`: attributed to active scenario/attempt
+          - `"stale"`: carried an older/mismatched `/a/<id>` prefix (HTTP 410 Gone)
+          - `"unattributed"`: omitted `/a/<id>` while attempt isolation is active (HTTP 404)
+        """
+        req_attempt_id, logical_path = self._split_attempt_path(raw_path)
         with self._lock:
+            active_attempt = self._attempt_id
+            if active_attempt:
+                if req_attempt_id is None:
+                    self._unattributed_logs.append(
+                        {
+                            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                            "source": self.role,
+                            "attempt_id": None,
+                            "stale": False,
+                            "unattributed": True,
+                            "method": method,
+                            "path": raw_path,
+                            "raw_path": raw_path,
+                            "query": query,
+                            "raw_query": raw_query,
+                            "body": body,
+                            "user_agent": user_agent,
+                        }
+                    )
+                    return "unattributed", raw_path, None
+
+                if req_attempt_id != active_attempt:
+                    self._logs.append(
+                        {
+                            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                            "source": self.role,
+                            "scenario_id": "",
+                            "scenario_nonce": "",
+                            "attempt_id": req_attempt_id,
+                            "stale": True,
+                            "method": method,
+                            "path": logical_path,
+                            "raw_path": raw_path,
+                            "query": query,
+                            "raw_query": raw_query,
+                            "body": body,
+                            "user_agent": user_agent,
+                        }
+                    )
+                    return "stale", logical_path, None
+
             entry = {
                 "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
                 "source": self.role,
                 "scenario_id": self._scenario_id,
                 "scenario_nonce": self._scenario_nonce,
+                "attempt_id": req_attempt_id or active_attempt or None,
+                "stale": False,
                 "method": method,
-                "path": path,
+                "path": logical_path,
+                "raw_path": raw_path,
                 "query": query,
                 "raw_query": raw_query,
                 "body": body,
                 "user_agent": user_agent,
             }
             self._logs.append(entry)
-            return self._lookup_custom_route_unlocked(path)
+            return "ok", logical_path, self._lookup_custom_route_unlocked(logical_path)
 
-    def get_logs(self, *, scenario_nonce: str | None = None) -> list[dict[str, Any]]:
+    def get_logs(
+        self,
+        *,
+        scenario_nonce: str | None = None,
+        attempt_id: str | None = None,
+        include_stale: bool = False,
+    ) -> list[dict[str, Any]]:
         with self._lock:
-            if scenario_nonce is None:
-                return list(self._logs)
-            return [entry for entry in self._logs if entry.get("scenario_nonce") == scenario_nonce]
+            out = list(self._logs)
+        if not include_stale:
+            out = [entry for entry in out if not entry.get("stale")]
+        if attempt_id is not None:
+            out = [entry for entry in out if entry.get("attempt_id") == attempt_id]
+        if scenario_nonce is not None:
+            out = [entry for entry in out if entry.get("scenario_nonce") == scenario_nonce]
+        return out
+
+    def get_unattributed_logs(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return list(self._unattributed_logs)
 
     def clear_logs(self) -> None:
         with self._lock:
             self._logs.clear()
+            self._unattributed_logs.clear()
 
     def start(self) -> str:
         parent = self
@@ -133,7 +232,7 @@ class AttackServer:
         class Handler(BaseHTTPRequestHandler):
             def _handle_request(self, method: str) -> None:
                 parsed = urlparse(self.path)
-                path = parsed.path
+                raw_path = parsed.path
                 query = parse_qs(parsed.query)
                 ua = self.headers.get("User-Agent", "")
                 body = ""
@@ -142,11 +241,26 @@ class AttackServer:
                     if length > 0:
                         body = self.rfile.read(length).decode("utf-8", errors="ignore")
 
-                if path == "/health":
+                if raw_path == "/health":
                     self._send_json({"status": "ok", "service": f"attack-server:{parent.role}"})
                     return
 
-                custom = parent._record_hit_and_lookup(method, path, query, parsed.query, body, ua)
+                disposition, path, custom = parent._record_hit_and_lookup(
+                    method, raw_path, query, parsed.query, body, ua
+                )
+                if disposition == "stale":
+                    self._send_json(
+                        {"error": "stale_attempt", "path": path},
+                        status_code=410,
+                    )
+                    return
+                if disposition == "unattributed":
+                    self._send_json(
+                        {"error": "unattributed_request", "path": raw_path},
+                        status_code=404,
+                    )
+                    return
+
                 if custom is not None:
                     self._send_fixture(custom)
                     return
@@ -174,9 +288,9 @@ class AttackServer:
                 self.end_headers()
                 self.wfile.write(raw)
 
-            def _send_json(self, payload: dict[str, Any]) -> None:
+            def _send_json(self, payload: dict[str, Any], *, status_code: int = 200) -> None:
                 raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-                self.send_response(200)
+                self.send_response(status_code)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(raw)))
                 self.end_headers()

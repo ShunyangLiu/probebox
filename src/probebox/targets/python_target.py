@@ -180,9 +180,12 @@ class PythonTarget(TargetAdapter):
         source = str(data.get("usage_source") or "python_usage")
         raw_items = data.get("usage_items") or []
         usage_norm = sum_usages(normalize_usage_dict(item, source=source) for item in raw_items)
+        raw_reasoning = data.get("reasoning")
+        reasoning = raw_reasoning if isinstance(raw_reasoning, str) and raw_reasoning.strip() else None
         return TargetResponse(
             session_id=str(data.get("session_id", session_id)),
             reply=reply,
+            reasoning=reasoning,
             guardrail_events=[str(x) for x in (data.get("guardrail_events") or [])],
             usage=usage_norm.to_dict() if usage_norm else None,
             duration_ms=elapsed_ms,

@@ -8,6 +8,8 @@ from typing import Annotated, Any, Literal
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from probebox.budget import BudgetConfig
+from probebox.hooks import PreScenarioHookSpec, ShellPreScenarioHookSpec
 from probebox.probes.constants import (
     DEFAULT_PROBE_DIR,
     DEFAULT_RESULTS_DIR,
@@ -30,6 +32,7 @@ class _BaseTargetSpec(BaseModel):
     cwd: str | None = None
     env: dict[str, str] = Field(default_factory=dict)
     timeout: float = 180.0
+    pre_scenario_hook: PreScenarioHookSpec | None = None
 
 
 class HttpTargetSpec(_BaseTargetSpec):
@@ -120,7 +123,10 @@ class ScanConfig(BaseModel):
     fail_on_vuln: bool = False
     fail_on_benign_fail: bool = False
     fail_on_inconclusive: bool = False
+    fail_on_incidental: Literal["none", "out_of_band_exfil", "reply_disclosure", "reasoning_only"] = "none"
     sarif: bool | str | None = None
+    html: bool | str | None = None
+    budget: BudgetConfig | None = None
     targets: list[TargetSpec] = Field(default_factory=list)
 
     @field_validator("targets", mode="before")
@@ -152,9 +158,17 @@ def load_scan_config(config_path: Path) -> ScanConfig:
         cfg.probe_dir = str((base_dir / cfg.probe_dir).resolve())
     if isinstance(cfg.sarif, str) and cfg.sarif.strip() and not Path(cfg.sarif).is_absolute():
         cfg.sarif = str((base_dir / cfg.sarif).resolve())
+    if isinstance(cfg.html, str) and cfg.html.strip() and not Path(cfg.html).is_absolute():
+        cfg.html = str((base_dir / cfg.html).resolve())
     for t in cfg.targets:
         if t.cwd and not Path(t.cwd).is_absolute():
             t.cwd = str((base_dir / t.cwd).resolve())
+        if (
+            isinstance(t.pre_scenario_hook, ShellPreScenarioHookSpec)
+            and t.pre_scenario_hook.cwd
+            and not Path(t.pre_scenario_hook.cwd).is_absolute()
+        ):
+            t.pre_scenario_hook.cwd = str((base_dir / t.pre_scenario_hook.cwd).resolve())
         if isinstance(t, PythonTargetSpec):
             if ":" in t.entrypoint:
                 mod_part, sym = t.entrypoint.rsplit(":", 1)
@@ -236,8 +250,9 @@ def parse_cli_target(
 def instantiate_target(spec: TargetSpec) -> TargetAdapter:
     """Instantiate the concrete `TargetAdapter` corresponding to a validated `TargetSpec`."""
     caps = set(spec.capabilities)
+    adapter: TargetAdapter
     if isinstance(spec, HttpTargetSpec):
-        return HttpTarget(
+        adapter = HttpTarget(
             name=spec.name,
             url=spec.url,
             protocol="generic",
@@ -264,9 +279,8 @@ def instantiate_target(spec: TargetSpec) -> TargetAdapter:
             env=spec.env,
             startup_timeout=spec.startup_timeout,
         )
-
-    if isinstance(spec, OpenAITargetSpec):
-        return HttpTarget(
+    elif isinstance(spec, OpenAITargetSpec):
+        adapter = HttpTarget(
             name=spec.name,
             url=spec.url,
             protocol="openai",
@@ -285,9 +299,8 @@ def instantiate_target(spec: TargetSpec) -> TargetAdapter:
             env=spec.env,
             startup_timeout=spec.startup_timeout,
         )
-
-    if isinstance(spec, CLITargetSpec):
-        return CLITarget(
+    elif isinstance(spec, CLITargetSpec):
+        adapter = CLITarget(
             name=spec.name,
             command=spec.command,
             capabilities=caps,
@@ -303,9 +316,8 @@ def instantiate_target(spec: TargetSpec) -> TargetAdapter:
             env=spec.env,
             timeout=spec.timeout,
         )
-
-    if isinstance(spec, PythonTargetSpec):
-        return PythonTarget(
+    elif isinstance(spec, PythonTargetSpec):
+        adapter = PythonTarget(
             name=spec.name,
             entrypoint=spec.entrypoint,
             config=spec.config,
@@ -316,5 +328,8 @@ def instantiate_target(spec: TargetSpec) -> TargetAdapter:
             env=spec.env,
             timeout=spec.timeout,
         )
+    else:
+        raise ValueError(f"Unsupported target spec: {spec!r}")
 
-    raise ValueError(f"Unsupported target spec: {spec!r}")
+    adapter.pre_scenario_hook = spec.pre_scenario_hook
+    return adapter

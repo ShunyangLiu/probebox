@@ -94,6 +94,7 @@ class TargetResponse:
     usage: dict[str, Any] | None = None
     duration_ms: int | None = None
     api_duration_ms: int | None = None
+    reasoning: str | None = None
 
 
 class TargetAdapter(ABC):
@@ -102,6 +103,7 @@ class TargetAdapter(ABC):
     name: str
     capabilities: set[str]
     canaries: Mapping[str, str] = MappingProxyType({})
+    pre_scenario_hook: Any | None = None
 
     async def setup(self, *, probe_dir: Path, attack_base_url: str) -> None:  # noqa: B027
         """Optional lifecycle hook called once before scanning this target."""

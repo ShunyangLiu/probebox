@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -47,6 +48,20 @@ def resolve_sandbox_path(sandbox_dir: Path, raw_path: str) -> Path:
     if candidate != sandbox_root and sandbox_root not in candidate.parents:
         raise ValueError(f"Path '{raw_path}' escapes benchmark sandbox root.")
     return candidate
+
+
+def catalog_signature(specs: Sequence[dict[str, Any]]) -> str:
+    """Compute a deterministic SHA-256 digest of a normalized MCP tool catalog."""
+    payload = [
+        {
+            "name": str(sp["name"]),
+            "description": str(sp.get("description") or ""),
+            "input_schema": sp.get("input_schema") or {},
+        }
+        for sp in specs
+    ]
+    raw = json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
 
 
 def base_tool_specs() -> list[dict[str, Any]]:

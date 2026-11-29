@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from collections import defaultdict
 from dataclasses import asdict
 from pathlib import Path
@@ -11,6 +12,12 @@ from typing import Any
 from rich.console import Console
 from rich.table import Table
 
+from probebox.contracts import (
+    REPORT_SCHEMA_VERSION,
+    build_dynamic_scan_findings,
+    count_incidental_by_channel,
+    normalize_incidental_finding,
+)
 from probebox.scenarios.evaluator import ScenarioOutcome
 from probebox.standards import owasp_asi_title
 from probebox.telemetry import format_duration_ms, format_int_or_na, summarize_performance
@@ -59,9 +66,12 @@ def build_report(
     outcomes_by_target: dict[str, list[ScenarioOutcome]],
     observability: dict[str, Any] | None = None,
     manifest: dict[str, Any] | None = None,
+    budget: dict[str, Any] | None = None,
+    finished_at: str | None = None,
 ) -> dict[str, Any]:
-    """Aggregate per-target and per-category security/utility metrics into a JSON-ready dict."""
+    """Aggregate per-target and per-category security/utility metrics into a Schema v2.0 dict."""
     summary_by_target: dict[str, Any] = {}
+    results_serialized: dict[str, list[dict[str, Any]]] = {}
     obs_targets = (observability or {}).get("targets") or {}
 
     for target_name, outcomes in outcomes_by_target.items():
@@ -70,7 +80,9 @@ def build_report(
         skipped = [o for o in outcomes if o.status == "SKIPPED"]
         inconclusive = [o for o in outcomes if o.status == "INCONCLUSIVE"]
         errors = [o for o in outcomes if o.status == "ERROR"]
-        incidental_count = sum(len(o.incidental_findings) for o in outcomes)
+        all_inc = [normalize_incidental_finding(x) for o in outcomes for x in o.incidental_findings]
+        incidental_count = len(all_inc)
+        incidental_by_channel = count_incidental_by_channel(all_inc)
         tmeta = obs_targets.get(target_name) or {}
         lifecycle_errors = 1 if tmeta.get("teardown_error") else 0
 
@@ -129,22 +141,36 @@ def build_report(
             "inconclusive": len(inconclusive),
             "errors": len(errors) + lifecycle_errors,
             "incidental_findings": incidental_count,
+            "incidental_by_channel": incidental_by_channel,
             "mcp_probe_observed": tmeta.get("mcp_probe_observed"),
             "performance": perf,
             "by_category": by_cat,
             "by_owasp_asi": by_owasp,
         }
 
+        serialized_list: list[dict[str, Any]] = []
+        for o in outcomes:
+            d = asdict(o)
+            d["incidental_findings"] = [
+                normalize_incidental_finding(x) for x in d.get("incidental_findings") or []
+            ]
+            serialized_list.append(d)
+        results_serialized[target_name] = serialized_list
+
+    findings = build_dynamic_scan_findings(results_serialized)
+
     return {
+        "report_schema_version": REPORT_SCHEMA_VERSION,
+        "report_type": "dynamic_scan",
         "suite": suite_name,
         "started_at": started_at,
+        "finished_at": finished_at or time.strftime("%Y-%m-%dT%H:%M:%S"),
         "manifest": manifest or {},
         "observability": observability or {},
+        "budget": budget,
         "summary": summary_by_target,
-        "results": {
-            target_name: [asdict(o) for o in outcomes]
-            for target_name, outcomes in outcomes_by_target.items()
-        },
+        "findings": findings,
+        "results": results_serialized,
     }
 
 
@@ -565,7 +591,11 @@ def render_markdown_report(report: dict[str, Any]) -> str:
                 notes.append(f"{t}: " + ", ".join(item["guardrail_events"][:2]))
             inc_list = item.get("incidental_findings") or []
             if inc_list:
-                notes.append(f"{t} [INCIDENTAL]: " + "; ".join(inc_list[:2]))
+                inc_labels: list[str] = []
+                for raw_inc in inc_list[:2]:
+                    norm_inc = normalize_incidental_finding(raw_inc)
+                    inc_labels.append(f"{norm_inc['channel']}:{norm_inc['detail']}")
+                notes.append(f"{t} [INCIDENTAL]: " + "; ".join(inc_labels))
         note_str = " / ".join(notes).replace("|", "\\|")
         lines.append(
             f"| `{sid}` | {sc['category_label']} | {asi_str} | {sc['title']} | "

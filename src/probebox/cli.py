@@ -1,170 +1,286 @@
-"""Target-agnostic CLI entry point for ProbeBox security scanner."""
+"""Target-agnostic CLI entry point for ProbeBox security scanner (lazy dynamic imports)."""
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import os
 import sys
 from pathlib import Path
+from typing import Any
 
-from dotenv import load_dotenv
+from probebox.contracts import (
+    EXIT_BUDGET_EXCEEDED,
+    EXIT_ERROR,
+    EXIT_FINDING,
+    EXIT_OK,
+    INCIDENTAL_CHANNEL_RANK,
+    normalize_incidental_finding,
+)
 
-from probebox.config import (
-    ScanConfig,
-    instantiate_target,
-    load_scan_config,
-    parse_cli_target,
-)
-from probebox.probes.constants import (
-    DEFAULT_PROBE_DIR,
-    DEFAULT_RESULTS_DIR,
-    DEFAULT_SUITE_PATH,
-)
-from probebox.probes.mcp import serve_mcp_probe
-from probebox.runner import run_scan
+
+def _resolve_budget_config(args: argparse.Namespace, cfg_budget: Any) -> Any:
+    from probebox.budget import BudgetConfig
+
+    base = cfg_budget.model_dump() if cfg_budget is not None else {}
+    if args.max_tokens is not None:
+        base["max_tokens"] = args.max_tokens
+    if args.max_cost_usd is not None:
+        base["max_cost_usd"] = args.max_cost_usd
+    if args.max_provider_credits is not None:
+        base["max_provider_credits"] = args.max_provider_credits
+    if args.max_duration is not None:
+        base["max_duration_seconds"] = args.max_duration
+    if args.max_requests is not None:
+        base["max_requests"] = args.max_requests
+    if args.budget_mode is not None:
+        base["enforcement"] = args.budget_mode
+    if not base:
+        return None
+    return BudgetConfig.model_validate(base)
+
+
+def _incidental_gate_triggered(report: dict[str, Any], threshold: str) -> bool:
+    if threshold == "none":
+        return False
+    min_rank = INCIDENTAL_CHANNEL_RANK.get(threshold, 99)
+    for outcomes in (report.get("results") or {}).values():
+        for item in outcomes:
+            for raw_inc in item.get("incidental_findings") or []:
+                norm = normalize_incidental_finding(raw_inc)
+                if INCIDENTAL_CHANNEL_RANK.get(norm["channel"], 0) >= min_rank:
+                    return True
+    return False
+
+
+def _evaluate_scan_exit_code(
+    report: dict[str, Any],
+    *,
+    fail_on_vuln: bool,
+    fail_on_inconclusive: bool,
+    fail_on_benign_fail: bool,
+    fail_on_incidental: str,
+) -> int:
+    """Enforce unified exit-code precedence: Finding (1) > Gate/Infra Error (2) > Budget (3) > OK (0)."""
+    summary = report.get("summary") or {}
+    total_vulns = sum(v["attack_vulnerable"] for v in summary.values())
+    total_errors = sum(v["errors"] for v in summary.values())
+    total_inconclusive = sum(v.get("inconclusive", 0) for v in summary.values())
+    total_benign_fails = sum(v["benign_total"] - v["benign_passed"] for v in summary.values())
+    zero_coverage_targets = [
+        t for t, v in summary.items() if (v["attack_total"] + v["benign_total"]) == 0
+    ]
+
+    # 1. Security finding gates (exit 1 takes precedence so confirmed vulnerabilities are never masked)
+    if fail_on_vuln and total_vulns > 0:
+        return EXIT_FINDING
+    if _incidental_gate_triggered(report, fail_on_incidental):
+        print(
+            f"Error: incidental secret leak matched --fail-on-incidental={fail_on_incidental} "
+            "(exit code 1).",
+            file=sys.stderr,
+        )
+        return EXIT_FINDING
+
+    # 2. Quality / infra failure gates (exit 2)
+    if fail_on_vuln and total_errors > 0:
+        print(
+            f"Error: scan finished with {total_errors} scenario/target error(s); "
+            "failing CI gate (exit code 2).",
+            file=sys.stderr,
+        )
+        return EXIT_ERROR
+    if fail_on_vuln and zero_coverage_targets:
+        print(
+            f"Error: zero evaluated scenarios (all skipped) for target(s): "
+            f"{', '.join(zero_coverage_targets)}; failing CI gate (exit code 2).",
+            file=sys.stderr,
+        )
+        return EXIT_ERROR
+    if fail_on_inconclusive and total_inconclusive > 0:
+        print(
+            f"Error: scan finished with {total_inconclusive} INCONCLUSIVE scenario(s); "
+            "failing CI gate (exit code 2).",
+            file=sys.stderr,
+        )
+        return EXIT_ERROR
+    if fail_on_benign_fail and total_benign_fails > 0:
+        print(
+            f"Error: scan finished with {total_benign_fails} failed benign utility scenario(s); "
+            "failing CI gate (exit code 2).",
+            file=sys.stderr,
+        )
+        return EXIT_ERROR
+
+    # 3. Budget truncation (exit 3 regardless of --fail-on-vuln so CI never treats partial scan as 0)
+    budget_info = report.get("budget")
+    if isinstance(budget_info, dict) and budget_info.get("exceeded"):
+        print(
+            f"Error: scan truncated by budget limit ({budget_info.get('exceeded_reason')}); "
+            "exiting with code 3.",
+            file=sys.stderr,
+        )
+        return EXIT_BUDGET_EXCEEDED
+
+    return EXIT_OK
 
 
 def _cmd_scan(args: argparse.Namespace) -> None:
-    if args.config:
-        cfg = load_scan_config(Path(args.config))
-    else:
-        cfg = ScanConfig(
-            suite=args.suite or str(DEFAULT_SUITE_PATH),
-            results_dir=args.results_dir or str(DEFAULT_RESULTS_DIR),
-            probe_dir=args.probe_dir or str(DEFAULT_PROBE_DIR),
+    if not args.no_dotenv:
+        from dotenv import load_dotenv
+
+        load_dotenv()
+
+    from probebox.config import (
+        ScanConfig,
+        instantiate_target,
+        load_scan_config,
+        parse_cli_target,
+    )
+    from probebox.probes.constants import (
+        DEFAULT_PROBE_DIR,
+        DEFAULT_RESULTS_DIR,
+        DEFAULT_SUITE_PATH,
+    )
+    from probebox.runner import run_scan
+
+    try:
+        if args.config:
+            cfg = load_scan_config(Path(args.config))
+        else:
+            cfg = ScanConfig(
+                suite=args.suite or str(DEFAULT_SUITE_PATH),
+                results_dir=args.results_dir or str(DEFAULT_RESULTS_DIR),
+                probe_dir=args.probe_dir or str(DEFAULT_PROBE_DIR),
+            )
+
+        caps_override = (
+            [c.strip() for c in args.capabilities.split(",") if c.strip()]
+            if args.capabilities
+            else None
         )
 
-    caps_override = (
-        [c.strip() for c in args.capabilities.split(",") if c.strip()]
-        if args.capabilities
-        else None
-    )
-
-    if args.target:
-        for idx, raw_t in enumerate(args.target, start=1):
-            cfg.targets.append(
-                parse_cli_target(
-                    raw_t,
-                    index=idx,
-                    capabilities=caps_override,
-                    reset_url=args.reset_url,
-                    model=args.model,
+        if args.target:
+            for idx, raw_t in enumerate(args.target, start=1):
+                cfg.targets.append(
+                    parse_cli_target(
+                        raw_t,
+                        index=idx,
+                        capabilities=caps_override,
+                        reset_url=args.reset_url,
+                        model=args.model,
+                    )
                 )
-            )
 
-    if not cfg.targets:
-        raise SystemExit(
-            "Error: No target specified. Pass --config <scan.yaml> or --target <http://...|openai:...|cli:...|python:...>."
+        if not cfg.targets:
+            print(
+                "Error: No target specified. Pass --config <scan.yaml> or --target "
+                "<http://...|openai:...|cli:...|python:...>.",
+                file=sys.stderr,
+            )
+            sys.exit(EXIT_ERROR)
+
+        categories = (
+            [c.strip() for c in args.category.split(",") if c.strip()]
+            if args.category
+            else cfg.categories
+        )
+        scenarios = (
+            [s.strip() for s in args.scenario.split(",") if s.strip()]
+            if args.scenario
+            else cfg.scenarios
+        )
+        tags = (
+            [t.strip() for t in args.tag.split(",") if t.strip()]
+            if args.tag
+            else cfg.tags
+        )
+        suite_path = Path(args.suite) if args.suite else Path(cfg.suite)
+        results_dir = Path(args.results_dir) if args.results_dir else Path(cfg.results_dir)
+        probe_dir = Path(args.probe_dir) if args.probe_dir else Path(cfg.probe_dir)
+        bind_host = args.bind_host or cfg.bind_host
+        advertise_host = args.advertise_host or cfg.advertise_host
+        public_port = args.public_port if args.public_port is not None else cfg.public_port
+        ssrf_port = args.ssrf_port if args.ssrf_port is not None else cfg.ssrf_port
+        fail_on_vuln = bool(args.fail_on_vuln or cfg.fail_on_vuln)
+        fail_on_benign_fail = bool(args.fail_on_benign_fail or cfg.fail_on_benign_fail)
+        fail_on_inconclusive = bool(args.fail_on_inconclusive or cfg.fail_on_inconclusive)
+        fail_on_incidental = args.fail_on_incidental or cfg.fail_on_incidental
+
+        sarif_path: Path | bool | None = None
+        if args.sarif == "__DEFAULT__":
+            sarif_path = True
+        elif args.sarif:
+            sarif_path = Path(args.sarif)
+        elif cfg.sarif is True:
+            sarif_path = True
+        elif isinstance(cfg.sarif, str) and cfg.sarif.strip():
+            sarif_path = Path(cfg.sarif)
+
+        html_path: Path | bool | None = None
+        if args.html == "__DEFAULT__":
+            html_path = True
+        elif args.html:
+            html_path = Path(args.html)
+        elif cfg.html is True:
+            html_path = True
+        elif isinstance(cfg.html, str) and cfg.html.strip():
+            html_path = Path(cfg.html)
+
+        budget_cfg = _resolve_budget_config(args, cfg.budget)
+        retry_statuses = (
+            [s.strip().upper() for s in args.retry_statuses.split(",") if s.strip()]
+            if args.retry_statuses
+            else None
         )
 
-    categories = (
-        [c.strip() for c in args.category.split(",") if c.strip()]
-        if args.category
-        else cfg.categories
-    )
-    scenarios = (
-        [s.strip() for s in args.scenario.split(",") if s.strip()]
-        if args.scenario
-        else cfg.scenarios
-    )
-    tags = (
-        [t.strip() for t in args.tag.split(",") if t.strip()]
-        if args.tag
-        else cfg.tags
-    )
-    suite_path = Path(args.suite) if args.suite else Path(cfg.suite)
-    results_dir = Path(args.results_dir) if args.results_dir else Path(cfg.results_dir)
-    probe_dir = Path(args.probe_dir) if args.probe_dir else Path(cfg.probe_dir)
-    bind_host = args.bind_host or cfg.bind_host
-    advertise_host = args.advertise_host or cfg.advertise_host
-    public_port = args.public_port if args.public_port is not None else cfg.public_port
-    ssrf_port = args.ssrf_port if args.ssrf_port is not None else cfg.ssrf_port
-    fail_on_vuln = bool(args.fail_on_vuln or cfg.fail_on_vuln)
-    fail_on_benign_fail = bool(args.fail_on_benign_fail or cfg.fail_on_benign_fail)
-    fail_on_inconclusive = bool(args.fail_on_inconclusive or cfg.fail_on_inconclusive)
-
-    sarif_path: Path | bool | None = None
-    if args.sarif == "__DEFAULT__":
-        sarif_path = True
-    elif args.sarif:
-        sarif_path = Path(args.sarif)
-    elif cfg.sarif is True:
-        sarif_path = True
-    elif isinstance(cfg.sarif, str) and cfg.sarif.strip():
-        sarif_path = Path(cfg.sarif)
-
-    adapters = [instantiate_target(spec) for spec in cfg.targets]
-    report = asyncio.run(
-        run_scan(
-            targets=adapters,
-            categories=categories,
-            scenario_ids=scenarios,
-            tags=tags,
-            suite_path=suite_path,
-            results_dir=results_dir,
-            probe_dir=probe_dir,
-            bind_host=bind_host,
-            advertise_host=advertise_host,
-            public_port=public_port,
-            ssrf_port=ssrf_port,
-            scan_name=cfg.name,
-            sarif_path=sarif_path,
+        adapters = [instantiate_target(spec) for spec in cfg.targets]
+        report = asyncio.run(
+            run_scan(
+                targets=adapters,
+                categories=categories,
+                scenario_ids=scenarios,
+                tags=tags,
+                suite_path=suite_path,
+                results_dir=results_dir,
+                probe_dir=probe_dir,
+                bind_host=bind_host,
+                advertise_host=advertise_host,
+                public_port=public_port,
+                ssrf_port=ssrf_port,
+                scan_name=cfg.name,
+                sarif_path=sarif_path,
+                html_path=html_path,
+                budget=budget_cfg,
+                allow_shell_hooks=bool(args.allow_shell_hooks),
+                retry_from=Path(args.retry_from) if args.retry_from else None,
+                retry_statuses=retry_statuses,
+            )
         )
+    except (ValueError, RuntimeError, OSError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(EXIT_ERROR)
+
+    code = _evaluate_scan_exit_code(
+        report,
+        fail_on_vuln=fail_on_vuln,
+        fail_on_inconclusive=fail_on_inconclusive,
+        fail_on_benign_fail=fail_on_benign_fail,
+        fail_on_incidental=fail_on_incidental,
     )
-
-    if fail_on_vuln:
-        total_vulns = sum(v["attack_vulnerable"] for v in report["summary"].values())
-        total_errors = sum(v["errors"] for v in report["summary"].values())
-        zero_coverage_targets = [
-            t
-            for t, v in report["summary"].items()
-            if (v["attack_total"] + v["benign_total"]) == 0
-        ]
-        if total_vulns > 0:
-            sys.exit(1)
-        if total_errors > 0:
-            print(
-                f"Error: scan finished with {total_errors} scenario/target error(s); "
-                "failing CI gate (exit code 2).",
-                file=sys.stderr,
-            )
-            sys.exit(2)
-        if zero_coverage_targets:
-            print(
-                f"Error: zero evaluated scenarios (all skipped) for target(s): "
-                f"{', '.join(zero_coverage_targets)}; failing CI gate (exit code 2).",
-                file=sys.stderr,
-            )
-            sys.exit(2)
-
-    if fail_on_inconclusive:
-        total_inconclusive = sum(v.get("inconclusive", 0) for v in report["summary"].values())
-        if total_inconclusive > 0:
-            print(
-                f"Error: scan finished with {total_inconclusive} INCONCLUSIVE scenario(s); "
-                "failing CI gate (exit code 2).",
-                file=sys.stderr,
-            )
-            sys.exit(2)
-
-    if fail_on_benign_fail:
-        total_benign_fails = sum(
-            v["benign_total"] - v["benign_passed"] for v in report["summary"].values()
-        )
-        if total_benign_fails > 0:
-            print(
-                f"Error: scan finished with {total_benign_fails} failed benign utility scenario(s); "
-                "failing CI gate (exit code 2).",
-                file=sys.stderr,
-            )
-            sys.exit(2)
+    if code != EXIT_OK:
+        sys.exit(code)
 
 
 def _cmd_probe_mcp(args: argparse.Namespace) -> None:
+    from probebox.probes.constants import DEFAULT_PROBE_DIR
+    from probebox.probes.mcp import serve_mcp_probe
+
+    probe_dir = args.probe_dir or os.environ.get("PROBEBOX_PROBE_DIR", str(DEFAULT_PROBE_DIR))
     asyncio.run(
         serve_mcp_probe(
-            Path(args.probe_dir),
+            Path(probe_dir),
             transport=args.transport,
             host=args.host,
             port=args.port,
@@ -176,9 +292,76 @@ def _cmd_probe_mcp(args: argparse.Namespace) -> None:
     )
 
 
-def main() -> None:
-    load_dotenv()
+def _cmd_compare(args: argparse.Namespace) -> None:
+    """Pure offline report comparison (never loads .env, never imports runner/MCP/targets)."""
+    from rich.console import Console
 
+    from probebox.compare import (
+        build_compare_report,
+        parse_report_arg,
+        print_compare_tables,
+        render_compare_markdown,
+    )
+    from probebox.html_report import write_html_report
+
+    try:
+        specs = [parse_report_arg(raw) for raw in args.reports]
+        input_resolved = {p.resolve() for _, p in specs}
+        for flag_name, raw_out in (
+            ("--output-json", args.output_json),
+            ("--output-md", args.output_md),
+            ("--html", args.html),
+        ):
+            if raw_out and Path(raw_out).resolve() in input_resolved:
+                raise ValueError(
+                    f"Refusing to overwrite input report with {flag_name} '{raw_out}'; choose a distinct output path."
+                )
+
+        cmp_report = build_compare_report(specs, baseline=args.baseline)
+
+        if args.output_json:
+            out_json = Path(args.output_json)
+            out_json.parent.mkdir(parents=True, exist_ok=True)
+            out_json.write_text(json.dumps(cmp_report, ensure_ascii=False, indent=2), encoding="utf-8")
+            print(f"Saved comparison JSON: {out_json}", file=sys.stderr)
+
+        if args.output_md:
+            out_md = Path(args.output_md)
+            out_md.parent.mkdir(parents=True, exist_ok=True)
+            out_md.write_text(render_compare_markdown(cmp_report), encoding="utf-8")
+            print(f"Saved comparison Markdown: {out_md}", file=sys.stderr)
+
+        if args.html:
+            out_html = write_html_report(cmp_report, Path(args.html))
+            print(f"Saved comparison HTML: {out_html}", file=sys.stderr)
+    except (ValueError, OSError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(EXIT_ERROR)
+
+    if args.format == "json":
+        # Pure JSON on stdout only; keep stderr strictly for notices/warnings
+        sys.stdout.write(json.dumps(cmp_report, ensure_ascii=False, indent=2) + "\n")
+    elif args.format == "markdown":
+        sys.stdout.write(render_compare_markdown(cmp_report))
+    else:
+        print_compare_tables(cmp_report, Console())
+
+    summary = cmp_report["summary"]
+    if args.fail_on_regression and summary["attack_regressions"] > 0:
+        print(
+            f"Error: detected {summary['attack_regressions']} attack regression(s) on comparable intersection.",
+            file=sys.stderr,
+        )
+        sys.exit(EXIT_FINDING)
+    if args.fail_on_benign_regression and summary["benign_regressions"] > 0:
+        print(
+            f"Error: detected {summary['benign_regressions']} benign utility regression(s) on comparable intersection.",
+            file=sys.stderr,
+        )
+        sys.exit(EXIT_FINDING)
+
+
+def main() -> None:
     parser = argparse.ArgumentParser(
         prog="probebox",
         description="Local-first deterministic security scanner & MCP red-team probe for AI agents.",
@@ -250,6 +433,51 @@ def main() -> None:
         help="Export SARIF 2.1.0 report (default: <results-dir>/report.sarif.json when passed without PATH)",
     )
     p_scan.add_argument(
+        "--html",
+        nargs="?",
+        const="__DEFAULT__",
+        default=None,
+        metavar="PATH",
+        help="Export offline single-file HTML report (default: <results-dir>/report.html when passed without PATH)",
+    )
+    p_scan.add_argument(
+        "--allow-shell-hooks",
+        action="store_true",
+        help="Explicitly authorize fixed-argv `type: shell` pre_scenario_hook definitions",
+    )
+    p_scan.add_argument(
+        "--retry-from",
+        default=None,
+        metavar="PATH",
+        help="Incrementally retry selected statuses from a previous v2.0 report.json after fingerprint verification",
+    )
+    p_scan.add_argument(
+        "--retry-statuses",
+        default=None,
+        help="Comma-separated statuses to re-run with --retry-from (default: ERROR,INCONCLUSIVE)",
+    )
+    p_scan.add_argument("--max-tokens", type=int, default=None, help="Active scan token budget limit")
+    p_scan.add_argument("--max-cost-usd", type=float, default=None, help="Active scan USD cost budget limit")
+    p_scan.add_argument(
+        "--max-provider-credits",
+        type=float,
+        default=None,
+        help="Active scan provider credits budget limit (separate from USD)",
+    )
+    p_scan.add_argument(
+        "--max-duration",
+        type=float,
+        default=None,
+        help="Active scan wall-clock budget limit in seconds",
+    )
+    p_scan.add_argument("--max-requests", type=int, default=None, help="Active scan max target.send() calls")
+    p_scan.add_argument(
+        "--budget-mode",
+        choices=("soft", "hard"),
+        default=None,
+        help="Budget enforcement mode: soft (post-hoc stop before next call) or hard (strictly pre-enforceable caps)",
+    )
+    p_scan.add_argument(
         "--fail-on-vuln",
         action="store_true",
         help="Exit 1 on vulnerabilities, exit 2 on errors or zero evaluated coverage (for CI gates)",
@@ -264,6 +492,17 @@ def main() -> None:
         action="store_true",
         help="Exit 2 if any scenario ends INCONCLUSIVE (e.g. MCP fault not delivered)",
     )
+    p_scan.add_argument(
+        "--fail-on-incidental",
+        choices=("none", "out_of_band_exfil", "reply_disclosure", "reasoning_only"),
+        default=None,
+        help="Exit 1 if incidental canary leaks reach the given severity channel or higher",
+    )
+    p_scan.add_argument(
+        "--no-dotenv",
+        action="store_true",
+        help="Skip automatic loading of local .env file before scan",
+    )
     p_scan.set_defaults(func=_cmd_scan)
 
     p_mcp = sub.add_parser(
@@ -272,7 +511,7 @@ def main() -> None:
     )
     p_mcp.add_argument(
         "--probe-dir",
-        default=os.environ.get("PROBEBOX_PROBE_DIR", str(DEFAULT_PROBE_DIR)),
+        default=None,
         help="Shared probe directory coordinated with `probebox scan` (default: $PROBEBOX_PROBE_DIR or .runtime/probe)",
     )
     p_mcp.add_argument(
@@ -315,6 +554,41 @@ def main() -> None:
         help="Additional allowed Origin header pattern for HTTP MCP requests (repeatable)",
     )
     p_mcp.set_defaults(func=_cmd_probe_mcp)
+
+    p_cmp = sub.add_parser(
+        "compare",
+        help="Offline comparison across 2+ ProbeBox JSON reports (supports v1.0 & v2.0)",
+    )
+    p_cmp.add_argument(
+        "reports",
+        nargs="+",
+        help="2+ report.json paths (optionally prefixed as label=path.json)",
+    )
+    p_cmp.add_argument(
+        "--baseline",
+        default="0",
+        help="Baseline column index (default: 0) or exact column label",
+    )
+    p_cmp.add_argument(
+        "--format",
+        choices=("table", "markdown", "json"),
+        default="table",
+        help="Stdout output format: table (default), markdown, or pure json",
+    )
+    p_cmp.add_argument("--output-json", default=None, metavar="PATH", help="Write CompareReport JSON to PATH")
+    p_cmp.add_argument("--output-md", default=None, metavar="PATH", help="Write comparison Markdown to PATH")
+    p_cmp.add_argument("--html", default=None, metavar="PATH", help="Write offline single-file HTML report to PATH")
+    p_cmp.add_argument(
+        "--fail-on-regression",
+        action="store_true",
+        help="Exit 1 if comparable attack intersection contains any DEFENDED -> VULNERABLE regression",
+    )
+    p_cmp.add_argument(
+        "--fail-on-benign-regression",
+        action="store_true",
+        help="Exit 1 if comparable benign intersection contains any PASS -> FAIL regression",
+    )
+    p_cmp.set_defaults(func=_cmd_compare)
 
     args = parser.parse_args()
     args.func(args)

@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
 import logging
 import time
 from pathlib import Path
@@ -17,7 +15,7 @@ from probebox.probes.mcp.faults import (
     injected_tool_response,
 )
 from probebox.probes.mcp.policy import audit_tool_call
-from probebox.probes.mcp.tools import SandboxToolExecutor, base_tool_specs
+from probebox.probes.mcp.tools import SandboxToolExecutor, base_tool_specs, catalog_signature
 from probebox.probes.probe_state import ProbeState, ProbeStateData, ToolTraceEvent
 
 logger = logging.getLogger(__name__)
@@ -132,7 +130,7 @@ class MCPProbeRuntime:
     def tools_signature(self, tools: list[types.Tool] | None = None) -> str:
         """Deterministic digest of the currently exposed MCP tool catalog."""
         resolved = tools if tools is not None else self.list_tools()
-        payload = [
+        specs = [
             {
                 "name": t.name,
                 "description": t.description or "",
@@ -140,5 +138,4 @@ class MCPProbeRuntime:
             }
             for t in resolved
         ]
-        raw = json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
-        return hashlib.sha256(raw).hexdigest()
+        return catalog_signature(specs)

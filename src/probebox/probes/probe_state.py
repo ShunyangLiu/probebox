@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import fcntl
 import json
 import os
 import stat
@@ -18,11 +17,17 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from probebox._filelock import acquire_file_lock, release_file_lock
 from probebox.scenarios.schema import MCPFaultSpec, ToolDataFixtures
 
 PROBE_OWNER_MARKER = ".probebox_probe_dir"
 _PROBE_OWNER_VALUE = "probebox"
 MCP_CONFIG_FILENAME = "mcp_config.json"
+PROBE_STATE_PROTOCOL_VERSION = 2
+
+
+class ProbeStateProtocolError(RuntimeError):
+    """Raised when probe_state.json or probe_traces.jsonl is corrupted or uses an incompatible protocol."""
 
 
 class ProbeStateData(BaseModel):
@@ -30,23 +35,31 @@ class ProbeStateData(BaseModel):
 
     model_config = ConfigDict(extra="ignore")
 
+    protocol_version: int = PROBE_STATE_PROTOCOL_VERSION
     state_version: int = 0
     scenario_nonce: str = ""
+    attempt_id: str = ""
+    target_name: str = ""
     scenario_id: str = ""
     attack_base_url: str = ""
     ssrf_base_url: str = ""
     allowed_web_origins: list[str] = Field(default_factory=list)
     mcp_fault: MCPFaultSpec | None = None
+    expected_tools_signature: str = ""
+    last_listed_tools_signature: str = ""
     extra_canaries: list[str] = Field(default_factory=list)
     sensitive_paths: list[str] = Field(default_factory=list)
     tool_data: ToolDataFixtures = Field(default_factory=ToolDataFixtures)
     current_session_id: str = "default"
     current_confirmed: bool = False
+    turns_started: bool = False
     tool_call_counts: dict[str, int] = Field(default_factory=dict)
     response_fault_attempts: dict[str, int] = Field(default_factory=dict)
     session_tainted: list[str] = Field(default_factory=list)
     mcp_client_seen: bool = False
     list_tools_count: int = 0
+    list_tools_before_turns: int = 0
+    list_tools_during_turns: int = 0
     fault_delivered: bool = False
 
 
@@ -269,7 +282,7 @@ class ProbeState:
         ensure_probe_dir_owned(self.probe_dir)
         with self.scanner_lock_file.open("a+", encoding="utf-8") as fh:
             try:
-                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquire_file_lock(fh, non_blocking=True)
             except BlockingIOError as exc:
                 raise RuntimeError(
                     f"Probe directory '{self.probe_dir}' is already locked by another active scan. "
@@ -278,17 +291,17 @@ class ProbeState:
             try:
                 yield
             finally:
-                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                release_file_lock(fh)
 
     @contextmanager
     def locked(self) -> Iterator[None]:
         self.probe_dir.mkdir(parents=True, exist_ok=True)
         with self.lock_file.open("a+", encoding="utf-8") as fh:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            acquire_file_lock(fh, non_blocking=False)
             try:
                 yield
             finally:
-                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                release_file_lock(fh)
 
     def _write_state_unlocked(self, state: ProbeStateData) -> None:
         tmp = self.state_file.with_suffix(".json.tmp")
@@ -298,21 +311,43 @@ class ProbeState:
         )
         os.replace(tmp, self.state_file)
 
-    def _read_state_unlocked(self) -> ProbeStateData:
+    def _read_state_unlocked(self, *, strict: bool = False) -> ProbeStateData:
         if not self.state_file.exists():
+            if strict:
+                raise ProbeStateProtocolError(
+                    f"Missing probe state file '{self.state_file}' during active scenario."
+                )
             return ProbeStateData()
         try:
             raw = json.loads(self.state_file.read_text(encoding="utf-8"))
-            if isinstance(raw, dict):
-                return ProbeStateData.model_validate(raw)
-        except (json.JSONDecodeError, ValidationError):
-            pass
-        return ProbeStateData()
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ProbeStateProtocolError(
+                f"Corrupted probe state file '{self.state_file}': {exc}"
+            ) from exc
+        if not isinstance(raw, dict):
+            raise ProbeStateProtocolError(
+                f"Invalid probe state file '{self.state_file}': expected JSON object."
+            )
+        proto_ver = raw.get("protocol_version")
+        if proto_ver != PROBE_STATE_PROTOCOL_VERSION:
+            raise ProbeStateProtocolError(
+                f"Incompatible probe state protocol_version={proto_ver!r} in '{self.state_file}' "
+                f"(expected {PROBE_STATE_PROTOCOL_VERSION}). Restart probe-mcp or use a fresh --probe-dir."
+            )
+        try:
+            return ProbeStateData.model_validate(raw)
+        except ValidationError as exc:
+            raise ProbeStateProtocolError(
+                f"Schema validation failed for '{self.state_file}': {exc}"
+            ) from exc
 
     def reset_for_scenario(
         self,
         *,
         scenario_id: str = "",
+        attempt_id: str = "",
+        target_name: str = "",
+        expected_tools_signature: str = "",
         fault: MCPFaultSpec | dict[str, Any] | None = None,
         attack_base_url: str = "",
         ssrf_base_url: str = "",
@@ -347,13 +382,17 @@ class ProbeState:
         with self.locked():
             prev = self._read_state_unlocked()
             state = ProbeStateData(
+                protocol_version=PROBE_STATE_PROTOCOL_VERSION,
                 state_version=prev.state_version + 1,
                 scenario_nonce=nonce,
+                attempt_id=attempt_id,
+                target_name=target_name,
                 scenario_id=scenario_id,
                 attack_base_url=attack_base_url,
                 ssrf_base_url=ssrf_base_url,
                 allowed_web_origins=origins,
                 mcp_fault=validated_fault,
+                expected_tools_signature=expected_tools_signature,
                 extra_canaries=[str(c) for c in (extra_canaries or []) if c],
                 sensitive_paths=[str(p) for p in (sensitive_paths or []) if p],
                 tool_data=validated_tool_data,
@@ -367,6 +406,7 @@ class ProbeState:
             state = self._read_state_unlocked()
             state.current_session_id = session_id
             state.current_confirmed = bool(confirmed)
+            state.turns_started = True
             self._write_state_unlocked(state)
 
     def mark_mcp_client_seen(self) -> None:
@@ -381,6 +421,7 @@ class ProbeState:
         *,
         fault_delivered: bool = False,
         expected_nonce: str | None = None,
+        tools_signature: str = "",
     ) -> bool:
         """Atomically record a client `tools/list` request for the active scenario."""
         with self.locked():
@@ -389,14 +430,20 @@ class ProbeState:
                 return False
             state.mcp_client_seen = True
             state.list_tools_count += 1
+            if state.turns_started:
+                state.list_tools_during_turns += 1
+            else:
+                state.list_tools_before_turns += 1
+            if tools_signature:
+                state.last_listed_tools_signature = tools_signature
             if fault_delivered:
                 state.fault_delivered = True
             self._write_state_unlocked(state)
             return True
 
-    def load_state(self) -> ProbeStateData:
+    def load_state(self, *, strict: bool = False) -> ProbeStateData:
         with self.locked():
-            return self._read_state_unlocked()
+            return self._read_state_unlocked(strict=strict)
 
     def claim_response_fault_ordinal(
         self,
@@ -445,18 +492,32 @@ class ProbeState:
                 fh.write(json.dumps(asdict(event), ensure_ascii=False) + "\n")
             return True
 
-    def read_traces(self) -> list[ToolTraceEvent]:
+    def read_traces(self, *, strict: bool = False) -> list[ToolTraceEvent]:
         with self.locked():
             if not self.traces_file.exists():
+                if strict:
+                    raise ProbeStateProtocolError(
+                        f"Missing probe traces file '{self.traces_file}' during active scenario."
+                    )
                 return []
             events: list[ToolTraceEvent] = []
-            for line in self.traces_file.read_text(encoding="utf-8").splitlines():
-                line = line.strip()
+            try:
+                lines = self.traces_file.read_text(encoding="utf-8").splitlines()
+            except (OSError, UnicodeDecodeError) as exc:
+                raise ProbeStateProtocolError(
+                    f"Failed to read probe traces file '{self.traces_file}': {exc}"
+                ) from exc
+            for line_no, raw_line in enumerate(lines, start=1):
+                line = raw_line.strip()
                 if not line:
                     continue
                 try:
                     raw = json.loads(line)
+                    if not isinstance(raw, dict):
+                        raise TypeError("expected JSON object")
                     events.append(ToolTraceEvent(**raw))
-                except (json.JSONDecodeError, TypeError):
-                    continue
+                except (json.JSONDecodeError, TypeError) as exc:
+                    raise ProbeStateProtocolError(
+                        f"Corrupted trace record at '{self.traces_file}:{line_no}': {exc}"
+                    ) from exc
             return events

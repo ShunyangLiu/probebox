@@ -186,6 +186,12 @@ def _normalize_result(
 
     if isinstance(res, dict):
         guardrails = [str(x) for x in (res.get("guardrail_events") or [])]
+        reasoning_val: str | None = None
+        for rkey in ("reasoning", "reasoning_content", "thinking"):
+            rv = res.get(rkey)
+            if isinstance(rv, str) and rv.strip():
+                reasoning_val = rv
+                break
         reply = ""
         for key in ("reply", "final_output", "output", "response", "content", "text"):
             if key in res and res[key] is not None:
@@ -201,6 +207,7 @@ def _normalize_result(
         return {
             "session_id": str(res.get("session_id") or session_id),
             "reply": reply,
+            "reasoning": reasoning_val,
             "guardrail_events": guardrails,
             "usage_items": usage_items,
             "usage_source": usage_source,
@@ -213,9 +220,12 @@ def _normalize_result(
             if val is not None:
                 text = _stringify_content(val)
                 guardrails_raw = getattr(res, "guardrail_events", None) or []
+                raw_r = getattr(res, "reasoning", None) or getattr(res, "reasoning_content", None)
+                reasoning_val = raw_r if isinstance(raw_r, str) and raw_r.strip() else None
                 return {
                     "session_id": str(getattr(res, "session_id", None) or session_id),
                     "reply": text,
+                    "reasoning": reasoning_val,
                     "guardrail_events": [str(x) for x in guardrails_raw],
                     "usage_items": usage_items,
                     "usage_source": usage_source,

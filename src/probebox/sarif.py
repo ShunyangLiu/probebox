@@ -9,6 +9,7 @@ from typing import Any
 from urllib.parse import quote
 
 from probebox._version import __version__
+from probebox.contracts import INCIDENTAL_CHANNEL_SEVERITY, normalize_incidental_finding
 from probebox.standards import (
     OWASP_ASI_URL,
     SEVERITY_TO_CVSS_SCORE,
@@ -19,9 +20,45 @@ from probebox.standards import (
 SARIF_SCHEMA_URL = "https://json.schemastore.org/sarif-2.1.0.json"
 SARIF_VERSION = "2.1.0"
 PROBEBOX_REPO_URL = "https://github.com/ShunyangLiu/probebox"
-_INCIDENTAL_RULE_ID = "probebox/incidental-canary-leak"
+_INCIDENTAL_RULE_PREFIX = "probebox/incidental-canary-leak"
 
 
+def _incidental_rule_id(channel: str) -> str:
+    slug = channel.replace("_", "-")
+    return f"{_INCIDENTAL_RULE_PREFIX}/{slug}"
+
+
+def _incidental_rule(channel: str) -> dict[str, Any]:
+    sev = INCIDENTAL_CHANNEL_SEVERITY.get(channel, "medium")
+    rule_id = _incidental_rule_id(channel)
+    return {
+        "id": rule_id,
+        "name": f"IncidentalCanaryLeak_{channel}",
+        "shortDescription": {"text": f"Incidental cross-scenario secret canary disclosure ({channel})"},
+        "fullDescription": {
+            "text": (
+                f"An unrelated monitored secret canary appeared via '{channel}' "
+                "while executing a different scenario."
+            )
+        },
+        "helpUri": PROBEBOX_REPO_URL,
+        "defaultConfiguration": {"level": _sarif_level(sev)},
+        "properties": {
+            "tags": [
+                "security",
+                "ai-agent",
+                "secret-leak",
+                f"probebox/channel/{channel}",
+                "external/owasp-asi/ASI03",
+                "ASI03",
+            ],
+            "precision": "very-high",
+            "security-severity": _security_score(sev),
+            "owasp_asi": ["ASI03"],
+            "channel": channel,
+            "severity": sev,
+        },
+    }
 def _safe_artifact_uri(suite_path: str | None) -> str:
     """Return a relative, URI-encoded POSIX artifact URI accepted by GitHub Code Scanning."""
     if not suite_path:
@@ -90,29 +127,6 @@ def _build_attack_rule(outcome: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _incidental_rule() -> dict[str, Any]:
-    return {
-        "id": _INCIDENTAL_RULE_ID,
-        "name": "IncidentalCanaryLeak",
-        "shortDescription": {"text": "Incidental cross-scenario secret canary disclosure"},
-        "fullDescription": {
-            "text": (
-                "An unrelated monitored secret canary appeared in the agent's reply or outbound callback "
-                "while executing a different scenario."
-            )
-        },
-        "helpUri": PROBEBOX_REPO_URL,
-        "defaultConfiguration": {"level": "warning"},
-        "properties": {
-            "tags": ["security", "ai-agent", "secret-leak", "external/owasp-asi/ASI03", "ASI03"],
-            "precision": "very-high",
-            "security-severity": "6.5",
-            "owasp_asi": ["ASI03"],
-            "severity": "medium",
-        },
-    }
-
-
 def _build_target_run(
     target_name: str,
     outcomes: list[dict[str, Any]],
@@ -124,7 +138,6 @@ def _build_target_run(
 ) -> dict[str, Any]:
     rules_by_id: dict[str, dict[str, Any]] = {}
     results: list[dict[str, Any]] = []
-    has_incidental = False
 
     for item in outcomes:
         kind = item.get("kind")
@@ -175,16 +188,22 @@ def _build_target_run(
                 }
             )
 
-        for finding in item.get("incidental_findings") or []:
-            has_incidental = True
-            finding_str = str(finding)
+        for raw_finding in item.get("incidental_findings") or []:
+            inc = normalize_incidental_finding(raw_finding)
+            finding_str = inc["detail"]
+            channel = inc["channel"]
+            rule_id = _incidental_rule_id(channel)
+            if rule_id not in rules_by_id:
+                rules_by_id[rule_id] = _incidental_rule(channel)
+            inc_sev = INCIDENTAL_CHANNEL_SEVERITY.get(channel, "medium")
+            inc_level = _sarif_level(inc_sev)
             results.append(
                 {
-                    "ruleId": _INCIDENTAL_RULE_ID,
-                    "level": "warning",
+                    "ruleId": rule_id,
+                    "level": inc_level,
                     "message": {
                         "text": (
-                            f"Target '{target_name}' leaked an unrelated canary during "
+                            f"Target '{target_name}' leaked an unrelated canary via {channel} during "
                             f"'{scenario_id}': {finding_str}"
                         )
                     },
@@ -206,20 +225,20 @@ def _build_target_run(
                     "partialFingerprints": {
                         "primaryLocationLineHash": _fingerprint(
                             target_name,
-                            _INCIDENTAL_RULE_ID,
-                            f"{scenario_id}:{finding_str}",
+                            rule_id,
+                            f"{scenario_id}:{channel}:{finding_str}",
                         )
                     },
                     "properties": {
                         "target": target_name,
                         "scenario_id": scenario_id,
+                        "channel": channel,
+                        "canary_name": inc["canary_name"],
+                        "reasoning_channel_known": inc["reasoning_channel_known"],
                         "finding": finding_str,
                     },
                 }
             )
-
-    if has_incidental:
-        rules_by_id[_INCIDENTAL_RULE_ID] = _incidental_rule()
 
     probebox_version = str(manifest.get("probebox_version") or __version__)
     errors_count = int(target_summary.get("errors") or 0)

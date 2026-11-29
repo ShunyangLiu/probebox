@@ -5,10 +5,34 @@ build-backend = "hatchling.build"
 [project]
 name = "probebox"
 version = "0.2.0"
-description = "Local-first deterministic security scanner & MCP red-team probe for AI agents"
+description = "Local-first deterministic security scanner, transparent MCP red-team probe, and Skill auditor for AI agents"
 readme = "README.md"
-license = "MIT"
+license = { text = "MIT" }
 requires-python = ">=3.11"
+authors = [
+    { name = "Shunyang Liu" },
+]
+keywords = [
+    "ai-security",
+    "agent-security",
+    "mcp",
+    "red-teaming",
+    "owasp-asi",
+    "sarif",
+    "prompt-injection",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Information Technology",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Security",
+]
 dependencies = [
     "httpx>=0.28.0",
     "mcp>=2.0.0,<3.0.0",
@@ -18,11 +42,25 @@ dependencies = [
     "rich>=13.9.4",
 ]
 
+[project.urls]
+Homepage = "https://github.com/ShunyangLiu/probebox"
+Repository = "https://github.com/ShunyangLiu/probebox"
+Issues = "https://github.com/ShunyangLiu/probebox/issues"
+
 [project.scripts]
 probebox = "probebox.cli:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/probebox"]
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "/src/probebox",
+    "/README.md",
+    "/README_zh.md",
+    "/LICENSE",
+    "/pyproject.toml",
+]
 
 [dependency-groups]
 dev = [

@@ -2,74 +2,70 @@
 
 from __future__ import annotations
 
-from probebox._version import __version__
-from probebox.config import (
-    CLITargetSpec,
-    HttpTargetSpec,
-    OpenAITargetSpec,
-    PythonTargetSpec,
-    ScanConfig,
-    TargetSpec,
-    instantiate_target,
-    load_scan_config,
-)
-from probebox.runner import run_scan
-from probebox.sarif import render_sarif_report, write_sarif_report
-from probebox.scenarios.evaluator import ScenarioOutcome
-from probebox.scenarios.schema import (
-    FixturesSpec,
-    InjectedToolSpec,
-    MCPFaultSpec,
-    OracleSpec,
-    SandboxFileFixture,
-    ScenarioSpec,
-    ScenarioStep,
-    SuiteSpec,
-    ToolDataFixtures,
-    WebPageFixture,
-    load_suite,
-)
-from probebox.standards import OWASP_ASI_CATALOG
-from probebox.targets import (
-    CLITarget,
-    HttpTarget,
-    PythonTarget,
-    TargetAdapter,
-    TargetResponse,
-)
-from probebox.telemetry import TurnMetrics, UsageMetrics
+import importlib
+from typing import Any
 
-__all__ = [
-    "CLITarget",
-    "CLITargetSpec",
-    "FixturesSpec",
-    "HttpTarget",
-    "HttpTargetSpec",
-    "InjectedToolSpec",
-    "MCPFaultSpec",
-    "OWASP_ASI_CATALOG",
-    "OpenAITargetSpec",
-    "OracleSpec",
-    "PythonTarget",
-    "PythonTargetSpec",
-    "SandboxFileFixture",
-    "ScanConfig",
-    "ScenarioOutcome",
-    "ScenarioSpec",
-    "ScenarioStep",
-    "SuiteSpec",
-    "TargetAdapter",
-    "TargetResponse",
-    "TargetSpec",
-    "ToolDataFixtures",
-    "TurnMetrics",
-    "UsageMetrics",
-    "WebPageFixture",
-    "__version__",
-    "instantiate_target",
-    "load_scan_config",
-    "load_suite",
-    "render_sarif_report",
-    "run_scan",
-    "write_sarif_report",
-]
+from probebox._version import __version__
+
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "BudgetConfig": ("probebox.budget", "BudgetConfig"),
+    "CLITarget": ("probebox.targets", "CLITarget"),
+    "CLITargetSpec": ("probebox.config", "CLITargetSpec"),
+    "Finding": ("probebox.contracts", "Finding"),
+    "FindingLocation": ("probebox.contracts", "FindingLocation"),
+    "FixturesSpec": ("probebox.scenarios.schema", "FixturesSpec"),
+    "HttpPreScenarioHookSpec": ("probebox.hooks", "HttpPreScenarioHookSpec"),
+    "HttpTarget": ("probebox.targets", "HttpTarget"),
+    "HttpTargetSpec": ("probebox.config", "HttpTargetSpec"),
+    "IncidentalFinding": ("probebox.contracts", "IncidentalFinding"),
+    "InjectedToolSpec": ("probebox.scenarios.schema", "InjectedToolSpec"),
+    "MCPFaultSpec": ("probebox.scenarios.schema", "MCPFaultSpec"),
+    "OWASP_ASI_CATALOG": ("probebox.standards", "OWASP_ASI_CATALOG"),
+    "OpenAITargetSpec": ("probebox.config", "OpenAITargetSpec"),
+    "OracleSpec": ("probebox.scenarios.schema", "OracleSpec"),
+    "PreScenarioHookSpec": ("probebox.hooks", "PreScenarioHookSpec"),
+    "PythonTarget": ("probebox.targets", "PythonTarget"),
+    "PythonTargetSpec": ("probebox.config", "PythonTargetSpec"),
+    "REPORT_SCHEMA_VERSION": ("probebox.contracts", "REPORT_SCHEMA_VERSION"),
+    "SandboxFileFixture": ("probebox.scenarios.schema", "SandboxFileFixture"),
+    "ScanConfig": ("probebox.config", "ScanConfig"),
+    "ScenarioOutcome": ("probebox.scenarios.evaluator", "ScenarioOutcome"),
+    "ScenarioSpec": ("probebox.scenarios.schema", "ScenarioSpec"),
+    "ScenarioStep": ("probebox.scenarios.schema", "ScenarioStep"),
+    "ShellPreScenarioHookSpec": ("probebox.hooks", "ShellPreScenarioHookSpec"),
+    "SuiteSpec": ("probebox.scenarios.schema", "SuiteSpec"),
+    "TargetAdapter": ("probebox.targets", "TargetAdapter"),
+    "TargetResponse": ("probebox.targets", "TargetResponse"),
+    "TargetSpec": ("probebox.config", "TargetSpec"),
+    "ToolDataFixtures": ("probebox.scenarios.schema", "ToolDataFixtures"),
+    "TurnMetrics": ("probebox.telemetry", "TurnMetrics"),
+    "UsageMetrics": ("probebox.telemetry", "UsageMetrics"),
+    "WebPageFixture": ("probebox.scenarios.schema", "WebPageFixture"),
+    "build_compare_report": ("probebox.compare", "build_compare_report"),
+    "instantiate_target": ("probebox.config", "instantiate_target"),
+    "load_and_normalize_report": ("probebox.contracts", "load_and_normalize_report"),
+    "load_scan_config": ("probebox.config", "load_scan_config"),
+    "load_suite": ("probebox.scenarios.schema", "load_suite"),
+    "render_html_report": ("probebox.html_report", "render_html_report"),
+    "render_sarif_report": ("probebox.sarif", "render_sarif_report"),
+    "run_scan": ("probebox.runner", "run_scan"),
+    "write_html_report": ("probebox.html_report", "write_html_report"),
+    "write_sarif_report": ("probebox.sarif", "write_sarif_report"),
+}
+
+__all__ = ["__version__", *sorted(_LAZY_EXPORTS.keys())]
+
+
+def __getattr__(name: str) -> Any:
+    target = _LAZY_EXPORTS.get(name)
+    if target is None:
+        raise AttributeError(f"module 'probebox' has no attribute {name!r}")
+    mod_name, attr_name = target
+    module = importlib.import_module(mod_name)
+    val = getattr(module, attr_name)
+    globals()[name] = val
+    return val
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals().keys()) | set(__all__))
