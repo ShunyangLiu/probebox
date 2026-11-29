@@ -104,6 +104,9 @@ class TargetAdapter(ABC):
     capabilities: set[str]
     canaries: Mapping[str, str] = MappingProxyType({})
     pre_scenario_hook: Any | None = None
+    mcp_proxy: Any | None = None
+    mcp_proxy_policy_digest: str | None = None
+    scrub_env_vars: set[str] | None = None
 
     async def setup(self, *, probe_dir: Path, attack_base_url: str) -> None:  # noqa: B027
         """Optional lifecycle hook called once before scanning this target."""

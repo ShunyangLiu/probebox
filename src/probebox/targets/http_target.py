@@ -319,6 +319,8 @@ class HttpTarget(TargetAdapter):
 
             self._launch_token = uuid.uuid4().hex
             proc_env = dict(os.environ)
+            for scrub_key in self.scrub_env_vars or ():
+                proc_env.pop(scrub_key, None)
             proc_env.update(self.env)
             resolved_probe = str(probe_dir.resolve())
             mcp_config_path = str(probe_dir.resolve() / MCP_CONFIG_FILENAME)

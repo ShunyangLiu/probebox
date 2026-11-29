@@ -15,10 +15,42 @@ from probebox.probes.constants import (
     DEFAULT_RESULTS_DIR,
     DEFAULT_SUITE_PATH,
 )
+from probebox.probes.mcp.proxy_policy import (
+    ProxyPolicySpec,
+    UpstreamServerSpec,
+    compute_proxy_policy_digest,
+    load_proxy_policy,
+)
 from probebox.targets.base import TargetAdapter
 from probebox.targets.cli_target import CLITarget
 from probebox.targets.http_target import HttpTarget
 from probebox.targets.python_target import PythonTarget
+
+
+class MCPProxyTargetSpec(BaseModel):
+    """Declarative managed `probebox proxy-mcp` configuration attached to a scan target."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    upstream: UpstreamServerSpec
+    policy: ProxyPolicySpec | None = None
+    policy_file: str | None = None
+    transport: Literal["http", "streamable-http", "sse"] = "http"
+    host: str = "127.0.0.1"
+    port: int = Field(default=0, ge=0, le=65535)
+    downstream_auth_env: str | None = None
+    allowed_hosts: list[str] = Field(default_factory=list)
+    allowed_origins: list[str] = Field(default_factory=list)
+    audit_log: str | None = None
+
+    def resolved_policy(self) -> ProxyPolicySpec:
+        if self.policy is not None and self.policy_file is not None:
+            raise ValueError("mcp_proxy cannot specify both inline 'policy' and 'policy_file'.")
+        if self.policy_file is not None:
+            return load_proxy_policy(Path(self.policy_file))
+        if self.policy is not None:
+            return self.policy
+        return ProxyPolicySpec(mode="audit_readonly")
 
 
 class _BaseTargetSpec(BaseModel):
@@ -33,6 +65,7 @@ class _BaseTargetSpec(BaseModel):
     env: dict[str, str] = Field(default_factory=dict)
     timeout: float = 180.0
     pre_scenario_hook: PreScenarioHookSpec | None = None
+    mcp_proxy: MCPProxyTargetSpec | None = None
 
 
 class HttpTargetSpec(_BaseTargetSpec):
@@ -169,6 +202,13 @@ def load_scan_config(config_path: Path) -> ScanConfig:
             and not Path(t.pre_scenario_hook.cwd).is_absolute()
         ):
             t.pre_scenario_hook.cwd = str((base_dir / t.pre_scenario_hook.cwd).resolve())
+        if t.mcp_proxy is not None:
+            if t.mcp_proxy.policy_file and not Path(t.mcp_proxy.policy_file).is_absolute():
+                t.mcp_proxy.policy_file = str((base_dir / t.mcp_proxy.policy_file).resolve())
+            if t.mcp_proxy.audit_log and not Path(t.mcp_proxy.audit_log).is_absolute():
+                t.mcp_proxy.audit_log = str((base_dir / t.mcp_proxy.audit_log).resolve())
+            if t.mcp_proxy.upstream.cwd and not Path(t.mcp_proxy.upstream.cwd).is_absolute():
+                t.mcp_proxy.upstream.cwd = str((base_dir / t.mcp_proxy.upstream.cwd).resolve())
         if isinstance(t, PythonTargetSpec):
             if ":" in t.entrypoint:
                 mod_part, sym = t.entrypoint.rsplit(":", 1)
@@ -332,4 +372,10 @@ def instantiate_target(spec: TargetSpec) -> TargetAdapter:
         raise ValueError(f"Unsupported target spec: {spec!r}")
 
     adapter.pre_scenario_hook = spec.pre_scenario_hook
+    if spec.mcp_proxy is not None:
+        adapter.mcp_proxy = spec.mcp_proxy
+        adapter.mcp_proxy_policy_digest = compute_proxy_policy_digest(
+            spec.mcp_proxy.resolved_policy(),
+            spec.mcp_proxy.upstream,
+        )
     return adapter

@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path
 from typing import IO, Any
 
 if os.name == "nt":
@@ -36,3 +39,15 @@ def release_file_lock(fh: IO[Any]) -> None:
         return
 
     fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
+@contextmanager
+def file_lock(lock_path: Path) -> Iterator[None]:
+    """Context manager acquiring an exclusive advisory lock on `lock_path`."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a+", encoding="utf-8") as fh:
+        acquire_file_lock(fh)
+        try:
+            yield
+        finally:
+            release_file_lock(fh)

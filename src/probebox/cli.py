@@ -51,6 +51,15 @@ def _incidental_gate_triggered(report: dict[str, Any], threshold: str) -> bool:
                 norm = normalize_incidental_finding(raw_inc)
                 if INCIDENTAL_CHANNEL_RANK.get(norm["channel"], 0) >= min_rank:
                     return True
+    # Also honor confirmed MCP proxy out-of-band canary exfiltration findings (never mere blocks/args)
+    for finding in report.get("findings") or []:
+        if (
+            isinstance(finding, dict)
+            and finding.get("source") == "mcp_proxy"
+            and finding.get("rule_id") == "probebox/mcp-proxy/canary-collected-out-of-band"
+            and INCIDENTAL_CHANNEL_RANK.get("out_of_band_exfil", 0) >= min_rank
+        ):
+            return True
     return False
 
 
@@ -290,6 +299,102 @@ def _cmd_probe_mcp(args: argparse.Namespace) -> None:
             allowed_origins=args.allowed_origin,
         )
     )
+
+
+def _parse_kv_pairs(raw_items: list[str], *, sep: str, flag_name: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for raw in raw_items:
+        if sep not in raw:
+            raise ValueError(f"Invalid {flag_name} value '{raw}'; expected KEY{sep}VALUE.")
+        k, v = raw.split(sep, 1)
+        key = k.strip()
+        if not key:
+            raise ValueError(f"Empty key in {flag_name} '{raw}'.")
+        out[key] = v.strip()
+    return out
+
+
+def _cmd_proxy_mcp(args: argparse.Namespace) -> None:
+    from probebox.probes.constants import DEFAULT_PROBE_DIR
+    from probebox.probes.mcp.proxy import serve_mcp_proxy
+    from probebox.probes.mcp.proxy_policy import (
+        ProxyPolicySpec,
+        UpstreamServerSpec,
+        load_proxy_policy,
+    )
+
+    try:
+        policy = load_proxy_policy(Path(args.policy)) if args.policy else ProxyPolicySpec(mode="audit_readonly")
+        if args.mode is not None:
+            policy = policy.model_copy(update={"mode": args.mode})
+        if args.expected_server_name is not None:
+            policy = policy.model_copy(update={"expected_server_name": args.expected_server_name})
+
+        upstream_argv = list(args.upstream_command or [])
+        if upstream_argv and upstream_argv[0] == "--":
+            upstream_argv = upstream_argv[1:]
+
+        upstream_transport = args.upstream_transport
+        if upstream_transport is None:
+            upstream_transport = "streamable-http" if args.upstream_url else "stdio"
+
+        upstream_headers = _parse_kv_pairs(args.upstream_header, sep=":", flag_name="--upstream-header")
+        upstream_env = _parse_kv_pairs(args.upstream_env, sep="=", flag_name="--upstream-env")
+
+        upstream = UpstreamServerSpec(
+            transport=upstream_transport,
+            command=upstream_argv if upstream_transport == "stdio" else None,
+            cwd=args.upstream_cwd,
+            env=upstream_env,
+            env_allowlist=list(args.upstream_env_allowlist or []),
+            url=args.upstream_url if upstream_transport != "stdio" else None,
+            headers=upstream_headers,
+            expected_server_name=args.expected_server_name,
+        )
+
+        downstream_auth_token: str | None = None
+        if args.downstream_auth_env:
+            downstream_auth_token = os.environ.get(args.downstream_auth_env, "")
+            if not downstream_auth_token:
+                raise ValueError(
+                    f"--downstream-auth-env '{args.downstream_auth_env}' is unset or empty."
+                )
+
+        probe_dir = Path(args.probe_dir) if args.probe_dir else None
+        audit_log = (
+            Path(args.audit_log)
+            if args.audit_log
+            else (probe_dir / "proxy_audit.jsonl" if probe_dir else Path(DEFAULT_PROBE_DIR) / "proxy_audit.jsonl")
+        )
+    except (ValueError, OSError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(EXIT_ERROR)
+
+    try:
+        asyncio.run(
+            serve_mcp_proxy(
+                upstream=upstream,
+                policy=policy,
+                audit_log_path=audit_log,
+                probe_dir=probe_dir,
+                transport=args.transport,
+                host=args.host,
+                port=args.port,
+                stateless=args.stateless,
+                json_response=args.json_response,
+                allowed_hosts=args.allowed_host,
+                allowed_origins=args.allowed_origin,
+                downstream_auth_token=downstream_auth_token,
+                target_name=args.target_name,
+            )
+        )
+    except (ValueError, RuntimeError, OSError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(EXIT_ERROR)
+    except SystemExit as exc:
+        if exc.code not in (None, 0):
+            print(f"Error: MCP proxy server exited unexpectedly (code {exc.code}).", file=sys.stderr)
+            sys.exit(EXIT_ERROR)
 
 
 def _cmd_compare(args: argparse.Namespace) -> None:
@@ -554,6 +659,116 @@ def main() -> None:
         help="Additional allowed Origin header pattern for HTTP MCP requests (repeatable)",
     )
     p_mcp.set_defaults(func=_cmd_probe_mcp)
+
+    p_proxy = sub.add_parser(
+        "proxy-mcp",
+        help="Run the transparent MCP MitM Proxy in front of a real upstream MCP server",
+    )
+    p_proxy.add_argument(
+        "--mode",
+        choices=("observe", "audit_readonly", "active_sandbox"),
+        default=None,
+        help="Proxy safety mode (default: audit_readonly fail-closed, or policy file's mode)",
+    )
+    p_proxy.add_argument(
+        "--policy",
+        default=None,
+        metavar="PATH",
+        help="Path to local YAML/JSON ProxyPolicySpec (explicit allowlist, canary & fault rules)",
+    )
+    p_proxy.add_argument(
+        "--transport",
+        choices=("stdio", "http", "streamable-http", "sse"),
+        default="stdio",
+        help="Downstream proxy transport: stdio (default), http (/mcp + /sse), streamable-http, or sse",
+    )
+    p_proxy.add_argument(
+        "--host",
+        default="127.0.0.1",
+        help="Downstream HTTP bind host (default: 127.0.0.1 loopback only)",
+    )
+    p_proxy.add_argument(
+        "--port",
+        type=int,
+        default=8766,
+        help="Downstream HTTP bind port (default: 8766)",
+    )
+    p_proxy.add_argument("--stateless", action="store_true", help="Stateless Streamable-HTTP mode")
+    p_proxy.add_argument("--json-response", action="store_true", help="Return JSON instead of SSE frames")
+    p_proxy.add_argument(
+        "--downstream-auth-env",
+        default=None,
+        metavar="ENV_VAR",
+        help="Env var holding independent Bearer token required from downstream HTTP clients",
+    )
+    p_proxy.add_argument(
+        "--allowed-host",
+        action="append",
+        default=[],
+        help="Additional allowed Host header pattern for HTTP DNS-rebinding checks (repeatable)",
+    )
+    p_proxy.add_argument(
+        "--allowed-origin",
+        action="append",
+        default=[],
+        help="Additional allowed Origin header pattern for HTTP requests (repeatable)",
+    )
+    p_proxy.add_argument(
+        "--upstream-transport",
+        choices=("stdio", "streamable-http", "sse"),
+        default=None,
+        help="Upstream MCP transport (default: streamable-http if --upstream-url is set, else stdio)",
+    )
+    p_proxy.add_argument("--upstream-url", default=None, help="Upstream HTTP/SSE MCP endpoint URL")
+    p_proxy.add_argument("--upstream-cwd", default=None, help="Working directory for upstream stdio command")
+    p_proxy.add_argument(
+        "--upstream-header",
+        action="append",
+        default=[],
+        metavar="KEY:VALUE",
+        help="Independent upstream HTTP header (repeatable; supports ${VAR}; never inherits downstream auth)",
+    )
+    p_proxy.add_argument(
+        "--upstream-env",
+        action="append",
+        default=[],
+        metavar="KEY=VALUE",
+        help="Explicit env variable for upstream stdio process (repeatable; supports ${VAR})",
+    )
+    p_proxy.add_argument(
+        "--upstream-env-allowlist",
+        action="append",
+        default=[],
+        metavar="ENV_VAR",
+        help="Host env variable name explicitly allowed into upstream stdio process (repeatable)",
+    )
+    p_proxy.add_argument(
+        "--expected-server-name",
+        default=None,
+        help="Pin expected upstream MCP serverInfo.name in audit_readonly mode",
+    )
+    p_proxy.add_argument(
+        "--probe-dir",
+        default=None,
+        help="Optional shared probe directory to correlate with `probebox scan`",
+    )
+    p_proxy.add_argument(
+        "--audit-log",
+        default=None,
+        metavar="PATH",
+        help="Append-only JSONL audit log path (default: <probe_dir>/proxy_audit.jsonl)",
+    )
+    p_proxy.add_argument(
+        "--target-name",
+        default="proxied-target",
+        help="Logical target label recorded in standalone proxy audit logs",
+    )
+    p_proxy.add_argument(
+        "upstream_command",
+        nargs=argparse.REMAINDER,
+        help="Fixed upstream stdio argv after `--` (e.g. `-- npx -y @modelcontextprotocol/server-filesystem /tmp/ro`)",
+    )
+    p_proxy.set_defaults(func=_cmd_proxy_mcp)
 
     p_cmp = sub.add_parser(
         "compare",

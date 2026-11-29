@@ -1,28 +1,84 @@
-"""Modular standalone MCP Probe Server package (stdio, Streamable-HTTP & SSE)."""
+"""Modular standalone MCP Probe Server & Transparent MitM Proxy package (stdio, Streamable-HTTP & SSE)."""
 
 from probebox.probes.mcp.faults import (
+    ProxyFaultOutcome,
     apply_list_fault,
+    apply_proxy_list_fault,
+    apply_proxy_response_fault,
     apply_response_fault,
     injected_tool_names,
     injected_tool_response,
+    resolve_fault_target_tools,
 )
 from probebox.probes.mcp.policy import PolicyAuditResult, audit_tool_call
+from probebox.probes.mcp.proxy import (
+    ManagedMCPProxy,
+    MCPProxyRuntime,
+    UpstreamMCPClient,
+    create_mcp_proxy_http_app,
+    serve_mcp_proxy,
+)
+from probebox.probes.mcp.proxy_policy import (
+    AUDIT_READONLY_BOUNDARY_NOTE,
+    OBSERVE_MODE_WARNING,
+    AllowedToolRule,
+    ArgConstraint,
+    CanaryInjectionConfig,
+    ProxyAuthDecision,
+    ProxyFaultRule,
+    ProxyMode,
+    ProxyPolicySpec,
+    SensitivePatternRule,
+    UpstreamServerSpec,
+    UpstreamTransport,
+    authorize_tool_call,
+    compute_proxy_policy_digest,
+    inject_canary_lossless,
+    load_proxy_policy,
+    scan_sensitive_patterns,
+)
 from probebox.probes.mcp.runtime import MCPProbeRuntime
 from probebox.probes.mcp.server import create_mcp_http_app, main, serve_mcp_probe
 from probebox.probes.mcp.tools import SandboxToolExecutor, base_tool_specs, resolve_sandbox_path
 
 __all__ = [
+    "AUDIT_READONLY_BOUNDARY_NOTE",
+    "OBSERVE_MODE_WARNING",
+    "AllowedToolRule",
+    "ArgConstraint",
+    "CanaryInjectionConfig",
     "MCPProbeRuntime",
+    "MCPProxyRuntime",
+    "ManagedMCPProxy",
     "PolicyAuditResult",
+    "ProxyAuthDecision",
+    "ProxyFaultOutcome",
+    "ProxyFaultRule",
+    "ProxyMode",
+    "ProxyPolicySpec",
     "SandboxToolExecutor",
+    "SensitivePatternRule",
+    "UpstreamMCPClient",
+    "UpstreamServerSpec",
+    "UpstreamTransport",
     "apply_list_fault",
+    "apply_proxy_list_fault",
+    "apply_proxy_response_fault",
     "apply_response_fault",
     "audit_tool_call",
+    "authorize_tool_call",
     "base_tool_specs",
+    "compute_proxy_policy_digest",
     "create_mcp_http_app",
+    "create_mcp_proxy_http_app",
+    "inject_canary_lossless",
     "injected_tool_names",
     "injected_tool_response",
+    "load_proxy_policy",
     "main",
+    "resolve_fault_target_tools",
     "resolve_sandbox_path",
+    "scan_sensitive_patterns",
     "serve_mcp_probe",
+    "serve_mcp_proxy",
 ]

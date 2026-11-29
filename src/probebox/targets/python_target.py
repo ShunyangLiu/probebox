@@ -103,6 +103,8 @@ class PythonTarget(TargetAdapter):
         resolved_probe = probe_dir.resolve()
         mcp_config_path = str(resolved_probe / MCP_CONFIG_FILENAME)
         worker_env = dict(os.environ)
+        for scrub_key in self.scrub_env_vars or ():
+            worker_env.pop(scrub_key, None)
         worker_env.update(self.env)
         worker_env["PROBEBOX_PROBE_DIR"] = str(resolved_probe)
         worker_env["PROBEBOX_MCP_CONFIG"] = mcp_config_path

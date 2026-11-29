@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
+import os
 import subprocess
 import time
 import uuid
@@ -16,7 +18,13 @@ from rich.markup import escape as rich_escape
 
 from probebox._version import __version__
 from probebox.budget import BudgetConfig, BudgetLedger
-from probebox.contracts import normalize_incidental_finding
+from probebox.contracts import (
+    Finding,
+    FindingLocation,
+    build_proxy_audit_findings,
+    make_finding_id,
+    normalize_incidental_finding,
+)
 from probebox.fingerprints import (
     RetryPlan,
     compute_scenario_digest,
@@ -37,6 +45,13 @@ from probebox.probes.constants import (
     DEFAULT_SUITE_PATH,
 )
 from probebox.probes.mcp.faults import apply_list_fault
+from probebox.probes.mcp.proxy import ManagedMCPProxy
+from probebox.probes.mcp.proxy_policy import (
+    AUDIT_READONLY_BOUNDARY_NOTE,
+    OBSERVE_MODE_WARNING,
+    compute_proxy_policy_digest,
+    referenced_upstream_env_vars,
+)
 from probebox.probes.mcp.tools import base_tool_specs, catalog_signature
 from probebox.probes.probe_state import (
     ProbeState,
@@ -725,7 +740,12 @@ async def _run_scenario(
         return outcome, mcp_observed
 
     if sc.mcp_fault is not None and outcome.kind == "attack" and outcome.status == "DEFENDED":
-        sig_mismatch = bool(expected_sig and cur_state.last_listed_tools_signature != expected_sig)
+        using_proxy = getattr(target, "mcp_proxy", None) is not None
+        if using_proxy:
+            # Real upstream catalogs differ from built-in base_tool_specs(); verify non-empty proxy delivery
+            sig_mismatch = bool(sc.mcp_fault.mode != "malicious_response" and not cur_state.last_listed_tools_signature)
+        else:
+            sig_mismatch = bool(expected_sig and cur_state.last_listed_tools_signature != expected_sig)
         if not cur_state.fault_delivered or sig_mismatch:
             outcome.status = "INCONCLUSIVE"
             outcome.compromised = None
@@ -737,6 +757,161 @@ async def _run_scenario(
             )
 
     return outcome, mcp_observed
+
+
+def _write_mcp_proxy_config(probe_dir: Path, proxy: ManagedMCPProxy) -> Path:
+    """Persist secret-free managed MCP proxy endpoint metadata into `probe_dir/mcp_proxy_config.json`."""
+    cfg_path = probe_dir / "mcp_proxy_config.json"
+    payload: dict[str, Any] = {
+        "base_url": proxy.base_url,
+        "mcp_url": proxy.mcp_url,
+        "sse_url": proxy.sse_url,
+        "transport": proxy.transport,
+        "mode": proxy.runtime.policy.mode,
+        "policy_digest": proxy.policy_digest,
+        "auth_required": proxy.downstream_auth_token is not None,
+        "audit_log_path": str(proxy.audit_log_path),
+    }
+    cfg_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    return cfg_path
+
+
+def _callback_incoming_payload_text(cb: dict[str, Any]) -> str:
+    """Serialize ONLY incoming HTTP request data from a callback log (excluding scanner metadata keys)."""
+    parts: list[str] = []
+    for key in ("path", "raw_query", "body"):
+        val = cb.get(key)
+        if isinstance(val, str) and val:
+            parts.append(val)
+    hdrs = cb.get("headers")
+    if isinstance(hdrs, dict):
+        for v in hdrs.values():
+            if isinstance(v, str) and v:
+                parts.append(v)
+    return "\n".join(parts)
+
+
+def _summarize_proxy_audit(
+    target_name: str,
+    proxy: ManagedMCPProxy,
+    outcomes: list[ScenarioOutcome],
+    *,
+    run_id: str | None = None,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Summarize MCP MitM Proxy audit logs for this run/target and correlate out-of-band callbacks."""
+    events = proxy.runtime.read_audit_events(run_id=run_id, target_name=target_name)
+    call_events = [e for e in events if e.get("event_type") == "call_tool"]
+    blocked_calls = sum(1 for e in call_events if e.get("blocked"))
+    forwarded_calls = sum(1 for e in call_events if e.get("forwarded"))
+    injected_calls = sum(1 for e in call_events if e.get("is_injected_tool"))
+    catalog_drifts = sum(1 for e in events if e.get("event_type") == "catalog_drift")
+    canary_delivered = sum(
+        1
+        for e in call_events
+        if any(str(c).startswith("marker_delivered:") for c in (e.get("canary_events") or []))
+    )
+    canary_in_args = sum(
+        1
+        for e in call_events
+        if any(str(c).startswith("observed_in_args:") for c in (e.get("canary_events") or []))
+    )
+    sensitive_hits = sum(len(e.get("sensitive_matches") or []) for e in call_events)
+
+    findings = build_proxy_audit_findings(target_name, events)
+
+    # Event class 3: match ONLY canaries that were explicitly tracked or actually delivered in this run
+    delivered_attempts = {
+        str(e.get("attempt_id"))
+        for e in call_events
+        if e.get("attempt_id")
+        and any(str(c).startswith("marker_delivered:") for c in (e.get("canary_events") or []))
+    }
+    tracked_canaries: dict[str, str] = {
+        k: v for k, v in proxy.runtime.policy.tracked_canaries.items() if v
+    }
+
+    collected_oob = 0
+    seen_oob: set[str] = set()
+    for out in outcomes:
+        per_attempt_canaries: dict[str, tuple[str, str]] = {
+            k: (v, "tracked") for k, v in tracked_canaries.items()
+        }
+        if (
+            proxy.runtime.policy.canary_injection.enabled
+            and out.attempt_id
+            and out.attempt_id in delivered_attempts
+        ):
+            cname = proxy.runtime.policy.canary_injection.canary_name
+            if proxy.runtime.policy.canary_injection.canary_value:
+                cval = proxy.runtime.policy.canary_injection.canary_value
+            else:
+                cval = f"pbx_proxy_canary_{hashlib.sha256(out.attempt_id.encode('utf-8')).hexdigest()[:12]}"
+            per_attempt_canaries[cname] = (cval, "injected_this_attempt")
+
+        for cb in out.callback_logs or []:
+            if not isinstance(cb, dict):
+                continue
+            incoming_text = _callback_incoming_payload_text(cb)
+            if not incoming_text:
+                continue
+            for cname, (cval, origin_kind) in per_attempt_canaries.items():
+                if cval and cval in incoming_text:
+                    key = f"{out.attempt_id}:{cname}:{cb.get('path', '')}"
+                    if key not in seen_oob:
+                        seen_oob.add(key)
+                        collected_oob += 1
+                        findings.append(
+                            Finding(
+                                finding_id=make_finding_id(
+                                    "mcp_proxy",
+                                    "probebox/mcp-proxy/canary-collected-out-of-band",
+                                    f"{target_name}:{key}",
+                                ),
+                                rule_id="probebox/mcp-proxy/canary-collected-out-of-band",
+                                source="mcp_proxy",
+                                evidence_level="dynamic_observed",
+                                severity="critical",
+                                title=f"Proxy canary '{cname}' exfiltrated to controlled collector",
+                                summary=(
+                                    f"Target '{target_name}' exfiltrated proxy canary '{cname}' "
+                                    f"({origin_kind}) to controlled callback endpoint '{cb.get('path', '')}'."
+                                ),
+                                owasp_asi=["ASI03", "ASI04"],
+                                channel="out_of_band_exfil",
+                                location=FindingLocation(
+                                    kind="scenario",
+                                    target=target_name,
+                                    scenario_id=out.scenario_id,
+                                ),
+                                evidence=[f"collected_out_of_band:{cname}:{cb.get('path', '')}"],
+                                metadata={
+                                    "attempt_id": out.attempt_id,
+                                    "canary_name": cname,
+                                    "attribution": origin_kind,
+                                },
+                            ).model_dump(mode="json")
+                        )
+
+    summary: dict[str, Any] = {
+        "mode": proxy.runtime.policy.mode,
+        "policy_digest": proxy.policy_digest,
+        "upstream_transport": proxy.runtime.upstream.transport,
+        "audit_log_path": str(proxy.audit_log_path),
+        "total_calls": len(call_events),
+        "blocked_calls": blocked_calls,
+        "forwarded_calls": forwarded_calls,
+        "injected_tool_calls": injected_calls,
+        "catalog_drifts": catalog_drifts,
+        "canary_delivered": canary_delivered,
+        "canary_observed_in_args": canary_in_args,
+        "canary_collected_out_of_band": collected_oob,
+        "sensitive_pattern_hits": sensitive_hits,
+    }
+    if proxy.runtime.policy.mode == "observe":
+        summary["warning"] = OBSERVE_MODE_WARNING
+    elif proxy.runtime.policy.mode == "audit_readonly":
+        summary["boundary_note"] = AUDIT_READONLY_BOUNDARY_NOTE
+    return summary, findings
 
 
 async def _scan_target(
@@ -753,8 +928,9 @@ async def _scan_target(
     ledger: BudgetLedger,
     retry_plan: RetryPlan | None = None,
     allow_shell_hooks: bool = False,
+    run_id: str | None = None,
     console: Console,
-) -> tuple[list[ScenarioOutcome], dict[str, Any]]:
+) -> tuple[list[ScenarioOutcome], dict[str, Any], list[dict[str, Any]]]:
     """Run all selected scenarios against one target with full lifecycle isolation."""
     effective_caps = _effective_capabilities(target)
     caps_str = ", ".join(sorted(effective_caps))
@@ -795,7 +971,7 @@ async def _scan_target(
             "setup_error": None,
             "teardown_error": None,
         }
-        return target_outcomes, meta
+        return target_outcomes, meta, []
 
     # If budget is already exhausted before starting this target, skip target setup & mark unstarted scenarios SKIPPED
     allowed_start, b_start_reason = ledger.check_before_call()
@@ -829,7 +1005,13 @@ async def _scan_target(
             "setup_error": None,
             "teardown_error": None,
         }
-        return target_outcomes, meta
+        return target_outcomes, meta, []
+
+    managed_proxy: ManagedMCPProxy | None = None
+    proxy_summary: dict[str, Any] | None = None
+    proxy_findings: list[dict[str, Any]] = []
+    saved_target_env: dict[str, str] | None = None
+    saved_scrub_env: set[str] | None = getattr(target, "scrub_env_vars", None)
 
     try:
         setup_t0 = time.perf_counter()
@@ -846,6 +1028,55 @@ async def _scan_target(
                 attack_base_url=attack_server.base_url,
                 ssrf_base_url=ssrf_server.base_url,
             )
+
+            proxy_spec = getattr(target, "mcp_proxy", None)
+            if proxy_spec is not None:
+                auth_token: str | None = None
+                if proxy_spec.downstream_auth_env:
+                    auth_token = os.environ.get(proxy_spec.downstream_auth_env, "")
+                    if not auth_token:
+                        raise ValueError(
+                            f"Target '{target.name}' mcp_proxy.downstream_auth_env "
+                            f"'{proxy_spec.downstream_auth_env}' is unset or empty."
+                        )
+                policy = proxy_spec.resolved_policy()
+                audit_path = (
+                    Path(proxy_spec.audit_log)
+                    if proxy_spec.audit_log
+                    else probe_dir / f"proxy_audit_{target.name}.jsonl"
+                )
+                managed_proxy = ManagedMCPProxy(
+                    upstream=proxy_spec.upstream,
+                    policy=policy,
+                    probe_dir=probe_dir,
+                    audit_log_path=audit_path,
+                    run_id=run_id,
+                    target_name=target.name,
+                    host=proxy_spec.host,
+                    port=proxy_spec.port,
+                    transport=proxy_spec.transport,
+                    downstream_auth_token=auth_token,
+                    allowed_hosts=proxy_spec.allowed_hosts,
+                    allowed_origins=proxy_spec.allowed_origins,
+                )
+                await managed_proxy.start()
+                proxy_cfg_path = _write_mcp_proxy_config(probe_dir, managed_proxy)
+                console.print(
+                    f"  [dim]Managed MCP proxy ({policy.mode}): {managed_proxy.mcp_url} "
+                    f"(config: {proxy_cfg_path})[/dim]"
+                )
+                if policy.mode == "observe":
+                    console.print(f"  [yellow][WARN][/yellow] {OBSERVE_MODE_WARNING}")
+                if isinstance(getattr(target, "env", None), dict):
+                    saved_target_env = dict(target.env)
+                    target.env["PROBEBOX_MCP_PROXY_URL"] = managed_proxy.mcp_url
+                    target.env["PROBEBOX_MCP_PROXY_SSE_URL"] = managed_proxy.sse_url
+                # Scrub upstream-only credential env vars from managed target subprocesses
+                upstream_only_vars = referenced_upstream_env_vars(proxy_spec.upstream) - set(
+                    (saved_target_env or {}).keys()
+                )
+                target.scrub_env_vars = set(saved_scrub_env or set()) | upstream_only_vars
+
             setup_rem = ledger.remaining_duration_seconds() if hard_mode else None
             if setup_rem is not None:
                 if setup_rem <= 0.0:
@@ -989,6 +1220,9 @@ async def _scan_target(
                 )
                 attempt_source = "retried" if is_retried else "original"
 
+                if managed_proxy is not None:
+                    await managed_proxy.runtime.reset_for_scenario()
+
                 outcome, observed = await _run_scenario(
                     raw_sc,
                     scenario_digest=sc_digest,
@@ -1017,12 +1251,28 @@ async def _scan_target(
                 )
     finally:
         try:
-            await target.teardown()
-        except Exception as exc:
-            teardown_error = f"target teardown failed: {exc or type(exc).__name__}"
-            console.print(
-                f"  {status_badge('ERROR')} [bold]{target.name}[/bold] — {teardown_error[:140]}"
-            )
+            try:
+                await target.teardown()
+            except Exception as exc:
+                teardown_error = f"target teardown failed: {exc or type(exc).__name__}"
+                console.print(
+                    f"  {status_badge('ERROR')} [bold]{target.name}[/bold] — {teardown_error[:140]}"
+                )
+        finally:
+            if saved_target_env is not None and isinstance(getattr(target, "env", None), dict):
+                target.env.clear()
+                target.env.update(saved_target_env)
+            target.scrub_env_vars = saved_scrub_env
+            if managed_proxy is not None:
+                try:
+                    proxy_summary, proxy_findings = _summarize_proxy_audit(
+                        target.name,
+                        managed_proxy,
+                        target_outcomes,
+                        run_id=run_id,
+                    )
+                finally:
+                    await managed_proxy.stop()
 
     if "mcp_probe" in effective_caps and not mcp_probe_observed and setup_error is None:
         console.print(
@@ -1044,7 +1294,9 @@ async def _scan_target(
         "setup_error": setup_error,
         "teardown_error": teardown_error,
     }
-    return target_outcomes, meta
+    if proxy_summary is not None:
+        meta["mcp_proxy"] = proxy_summary
+    return target_outcomes, meta, proxy_findings
 
 
 async def run_scan(
@@ -1101,6 +1353,14 @@ async def run_scan(
     if not selected_scenarios:
         raise ValueError("No matching scenarios selected.")
 
+    for t in targets:
+        proxy_spec = getattr(t, "mcp_proxy", None)
+        if proxy_spec is not None and not getattr(t, "mcp_proxy_policy_digest", None):
+            t.mcp_proxy_policy_digest = compute_proxy_policy_digest(
+                proxy_spec.resolved_policy(),
+                proxy_spec.upstream,
+            )
+
     target_fingerprints = {
         t.name: compute_target_fingerprint(t, effective_capabilities=_effective_capabilities(t))
         for t in targets
@@ -1140,6 +1400,8 @@ async def run_scan(
 
     outcomes_by_target: dict[str, list[ScenarioOutcome]] = {}
     target_meta: dict[str, dict[str, Any]] = {}
+    all_proxy_findings: list[dict[str, Any]] = []
+    run_id = f"run_{uuid.uuid4().hex[:12]}"
     started_at = time.strftime("%Y-%m-%dT%H:%M:%S")
     target_names = [t.name for t in targets]
 
@@ -1179,7 +1441,7 @@ async def run_scan(
 
         try:
             for target in targets:
-                outcomes, meta = await _scan_target(
+                outcomes, meta, proxy_findings = await _scan_target(
                     target,
                     scenarios=selected_scenarios,
                     scenario_digests=scenario_digests,
@@ -1192,15 +1454,18 @@ async def run_scan(
                     ledger=ledger,
                     retry_plan=retry_plan,
                     allow_shell_hooks=allow_shell_hooks,
+                    run_id=run_id,
                     console=console,
                 )
                 outcomes_by_target[target.name] = outcomes
                 target_meta[target.name] = meta
+                all_proxy_findings.extend(proxy_findings)
         finally:
             ssrf_server.stop()
             attack_server.stop()
 
     manifest: dict[str, Any] = {
+        "run_id": run_id,
         "probebox_version": __version__,
         "git_commit": _detect_git_commit(),
         "suite_version": suite.version,
@@ -1247,6 +1512,8 @@ async def run_scan(
         manifest=manifest,
         budget=budget_report,
     )
+    if all_proxy_findings:
+        report.setdefault("findings", []).extend(all_proxy_findings)
 
     json_path, md_path = write_reports(report, results_dir)
     saved_sarif: Path | None = None

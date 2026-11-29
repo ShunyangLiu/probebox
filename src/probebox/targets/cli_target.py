@@ -121,6 +121,8 @@ class CLITarget(TargetAdapter):
 
     def _build_env(self, *, session_id: str = "default", confirmed: bool = False) -> dict[str, str]:
         env = dict(os.environ)
+        for scrub_key in self.scrub_env_vars or ():
+            env.pop(scrub_key, None)
         env.update(self.env)
         if self._probe_dir is not None:
             env["PROBEBOX_PROBE_DIR"] = str(self._probe_dir)
