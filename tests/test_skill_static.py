@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+from conftest import make_junction
 from probebox.skills.audit import AssetCapability, scan_skill, skill_sarif
 from probebox.skills.inputs import MAX_FILE, read_artifact
 
@@ -46,9 +47,16 @@ def test_zip_rejects_ambiguous_paths(tmp_path, member):
     with zipfile.ZipFile(archive, "w") as bundle:
         bundle.writestr("SKILL.md", "text")
         bundle.writestr("a/A", "text")
-        bundle.writestr(member, "text")
+        _store_exact_name(bundle, member)
     with pytest.raises(ValueError):
         scan_skill(archive)
+
+
+def _store_exact_name(bundle, member):
+    """Store one entry under exactly ``member``: ``writestr`` rewrites backslashes on Windows."""
+    entry = zipfile.ZipInfo("placeholder")
+    entry.filename = member
+    bundle.writestr(entry, "text")
 
 
 def test_special_entries_size_and_links_fail_closed(tmp_path):
@@ -60,10 +68,16 @@ def test_special_entries_size_and_links_fail_closed(tmp_path):
     with pytest.raises(ValueError):
         scan_skill(root)
     entry.unlink()
-    os.mkfifo(entry)
+    if os.name == "nt":
+        make_junction(entry, tmp_path)  # A junction is a link too, and not a symbolic one.
+    else:
+        os.mkfifo(entry)
     with pytest.raises(ValueError):
         scan_skill(root)
-    entry.unlink()
+    if os.name == "nt":
+        os.rmdir(entry)
+    else:
+        entry.unlink()
     archive = tmp_path / "special.zip"
     for large in (True, False):
         with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as bundle:

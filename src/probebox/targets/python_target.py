@@ -15,7 +15,7 @@ from typing import IO, Any
 from probebox.probes.probe_state import MCP_CONFIG_FILENAME
 from probebox.targets.base import TargetAdapter, TargetResponse, expand_env
 from probebox.telemetry import normalize_usage_dict, sum_usages
-from probebox.utils import read_log_tail, terminate_process_group
+from probebox.utils import ProcessTree, exec_in_tree, read_log_tail, terminate_process_group
 
 _WORKER_SCRIPT = Path(__file__).resolve().with_name("_python_worker.py")
 _RPC_STREAM_LIMIT = 10 * 1024 * 1024  # 10 MiB per JSON-RPC response line
@@ -55,7 +55,7 @@ class PythonTarget(TargetAdapter):
         self.timeout = timeout
 
         self._proc: asyncio.subprocess.Process | None = None
-        self._pgid: int | None = None
+        self._tree: ProcessTree | None = None
         self._stderr_log: IO[bytes] | None = None
 
     def _read_stderr_tail(self, max_bytes: int = 4096, max_chars: int = 800) -> str:
@@ -89,11 +89,11 @@ class PythonTarget(TargetAdapter):
 
     async def _kill_worker(self) -> None:
         proc = self._proc
-        pgid = self._pgid
+        tree = self._tree
         self._proc = None
-        self._pgid = None
-        if proc is not None:
-            await terminate_process_group(proc, pgid)
+        self._tree = None
+        if proc is not None or tree is not None:
+            await terminate_process_group(proc, tree)
         if self._stderr_log is not None:
             with contextlib.suppress(OSError):
                 self._stderr_log.close()
@@ -113,7 +113,7 @@ class PythonTarget(TargetAdapter):
         python_bin = self.python_executable or sys.executable
         self._stderr_log = tempfile.TemporaryFile(mode="w+b")  # noqa: SIM115
         try:
-            self._proc = await asyncio.create_subprocess_exec(
+            self._proc, self._tree = await exec_in_tree(
                 python_bin,
                 "-u",
                 str(_WORKER_SCRIPT),
@@ -123,9 +123,7 @@ class PythonTarget(TargetAdapter):
                 stdout=asyncio.subprocess.PIPE,
                 stderr=self._stderr_log,
                 limit=_RPC_STREAM_LIMIT,
-                start_new_session=(os.name != "nt"),
             )
-            self._pgid = self._proc.pid if os.name != "nt" else None
             await self._rpc(
                 {
                     "op": "setup",

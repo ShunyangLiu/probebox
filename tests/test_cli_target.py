@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-import os
 import sys
 import time
 from pathlib import Path
 
 import pytest
 
+from conftest import pid_is_alive
 from probebox.runner import run_scan
 from probebox.targets.cli_target import CLITarget
 
@@ -65,9 +65,8 @@ def test_cli_target_stdin_env_no_double_replace_and_timeout(
     with pytest.raises(TimeoutError):
         asyncio.run(timeout_t.send("hello"))
     if hang_pid.exists():
-        pid = int(hang_pid.read_text().strip())
-        with pytest.raises(ProcessLookupError):
-            os.kill(pid, 0)
+        pid = int(hang_pid.read_text(encoding="utf-8").strip())
+        assert not pid_is_alive(pid)
 
 
 def test_cli_target_grandchild_cleanup_on_cancel(tmp_path: Path) -> None:
@@ -100,9 +99,8 @@ def test_cli_target_grandchild_cleanup_on_cancel(tmp_path: Path) -> None:
 
     asyncio.run(_cancel_cli())
     assert cli_gpid_file.exists()
-    cli_gpid = int(cli_gpid_file.read_text().strip())
-    with pytest.raises(ProcessLookupError):
-        os.kill(cli_gpid, 0)
+    cli_gpid = int(cli_gpid_file.read_text(encoding="utf-8").strip())
+    assert not pid_is_alive(cli_gpid)
 
 
 def test_cli_target_resume_response_path_session_uuid_and_mcp_config(tmp_path: Path) -> None:

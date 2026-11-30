@@ -7,6 +7,7 @@ import concurrent.futures
 import importlib.util
 import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -50,7 +51,7 @@ def test_ensure_probe_dir_owned_rejects_symlinks_world_writable_and_handles_conc
     with pytest.raises(RuntimeError, match="without following symlinks"):
         ensure_probe_dir_owned(victim)
 
-    # 3) World-writable shared directory is rejected on POSIX
+    # 3) A directory other accounts can write to is rejected, whichever way the platform says so
     if os.name != "nt":
         shared = tmp_path / "world_writable"
         shared.mkdir()
@@ -60,6 +61,13 @@ def test_ensure_probe_dir_owned_rejects_symlinks_world_writable_and_handles_conc
                 ensure_probe_dir_owned(shared)
         finally:
             os.chmod(shared, 0o700)
+    else:
+        shared = tmp_path / "world_writable"
+        shared.mkdir()
+        # The Everyone SID, by number: its name differs with the system language.
+        subprocess.run(["icacls", str(shared), "/grant", "*S-1-1-0:(OI)(CI)(W)"], check=True, capture_output=True)
+        with pytest.raises(RuntimeError, match="world-writable"):
+            ensure_probe_dir_owned(shared)
 
     # 4) Concurrent first-time startup (e.g. HTTP/stdio probe-mcp + probebox scan) never races
     race_dir = tmp_path / "concurrent_probe"
