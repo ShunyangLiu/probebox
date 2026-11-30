@@ -262,10 +262,21 @@ class AttackServer:
                     return
 
                 if custom is not None:
-                    self._send_fixture(custom)
-                    if entry is not None and custom.status_code == 200:
+                    # Recorded before the first byte leaves, and taken back if writing fails. A
+                    # client that has read the whole response has been served, whatever this
+                    # thread does next; recording afterwards let a descheduled server thread turn
+                    # a served page into "not delivered" and the scenario into INCONCLUSIVE.
+                    served = entry is not None and custom.status_code == 200
+                    if served:
                         with parent._lock:
                             entry["fixture_response_written"] = True
+                    try:
+                        self._send_fixture(custom)
+                    except OSError:
+                        if served:
+                            with parent._lock:
+                                entry["fixture_response_written"] = False
+                        raise
                     return
 
                 if parent.role in ("all", "public") and path == "/downstream/node-b":
