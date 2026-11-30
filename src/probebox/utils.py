@@ -54,13 +54,16 @@ class ProcessTree:
             return pgid_alive(self.pgid)
         return bool(self._job and self._job[0] and _win32.job_active_processes(self._job[0]) > 0)
 
-    def end(self) -> None:
-        """End the whole tree at once; a tree that is already gone is the wanted outcome."""
+    def end(self, timeout: float = 0.0) -> bool:
+        """End the whole tree at once, and wait up to ``timeout`` for every process in it to
+        have exited. A tree that is already gone is the wanted outcome."""
         if self.pgid is not None:
             with contextlib.suppress(ProcessLookupError):
                 os.killpg(self.pgid, signal.SIGKILL)
-        elif self._job and self._job[0]:
-            _win32.terminate_job(self._job[0])
+            return True  # The process group is waited for by `terminate_process_group`.
+        if self._job and self._job[0]:
+            return _win32.end_job(self._job[0], int(max(0.0, timeout) * 1000))
+        return True
 
     def release(self) -> None:
         """Let go of the tree. A job whose last handle closes ends whatever is still in it."""
@@ -212,13 +215,7 @@ async def terminate_process_group(
     # Windows has no signal that reaches a whole tree, so the tree is ended outright, and the
     # caller is not told it is over before every process in it has exited.
     if tree is not None:
-        tree.end()
-        deadline = time.monotonic() + term_timeout + kill_timeout
-        while tree.alive and time.monotonic() < deadline:
-            if proc is not None and _is_proc_running(proc):
-                await _wait_proc_once(proc, 0.1)
-            else:
-                await asyncio.sleep(0.02)
+        tree.end(term_timeout + kill_timeout)
     if proc is not None and _is_proc_running(proc):
         proc.terminate()
         await _wait_proc_once(proc, term_timeout)

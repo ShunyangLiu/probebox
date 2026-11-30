@@ -191,7 +191,8 @@ def test_a_timed_out_child_does_not_leave_its_descendants_behind(tmp_path):
         assert proc.returncode is not None and not tree.alive
         return pids
 
-    assert _wait_until_gone(*asyncio.run(scenario()))
+    # Asserted at once: termination does not return while anything of the tree still runs.
+    assert not any(pid_is_alive(pid) for pid in asyncio.run(scenario()))
 
 
 def test_what_a_finished_child_left_running_ends_with_its_tree(tmp_path):
@@ -208,7 +209,7 @@ def test_what_a_finished_child_left_running_ends_with_its_tree(tmp_path):
         assert not tree.alive
         return grandchild
 
-    assert _wait_until_gone(asyncio.run(scenario()))
+    assert not pid_is_alive(asyncio.run(scenario()))
 
 
 def test_a_synchronous_child_is_bounded_by_its_tree_too(tmp_path):
@@ -217,7 +218,7 @@ def test_a_synchronous_child_is_bounded_by_its_tree_too(tmp_path):
     pids = _await_pid(tmp_path / "child.pid"), _await_pid(tmp_path / "grandchild.pid")
     assert all(pid_is_alive(pid) for pid in pids) and tree.alive
     asyncio.run(utils.terminate_process_group(proc, tree))
-    assert _wait_until_gone(*pids) and not tree.alive
+    assert not any(pid_is_alive(pid) for pid in pids) and not tree.alive
 
 
 @pytest.mark.skipif(os.name != "nt", reason="POSIX keeps a session alive with whoever is left in it")

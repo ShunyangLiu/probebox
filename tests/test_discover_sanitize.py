@@ -51,6 +51,38 @@ def test_value_classes_name_nothing_but_the_kind_of_value():
     assert sanitize.value_class(8080) == "literal"
     assert sanitize.variable_name("X-Api-Key") == "X-Api-Key"
     assert sanitize.variable_name("not a name!") == sanitize.REDACTED
+    # A key can carry a credential as well as a value can.
+    assert sanitize.variable_name("TOKEN_" + "AAAABBBBCCCCDDDDeeeeffff00001111") == sanitize.REDACTED
+
+
+@pytest.mark.parametrize("url", [
+    "https://Ab3dE5fGh7jK9lMn0pQrS2tU.mcp.example.com/mcp",  # a token in a host label
+    "https://[not-an-address/mcp",
+])
+def test_hosts_that_are_not_plain_names_are_not_written(url):
+    report = sanitize.sanitize_url(url)
+    assert report["host"] == sanitize.REDACTED or report.get("invalid")
+
+
+def test_addresses_are_reported_as_addresses():
+    bracketed = sanitize.sanitize_url("https://User:Pw@[::1]:8443/mcp")
+    assert bracketed["host"] == "::1" and bracketed["port"] == 8443 and bracketed["host_class"] == "loopback"
+    assert bracketed["has_userinfo"] is True and "Pw" not in str(bracketed)
+
+
+def test_userinfo_is_never_written_and_the_host_still_is():
+    report = sanitize.sanitize_url("https://user-name:pass@mcp.example.com/mcp")
+    assert report["host"] == "mcp.example.com" and report["has_userinfo"] is True
+    assert "user-name" not in str(report) and "pass" not in str(report)
+    marked = sanitize.sanitize_url("https://mcp.example.com/<script>alert(1)</script>")
+    assert "<script" not in str(marked) and marked["path"] == sanitize.REDACTED
+
+
+def test_a_short_key_mixed_with_words_is_not_kept_as_a_word():
+    argv = sanitize.sanitize_launch(["server", "--mode", "Fast123Mode", "production", "v1", "Config"], HOME)["argv"]
+    assert argv == [{"kind": "flag", "name": "--mode"}, {"kind": "opaque"},
+                    {"kind": "word", "value": "production"}, {"kind": "word", "value": "v1"},
+                    {"kind": "word", "value": "Config"}]
 
 
 def test_a_slack_webhook_path_is_a_credential_and_is_dropped():

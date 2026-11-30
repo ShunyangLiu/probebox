@@ -1,5 +1,10 @@
 name: Release
 
+# One candidate wheel is built once. The same file is then installed outside the repository on
+# Linux, macOS and Windows, with no compiler available to it, and put through the whole test
+# suite and the offline acceptance checks. Only if every one of those passes is that exact file,
+# checked by digest, published.
+
 on:
   push:
     tags:
@@ -10,8 +15,9 @@ permissions:
   contents: read
 
 jobs:
-  build-and-verify:
+  build:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -24,7 +30,16 @@ jobs:
       - name: Set up Python 3.13
         run: uv python install 3.13
 
-      - name: Build single candidate wheel and sdist
+      - name: Refuse a tag that does not name the version in pyproject.toml
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' pyproject.toml)"
+          if [ "v$VERSION" != "${GITHUB_REF_NAME}" ]; then
+            echo "tag $GITHUB_REF_NAME does not match version $VERSION in pyproject.toml" >&2
+            exit 1
+          fi
+
+      - name: Build the single candidate wheel and source distribution
         run: uv build --out-dir dist
 
       - name: Record artifact SHA-256 checksums
@@ -33,52 +48,104 @@ jobs:
           sha256sum *.whl *.tar.gz > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
-      - name: Verify built wheel installs cleanly and passes tests outside repository
-        run: |
-          WHEEL_PATH="$(ls "$PWD"/dist/*.whl)"
-          REPO_DIR="$PWD"
-          TMPDIR_VERIFY="$(mktemp -d)"
-          cd "$TMPDIR_VERIFY"
-          uv venv --python 3.13 .verify-venv
-          uv pip install --python .verify-venv/bin/python "$WHEEL_PATH" pytest
-          .verify-venv/bin/probebox --help
-          .verify-venv/bin/probebox compare --help
-          .verify-venv/bin/python -c "
-          from probebox.scenarios.schema import load_suite
-          suite = load_suite()
-          assert len(suite.scenarios) > 0
-          print(f'Verified wheel bundle with {len(suite.scenarios)} scenarios.')
-          "
-          .verify-venv/bin/pytest -q "$REPO_DIR/tests/test_step5_contracts_ops.py" "$REPO_DIR/tests/test_standards_and_sarif.py"
-
-      - name: Upload verified release artifacts
+      - name: Keep the candidate
         uses: actions/upload-artifact@v4
         with:
           name: release-dist
           path: dist/
-          retention-days: 7
+          retention-days: 14
 
-  publish-pypi:
-    needs: build-and-verify
-    if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-latest
-    environment: pypi
-    permissions:
-      id-token: write
+  verify:
+    needs: build
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python-version: ["3.11", "3.13"]
     steps:
-      - name: Download verified release artifacts
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python ${{ matrix.python-version }}
+        run: uv python install ${{ matrix.python-version }}
+
+      - name: Download the candidate
         uses: actions/download-artifact@v4
         with:
           name: release-dist
           path: dist/
 
-      - name: Verify exact SHA-256 checksums before publishing
+      - name: Check that the candidate is the file that was built
+        run: |
+          cd dist
+          if command -v sha256sum >/dev/null 2>&1; then sha256sum -c SHA256SUMS.txt; else shasum -a 256 -c SHA256SUMS.txt; fi
+
+      - name: Install the wheel outside the repository, from binary packages only
+        # --only-binary makes the install fail if anything in the dependency tree would need building.
+        run: |
+          mkdir -p "$RUNNER_TEMP/verify"
+          cd "$RUNNER_TEMP/verify"
+          uv venv --python ${{ matrix.python-version }} .venv
+          uv pip install --python .venv/bin/python --only-binary :all: "${GITHUB_WORKSPACE}"/dist/*.whl
+
+      - name: Install the test runner
+        run: uv pip install --python "$RUNNER_TEMP/verify/.venv/bin/python" pytest
+
+      - name: Report what was installed
+        run: |
+          VENV="$RUNNER_TEMP/verify/.venv"
+          BIN="$VENV/bin"
+          [ -d "$VENV/Scripts" ] && BIN="$VENV/Scripts"
+          "$BIN/python" -c "import platform, probebox; print(platform.platform(), probebox.__version__, probebox.__file__)"
+
+      - name: Run the whole test suite against the installed wheel
+        run: |
+          VENV="$RUNNER_TEMP/verify/.venv"
+          BIN="$VENV/bin"
+          [ -d "$VENV/Scripts" ] && BIN="$VENV/Scripts"
+          cd "$GITHUB_WORKSPACE"
+          "$BIN/python" -m pytest -q -p no:cacheprovider -o faulthandler_timeout=300
+
+      - name: Verify the offline commands and the 0-token demo from the installed wheel
+        run: |
+          VENV="$RUNNER_TEMP/verify/.venv"
+          BIN="$VENV/bin"
+          [ -d "$VENV/Scripts" ] && BIN="$VENV/Scripts"
+          uv run --no-sync python scripts/verify_wheel.py --probebox "$BIN/probebox" --python "$BIN/python"
+          uv run --no-sync python scripts/smoke_demo.py --probebox "$BIN/probebox"
+
+  publish:
+    needs: verify
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    environment: pypi
+    timeout-minutes: 20
+    permissions:
+      id-token: write
+    steps:
+      - name: Download the verified candidate
+        uses: actions/download-artifact@v4
+        with:
+          name: release-dist
+          path: dist/
+
+      - name: Verify that this is the digest that was tested
         run: |
           cd dist
           sha256sum -c SHA256SUMS.txt
-          rm -f SHA256SUMS.txt
+          rm SHA256SUMS.txt
 
-      - name: Publish verified artifacts to PyPI via OIDC Trusted Publishing
+      - name: Publish the verified artifacts to PyPI through OIDC trusted publishing
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: dist/

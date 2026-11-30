@@ -91,6 +91,7 @@ def test_discover_markdown_without_home_and_quiet_exit(tmp_path, world):
     (("init", "--target", "http://127.0.0.1:8000/chat", "--tag", "no-such-tag"), "unknown tags"),
     (("init", "--target", "http://127.0.0.1:8000/chat", "--mcp-proxy-upstream", "https://user:pass@mcp.example.com/mcp"),
      "not a usable address"),
+    (("init", "--target", "http://user:pass@a.example/chat"), "carries a user name and password"),
     (("init", "--target", "http://a.example/chat", "--target", "http://b.example/chat", "--mcp-proxy-upstream",
       "https://mcp.example.com/mcp"), "exactly one --target"),
 ])

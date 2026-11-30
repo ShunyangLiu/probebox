@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "probebox"
-version = "0.2.0"
-description = "Local-first deterministic security scanner, transparent MCP red-team probe, and Skill auditor for AI agents"
+version = "1.0.0"
+description = "Local security toolkit for AI agents: deterministic red-team scan, fail-closed MCP audit proxy, Skill auditor, read-only discovery"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"
@@ -20,13 +20,17 @@ keywords = [
     "owasp-asi",
     "sarif",
     "prompt-injection",
+    "mcp-audit",
+    "skill-security",
 ]
 classifiers = [
-    "Development Status :: 4 - Beta",
+    "Development Status :: 5 - Production/Stable",
     "Intended Audience :: Developers",
     "Intended Audience :: Information Technology",
     "License :: OSI Approved :: MIT License",
-    "Operating System :: OS Independent",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",

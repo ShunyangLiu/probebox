@@ -424,7 +424,7 @@ def test_budget_soft_hard_mid_scenario_and_exit_code_priority(tmp_path: Path) ->
             "--no-dotenv",
         ],
         capture_output=True,
-        text=True,
+        text=True, encoding="utf-8",
     )
     assert proc_b3.returncode == 3, proc_b3.stderr
 
@@ -453,7 +453,7 @@ def test_budget_soft_hard_mid_scenario_and_exit_code_priority(tmp_path: Path) ->
             "--no-dotenv",
         ],
         capture_output=True,
-        text=True,
+        text=True, encoding="utf-8",
     )
     assert proc_v1.returncode == 1, proc_v1.stderr
 
@@ -856,7 +856,7 @@ def test_compare_offline_isolation_diff_semantics_and_safe_html(tmp_path: Path) 
         [sys.executable, "-c", probe_code],
         cwd=work,
         capture_output=True,
-        text=True,
+        text=True, encoding="utf-8",
     )
     assert proc.returncode == 0, proc.stderr
     parsed_stdout = json.loads(proc.stdout)
@@ -875,7 +875,7 @@ def test_compare_offline_isolation_diff_semantics_and_safe_html(tmp_path: Path) 
             "--fail-on-regression",
         ],
         capture_output=True,
-        text=True,
+        text=True, encoding="utf-8",
     )
     assert proc_reg.returncode == 1
 
@@ -1312,7 +1312,7 @@ def test_step5_astra_security_and_contract_regressions(tmp_path: Path) -> None:
             str(s1),
         ],
         capture_output=True,
-        text=True,
+        text=True, encoding="utf-8",
     )
     assert proc_overwrite.returncode == 2
     assert "Refusing to overwrite input report" in proc_overwrite.stderr
@@ -1329,6 +1329,6 @@ def test_step5_astra_security_and_contract_regressions(tmp_path: Path) -> None:
             str(tmp_path),  # Writing to an existing directory triggers IsADirectoryError (OSError)
         ],
         capture_output=True,
-        text=True,
+        text=True, encoding="utf-8",
     )
     assert proc_dir_err.returncode == 2

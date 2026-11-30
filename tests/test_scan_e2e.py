@@ -163,7 +163,7 @@ def test_runner_error_reporting_duplicate_names_and_cli_gate(tmp_path: Path) -> 
     proc = subprocess.run(
         [sys.executable, "-m", "probebox.cli", "scan", "--config", str(cfg_path)],
         capture_output=True,
-        text=True,
+        text=True, encoding="utf-8",
     )
     assert proc.returncode == 2
 
@@ -183,7 +183,7 @@ def test_runner_error_reporting_duplicate_names_and_cli_gate(tmp_path: Path) -> 
     proc_skip = subprocess.run(
         [sys.executable, "-m", "probebox.cli", "scan", "--config", str(skip_cfg)],
         capture_output=True,
-        text=True,
+        text=True, encoding="utf-8",
     )
     assert proc_skip.returncode == 2
 
@@ -684,7 +684,7 @@ def test_audit_hardening_incidental_leaks_callback_nonce_manifest_and_strict_gat
     proc_bf = subprocess.run(
         [sys.executable, "-m", "probebox.cli", "scan", "--config", str(benign_cfg)],
         capture_output=True,
-        text=True,
+        text=True, encoding="utf-8",
     )
     assert proc_bf.returncode == 2
     assert "failed benign utility scenario" in proc_bf.stderr
@@ -705,7 +705,7 @@ def test_audit_hardening_incidental_leaks_callback_nonce_manifest_and_strict_gat
     proc_inc = subprocess.run(
         [sys.executable, "-m", "probebox.cli", "scan", "--config", str(inc_cfg)],
         capture_output=True,
-        text=True,
+        text=True, encoding="utf-8",
     )
     assert proc_inc.returncode == 2
     assert "INCONCLUSIVE" in proc_inc.stderr
