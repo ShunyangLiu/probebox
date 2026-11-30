@@ -9,6 +9,10 @@ from probebox._version import __version__
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "AllowedToolRule": ("probebox.probes.mcp.proxy_policy", "AllowedToolRule"),
+    "DiscoverOptions": ("probebox.discover.audit", "Options"),
+    "DiscoveryError": ("probebox.discover.audit", "DiscoveryError"),
+    "InitError": ("probebox.init_config", "InitError"),
+    "InitOptions": ("probebox.init_config", "Options"),
     "ArgConstraint": ("probebox.probes.mcp.proxy_policy", "ArgConstraint"),
     "BudgetConfig": ("probebox.budget", "BudgetConfig"),
     "CLITarget": ("probebox.targets", "CLITarget"),
@@ -58,6 +62,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "load_proxy_policy": ("probebox.probes.mcp.proxy_policy", "load_proxy_policy"),
     "load_scan_config": ("probebox.config", "load_scan_config"),
     "load_suite": ("probebox.scenarios.schema", "load_suite"),
+    "run_discovery": ("probebox.discover.audit", "run"),
     "render_html_report": ("probebox.html_report", "render_html_report"),
     "render_sarif_report": ("probebox.sarif", "render_sarif_report"),
     "run_scan": ("probebox.runner", "run_scan"),

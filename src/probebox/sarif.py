@@ -281,6 +281,10 @@ def render_sarif_report(report: dict[str, Any]) -> dict[str, Any]:
         from probebox.skills.audit import skill_sarif
 
         return skill_sarif(report)
+    if report.get("report_type") == "discover_audit":
+        from probebox.discover.render import discover_sarif
+
+        return discover_sarif(report)
     manifest = report.get("manifest") or {}
     summary = report.get("summary") or {}
     results_map = report.get("results") or {}

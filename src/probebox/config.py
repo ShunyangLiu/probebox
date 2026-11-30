@@ -179,9 +179,15 @@ def load_scan_config(config_path: Path) -> ScanConfig:
         raw = {}
     if not isinstance(raw, dict):
         raise ValueError(f"Scan config '{config_path}' must contain a YAML mapping.")
-    cfg = ScanConfig.model_validate(raw)
-    base_dir = config_path.resolve().parent
+    return resolve_scan_config(ScanConfig.model_validate(raw), raw, config_path.resolve().parent)
 
+
+def resolve_scan_config(cfg: ScanConfig, raw: dict[str, Any], base_dir: Path) -> ScanConfig:
+    """Turn the relative paths of a configuration into absolute ones, relative to its directory.
+
+    Shared by the loader and by `probebox init`, which checks that what it wrote reads back to
+    exactly the configuration it meant.
+    """
     # Resolve relative paths against config file directory when non-default
     if "suite" in raw and not Path(cfg.suite).is_absolute():
         cfg.suite = str((base_dir / cfg.suite).resolve())
