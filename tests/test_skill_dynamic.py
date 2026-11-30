@@ -772,6 +772,15 @@ def test_expired_deadline_never_starts_a_container(tmp_path, monkeypatch, docker
     assert not started and not cleaned
 
 
+def test_a_missing_docker_cli_is_named_as_such(monkeypatch):
+    def missing(*args, **kwargs):
+        raise FileNotFoundError("docker")
+
+    monkeypatch.setattr(dynamic.subprocess, "run", missing)
+    with pytest.raises(ValueError, match="Docker CLI was not found"):
+        dynamic._DockerConnection.resolve()
+
+
 def _context_answers(context, host="unix:///users/me/orbstack.sock"):
     return {
         ("context", "show"): (0, "orbstack\n", ""),

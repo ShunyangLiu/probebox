@@ -246,8 +246,12 @@ class _DockerConnection:
         else:
             context = env.get("DOCKER_CONTEXT", "")
             if not context:
-                shown = subprocess.run(["docker", "context", "show"], capture_output=True, text=True,
-                                       timeout=DOCKER_TIMEOUT, check=False, env=env)
+                try:
+                    shown = subprocess.run(["docker", "context", "show"], capture_output=True, text=True,
+                                           timeout=DOCKER_TIMEOUT, check=False, env=env)
+                except FileNotFoundError as error:
+                    raise ValueError("the Docker CLI was not found on PATH; dynamic mode needs Docker and the "
+                                     "pinned agent image") from error
                 if shown.returncode or not shown.stdout.strip():
                     raise ValueError("unable to resolve the active Docker context")
                 context = shown.stdout.strip()
