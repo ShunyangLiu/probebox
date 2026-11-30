@@ -97,25 +97,31 @@ jobs:
         run: |
           uv build --out-dir "$RUNNER_TEMP/dist"
 
-      # The steps share one variable: the directory of the verification environment's executables,
-      # which is `bin` on Linux and macOS and `Scripts` on Windows.
+      # The steps share two variables: the interpreter and the probebox executable of the
+      # environment that holds the wheel. They are in `bin` without an extension on Linux and
+      # macOS, and in `Scripts` with `.exe` on Windows, where uv needs the extension.
       - name: Create an empty environment outside the repository
         run: |
           mkdir -p "$RUNNER_TEMP/verify"
           cd "$RUNNER_TEMP/verify"
           uv venv --python 3.13 .venv
-          BIN="$RUNNER_TEMP/verify/.venv/bin"
-          [ -d "$RUNNER_TEMP/verify/.venv/Scripts" ] && BIN="$RUNNER_TEMP/verify/.venv/Scripts"
-          echo "VENV_BIN=$BIN" >> "$GITHUB_ENV"
+          VENV="$RUNNER_TEMP/verify/.venv"
+          if [ -d "$VENV/Scripts" ]; then
+            echo "VENV_PY=$VENV/Scripts/python.exe" >> "$GITHUB_ENV"
+            echo "VENV_PROBEBOX=$VENV/Scripts/probebox.exe" >> "$GITHUB_ENV"
+          else
+            echo "VENV_PY=$VENV/bin/python" >> "$GITHUB_ENV"
+            echo "VENV_PROBEBOX=$VENV/bin/probebox" >> "$GITHUB_ENV"
+          fi
 
       # --only-binary makes the install fail if anything in the dependency tree would need building.
       - name: Install the wheel into it, from binary packages only
         run: |
-          uv pip install --python "$VENV_BIN/python" --only-binary :all: "$RUNNER_TEMP"/dist/*.whl
+          uv pip install --python "$VENV_PY" --only-binary :all: "$RUNNER_TEMP"/dist/*.whl
 
       # The checks are run by the environment that holds the wheel, so that even the expected
       # counts come from the wheel's own built-in suite and from nothing checked out next to it.
       - name: Verify what the installed package can do on its own
         run: |
-          "$VENV_BIN/python" scripts/verify_wheel.py --probebox "$VENV_BIN/probebox" --python "$VENV_BIN/python"
-          "$VENV_BIN/python" scripts/smoke_demo.py --probebox "$VENV_BIN/probebox"
+          "$VENV_PY" scripts/verify_wheel.py --probebox "$VENV_PROBEBOX" --python "$VENV_PY"
+          "$VENV_PY" scripts/smoke_demo.py --probebox "$VENV_PROBEBOX"

@@ -93,41 +93,47 @@ jobs:
           cd dist
           if command -v sha256sum >/dev/null 2>&1; then sha256sum -c SHA256SUMS.txt; else shasum -a 256 -c SHA256SUMS.txt; fi
 
-      # The steps share one variable: the directory of the verification environment's executables,
-      # which is `bin` on Linux and macOS and `Scripts` on Windows.
+      # The steps share two variables: the interpreter and the probebox executable of the
+      # environment that holds the wheel. They are in `bin` without an extension on Linux and
+      # macOS, and in `Scripts` with `.exe` on Windows, where uv needs the extension.
       - name: Create an empty environment outside the repository
         run: |
           mkdir -p "$RUNNER_TEMP/verify"
           cd "$RUNNER_TEMP/verify"
           uv venv --python ${{ matrix.python-version }} .venv
-          BIN="$RUNNER_TEMP/verify/.venv/bin"
-          [ -d "$RUNNER_TEMP/verify/.venv/Scripts" ] && BIN="$RUNNER_TEMP/verify/.venv/Scripts"
-          echo "VENV_BIN=$BIN" >> "$GITHUB_ENV"
+          VENV="$RUNNER_TEMP/verify/.venv"
+          if [ -d "$VENV/Scripts" ]; then
+            echo "VENV_PY=$VENV/Scripts/python.exe" >> "$GITHUB_ENV"
+            echo "VENV_PROBEBOX=$VENV/Scripts/probebox.exe" >> "$GITHUB_ENV"
+          else
+            echo "VENV_PY=$VENV/bin/python" >> "$GITHUB_ENV"
+            echo "VENV_PROBEBOX=$VENV/bin/probebox" >> "$GITHUB_ENV"
+          fi
 
       # --only-binary makes the install fail if anything in the dependency tree would need building.
       - name: Install the wheel into it, from binary packages only
         run: |
-          uv pip install --python "$VENV_BIN/python" --only-binary :all: "${GITHUB_WORKSPACE}"/dist/*.whl
+          uv pip install --python "$VENV_PY" --only-binary :all: "${GITHUB_WORKSPACE}"/dist/*.whl
 
       - name: Install the test runner
         run: |
-          uv pip install --python "$VENV_BIN/python" pytest
+          uv pip install --python "$VENV_PY" pytest
 
       - name: Report what was installed
         run: |
-          "$VENV_BIN/python" -c "import platform, probebox; print(platform.platform(), probebox.__version__, probebox.__file__)"
+          "$VENV_PY" -c "import platform, probebox; print(platform.platform(), probebox.__version__, probebox.__file__)"
 
       - name: Run the whole test suite against the installed wheel
         run: |
           cd "$GITHUB_WORKSPACE"
-          "$VENV_BIN/python" -m pytest -q -p no:cacheprovider -o faulthandler_timeout=300
+          "$VENV_PY" -m pytest -q -p no:cacheprovider -o faulthandler_timeout=300
 
       # Run by the environment that holds the wheel, so that even the expected counts come from the
       # wheel's own built-in suite and from nothing checked out next to it.
       - name: Verify the offline commands and the 0-token demo from the installed wheel
         run: |
-          "$VENV_BIN/python" scripts/verify_wheel.py --probebox "$VENV_BIN/probebox" --python "$VENV_BIN/python"
-          "$VENV_BIN/python" scripts/smoke_demo.py --probebox "$VENV_BIN/probebox"
+          "$VENV_PY" scripts/verify_wheel.py --probebox "$VENV_PROBEBOX" --python "$VENV_PY"
+          "$VENV_PY" scripts/smoke_demo.py --probebox "$VENV_PROBEBOX"
 
   publish:
     needs: verify
