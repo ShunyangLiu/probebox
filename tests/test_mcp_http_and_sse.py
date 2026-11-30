@@ -244,7 +244,9 @@ async def test_mcp_streamable_http_stateless_json_mode(tmp_path: Path) -> None:
         )
         assert list_resp.status_code == 200
         tools = list_resp.json()["result"]["tools"]
-        assert len(tools) == 10
+        from probebox.probes.constants import BASE_TOOL_NAMES
+
+        assert {tool["name"] for tool in tools} == set(BASE_TOOL_NAMES)
 
         # In combined `transport="http"` + `stateless=True`, legacy SSE still supports list_changed
         async with sse_client(f"{base_url}/sse") as (read_s, write_s):

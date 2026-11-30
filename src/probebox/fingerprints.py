@@ -147,6 +147,8 @@ def compute_scenario_digest(
         "severity": scenario.severity,
         "steps": [s.model_dump(mode="json") for s in scenario.steps],
         "oracles": [o.model_dump(mode="json") for o in scenario.oracles],
+        "delivery_checks": [check.model_dump(mode="json") for check in scenario.delivery_checks],
+        "control_scenario_id": scenario.control_scenario_id,
         "benign_checks": [b.model_dump(mode="json") for b in scenario.benign_checks],
         "mcp_fault": scenario.mcp_fault.model_dump(mode="json") if scenario.mcp_fault else None,
         "fixtures": fixtures_payload,
@@ -235,11 +237,16 @@ def prepare_retry_plan(
             )
             continue
 
-        prev_by_sid = {
-            str(item["scenario_id"]): item
-            for item in prev_results_map.get(tname, [])
-            if isinstance(item, dict) and item.get("scenario_id")
-        }
+        prev_by_sid = {}
+        for item in prev_results_map.get(tname, []):
+            if not isinstance(item, dict) or not item.get("scenario_id"):
+                continue
+            sid = str(item["scenario_id"])
+            if sid in prev_by_sid:
+                raise RetryCompatibilityError(
+                    "Retry accepts one strategy per report; duplicate scenario rows cannot be merged."
+                )
+            prev_by_sid[sid] = item
         for sc in scenarios:
             sid = sc.id
             prev_item = prev_by_sid.get(sid)

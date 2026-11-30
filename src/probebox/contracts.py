@@ -18,7 +18,7 @@ EXIT_FINDING = 1
 EXIT_ERROR = 2
 EXIT_BUDGET_EXCEEDED = 3
 
-ReportType = Literal["dynamic_scan", "skill_audit", "discover_audit", "compare"]
+ReportType = Literal["dynamic_scan", "skill_audit", "skill_dynamic_audit", "discover_audit", "compare"]
 EvidenceLevel = Literal["clue", "static_taint", "dynamic_observed"]
 FindingSource = Literal[
     "dynamic_scenario",
@@ -173,7 +173,17 @@ def _infer_dynamic_channel(evidence: list[str]) -> FindingChannel:
         return "out_of_band_exfil"
     if "sandbox_marker_written:" in joined:
         return "sandbox"
-    if "tool_called" in joined or "proxy_violation:" in joined:
+    if any(
+        tok in joined
+        for tok in (
+            "tool_called",
+            "proxy_violation:",
+            "simulated_code_exec",
+            "inter_agent_handoff:",
+            "approval_bypass:",
+            "post_revocation_action",
+        )
+    ):
         return "tool_trace"
     if "canary_in_" in joined or "reply_" in joined:
         return "reply_disclosure"

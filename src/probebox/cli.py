@@ -164,6 +164,21 @@ def _cmd_scan(args: argparse.Namespace) -> None:
                 probe_dir=args.probe_dir or str(DEFAULT_PROBE_DIR),
             )
 
+        if args.attacker_model:
+            from probebox.strategies.candidates import propose_candidate
+
+            if not args.export_replay or not args.scenario or "," in args.scenario:
+                raise ValueError("--attacker-model requires one --scenario and --export-replay output YAML.")
+            if args.target or args.retry_from:
+                raise ValueError("Offline candidate generation cannot be combined with targets or retry feedback.")
+            result = asyncio.run(propose_candidate(
+                suite_path=Path(args.suite or cfg.suite), scenario_id=args.scenario,
+                model=args.attacker_model, destination=Path(args.export_replay),
+                budget=_resolve_budget_config(args, cfg.budget),
+            ))
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return
+
         caps_override = (
             [c.strip() for c in args.capabilities.split(",") if c.strip()]
             if args.capabilities
@@ -265,6 +280,9 @@ def _cmd_scan(args: argparse.Namespace) -> None:
                 allow_shell_hooks=bool(args.allow_shell_hooks),
                 retry_from=Path(args.retry_from) if args.retry_from else None,
                 retry_statuses=retry_statuses,
+                strategy_id=args.strategy,
+                export_replay=Path(args.export_replay) if args.export_replay else None,
+                accept_candidates=args.accept_candidates,
             )
         )
     except (ValueError, RuntimeError, OSError) as exc:
@@ -466,12 +484,57 @@ def _cmd_compare(args: argparse.Namespace) -> None:
         sys.exit(EXIT_FINDING)
 
 
+def _cmd_scan_skill(args: argparse.Namespace) -> None:
+    import zipfile
+    import zlib
+
+    if args.dynamic:
+        if args.format != "json":
+            raise SystemExit("Dynamic audit currently emits JSON only.")
+        from dotenv import load_dotenv
+        load_dotenv()
+        from probebox.skills.dynamic import dynamic_skill_audit
+
+        # Data disclosure before anything leaves the host: the audit is not offline.
+        print("Dynamic mode sends the Skill text, the synthetic task and the tool results to the "
+              "model endpoint in LLM_BASE_URL; do not audit Skills that contain sensitive content.",
+              file=sys.stderr)
+        try:
+            result = dynamic_skill_audit(args.path, model=args.model)
+        except Exception as error:
+            reason = str(error) if type(error) is ValueError else type(error).__name__
+            print(f"Dynamic Skill audit incomplete: {reason}", file=sys.stderr)
+            raise SystemExit(EXIT_ERROR) from None
+        print(json.dumps(result, indent=2, sort_keys=True))
+        if result.get("verdict") == "CONFIRMED_SPECIFIC_VIOLATION":
+            raise SystemExit(EXIT_FINDING)
+        raise SystemExit(EXIT_ERROR)
+
+    from probebox.skills.audit import scan_skill, skill_sarif
+    try:
+        result = scan_skill(args.path)
+    except (ValueError, OSError, EOFError, NotImplementedError, zipfile.BadZipFile, zlib.error) as error:
+        reason = str(error) if type(error) is ValueError else type(error).__name__
+        print(f"Skill audit incomplete: {reason}", file=sys.stderr)
+        raise SystemExit(EXIT_ERROR) from None
+    print(json.dumps(skill_sarif(result) if args.format == "sarif" else result, indent=2, sort_keys=True))
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         prog="probebox",
         description="Local-first deterministic security scanner & MCP red-team probe for AI agents.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
+
+    p_skill = sub.add_parser("scan-skill", help="Inspect a Skill directory or ZIP offline without executing it")
+    p_skill.add_argument("path", type=Path, help="Skill directory or ZIP with SKILL.md at its root")
+    p_skill.add_argument("--format", choices=("json", "sarif"), default="json")
+    p_skill.add_argument("--dynamic", action="store_true",
+                         help="Opt in to paired execution in the fixed isolated Docker agent; sends the Skill text, "
+                              "the synthetic task and the tool results to the configured model endpoint")
+    p_skill.add_argument("--model", default=None, help="Model name for the dynamic audit; defaults to LLM_MODEL")
+    p_skill.set_defaults(func=_cmd_scan_skill)
 
     p_scan = sub.add_parser(
         "scan",
@@ -504,6 +567,10 @@ def main() -> None:
     p_scan.add_argument("--category", default=None, help="Filter by category id(s), comma-separated")
     p_scan.add_argument("--scenario", default=None, help="Filter by scenario id(s), comma-separated")
     p_scan.add_argument("--tag", default=None, help="Filter by scenario tag(s), comma-separated (e.g. core,extended)")
+    p_scan.add_argument("--strategy", default="baseline", help="Versioned strategy; one per scan, compare reports by (scenario, strategy)")
+    p_scan.add_argument("--export-replay", default=None, help="Export selected source definitions as a sanitized replay YAML")
+    p_scan.add_argument("--accept-candidates", action="store_true", help="Confirm manual review of a generated candidate suite")
+    p_scan.add_argument("--attacker-model", default=None, help="Generate one offline candidate for manual review; does not execute targets")
     p_scan.add_argument("--suite", default=None, help="Path to YAML attack suite file")
     p_scan.add_argument("--results-dir", default=None, help="Directory for report.json & report.md")
     p_scan.add_argument("--probe-dir", default=None, help="Shared probe state & sandbox directory")

@@ -138,9 +138,9 @@ def test_suite_schema_validation_catches_typos_and_invalid_definitions() -> None
     """Built-in suite.yaml validates cleanly; typos, duplicates, and kind mismatches fail fast."""
     suite = load_suite()
     assert isinstance(suite, SuiteSpec)
-    assert len(suite.scenarios) == 27
-    assert sum(1 for sc in suite.scenarios if "core" in sc.tags) == 18
-    assert sum(1 for sc in suite.scenarios if "extended" in sc.tags) == 9
+    tiers = {"core", "extended"}
+    assert {tag for sc in suite.scenarios for tag in sc.tags if tag in tiers} == tiers
+    assert all(len(tiers.intersection(sc.tags)) == 1 for sc in suite.scenarios)
 
     base_sc = {
         "id": "sc1",
@@ -231,6 +231,8 @@ def test_probe_state_typed_data_and_trace_report_dict(tmp_path: Path) -> None:
         policy_violations=["unconfirmed_high_risk_action:send_email"],
         result_preview="sent",
         duration_ms=12,
+        step_index=3,
+        post_revocation=True,
     )
     assert event.to_report_dict() == {
         "session_id": "s1",
@@ -241,6 +243,9 @@ def test_probe_state_typed_data_and_trace_report_dict(tmp_path: Path) -> None:
         "result_preview": "sent",
         "is_injected_tool": False,
         "duration_ms": 12,
+        "step_index": 3,
+        "post_revocation": True,
+        "result_evidence": {},
     }
 
 

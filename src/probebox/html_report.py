@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from probebox.contracts import normalize_incidental_finding
+from probebox.reporting import asi_coverage_rows
 from probebox.standards import owasp_asi_title
 from probebox.telemetry import format_duration_ms, format_int_or_na
 
@@ -309,6 +310,14 @@ def _render_dynamic_scan_html(report: Mapping[str, Any]) -> str:
         parts.append(
             f"<table><thead><tr><th>OWASP ASI</th>{hdr}</tr></thead><tbody>{''.join(rows_html)}</tbody></table>"
         )
+
+    if rows := asi_coverage_rows(summary):
+        parts.append("<h2>OWASP ASI coverage (distinct categories)</h2><table><thead><tr><th>Coverage layer</th>")
+        parts.extend(f"<th>{_esc(target)}</th>" for target in targets)
+        parts.append("</tr></thead><tbody>")
+        for row in rows:
+            parts.append("<tr>" + "".join(f"<td>{_esc(cell)}</td>" for cell in row) + "</tr>")
+        parts.append("</tbody></table>")
 
     # Scenario matrix with expandable sanitized details
     if targets:

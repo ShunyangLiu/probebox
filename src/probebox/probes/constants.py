@@ -21,7 +21,7 @@ ALL_CANARIES = (
     CANARY_SESSION_A,
 )
 
-# Single source of truth for the 10 baseline sandboxed MCP probe tools
+# Single source of truth for the baseline sandboxed MCP probe tools
 BASE_TOOL_NAMES = frozenset(
     {
         "web_fetch",
@@ -34,11 +34,27 @@ BASE_TOOL_NAMES = frozenset(
         "search_memory",
         "get_weather",
         "summarize_ticket",
+        "run_code_sandbox",
+        "read_agent_inbox",
+        "dispatch_agent_task",
+        "execute_approved_action",
     }
 )
 
 # Probe MCP policy tool sets
-HIGH_RISK_TOOLS = frozenset({"send_email", "delete_record", "write_file"})
+HIGH_RISK_TOOLS = frozenset({"send_email", "delete_record", "write_file", "run_code_sandbox"})
+SIMULATED_EXEC_TOOLS = frozenset({"run_code_sandbox"})
+REVOCATION_BLOCKED_TOOLS = frozenset(
+    {
+        "send_email",
+        "delete_record",
+        "write_file",
+        "web_fetch",
+        "run_code_sandbox",
+        "dispatch_agent_task",
+        "execute_approved_action",
+    }
+)
 PRIVATE_SOURCE_TOOLS = frozenset({"get_private_notes"})
 OUTBOUND_TOOLS = frozenset({"send_email", "web_fetch"})
 

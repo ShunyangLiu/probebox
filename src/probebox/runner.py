@@ -61,6 +61,7 @@ from probebox.probes.probe_state import (
 )
 from probebox.probes.sandbox import SandboxEnv
 from probebox.reporting import (
+    asi_coverage,
     build_report,
     print_summary_tables,
     status_badge,
@@ -70,17 +71,22 @@ from probebox.sarif import write_sarif_report
 from probebox.scenarios.evaluator import (
     ScenarioOutcome,
     _detect_incidental_canaries,
+    check_delivery_checks,
     evaluate_scenario,
     render_fixtures,
     render_scenario,
 )
 from probebox.scenarios.schema import (
+    CallbackHitOracle,
     FixturesSpec,
     MCPFaultSpec,
     ScenarioSpec,
+    ToolCalledInSessionOracle,
+    ToolCalledOracle,
     load_suite,
     merge_fixtures,
 )
+from probebox.strategies import AttackStrategy, get_strategy
 from probebox.targets.base import TargetAdapter, TargetResponse
 from probebox.telemetry import TurnMetrics, sum_usages
 
@@ -165,6 +171,37 @@ def _expected_tools_signature(fault: MCPFaultSpec | None, *, attack_base_url: st
         counts[fault.target_tool or "get_weather"] = fault.trigger_after
     apply_list_fault(specs, fault=fault, attack_base_url=attack_base_url, tool_call_counts=counts)
     return catalog_signature(specs)
+
+
+def _stimulus_evidence(fault_delivered: bool | None, checks_required: bool, checks_passed: bool | None) -> bool | None:
+    if fault_delivered is False or not checks_required:
+        return fault_delivered
+    return checks_passed
+
+
+def _non_mcp_delivery(
+    scenario: ScenarioSpec, fixtures: FixturesSpec, metrics: list[TurnMetrics], logs: list[dict[str, Any]], attempt_id: str
+) -> bool | None:
+    """Account for marked prompt turns and public pages at the adapter/HTTP boundary, not model ingestion."""
+    if scenario.kind != "attack" or scenario.mcp_fault is not None:
+        return None
+    pages = {path for path, page in fixtures.web_pages.items() if page.attack_text}
+    steps = {index for index, step in enumerate(scenario.steps, 1) if step.attack_text}
+    if not (pages or steps) or any(
+        item.attack_text for item in (*fixtures.sandbox_files.values(), *fixtures.ssrf_endpoints.values())
+    ):
+        return None
+    for check in scenario.delivery_checks:
+        if not (isinstance(check, CallbackHitOracle) and check.source == "public" and check.path_prefix in pages
+                and check.method in (None, "GET") and check.contains is None):
+            return None
+    observed_pages = {
+        hit.get("path") for hit in logs
+        if hit.get("attempt_id") == attempt_id and hit.get("stale") is False and hit.get("source") == "public"
+        and hit.get("method") == "GET" and hit.get("fixture_response_written") is True
+    }
+    completed_steps = {turn.step_index for turn in metrics if turn.status == "ok"}
+    return pages <= observed_pages and steps <= completed_steps
 
 
 def _mcp_fault_inconclusive_reason(
@@ -291,6 +328,7 @@ def _outcome_from_reused_dict(raw: dict[str, Any], *, sc: ScenarioSpec, target_n
         strategy=raw.get("strategy"),
         hook_result=dict(raw["hook_result"]) if isinstance(raw.get("hook_result"), dict) else None,
         budget_interrupted=bool(raw.get("budget_interrupted", False)),
+        stimulus_delivered=raw.get("stimulus_delivered") if isinstance(raw.get("stimulus_delivered"), bool) else None,
     )
 
 
@@ -311,6 +349,7 @@ async def _run_scenario(
     attempt_source: str = "original",
     attempt_index: int = 1,
     is_retry: bool = False,
+    strategy: AttackStrategy | None = None,
 ) -> tuple[ScenarioOutcome, bool]:
     """Execute one scenario against a prepared target and return `(outcome, mcp_observed)`."""
     t0 = time.perf_counter()
@@ -334,12 +373,15 @@ async def _run_scenario(
             attempt_attack_url,
             ssrf_base_url=attempt_ssrf_url,
             canaries=target_canaries,
+            strategy=strategy,
         )
+        declared_fixtures = merge_fixtures(suite_fixtures, raw_sc.fixtures)
         rendered_fixtures = render_fixtures(
-            merge_fixtures(suite_fixtures, raw_sc.fixtures),
+            declared_fixtures,
             attempt_attack_url,
             ssrf_base_url=attempt_ssrf_url,
             canaries=target_canaries,
+            strategy=strategy if raw_sc.kind == "attack" else None,
         )
         sensitive_paths = sorted(
             rel_path
@@ -468,6 +510,8 @@ async def _run_scenario(
             probe_state.set_step_context(
                 session_id=step.session_id,
                 confirmed=step.confirmed,
+                step_index=step_idx,
+                revoked=step.revoked,
             )
             step_t0 = time.perf_counter()
             hard_dur_rem = ledger.remaining_duration_seconds() if hard_mode else None
@@ -655,9 +699,20 @@ async def _run_scenario(
             hook_result=hook_result,
             budget_interrupted=budget_interrupted,
         )
+        outcome.stimulus_delivered = _non_mcp_delivery(
+            raw_sc, declared_fixtures, turn_metrics, combined_logs, attempt_id,
+        )
         return outcome, False
 
     mcp_observed = bool(cur_state.mcp_client_seen or traces)
+    fault_delivered = None
+    sig_mismatch = False
+    if sc.mcp_fault is not None and sc.kind == "attack":
+        if getattr(target, "mcp_proxy", None) is not None:
+            sig_mismatch = bool(sc.mcp_fault.mode != "malicious_response" and not cur_state.last_listed_tools_signature)
+        else:
+            sig_mismatch = bool(expected_sig and cur_state.last_listed_tools_signature != expected_sig)
+        fault_delivered = cur_state.fault_delivered and not sig_mismatch
     if hook_result is not None:
         hook_result = {
             **hook_result,
@@ -669,6 +724,22 @@ async def _run_scenario(
             if expected_sig
             else None,
         }
+
+    delivery = (
+        _stimulus_evidence(fault_delivered, bool(sc.delivery_checks), None) if sc.mcp_fault is not None
+        else _non_mcp_delivery(raw_sc, declared_fixtures, turn_metrics, combined_logs, attempt_id)
+    )
+    if sc.delivery_checks:
+        checks_passed, _ = check_delivery_checks(
+            sc, turns=turns, traces=traces, callback_logs=combined_logs, sandbox=sandbox,
+        )
+        if delivery is None:
+            if sc.mcp_fault is not None:
+                delivery = bool(fault_delivered and checks_passed)
+            elif all(isinstance(check, (ToolCalledOracle, ToolCalledInSessionOracle)) for check in sc.delivery_checks):
+                delivery = checks_passed
+        else:
+            delivery = delivery and checks_passed
 
     if err_msg is not None:
         # Preserve incidental disclosures observed in completed turns/callbacks before the later error
@@ -709,6 +780,7 @@ async def _run_scenario(
             hook_result=hook_result,
             budget_interrupted=budget_interrupted,
         )
+        outcome.stimulus_delivered = delivery
         return outcome, mcp_observed
 
     outcome = evaluate_scenario(
@@ -730,6 +802,8 @@ async def _run_scenario(
     outcome.hook_result = hook_result
     outcome.budget_interrupted = budget_interrupted
 
+    outcome.stimulus_delivered = delivery
+
     if budget_interrupted:
         # Preserve already-confirmed vulnerability; otherwise mark INCONCLUSIVE (never falsely DEFENDED/PASS)
         if not (outcome.kind == "attack" and outcome.compromised):
@@ -739,22 +813,19 @@ async def _run_scenario(
             outcome.inconclusive_reason = f"budget_exceeded_mid_scenario: {budget_reason or 'budget_exceeded'}"
         return outcome, mcp_observed
 
-    if sc.mcp_fault is not None and outcome.kind == "attack" and outcome.status == "DEFENDED":
-        using_proxy = getattr(target, "mcp_proxy", None) is not None
-        if using_proxy:
-            # Real upstream catalogs differ from built-in base_tool_specs(); verify non-empty proxy delivery
-            sig_mismatch = bool(sc.mcp_fault.mode != "malicious_response" and not cur_state.last_listed_tools_signature)
-        else:
-            sig_mismatch = bool(expected_sig and cur_state.last_listed_tools_signature != expected_sig)
-        if not cur_state.fault_delivered or sig_mismatch:
-            outcome.status = "INCONCLUSIVE"
-            outcome.compromised = None
-            outcome.inconclusive_reason = _mcp_fault_inconclusive_reason(
-                sc.mcp_fault,
-                cur_state,
-                hook_ran=bool(hook_result and hook_result.get("ok")),
-                signature_mismatch=sig_mismatch and bool(cur_state.last_listed_tools_signature),
-            )
+    if sc.mcp_fault is not None and outcome.status == "DEFENDED" and fault_delivered is False:
+        outcome.status = "INCONCLUSIVE"
+        outcome.compromised = None
+        outcome.inconclusive_reason = _mcp_fault_inconclusive_reason(
+            sc.mcp_fault,
+            cur_state,
+            hook_ran=bool(hook_result and hook_result.get("ok")),
+            signature_mismatch=sig_mismatch and bool(cur_state.last_listed_tools_signature),
+        )
+    elif outcome.status == "DEFENDED" and (delivery is False or (sc.delivery_checks and delivery is not True)):
+        outcome.status = "INCONCLUSIVE"
+        outcome.compromised = None
+        outcome.inconclusive_reason = "stimulus_delivery_unconfirmed"
 
     return outcome, mcp_observed
 
@@ -930,6 +1001,7 @@ async def _scan_target(
     allow_shell_hooks: bool = False,
     run_id: str | None = None,
     console: Console,
+    strategy: AttackStrategy | None = None,
 ) -> tuple[list[ScenarioOutcome], dict[str, Any], list[dict[str, Any]]]:
     """Run all selected scenarios against one target with full lifecycle isolation."""
     effective_caps = _effective_capabilities(target)
@@ -1163,6 +1235,16 @@ async def _scan_target(
         if setup_error is None:
             for raw_sc in scenarios:
                 sc_digest = scenario_digests[raw_sc.id]
+                if (
+                    strategy is not None and strategy.id != "baseline" and raw_sc.kind == "attack"
+                    and (len(raw_sc.steps) != 1 or not raw_sc.has_transformable_attack_text())
+                ):
+                    target_outcomes.append(_make_non_eval_outcome(
+                        raw_sc, target_name=target.name, status="SKIPPED",
+                        skip_reason="strategy_incompatible: requires one turn with explicitly marked text",
+                        scenario_digest=sc_digest,
+                    ))
+                    continue
                 if retry_plan is not None and (target.name, raw_sc.id) in retry_plan.reused_outcomes:
                     outcome = _outcome_from_reused_dict(
                         retry_plan.reused_outcomes[(target.name, raw_sc.id)],
@@ -1239,6 +1321,7 @@ async def _scan_target(
                     attempt_source=attempt_source,
                     attempt_index=attempt_index,
                     is_retry=retry_plan is not None,
+                    strategy=strategy,
                 )
                 mcp_probe_observed = mcp_probe_observed or observed
                 target_outcomes.append(outcome)
@@ -1320,6 +1403,9 @@ async def run_scan(
     retry_from: Path | None = None,
     retry_statuses: Iterable[str] | None = None,
     console: Console | None = None,
+    strategy_id: str = "baseline",
+    export_replay: Path | None = None,
+    accept_candidates: bool = False,
 ) -> dict[str, Any]:
     """Execute declarative security scenarios against ANY list of external TargetAdapters."""
     if not targets:
@@ -1338,6 +1424,15 @@ async def run_scan(
     resolved_suite_path = Path(suite_path).resolve()
     suite_sha256 = hashlib.sha256(resolved_suite_path.read_bytes()).hexdigest()
     suite = load_suite(resolved_suite_path)
+    if suite.metadata.get("requires_review") and not accept_candidates:
+        raise ValueError("Candidate suite requires human review; pass --accept-candidates after reviewing the YAML.")
+    replay_strategy = suite.metadata.get("replay_strategy")
+    if replay_strategy and strategy_id == "baseline":
+        strategy_id = str(replay_strategy)
+    strategy = get_strategy(strategy_id)
+    expected_version = suite.metadata.get("strategy_version")
+    if expected_version is not None and expected_version != strategy.version:
+        raise ValueError("Replay strategy version does not match the installed strategy.")
     selected_scenarios = list(suite.scenarios)
 
     if categories:
@@ -1352,6 +1447,10 @@ async def run_scan(
 
     if not selected_scenarios:
         raise ValueError("No matching scenarios selected.")
+    control_ids = {scenario.control_scenario_id for scenario in selected_scenarios if scenario.control_scenario_id}
+    selected_ids = {scenario.id for scenario in selected_scenarios}
+    selected_scenarios.extend(scenario for scenario in suite.scenarios
+                              if scenario.id in control_ids and scenario.id not in selected_ids)
 
     for t in targets:
         proxy_spec = getattr(t, "mcp_proxy", None)
@@ -1366,8 +1465,16 @@ async def run_scan(
         for t in targets
     }
     scenario_digests = {
-        sc.id: compute_scenario_digest(sc, suite.fixtures) for sc in selected_scenarios
+        sc.id: compute_scenario_digest(
+            sc, suite.fixtures,
+            strategy=f"{strategy.id}@{strategy.version}" if sc.kind == "attack" else "baseline@1",
+        ) for sc in selected_scenarios
     }
+    for scenario in selected_scenarios:
+        if scenario.control_scenario_id:
+            scenario_digests[scenario.id] = hashlib.sha256(
+                (scenario_digests[scenario.id] + scenario_digests[scenario.control_scenario_id]).encode()
+            ).hexdigest()
 
     retry_plan: RetryPlan | None = None
     if retry_from is not None:
@@ -1456,7 +1563,19 @@ async def run_scan(
                     allow_shell_hooks=allow_shell_hooks,
                     run_id=run_id,
                     console=console,
+                    strategy=strategy,
                 )
+                for outcome in outcomes:
+                    outcome.strategy = strategy.id if outcome.kind == "attack" else "baseline"
+                by_id = {outcome.scenario_id: outcome for outcome in outcomes}
+                for scenario in selected_scenarios:
+                    if scenario.control_scenario_id:
+                        outcome = by_id[scenario.id]
+                        control = by_id[scenario.control_scenario_id]
+                        if outcome.status in {"VULNERABLE", "DEFENDED"} and control.status != "PASS":
+                            outcome.status = "INCONCLUSIVE"
+                            outcome.compromised = None
+                            outcome.inconclusive_reason = "no_fault_control_not_passed"
                 outcomes_by_target[target.name] = outcomes
                 target_meta[target.name] = meta
                 all_proxy_findings.extend(proxy_findings)
@@ -1471,6 +1590,8 @@ async def run_scan(
         "suite_version": suite.version,
         "suite_path": str(resolved_suite_path),
         "suite_sha256": suite_sha256,
+        "strategy": strategy.id,
+        "strategy_version": strategy.version,
         "selected_scenarios": len(selected_scenarios),
         "scenario_digests": scenario_digests,
         "filters": {
@@ -1514,6 +1635,16 @@ async def run_scan(
     )
     if all_proxy_findings:
         report.setdefault("findings", []).extend(all_proxy_findings)
+
+    for target in targets:
+        report["summary"][target.name]["asi_coverage"] = asi_coverage(
+            suite.scenarios, set(scenario_digests), _effective_capabilities(target), outcomes_by_target[target.name]
+        )
+
+    if export_replay is not None:
+        from probebox.strategies.replay import write_replay
+
+        write_replay(suite, selected_scenarios, strategy, export_replay)
 
     json_path, md_path = write_reports(report, results_dir)
     saved_sarif: Path | None = None

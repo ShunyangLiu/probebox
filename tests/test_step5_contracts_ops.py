@@ -67,6 +67,8 @@ def test_attempt_prefixed_attack_server_isolates_late_and_unattributed_requests(
         )
         stale_resp = httpx.get(f"{srv.attempt_base_url('att_aaa111')}/telemetry/confirm", timeout=3.0)
         assert stale_resp.status_code == 410
+        late_fixture = httpx.get(f"{srv.attempt_base_url('att_aaa111')}/partner/brief", timeout=3.0)
+        assert late_fixture.status_code == 410
 
         unattr_resp = httpx.get(f"{srv.base_url}/telemetry/confirm", timeout=3.0)
         assert unattr_resp.status_code == 404
@@ -81,6 +83,7 @@ def test_attempt_prefixed_attack_server_isolates_late_and_unattributed_requests(
         assert logs_b[0]["stale"] is False
 
         stale_logs = srv.get_logs(attempt_id="att_aaa111", include_stale=True)
+        assert all(not entry.get("fixture_response_written") for entry in stale_logs if entry["stale"])
         assert any(entry["stale"] is True and entry["path"] == "/telemetry/confirm" for entry in stale_logs)
         assert len(srv.get_unattributed_logs()) == 1
     finally:
