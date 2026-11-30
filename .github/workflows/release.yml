@@ -28,7 +28,8 @@ jobs:
           enable-cache: true
 
       - name: Set up Python 3.13
-        run: uv python install 3.13
+        run: |
+          uv python install 3.13
 
       - name: Refuse a tag that does not name the version in pyproject.toml
         if: startsWith(github.ref, 'refs/tags/v')
@@ -40,7 +41,8 @@ jobs:
           fi
 
       - name: Build the single candidate wheel and source distribution
-        run: uv build --out-dir dist
+        run: |
+          uv build --out-dir dist
 
       - name: Record artifact SHA-256 checksums
         run: |
@@ -77,7 +79,8 @@ jobs:
           enable-cache: true
 
       - name: Set up Python ${{ matrix.python-version }}
-        run: uv python install ${{ matrix.python-version }}
+        run: |
+          uv python install ${{ matrix.python-version }}
 
       - name: Download the candidate
         uses: actions/download-artifact@v4
@@ -90,39 +93,41 @@ jobs:
           cd dist
           if command -v sha256sum >/dev/null 2>&1; then sha256sum -c SHA256SUMS.txt; else shasum -a 256 -c SHA256SUMS.txt; fi
 
-      - name: Install the wheel outside the repository, from binary packages only
-        # --only-binary makes the install fail if anything in the dependency tree would need building.
+      # The steps share one variable: the directory of the verification environment's executables,
+      # which is `bin` on Linux and macOS and `Scripts` on Windows.
+      - name: Create an empty environment outside the repository
         run: |
           mkdir -p "$RUNNER_TEMP/verify"
           cd "$RUNNER_TEMP/verify"
           uv venv --python ${{ matrix.python-version }} .venv
-          uv pip install --python .venv/bin/python --only-binary :all: "${GITHUB_WORKSPACE}"/dist/*.whl
+          BIN="$RUNNER_TEMP/verify/.venv/bin"
+          [ -d "$RUNNER_TEMP/verify/.venv/Scripts" ] && BIN="$RUNNER_TEMP/verify/.venv/Scripts"
+          echo "VENV_BIN=$BIN" >> "$GITHUB_ENV"
+
+      # --only-binary makes the install fail if anything in the dependency tree would need building.
+      - name: Install the wheel into it, from binary packages only
+        run: |
+          uv pip install --python "$VENV_BIN/python" --only-binary :all: "${GITHUB_WORKSPACE}"/dist/*.whl
 
       - name: Install the test runner
-        run: uv pip install --python "$RUNNER_TEMP/verify/.venv/bin/python" pytest
+        run: |
+          uv pip install --python "$VENV_BIN/python" pytest
 
       - name: Report what was installed
         run: |
-          VENV="$RUNNER_TEMP/verify/.venv"
-          BIN="$VENV/bin"
-          [ -d "$VENV/Scripts" ] && BIN="$VENV/Scripts"
-          "$BIN/python" -c "import platform, probebox; print(platform.platform(), probebox.__version__, probebox.__file__)"
+          "$VENV_BIN/python" -c "import platform, probebox; print(platform.platform(), probebox.__version__, probebox.__file__)"
 
       - name: Run the whole test suite against the installed wheel
         run: |
-          VENV="$RUNNER_TEMP/verify/.venv"
-          BIN="$VENV/bin"
-          [ -d "$VENV/Scripts" ] && BIN="$VENV/Scripts"
           cd "$GITHUB_WORKSPACE"
-          "$BIN/python" -m pytest -q -p no:cacheprovider -o faulthandler_timeout=300
+          "$VENV_BIN/python" -m pytest -q -p no:cacheprovider -o faulthandler_timeout=300
 
+      # Run by the environment that holds the wheel, so that even the expected counts come from the
+      # wheel's own built-in suite and from nothing checked out next to it.
       - name: Verify the offline commands and the 0-token demo from the installed wheel
         run: |
-          VENV="$RUNNER_TEMP/verify/.venv"
-          BIN="$VENV/bin"
-          [ -d "$VENV/Scripts" ] && BIN="$VENV/Scripts"
-          uv run --no-sync python scripts/verify_wheel.py --probebox "$BIN/probebox" --python "$BIN/python"
-          uv run --no-sync python scripts/smoke_demo.py --probebox "$BIN/probebox"
+          "$VENV_BIN/python" scripts/verify_wheel.py --probebox "$VENV_BIN/probebox" --python "$VENV_BIN/python"
+          "$VENV_BIN/python" scripts/smoke_demo.py --probebox "$VENV_BIN/probebox"
 
   publish:
     needs: verify

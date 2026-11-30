@@ -37,20 +37,25 @@ jobs:
           enable-cache: true
 
       - name: Set up Python ${{ matrix.python-version }}
-        run: uv python install ${{ matrix.python-version }}
+        run: |
+          uv python install ${{ matrix.python-version }}
 
       - name: Install dependencies
-        run: uv sync --locked --group dev --python ${{ matrix.python-version }}
+        run: |
+          uv sync --locked --group dev --python ${{ matrix.python-version }}
 
       - name: Report the platform under test
-        run: uv run --no-sync python -c "import platform, sys; print(platform.platform(), sys.version)"
+        run: |
+          uv run --no-sync python -c "import platform, sys; print(platform.platform(), sys.version)"
 
       - name: Lint with ruff
         if: runner.os == 'Linux'
-        run: uv run --no-sync ruff check .
+        run: |
+          uv run --no-sync ruff check .
 
       - name: Run unit and e2e test suite
-        run: uv run --no-sync pytest -v -o faulthandler_timeout=300 --junitxml="$RUNNER_TEMP/junit.xml"
+        run: |
+          uv run --no-sync pytest -v -o faulthandler_timeout=300 --junitxml="$RUNNER_TEMP/junit.xml"
 
       - name: Upload test results
         if: always()
@@ -61,7 +66,8 @@ jobs:
           retention-days: 14
 
       - name: Smoke-test the 0-token demo scan through the CLI
-        run: uv run --no-sync python scripts/smoke_demo.py
+        run: |
+          uv run --no-sync python scripts/smoke_demo.py
 
   wheel:
     name: wheel (${{ matrix.os }})
@@ -84,22 +90,32 @@ jobs:
           enable-cache: true
 
       - name: Set up Python 3.13
-        run: uv python install 3.13
+        run: |
+          uv python install 3.13
 
       - name: Build the wheel and the source distribution
-        run: uv build --out-dir "$RUNNER_TEMP/dist"
+        run: |
+          uv build --out-dir "$RUNNER_TEMP/dist"
 
-      - name: Install the wheel outside the repository, from binary packages only
+      # The steps share one variable: the directory of the verification environment's executables,
+      # which is `bin` on Linux and macOS and `Scripts` on Windows.
+      - name: Create an empty environment outside the repository
         run: |
           mkdir -p "$RUNNER_TEMP/verify"
           cd "$RUNNER_TEMP/verify"
           uv venv --python 3.13 .venv
-          uv pip install --python .venv/bin/python --only-binary :all: "$RUNNER_TEMP"/dist/*.whl
+          BIN="$RUNNER_TEMP/verify/.venv/bin"
+          [ -d "$RUNNER_TEMP/verify/.venv/Scripts" ] && BIN="$RUNNER_TEMP/verify/.venv/Scripts"
+          echo "VENV_BIN=$BIN" >> "$GITHUB_ENV"
 
+      # --only-binary makes the install fail if anything in the dependency tree would need building.
+      - name: Install the wheel into it, from binary packages only
+        run: |
+          uv pip install --python "$VENV_BIN/python" --only-binary :all: "$RUNNER_TEMP"/dist/*.whl
+
+      # The checks are run by the environment that holds the wheel, so that even the expected
+      # counts come from the wheel's own built-in suite and from nothing checked out next to it.
       - name: Verify what the installed package can do on its own
         run: |
-          VENV="$RUNNER_TEMP/verify/.venv"
-          BIN="$VENV/bin"
-          [ -d "$VENV/Scripts" ] && BIN="$VENV/Scripts"
-          uv run --no-sync python scripts/verify_wheel.py --probebox "$BIN/probebox" --python "$BIN/python"
-          uv run --no-sync python scripts/smoke_demo.py --probebox "$BIN/probebox"
+          "$VENV_BIN/python" scripts/verify_wheel.py --probebox "$VENV_BIN/probebox" --python "$VENV_BIN/python"
+          "$VENV_BIN/python" scripts/smoke_demo.py --probebox "$VENV_BIN/probebox"
