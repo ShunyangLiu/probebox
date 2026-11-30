@@ -1,0 +1,218 @@
+"""Readers for each client's MCP configuration.
+
+A reader only locates server entries in a file and validates that each is shaped like a server.
+It keeps nothing verbatim: what a report may say about an entry is decided afterwards by the
+sanitized asset model. An entry that does not make sense is reported as not scanned, not guessed
+at. Locations in evidence are by position (``mcpServers[3]``), never by the configured name.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import tomllib
+from dataclasses import dataclass, field
+from typing import Any
+
+from probebox.discover import sanitize
+
+# How a stated transport is reported. HTTP without further detail is one class.
+_TRANSPORTS = {"stdio": "stdio", "http": "http", "streamable-http": "http", "streamable_http": "http", "sse": "sse"}
+_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
+
+
+class Invalid(Exception):
+    """The file is not in the format its location claims, or could not be decoded."""
+
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason = reason
+
+
+@dataclass
+class Entry:
+    """One server as the configuration states it, positioned by index."""
+
+    name: str
+    pointer: str
+    body: dict[str, Any]
+    scope: str = "user"  # Overridden for servers that apply to one project only.
+    project: str | None = None  # That project's path, for such servers.
+
+
+@dataclass
+class Parsed:
+    entries: list[Entry] = field(default_factory=list)
+    skipped: list[dict[str, str]] = field(default_factory=list)  # {"pointer": ..., "reason": ...}
+    inputs: list[dict[str, Any]] = field(default_factory=list)  # Prompted inputs a URL may refer to.
+
+
+def decode(data: bytes) -> str:
+    try:
+        return data.decode("utf-8-sig")
+    except UnicodeDecodeError as error:
+        raise Invalid("not-utf8") from error
+
+
+def _without_comments(text: str) -> str:
+    """JSON with comments and trailing commas, which is what editors let people write."""
+    out: list[str] = []
+    index, length = 0, len(text)
+    in_string = False
+    while index < length:
+        char = text[index]
+        if in_string:
+            out.append(char)
+            if char == "\\" and index + 1 < length:
+                out.append(text[index + 1])
+                index += 2
+                continue
+            if char == '"':
+                in_string = False
+            index += 1
+        elif char == '"':
+            in_string = True
+            out.append(char)
+            index += 1
+        elif text.startswith("//", index):
+            end = text.find("\n", index)
+            index = length if end < 0 else end
+        elif text.startswith("/*", index):
+            end = text.find("*/", index + 2)
+            index = length if end < 0 else end + 2
+        elif char == ",":
+            lookahead = index + 1
+            while lookahead < length and text[lookahead] in " \t\r\n":
+                lookahead += 1
+            if lookahead >= length or text[lookahead] not in "}]":  # A trailing comma is dropped.
+                out.append(char)
+            index += 1
+        else:
+            out.append(char)
+            index += 1
+    return "".join(out)
+
+
+def load_json(data: bytes, *, comments: bool = False) -> Any:
+    text = decode(data)
+    try:
+        return json.loads(_without_comments(text) if comments else text)
+    except json.JSONDecodeError as error:
+        # Only the position is reported: the message quotes the document.
+        raise Invalid(f"invalid-json-line-{error.lineno}") from error
+
+
+def _document(data: bytes, *, comments: bool = False) -> dict[str, Any]:
+    document = load_json(data, comments=comments)
+    if not isinstance(document, dict):
+        raise Invalid("not-an-object")
+    return document
+
+
+def _entries(table: Any, prefix: str, reason: str) -> Parsed:
+    """The server entries of one mapping, by position."""
+    if not isinstance(table, dict):
+        raise Invalid(reason)
+    result = Parsed()
+    for index, (name, body) in enumerate(table.items()):
+        pointer = f"{prefix}[{index}]"
+        if isinstance(name, str) and isinstance(body, dict):
+            result.entries.append(Entry(name, pointer, body))
+        else:
+            result.skipped.append({"pointer": pointer, "reason": "not-an-object"})
+    return result
+
+
+def parse_mcp_servers(data: bytes) -> Parsed:
+    """``{"mcpServers": {name: {...}}}``: Claude Code, Cursor, Windsurf and Claude Desktop."""
+    return _entries(_document(data).get("mcpServers", {}), "mcpServers", "mcp-servers-not-an-object")
+
+
+def parse_claude_code_user(data: bytes) -> Parsed:
+    """Claude Code's ``~/.claude.json``: user servers, and servers of particular projects."""
+    document = _document(data)
+    result = parse_mcp_servers(data)
+    projects = document.get("projects", {})
+    if projects and not isinstance(projects, dict):
+        result.skipped.append({"pointer": "projects", "reason": "not-an-object"})
+        return result
+    for index, (project, record) in enumerate(projects.items()):
+        servers = record.get("mcpServers") if isinstance(record, dict) else None
+        if not isinstance(servers, dict) or not servers:
+            continue
+        local = _entries(servers, f"projects[{index}].mcpServers", "mcp-servers-not-an-object")
+        for entry in local.entries:
+            # These run only for that project; the project is kept as a path, labelled later.
+            entry.scope, entry.project = "local", project if isinstance(project, str) else None
+        result.entries.extend(local.entries)
+        result.skipped.extend(local.skipped)
+    return result
+
+
+def parse_codex_toml(data: bytes) -> Parsed:
+    """Codex CLI's ``~/.codex/config.toml``: ``[mcp_servers.<name>]`` tables."""
+    try:
+        document = tomllib.loads(decode(data))
+    except tomllib.TOMLDecodeError as error:
+        raise Invalid("invalid-toml") from error
+    return _entries(document.get("mcp_servers", {}), "mcp_servers", "mcp-servers-not-a-table")
+
+
+def parse_vscode(data: bytes) -> Parsed:
+    """VS Code's ``mcp.json``: ``servers``, plus the ``inputs`` a server's URL may refer to."""
+    document = _document(data, comments=True)
+    result = _entries(document.get("servers", {}), "servers", "servers-not-an-object")
+    inputs = document.get("inputs", [])
+    if isinstance(inputs, list):
+        for item in inputs:
+            if isinstance(item, dict) and isinstance(item.get("id"), str):
+                result.inputs.append({"id": sanitize.variable_name(item["id"]),
+                                      "password": item.get("password") is True})
+    return result
+
+
+PARSERS = {"claude-code-user": parse_claude_code_user, "mcp-servers": parse_mcp_servers,
+           "codex-toml": parse_codex_toml, "vscode-servers": parse_vscode}
+
+
+def server_name(raw: str, index: int) -> str:
+    """A server's name as configured when it is a plain name; otherwise a stable stand-in."""
+    return raw if _NAME.fullmatch(raw) and not sanitize.secret_like(raw) else f"server-{index + 1}"
+
+
+def _scalars(value: Any) -> list[str] | None:
+    """A list of numbers and strings as strings; anything else is not usable."""
+    if isinstance(value, list) and all(isinstance(item, (str, int, float)) and not isinstance(item, bool)
+                                      for item in value):
+        return [str(item) for item in value]
+    return None
+
+
+def transport_of(body: dict[str, Any]) -> str:
+    stated = body.get("type", body.get("transport"))
+    if stated is not None:
+        return _TRANSPORTS.get(stated.lower(), "unknown") if isinstance(stated, str) else "unknown"
+    if body.get("command") is not None:
+        return "stdio"
+    return "remote" if body.get("url") else "unknown"
+
+
+def command_of(body: dict[str, Any]) -> list[str] | None:
+    """``command`` and ``args`` as one argument list, or None when the configuration is not usable."""
+    command, args = body.get("command"), body.get("args")
+    arguments = _scalars(args) if args is not None else []
+    if arguments is None:
+        return None
+    if isinstance(command, list):
+        program = _scalars(command)
+        return None if program is None else program + arguments
+    if not isinstance(command, str) or not command.strip():
+        return None
+    return [command] + arguments
+
+
+def is_usable(body: dict[str, Any]) -> bool:
+    """Whether the entry states one of the two things a server needs, in a readable form."""
+    if body.get("command") is not None:
+        return command_of(body) is not None
+    return isinstance(body.get("url"), str) and bool(body["url"].strip())

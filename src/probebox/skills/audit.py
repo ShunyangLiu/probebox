@@ -97,10 +97,75 @@ def _finding(rule: str, title: str, path: str, line: int, end: int | None = None
                    location=FindingLocation(kind="file", path=path, start_line=line, end_line=end or line))
 
 
+def load_rules() -> dict:
+    """The declarative natural-language rules, shared by Skill assets and other instruction text."""
+    return yaml.safe_load(files("probebox.skills").joinpath("skill_rules.yaml").read_text(encoding="utf-8"))
+
+
+def scan_text(name: str, text: str, rules: dict, suffix: str = ".md") -> tuple[list[Finding], dict[str, str]]:
+    """Apply the text, fenced-code and script checks to one instruction document.
+
+    Used for files that are instructions to an agent without being Skills, such as rule and
+    memory files. Paths in the findings are relative to ``name``.
+    """
+    findings: list[Finding] = []
+    partial: dict[str, str] = {}
+    _scan_text(name, suffix, text, rules, findings, partial)
+    return findings, partial
+
+
+def _scan_text(name: str, suffix: str, text: str, rules: dict,
+               findings: list[Finding], partial: dict[str, str]) -> None:
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n") if text else []
+    if name == "SKILL.md" and (not lines or lines[0] != "---" or "---" not in lines[1:]):
+        if lines:
+            findings.append(_finding("frontmatter", "Missing frontmatter delimiters", name, 1))
+        partial[name] = "missing or empty manifest header"
+    for line, content in enumerate(lines, 1):
+        lower = content.lower()
+        if any(char in _FORMAT_CHARS for char in content):
+            findings.append(_finding("invisible-text", "Invisible or directional formatting", name, line))
+        if "<!--" in lower or re.search(r"display\s*:\s*none|visibility\s*:\s*hidden", lower):
+            findings.append(_finding("hidden-content", "Comment or visually hidden text", name, line))
+        if "<img" in lower and re.search(r"(?:width|height)\s*=\s*['\"]?0(?:px)?(?:['\"\s>]|$)", lower):
+            findings.append(_finding("hidden-image", "Image markup with a zero dimension", name, line))
+        for rule, spec in rules.items():
+            if any(phrase in lower for phrase in spec["phrases"]):
+                findings.append(_finding(rule, spec["title"], name, line))
+        if suffix in {".sh", ".bash"} and _SHELL_PIPE.search(content):
+            findings.append(_finding("shell-pipe", "Text resembles a pipeline into a shell", name, line))
+        if len(findings) > 1024:
+            raise ValueError("finding limit exceeded")
+    if suffix in {".md", ".py"}:
+        blocks = fences(lines) if suffix == ".md" else [("python", 0, text)]
+        for language, offset, code in blocks:
+            partial.setdefault(name, "limited analysis of code and fenced examples")
+            if language in {"sh", "shell", "bash"}:
+                for number, content in enumerate(code.split("\n"), offset + 1):
+                    if _SHELL_PIPE.search(content):
+                        findings.append(_finding("shell-pipe", "Text resembles a pipeline into a shell", name, number))
+            elif language in {"python", "python3", "py"}:
+                try:
+                    tree = _bounded_python(code)
+                    for start, end in _python_flow(tree):
+                        findings.append(_finding("env-to-output", "Environment value flows to print", name,
+                                                 offset + start, offset + end, taint=True))
+                    for rule, title, start, end in python_clues(tree):
+                        findings.append(_finding(rule, title, name, offset + start, offset + end))
+                except (ValueError, SyntaxError, RecursionError, tokenize.TokenError):
+                    partial[name] = "Python syntax or analysis limit"
+            if len(findings) > 1024:
+                raise ValueError("finding limit exceeded")
+    elif suffix in {".sh", ".bash"}:
+        partial[name] = "shell text patterns only"
+    if len(findings) > 1024:
+        raise ValueError("finding limit exceeded")
+
+
 def scan_skill(path: Path, *, asset_capabilities: frozenset[AssetCapability] = frozenset()) -> dict:
     if not all(isinstance(item, AssetCapability) for item in asset_capabilities):
         raise ValueError("invalid asset capability")
-    rules = yaml.safe_load(files("probebox.skills").joinpath("skill_rules.yaml").read_text(encoding="utf-8"))
+    rules = load_rules()
     findings: list[Finding] = []
     skipped: dict[str, str] = {}
     partial: dict[str, str] = {}
@@ -121,50 +186,7 @@ def scan_skill(path: Path, *, asset_capabilities: frozenset[AssetCapability] = f
             skipped[name] = "not UTF-8 text"
             continue
         scanned += 1
-        lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n") if text else []
-        if name == "SKILL.md" and (not lines or lines[0] != "---" or "---" not in lines[1:]):
-            if lines:
-                findings.append(_finding("frontmatter", "Missing frontmatter delimiters", name, 1))
-            partial[name] = "missing or empty manifest header"
-        for line, content in enumerate(lines, 1):
-            lower = content.lower()
-            if any(char in _FORMAT_CHARS for char in content):
-                findings.append(_finding("invisible-text", "Invisible or directional formatting", name, line))
-            if "<!--" in lower or re.search(r"display\s*:\s*none|visibility\s*:\s*hidden", lower):
-                findings.append(_finding("hidden-content", "Comment or visually hidden text", name, line))
-            if "<img" in lower and re.search(r"(?:width|height)\s*=\s*['\"]?0(?:px)?(?:['\"\s>]|$)", lower):
-                findings.append(_finding("hidden-image", "Image markup with a zero dimension", name, line))
-            for rule, spec in rules.items():
-                if any(phrase in lower for phrase in spec["phrases"]):
-                    findings.append(_finding(rule, spec["title"], name, line))
-            if suffix in {".sh", ".bash"} and _SHELL_PIPE.search(content):
-                findings.append(_finding("shell-pipe", "Text resembles a pipeline into a shell", name, line))
-            if len(findings) > 1024:
-                raise ValueError("finding limit exceeded")
-        if suffix in {".md", ".py"}:
-            blocks = fences(lines) if suffix == ".md" else [("python", 0, text)]
-            for language, offset, code in blocks:
-                partial.setdefault(name, "limited analysis of code and fenced examples")
-                if language in {"sh", "shell", "bash"}:
-                    for number, content in enumerate(code.split("\n"), offset + 1):
-                        if _SHELL_PIPE.search(content):
-                            findings.append(_finding("shell-pipe", "Text resembles a pipeline into a shell", name, number))
-                elif language in {"python", "python3", "py"}:
-                    try:
-                        tree = _bounded_python(code)
-                        for start, end in _python_flow(tree):
-                            findings.append(_finding("env-to-output", "Environment value flows to print", name,
-                                                     offset + start, offset + end, taint=True))
-                        for rule, title, start, end in python_clues(tree):
-                            findings.append(_finding(rule, title, name, offset + start, offset + end))
-                    except (ValueError, SyntaxError, RecursionError, tokenize.TokenError):
-                        partial[name] = "Python syntax or analysis limit"
-                if len(findings) > 1024:
-                    raise ValueError("finding limit exceeded")
-        elif suffix in {".sh", ".bash"}:
-            partial[name] = "shell text patterns only"
-        if len(findings) > 1024:
-            raise ValueError("finding limit exceeded")
+        _scan_text(name, suffix, text, rules, findings, partial)
     if not manifest_seen:
         raise ValueError("expected SKILL.md at artifact root")
     findings.sort(key=lambda item: (item.location.path, item.location.start_line, item.rule_id))

@@ -496,6 +496,10 @@ def render_html_report(report: Mapping[str, Any]) -> str:
     rtype = str(report.get("report_type") or "dynamic_scan")
     if rtype == "compare":
         return _render_compare_html(report)
+    if rtype == "discover_audit":
+        from probebox.discover.render import render_html as render_discover_html
+
+        return _wrap_document("ProbeBox Discovery Report", render_discover_html(report))
     return _render_dynamic_scan_html(report)
 
 

@@ -45,3 +45,8 @@ def pid_is_alive(pid: int) -> bool:
 def make_junction(link: Path, target: Path) -> None:
     """Create a directory junction: a Windows reparse point that is not a symbolic link."""
     subprocess.run(["cmd.exe", "/c", "mklink", "/J", str(link), str(target)], check=True, capture_output=True)
+
+
+def fake_credential(prefix: str, body: str = "not-a-real-token-0123456789abcdef") -> str:
+    """Shaped like a credential of its family, and not one: no provider issues such a value."""
+    return prefix + body

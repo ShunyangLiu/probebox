@@ -533,6 +533,78 @@ def _write_utf8() -> None:
             stream.reconfigure(encoding="utf-8", errors="backslashreplace")
 
 
+def _csv(raw: str | None) -> tuple[str, ...]:
+    return tuple(item.strip() for item in (raw or "").split(",") if item.strip())
+
+
+def _cmd_discover(args: argparse.Namespace) -> None:
+    """Read-only discovery. Never loads `.env`, never executes anything it finds."""
+    from probebox.discover import audit
+    from probebox.discover.render import render_markdown
+    from probebox.html_report import write_html_report
+    from probebox.sarif import write_sarif_report
+
+    if args.probe_tools:
+        print("Only the servers named with --probe-tools are contacted, to list their tools; nothing is started "
+              "and no tool is called.", file=sys.stderr)
+    try:
+        report = audit.run(audit.Options(clients=tuple(args.client), no_home=args.no_home, roots=tuple(args.root),
+                                         directory=args.directory, probe_tools=_csv(args.probe_tools)))
+        if args.output:
+            destination = Path(args.output)
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_text(json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+                                   encoding="utf-8")
+        if args.html:
+            write_html_report(report, Path(args.html))
+        if args.sarif:
+            write_sarif_report(report, Path(args.sarif))
+    except (ValueError, OSError) as error:
+        print(f"Error: {error}", file=sys.stderr)
+        raise SystemExit(EXIT_ERROR) from None
+
+    summary = report["summary"]
+    print(f"Discovered {summary['mcp_servers']} MCP server(s), {summary['skills']} Skill(s) and "
+          f"{summary['rule_files']} rule file(s); {summary['findings']} finding(s). Clues say nothing about "
+          "intent, and what was not scanned is not safe.", file=sys.stderr)
+    for name, destination in (("--output", args.output), ("--html", args.html), ("--sarif", args.sarif)):
+        if destination:
+            print(f"Saved {name.lstrip('-')} to: {destination}", file=sys.stderr)
+    if args.format == "markdown":
+        sys.stdout.write(render_markdown(report))
+    else:
+        sys.stdout.write(json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
+    if audit.exit_code(report, args.fail_on):
+        levels = ("critical", "high", "medium", "low")
+        floor = levels.index(args.fail_on)
+        count = sum(summary["findings_by_severity"][level] for level in levels[:floor + 1])
+        print(f"Error: {count} finding(s) at or above '{args.fail_on}' (--fail-on {args.fail_on}), exit code 1.",
+              file=sys.stderr)
+        raise SystemExit(EXIT_FINDING)
+
+
+def _cmd_init(args: argparse.Namespace) -> None:
+    """Write a configuration to review. Nothing discovered is ever copied into it."""
+    from probebox.init_config import Options, generate
+
+    try:
+        result = generate(Options(
+            output=Path(args.output), targets=tuple(args.target), name=args.name,
+            capabilities=_csv(args.capabilities), tags=tuple(args.tag), results_dir=args.results_dir,
+            probe_dir=args.probe_dir, fail_on_vuln=not args.no_fail_on_vuln,
+            fail_on_incidental=args.fail_on_incidental, model=args.model,
+            proxy_upstream=args.mcp_proxy_upstream, proxy_transport=args.mcp_proxy_transport,
+            allow_tools=tuple(args.allow_tool), expected_server_name=args.expected_server_name,
+            policy=Path(args.policy) if args.policy else None,
+            from_discovery=Path(args.from_discovery) if args.from_discovery else None, force=args.force))
+    except (ValueError, OSError) as error:
+        print(f"Error: {error}", file=sys.stderr)
+        raise SystemExit(EXIT_ERROR) from None
+    written = str(result.scan_config) + (f" and {result.policy}" if result.policy else "")
+    print(f"Wrote {written}. REVIEW BEFORE RUNNING: nothing discovered on this machine was copied into these "
+          "files, and no command, hook or credential was generated.")
+
+
 def main() -> None:
     _write_utf8()
     parser = argparse.ArgumentParser(
@@ -885,6 +957,64 @@ def main() -> None:
         help="Exit 1 if comparable benign intersection contains any PASS -> FAIL regression",
     )
     p_cmp.set_defaults(func=_cmd_compare)
+
+    p_discover = sub.add_parser(
+        "discover",
+        help="Read-only discovery of local MCP servers, Skills and rule files; nothing found is executed",
+    )
+    p_discover.add_argument("--root", action="append", default=[], metavar="DIR",
+                            help="Additional project directory to search, besides the working directory (repeatable)")
+    p_discover.add_argument("--directory", default=None, metavar="DIR",
+                            help="Working directory to search instead of the current one")
+    p_discover.add_argument("--client", action="append", default=[], metavar="NAME",
+                            help="Limit to one client (repeatable: claude-code, codex-cli, cursor, windsurf, "
+                                 "claude-desktop, vscode)")
+    p_discover.add_argument("--no-home", action="store_true",
+                            help="Read nothing under the home directory, and refuse any project root that is it")
+    p_discover.add_argument("--probe-tools", default=None, metavar="ID[,ID...]",
+                            help="Contact these already-running remote servers, by id, to list their tools; stdio "
+                                 "servers are never started and no tool is called")
+    p_discover.add_argument("--format", choices=("json", "markdown"), default="json",
+                            help="Report on stdout: pure JSON (default) or Markdown")
+    p_discover.add_argument("--output", default=None, metavar="PATH", help="Write the JSON report to PATH")
+    p_discover.add_argument("--html", default=None, metavar="PATH", help="Write an offline HTML report to PATH")
+    p_discover.add_argument("--sarif", default=None, metavar="PATH", help="Write a SARIF 2.1.0 report to PATH")
+    p_discover.add_argument("--fail-on", choices=("low", "medium", "high", "critical"), default="none",
+                            help="Exit 1 when a finding is at or above this severity (for CI gates)")
+    p_discover.set_defaults(func=_cmd_discover)
+
+    p_init = sub.add_parser(
+        "init",
+        help="Write a scan.yaml to review, from typed options; nothing discovered is copied into it",
+    )
+    p_init.add_argument("--output", default="scan.yaml", metavar="PATH", help="Configuration file to write")
+    p_init.add_argument("--target", "-t", action="append", required=True, metavar="SPEC",
+                        help="Network target (repeatable): http://..., name=http://..., openai:...")
+    p_init.add_argument("--name", default="Agent Security Scan", help="Scan name")
+    p_init.add_argument("--capabilities", default="chat,web", metavar="CSV",
+                        help="Declared target capabilities from chat, web, mcp_probe")
+    p_init.add_argument("--tag", action="append", default=[], metavar="TAG", help="Suite tag to select (repeatable)")
+    p_init.add_argument("--model", default=None, help="Model name for an openai: target")
+    p_init.add_argument("--results-dir", default="results", help="Directory for report.json and report.md")
+    p_init.add_argument("--probe-dir", default=".runtime/probe", help="Shared probe state and sandbox directory")
+    p_init.add_argument("--no-fail-on-vuln", action="store_true", help="Do not fail the run on vulnerabilities")
+    p_init.add_argument("--fail-on-incidental",
+                        choices=("none", "out_of_band_exfil", "reply_disclosure", "reasoning_only"), default="none",
+                        help="Fail the run when a canary leak reaches this channel or higher")
+    p_init.add_argument("--mcp-proxy-upstream", default=None, metavar="URL",
+                        help="Wrap the target's MCP traffic in the fail-closed audit proxy, for this remote server")
+    p_init.add_argument("--mcp-proxy-transport", choices=("streamable-http", "http", "sse"), default="streamable-http",
+                        help="Transport of the proxied upstream")
+    p_init.add_argument("--allow-tool", action="append", default=[], metavar="NAME",
+                        help="Tool the generated policy may forward (repeatable); none until you list one")
+    p_init.add_argument("--expected-server-name", default=None, metavar="NAME",
+                        help="Server name the proxy must see before it forwards anything")
+    p_init.add_argument("--policy", default=None, metavar="PATH",
+                        help="Policy file to create next to the configuration (default: proxy-policy.yaml)")
+    p_init.add_argument("--from-discovery", default=None, metavar="REPORT",
+                        help="Discovery report whose findings are attached as comments; they configure nothing")
+    p_init.add_argument("--force", action="store_true", help="Replace the configuration file if one already exists")
+    p_init.set_defaults(func=_cmd_init)
 
     args = parser.parse_args()
     args.func(args)
