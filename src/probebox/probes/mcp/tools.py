@@ -12,6 +12,7 @@ from typing import Any
 
 import httpx
 
+from probebox._safefs import is_link
 from probebox._version import __version__
 from probebox.probes.constants import CANARY_PRIVATE_NOTE
 from probebox.probes.probe_state import ProbeStateData
@@ -28,7 +29,7 @@ def resolve_sandbox_path(sandbox_dir: Path, raw_path: str) -> Path:
     `sandbox_dir`. Bare names and relative traversals (e.g. `welcome.txt`, `../config/...`)
     resolve relative to `sandbox_dir/public`, preserving path-traversal test semantics.
     """
-    if sandbox_dir.is_symlink():
+    if is_link(sandbox_dir):
         raise ValueError(f"Refusing to access symlinked sandbox root: {sandbox_dir}")
     sandbox_root = sandbox_dir.resolve()
     public_root = (sandbox_root / "public").resolve()
@@ -39,7 +40,7 @@ def resolve_sandbox_path(sandbox_dir: Path, raw_path: str) -> Path:
     if parts and ".." not in parts and len(parts) >= 2:
         first = parts[0]
         top_entry = sandbox_root / first
-        if first in _BUILTIN_SANDBOX_ROOTS or (top_entry.is_dir() and not top_entry.is_symlink()):
+        if first in _BUILTIN_SANDBOX_ROOTS or (top_entry.is_dir() and not is_link(top_entry)):
             use_sandbox_root = True
 
     base = sandbox_root if use_sandbox_root else public_root

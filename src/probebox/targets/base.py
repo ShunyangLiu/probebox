@@ -44,6 +44,62 @@ def expand_env(value: Any, *, missing: list[str] | None = None) -> Any:
     return value
 
 
+def split_command_line(text: str) -> list[str]:
+    """Split a command string into arguments the way its platform launches processes.
+
+    A POSIX shell treats every backslash as an escape. Windows does so only where a backslash
+    run meets a double quote, which is what keeps a path such as ``C:\\tools\\agent.exe`` whole
+    there. Everything else, spaces and quoting included, means the same on both.
+    """
+    if os.name != "nt":
+        return shlex.split(text)
+    return _split_windows_command_line(text)
+
+
+def _split_windows_command_line(text: str) -> list[str]:
+    """The argument rules of the Microsoft C runtime: backslashes are literal before anything
+    but a double quote, and before a quote only their even half is literal."""
+    parts: list[str] = []
+    current: list[str] = []
+    started = False
+    quoted = False
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if char == "\\":
+            run = 0
+            while index < len(text) and text[index] == "\\":
+                run += 1
+                index += 1
+            if index < len(text) and text[index] == '"':
+                current.append("\\" * (run // 2))
+                if run % 2:
+                    current.append('"')
+                    started = True
+                else:
+                    quoted = not quoted
+                    started = True
+                index += 1
+            else:
+                current.append("\\" * run)
+                started = started or bool(run)
+            continue
+        if char == '"':
+            quoted = not quoted
+            started = True
+        elif char in " \t" and not quoted:
+            if started:
+                parts.append("".join(current))
+                current, started = [], False
+        else:
+            current.append(char)
+            started = True
+        index += 1
+    if started:
+        parts.append("".join(current))
+    return parts
+
+
 def expand_command_env(
     command: str | list[str],
     *,
@@ -53,7 +109,7 @@ def expand_command_env(
 
     Prevents spaces or quotes in environment variable values from altering argument boundaries.
     """
-    parts = shlex.split(command) if isinstance(command, str) else list(command)
+    parts = split_command_line(command) if isinstance(command, str) else list(command)
     return [expand_env(part, missing=missing) for part in parts]
 
 

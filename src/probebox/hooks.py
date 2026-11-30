@@ -12,7 +12,7 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from probebox.targets.base import expand_env
-from probebox.utils import terminate_process_group
+from probebox.utils import exec_in_tree, terminate_process_group
 
 _MINIMAL_ENV_KEYS = ("PATH", "HOME", "TMPDIR", "SystemRoot", "TEMP", "TMP")
 
@@ -244,21 +244,22 @@ async def execute_pre_scenario_hook(
         minimal_env["PROBEBOX_SCENARIO_ID"] = scenario_id
         minimal_env["PROBEBOX_ATTEMPT_ID"] = attempt_id
 
-        proc = await asyncio.create_subprocess_exec(
+        proc, tree = await exec_in_tree(
             *hook.argv,
             cwd=hook.cwd,
             env=minimal_env,
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
-            start_new_session=(os.name != "nt"),
         )
-        pgid = proc.pid if os.name != "nt" else None
         try:
             stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=hook.timeout)
         except BaseException:
-            await terminate_process_group(proc, pgid)
+            await terminate_process_group(proc, tree)
             raise
+        # A hook that returned is done; anything it left running goes with it.
+        if tree.alive:
+            await terminate_process_group(proc, tree)
         elapsed_ms = int((time.perf_counter() - t0) * 1000)
         rc = proc.returncode
         result = {

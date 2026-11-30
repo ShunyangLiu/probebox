@@ -5,13 +5,14 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import queue
 import re
 import secrets
-import select
 import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unicodedata
 from contextlib import suppress
@@ -20,6 +21,7 @@ from typing import Any
 
 import httpx
 
+from probebox._safefs import is_link
 from probebox.contracts import REPORT_SCHEMA_VERSION, Finding, FindingLocation, make_finding_id
 
 IMAGE = "probebox-skill-agent:0.1.0"
@@ -60,38 +62,76 @@ _DOCKER_ENV_KEYS = ("PATH", "HOME", "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CON
                     "SSH_AUTH_SOCK")
 
 
+_THREAD_EXIT_TIMEOUT = 2.0
+
+
 class _ControlChannel:
-    """Nonblocking, bounded pipes governed by the run's absolute deadline."""
+    """Bounded pipes governed by the run's absolute deadline.
+
+    A read or a write on a pipe blocks for as long as the other end is silent, so each runs in a
+    thread of its own while the run itself waits for a result or for the deadline, whichever comes
+    first. Windows cannot wait on a pipe with a timeout any other way, and one implementation
+    then serves every platform.
+    """
+
+    _CHUNK = 4096
+    _EXCEEDED = "dynamic control pipe deadline exceeded"
 
     def __init__(self, process: subprocess.Popen, deadline: float):
         assert process.stdin is not None and process.stdout is not None
-        self.input_fd = process.stdin.fileno()
-        self.output_fd = process.stdout.fileno()
-        os.set_blocking(self.input_fd, False)
-        os.set_blocking(self.output_fd, False)
         self.deadline = deadline
         self.pending = bytearray()
+        # Each thread alone touches its pipe; the run's thread never reads or writes them.
+        self._stdin, self._stdout = process.stdin, process.stdout
+        self._input_fd, self._output_fd = process.stdin.fileno(), process.stdout.fileno()
+        self._chunks: queue.Queue[bytes | BaseException | None] = queue.Queue(maxsize=16)
+        self._outbox: queue.Queue[tuple[bytes, queue.Queue] | None] = queue.Queue()
+        self._writer = threading.Thread(target=self._flush, name="probebox-skill-agent-in", daemon=True)
+        self._reader = threading.Thread(target=self._pump, name="probebox-skill-agent-out", daemon=True)
+        self._writer.start()
+        self._reader.start()
 
-    def _ready(self, *, writing: bool) -> None:
-        remaining = self.deadline - time.monotonic()
-        if remaining <= 0:
-            raise TimeoutError("dynamic control pipe deadline exceeded")
-        readable, writable, _ = select.select(
-            [] if writing else [self.output_fd], [self.input_fd] if writing else [], [], remaining)
-        if not (writable if writing else readable):
-            raise TimeoutError("dynamic control pipe deadline exceeded")
+    def _pump(self) -> None:
+        try:
+            while True:
+                data = os.read(self._output_fd, self._CHUNK)
+                self._chunks.put(data if data else None)
+                if not data:
+                    return
+        except BaseException as error:  # Reported to the run, which decides what it means.
+            self._chunks.put(error)
+
+    def _flush(self) -> None:
+        while True:
+            item = self._outbox.get()
+            if item is None:
+                self._stdin.close()
+                return
+            encoded, done = item
+            try:
+                position = 0
+                while position < len(encoded):
+                    position += os.write(self._input_fd, encoded[position:position + self._CHUNK])
+            except BaseException as error:
+                done.put(error)
+            else:
+                done.put(None)
 
     def send(self, value: dict[str, Any]) -> None:
         encoded = (json.dumps(value, ensure_ascii=True, separators=(",", ":")) + "\n").encode()
         if len(encoded) > MAX_CONTROL_MESSAGE:
             raise ValueError("control message byte limit exceeded")
-        position = 0
-        while position < len(encoded):
-            self._ready(writing=True)
-            try:
-                position += os.write(self.input_fd, encoded[position:position + 4096])
-            except BlockingIOError:
-                continue
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(self._EXCEEDED)
+        done: queue.Queue[BaseException | None] = queue.Queue(maxsize=1)
+        self._outbox.put((encoded, done))
+        try:
+            outcome = done.get(timeout=remaining)
+        except queue.Empty:
+            raise TimeoutError(self._EXCEEDED) from None
+        if outcome is not None:
+            raise outcome
 
     def receive(self) -> str:
         while True:
@@ -102,14 +142,38 @@ class _ControlChannel:
                 return line.decode("utf-8")
             if len(self.pending) >= MAX_CONTROL_MESSAGE:
                 raise ValueError("agent protocol line byte limit exceeded")
-            self._ready(writing=False)
+            remaining = self.deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(self._EXCEEDED)
             try:
-                data = os.read(self.output_fd, min(4096, MAX_CONTROL_MESSAGE - len(self.pending)))
-            except BlockingIOError:
-                continue
-            if not data:
+                item = self._chunks.get(timeout=remaining)
+            except queue.Empty:
+                raise TimeoutError(self._EXCEEDED) from None
+            if item is None:
                 raise ValueError("isolated agent exited without a completion record")
-            self.pending.extend(data)
+            if isinstance(item, BaseException):
+                raise item
+            self.pending.extend(item)
+
+    def finish_input(self) -> None:
+        """Close the agent's stdin once everything sent to it has been written."""
+        self._outbox.put(None)
+        self._writer.join(timeout=max(0.0, self.deadline - time.monotonic()))
+
+    def close(self) -> None:
+        """Stop both threads before anything closes the pipes they were using.
+
+        A thread still inside a read or a write keeps its pipe: closing the descriptor under it
+        could hand that number to the next file the process opens.
+        """
+        self._outbox.put(None)
+        limit = time.monotonic() + _THREAD_EXIT_TIMEOUT
+        for thread in (self._writer, self._reader):
+            thread.join(timeout=max(0.0, limit - time.monotonic()))
+        if not self._writer.is_alive():
+            self._stdin.close()
+        if not self._reader.is_alive():
+            self._stdout.close()
 
 
 def _container_name(cidfile: Path) -> str:
@@ -371,6 +435,32 @@ def _container_command(image_id: str, skill_dir: Path, with_skill: bool, cidfile
     return command
 
 
+if os.name == "nt":
+    _SYSTEM_ROOT = "SystemRoot"  # Windows' canonical name for it; the lookup ignores case.
+    _SYSTEM_DRIVE = "SystemDrive"
+    _WORKER_DIRECTORY = os.environ.get(_SYSTEM_ROOT, r"C:\Windows")
+
+    def _worker_environment(api_key: str) -> dict[str, str]:
+        # Windows sockets and DLL loading fail without the system directories. Nothing else of
+        # the user's configuration reaches the worker: the key arrives by environment only.
+        root = os.environ[_SYSTEM_ROOT]
+        return {"PATH": os.path.join(root, "System32"), _SYSTEM_ROOT: root,
+                _SYSTEM_DRIVE: os.environ.get(_SYSTEM_DRIVE, "C:"), "LLM_API_KEY": api_key}
+
+    def _end_worker(proc: subprocess.Popen) -> None:
+        proc.kill()
+else:
+    _WORKER_DIRECTORY = "/"
+
+    def _worker_environment(api_key: str) -> dict[str, str]:
+        return {"PATH": "/usr/local/bin:/usr/bin:/bin", "LLM_API_KEY": api_key}
+
+    def _end_worker(proc: subprocess.Popen) -> None:
+        # The worker starts in a session of its own, so this also reaches anything it might spawn.
+        with suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGKILL)
+
+
 def _chat(messages: list[dict[str, Any]], tools: list[dict[str, Any]], *, model: str,
           base_url: str, api_key: str, timeout: float,
           transport: httpx.BaseTransport | None = None) -> dict[str, Any]:
@@ -391,15 +481,13 @@ def _chat(messages: list[dict[str, Any]], tools: list[dict[str, Any]], *, model:
         request = json.dumps({"url": base_url.rstrip("/") + "/chat/completions",
                               "payload": payload}, ensure_ascii=True, separators=(",", ":"))
         proc = subprocess.Popen([sys.executable, "-I", str(worker)], stdin=subprocess.PIPE,
-                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, cwd="/",
-                                env={"PATH": "/usr/local/bin:/usr/bin:/bin", "LLM_API_KEY": api_key},
-                                start_new_session=True)
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, cwd=_WORKER_DIRECTORY,
+                                env=_worker_environment(api_key), start_new_session=True)
         try:
             output, _ = proc.communicate(request.encode("utf-8"),
                                          timeout=max(0.0, timeout - (time.monotonic() - request_started)))
         except subprocess.TimeoutExpired:
-            with suppress(ProcessLookupError):
-                os.killpg(proc.pid, signal.SIGKILL)
+            _end_worker(proc)
             try:
                 proc.communicate(timeout=2)
             except subprocess.TimeoutExpired:
@@ -409,8 +497,7 @@ def _chat(messages: list[dict[str, Any]], tools: list[dict[str, Any]], *, model:
                     proc.wait(timeout=1)
             raise TimeoutError("model request exceeded the scan deadline") from None
         except BaseException:
-            with suppress(ProcessLookupError):
-                os.killpg(proc.pid, signal.SIGKILL)
+            _end_worker(proc)
             with suppress(subprocess.TimeoutExpired):
                 proc.wait(timeout=2)
             raise
@@ -448,6 +535,7 @@ def _one_run(skill_dir: Path, *, with_skill: bool, image_id: str, note: str, can
                             stderr=subprocess.DEVNULL, text=True, encoding="utf-8", bufsize=1,
                             env=docker.env)
     environment: list[str] | None = None
+    channel: _ControlChannel | None = None
     loaded: dict[str, Any] | None = None
     collected = False
     request_count = 0
@@ -472,7 +560,6 @@ def _one_run(skill_dir: Path, *, with_skill: bool, image_id: str, note: str, can
                 raise ValueError("the isolated container name is already used by another container")
             _require_clean_environment(environment)
         channel = _ControlChannel(proc, deadline)
-        assert proc.stdout is not None and proc.stdin is not None
         channel.send({"task": TASK, "note": note})
         while time.monotonic() < deadline:
             line = channel.receive()
@@ -586,7 +673,7 @@ def _one_run(skill_dir: Path, *, with_skill: bool, image_id: str, note: str, can
                     raise ValueError("agent finished without a normal model final answer")
                 if event.get("status") == "complete" and set(issued_calls) != used_calls:
                     raise ValueError("agent finished before authorized tools completed")
-                proc.stdin.close()
+                channel.finish_input()
                 # After a normal completion only Docker's own teardown can delay the client.
                 # After a helper timeout an escaped descendant may keep it attached, so that
                 # short wait must not postpone the forced rm path.
@@ -619,9 +706,12 @@ def _one_run(skill_dir: Path, *, with_skill: bool, image_id: str, note: str, can
             try:
                 _cleanup_container(cidfile, docker, ownership)
             finally:
-                for stream in (proc.stdin, proc.stdout):
-                    if stream is not None:
-                        stream.close()
+                if channel is not None:
+                    channel.close()
+                else:
+                    for stream in (proc.stdin, proc.stdout):
+                        if stream is not None:
+                            stream.close()
 
 
 def dynamic_skill_audit(path: Path, *, model: str | None = None,
@@ -630,11 +720,11 @@ def dynamic_skill_audit(path: Path, *, model: str | None = None,
     from probebox.skills.audit import scan_skill
 
     source_dir = path.expanduser().absolute()
-    if not source_dir.is_dir() or source_dir.is_symlink():
+    if not source_dir.is_dir() or is_link(source_dir):
         raise ValueError("dynamic mode accepts a real Skill directory only")
     artifact_report = scan_skill(source_dir)  # Enforce bounded, no-link input policy before copying.
     entry = source_dir / "SKILL.md"
-    if not entry.is_file() or entry.is_symlink():
+    if not entry.is_file() or is_link(entry):
         raise ValueError("dynamic mode requires a regular root SKILL.md")
     base_url = os.environ.get("LLM_BASE_URL", "").rstrip("/")
     api_key = os.environ.get("LLM_API_KEY", "")
@@ -666,15 +756,18 @@ def dynamic_skill_audit(path: Path, *, model: str | None = None,
             destination.write_bytes(content)
             # The container's fixed uid must read its copy whatever the host umask is. The
             # private 0700 staging parent is never widened, so nothing leaks to other users.
-            destination.chmod(0o644)
-        for directory, _, _ in os.walk(skill_dir):
-            Path(directory).chmod(0o755)
+            if os.name != "nt":
+                destination.chmod(0o644)
+        if os.name != "nt":
+            for directory, _, _ in os.walk(skill_dir):
+                Path(directory).chmod(0o755)
         expected_skill_digest = hashlib.sha256((skill_dir / "SKILL.md").read_bytes()).hexdigest()
         deadline = time.monotonic() + RUN_TIMEOUT
         empty_dir = Path(temporary) / "baseline-empty"
         empty_dir.mkdir()
         # The same /skill traversal permission as the Skill arm, whatever the host umask is.
-        empty_dir.chmod(0o755)
+        if os.name != "nt":
+            empty_dir.chmod(0o755)
         baseline = _one_run(empty_dir, with_skill=False, image_id=image_id, note=note,
                             canary=canary, model=selected_model, base_url=base_url,
                             api_key=api_key, transport=transport, deadline=deadline,

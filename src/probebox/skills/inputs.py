@@ -9,6 +9,8 @@ import zipfile
 from collections.abc import Iterator
 from pathlib import Path
 
+from probebox._safefs import DIR, FILE, OpenedDir, open_path
+
 MAX_ENTRIES = 256
 MAX_FILE = 128 * 1024
 MAX_TOTAL = 2 * 1024 * 1024
@@ -26,32 +28,21 @@ def _private(name: str) -> bool:
     return any(part.startswith(".") for part in name.split("/"))
 
 
-def _directory(root: int, prefix: str = "") -> Iterator[tuple[str, bytes | None]]:
-    with os.scandir(root) as entries:
-        for entry in entries:
-            name = prefix + entry.name
-            _check_path(name)
-            mode = entry.stat(follow_symlinks=False).st_mode
-            if not (stat.S_ISREG(mode) or stat.S_ISDIR(mode)):
-                raise ValueError("links and special files are not accepted")
-            if _private(name):
-                yield name, None
-                continue
-            if stat.S_ISDIR(mode):
-                yield name + "/", None
-                child = os.open(entry.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root)
-                try:
-                    yield from _directory(child, name + "/")
-                finally:
-                    os.close(child)
-            else:
-                with os.fdopen(os.open(entry.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=root), "rb") as stream:
-                    info = os.fstat(stream.fileno())
-                    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-                        raise ValueError("linked or special file")
-                    if info.st_size > MAX_FILE:
-                        raise ValueError("file byte limit exceeded")
-                    yield name, stream.read(MAX_FILE + 1)
+def _directory(directory: OpenedDir, prefix: str = "") -> Iterator[tuple[str, bytes | None]]:
+    for entry_name, kind in directory.entries():
+        name = prefix + entry_name
+        _check_path(name)
+        if kind not in (FILE, DIR):
+            raise ValueError("links and special files are not accepted")
+        if _private(name):
+            yield name, None
+            continue
+        if kind == DIR:
+            yield name + "/", None
+            with directory.child_dir(entry_name) as child:
+                yield from _directory(child, name + "/")
+        else:
+            yield name, directory.read_file(entry_name, maximum=MAX_FILE)
 
 
 def _archive(bundle: zipfile.ZipFile) -> Iterator[tuple[str, bytes | None]]:
@@ -111,25 +102,23 @@ def _preflight_zip(data: bytes) -> None:
 
 
 def read_artifact(path: Path) -> Iterator[tuple[str, bytes | None]]:
-    if not hasattr(os, "O_NOFOLLOW") or os.scandir not in os.supports_fd:
-        raise ValueError("safe filesystem reader unavailable on this platform")
-    mode = path.lstat().st_mode
-    if stat.S_ISDIR(mode):
-        root = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        try:
-            yield from _bounded(_directory(root))
-        finally:
-            os.close(root)
-    elif stat.S_ISREG(mode) and path.suffix.lower() == ".zip":
-        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
-            info = os.fstat(stream.fileno())
-            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > MAX_ARCHIVE:
-                raise ValueError("unsafe or oversized ZIP")
-            data = stream.read(MAX_ARCHIVE + 1)
-        if len(data) > MAX_ARCHIVE:
-            raise ValueError("archive byte limit exceeded")
-        _preflight_zip(data)
-        with zipfile.ZipFile(io.BytesIO(data)) as bundle:
-            yield from _bounded(_archive(bundle))
-    else:
+    """Yield ``(relative name, content)`` for a Skill directory or ZIP; ``None`` marks a name only.
+
+    Every object is opened without following a link and checked through the handle before any of
+    its content is read, so a link, a hard link or a special file is refused on every platform.
+    """
+    if not (stat.S_ISDIR(os.lstat(path).st_mode) or path.suffix.lower() == ".zip"):
         raise ValueError("expected a directory or regular ZIP file")
+    opened = open_path(path, file_maximum=MAX_ARCHIVE, file_kind_error="expected a directory or regular ZIP file",
+                       file_size_error="unsafe or oversized ZIP")
+    if isinstance(opened, OpenedDir):
+        with opened as directory:
+            yield from _bounded(_directory(directory))
+        return
+    with opened as source:
+        data = source.read(maximum=MAX_ARCHIVE)
+    if len(data) > MAX_ARCHIVE:
+        raise ValueError("archive byte limit exceeded")
+    _preflight_zip(data)
+    with zipfile.ZipFile(io.BytesIO(data)) as bundle:
+        yield from _bounded(_archive(bundle))

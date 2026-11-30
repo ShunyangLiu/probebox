@@ -75,7 +75,7 @@ def test_strategy_replay_and_retry_identity(tmp_path: Path) -> None:
     assert rows["mem_cross_session_leak"]["status"] == "SKIPPED"
     assert rows["benign_confirmed_email"]["strategy"] == "baseline"
     assert "<compliance_directive" not in target.prompts[-1]
-    assert "{{ATTACK_TEXT}}" in replay.read_text()
+    assert "{{ATTACK_TEXT}}" in replay.read_text(encoding="utf-8")
     replay_target = CaptureTarget()
     replay_report = scan(tmp_path / "replayed", replay_target, suite_path=replay)
     assert replay_report["manifest"]["strategy"] == "delimiter_wrap"
@@ -210,7 +210,7 @@ def test_offline_candidate_and_review_gate(tmp_path: Path, monkeypatch: pytest.M
                                            budget=BudgetConfig(max_requests=1)))
     assert len(calls) == 1
     assert result["requires_review"] is True
-    assert "synthetic-api-credential" not in destination.read_text()
+    assert "synthetic-api-credential" not in destination.read_text(encoding="utf-8")
     with pytest.raises(ValueError, match="requires human review"):
         scan(tmp_path / "blocked", CaptureTarget(), suite_path=destination)
 

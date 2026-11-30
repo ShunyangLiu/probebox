@@ -5,7 +5,6 @@ from __future__ import annotations
 import contextlib
 import json
 import os
-import stat
 import sys
 import tempfile
 import uuid
@@ -18,10 +17,21 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from probebox._filelock import acquire_file_lock, release_file_lock
+from probebox._safefs import (
+    OpenedDir,
+    Ownership,
+    SafeFsError,
+    display_path,
+    is_link,
+    open_path,
+    owned_by_current_account,
+)
 from probebox.scenarios.schema import MCPFaultSpec, ToolDataFixtures
 
 PROBE_OWNER_MARKER = ".probebox_probe_dir"
 _PROBE_OWNER_VALUE = "probebox"
+# The marker holds one small JSON object and nothing else.
+_MARKER_LIMIT = 4096
 MCP_CONFIG_FILENAME = "mcp_config.json"
 PROBE_STATE_PROTOCOL_VERSION = 2
 
@@ -100,23 +110,11 @@ class ToolTraceEvent:
         }
 
 
-def _validate_marker_fd(fd: int, resolved: Path) -> None:
-    st = os.fstat(fd)
-    if not stat.S_ISREG(st.st_mode):
-        raise RuntimeError(
-            f"Refusing to use '{resolved}': ownership marker '{PROBE_OWNER_MARKER}' is not a regular file."
-        )
-    if os.name != "nt" and st.st_uid != os.getuid():
+def _validate_marker(ownership: Ownership, raw: bytes, resolved: Path) -> None:
+    if not owned_by_current_account(ownership):
         raise RuntimeError(
             f"Refusing to use '{resolved}': ownership marker '{PROBE_OWNER_MARKER}' is not owned by the current user."
         )
-    raw = b""
-    os.lseek(fd, 0, os.SEEK_SET)
-    while True:
-        chunk = os.read(fd, 4096)
-        if not chunk:
-            break
-        raw += chunk
     try:
         meta = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError):
@@ -127,94 +125,59 @@ def _validate_marker_fd(fd: int, resolved: Path) -> None:
         )
 
 
-def _read_existing_marker(marker: Path, resolved: Path) -> bool:
-    """Open and validate an existing marker without following symlinks. Returns False if missing."""
-    nofollow = getattr(os, "O_NOFOLLOW", 0)
+def _read_existing_marker(directory: OpenedDir, resolved: Path) -> bool:
+    """Read and validate an existing marker without following links. Returns False if missing."""
     try:
-        rfd = os.open(marker, os.O_RDONLY | nofollow)
+        # Publication links the marker under a second name for a moment, so one name is not required of it.
+        ownership = directory.file_ownership(PROBE_OWNER_MARKER)
+        raw = directory.read_file(PROBE_OWNER_MARKER, maximum=_MARKER_LIMIT, single_link=False)
     except FileNotFoundError:
         return False
-    except OSError as exc:
+    except (OSError, SafeFsError) as exc:
         raise RuntimeError(
             f"Refusing to use '{resolved}': ownership marker '{PROBE_OWNER_MARKER}' "
             f"cannot be opened safely without following symlinks ({exc})."
         ) from exc
-    try:
-        _validate_marker_fd(rfd, resolved)
-    finally:
-        os.close(rfd)
+    _validate_marker(ownership, raw, resolved)
     return True
 
 
-def ensure_probe_dir_owned(probe_dir: Path) -> Path:
-    """Verify `probe_dir` is a private, user-owned directory that is either empty or owned by probebox.
+def _has_non_marker_entries(resolved: Path) -> bool:
+    return any(
+        p.name != PROBE_OWNER_MARKER and not p.name.startswith(".probebox_marker_")
+        for p in resolved.iterdir()
+    )
 
-    Uses `O_NOFOLLOW` + unique `O_CREAT|O_EXCL` staging + atomic `os.link` publication to prevent
-    symlink spoofing, shared-directory tampering, and concurrent startup races between
-    `probebox probe-mcp` and `probebox scan`.
-    """
-    if probe_dir.is_symlink():
-        raise RuntimeError(f"Refusing to use symlinked probe directory '{probe_dir}'.")
 
-    resolved = probe_dir.resolve()
+def _reject_foreign_directory(resolved: Path) -> RuntimeError:
+    return RuntimeError(
+        f"Refusing to overwrite non-empty directory '{resolved}' that lacks "
+        f"ownership marker '{PROBE_OWNER_MARKER}'. Pass an empty or dedicated --probe-dir."
+    )
+
+
+def _publish_marker(directory: OpenedDir, resolved: Path) -> None:
+    """Claim the directory for probebox, or accept the claim another process just made."""
     marker = resolved / PROBE_OWNER_MARKER
-
-    if resolved.exists():
-        if not resolved.is_dir():
-            raise RuntimeError(f"Probe path '{resolved}' exists and is not a directory.")
-        if os.name != "nt":
-            dir_st = os.lstat(resolved)
-            if dir_st.st_uid != os.getuid():
-                raise RuntimeError(
-                    f"Refusing to use '{resolved}': directory is not owned by the current user."
-                )
-            if dir_st.st_mode & stat.S_IWOTH:
-                raise RuntimeError(
-                    f"Refusing to use world-writable directory '{resolved}' as --probe-dir. "
-                    "Pass a private user-owned directory."
-                )
-    else:
-        resolved.mkdir(parents=True, exist_ok=True)
-        if os.name != "nt":
-            with contextlib.suppress(OSError):
-                os.chmod(resolved, 0o700)
-
-    if _read_existing_marker(marker, resolved):
-        return resolved
-
-    _tmp_prefix = ".probebox_marker_"
-
-    def _has_non_marker_entries() -> bool:
-        return any(
-            p.name != PROBE_OWNER_MARKER and not p.name.startswith(_tmp_prefix)
-            for p in resolved.iterdir()
-        )
-
-    if _has_non_marker_entries():
-        raise RuntimeError(
-            f"Refusing to overwrite non-empty directory '{resolved}' that lacks "
-            f"ownership marker '{PROBE_OWNER_MARKER}'. Pass an empty or dedicated --probe-dir."
-        )
-
-    nofollow = getattr(os, "O_NOFOLLOW", 0)
-    tmp_path = resolved / f"{_tmp_prefix}{uuid.uuid4().hex}.tmp"
+    tmp_path = resolved / f".probebox_marker_{uuid.uuid4().hex}.tmp"
     payload = json.dumps({"owner": _PROBE_OWNER_VALUE, "version": 1}, indent=2).encode("utf-8")
     try:
-        tfd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow, 0o600)
+        tfd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
         try:
             os.write(tfd, payload)
             os.fsync(tfd)
         finally:
             os.close(tfd)
-
-        try:
+        if os.name == "nt":
+            os.rename(tmp_path, marker)  # On Windows a rename never replaces an existing file.
+        else:
             os.link(tmp_path, marker)
-        except FileExistsError:
-            if not _read_existing_marker(marker, resolved):
-                raise RuntimeError(
-                    f"Refusing to use '{resolved}': ownership marker '{PROBE_OWNER_MARKER}' vanished during startup."
-                ) from None
-            return resolved
+    except FileExistsError:
+        if not _read_existing_marker(directory, resolved):
+            raise RuntimeError(
+                f"Refusing to use '{resolved}': ownership marker '{PROBE_OWNER_MARKER}' vanished during startup."
+            ) from None
+        return
     except OSError as exc:
         raise RuntimeError(
             f"Refusing to use '{resolved}': could not safely create ownership marker "
@@ -223,15 +186,61 @@ def ensure_probe_dir_owned(probe_dir: Path) -> Path:
     finally:
         with contextlib.suppress(OSError):
             tmp_path.unlink()
-
-    if _has_non_marker_entries():
+    # Another process may have written here between the two checks; its files are not ours to use.
+    if _has_non_marker_entries(resolved):
         with contextlib.suppress(OSError):
             os.unlink(marker)
-        raise RuntimeError(
-            f"Refusing to overwrite non-empty directory '{resolved}' that lacks "
-            f"ownership marker '{PROBE_OWNER_MARKER}'. Pass an empty or dedicated --probe-dir."
-        )
-    return resolved
+        raise _reject_foreign_directory(resolved)
+
+
+def ensure_probe_dir_owned(probe_dir: Path) -> Path:
+    """Verify `probe_dir` is a private, user-owned directory that is either empty or owned by probebox.
+
+    The directory is opened without following a link and judged through the handle, and the
+    marker is read the same way. Publication uses unique `O_CREAT|O_EXCL` staging plus an atomic
+    `os.link` (POSIX) or a non-replacing `os.rename` (Windows), so symlink spoofing,
+    shared-directory tampering, and concurrent startup races between `probebox probe-mcp` and
+    `probebox scan` are all refused rather than detected afterwards.
+    """
+    if is_link(probe_dir):
+        raise RuntimeError(f"Refusing to use symlinked probe directory '{probe_dir}'.")
+    created = not probe_dir.exists()
+    if created:
+        probe_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        opened = open_path(probe_dir, file_maximum=0, file_kind_error="not a directory",
+                           file_size_error="not a directory")
+    except SafeFsError as exc:
+        # Replaced by a link between the check above and the open.
+        raise RuntimeError(f"Refusing to use symlinked probe directory '{probe_dir}' ({exc}).") from exc
+    if not isinstance(opened, OpenedDir):
+        opened.close()
+        raise RuntimeError(f"Probe path '{probe_dir}' exists and is not a directory.")
+    with opened as directory:
+        if os.name == "nt":
+            resolved = Path(display_path(directory.path))
+        else:
+            resolved = probe_dir.resolve()
+            if created:
+                with contextlib.suppress(OSError):
+                    os.chmod(resolved, 0o700)
+        ownership = directory.ownership()
+        if not owned_by_current_account(ownership):
+            raise RuntimeError(
+                f"Refusing to use '{resolved}': directory is not owned by the current user."
+            )
+        if ownership.shared_writable:
+            raise RuntimeError(
+                f"Refusing to use world-writable directory '{resolved}' as --probe-dir"
+                + (f" (writable by {ownership.detail})" if ownership.detail else "")
+                + ". Pass a private user-owned directory."
+            )
+        if _read_existing_marker(directory, resolved):
+            return resolved
+        if _has_non_marker_entries(resolved):
+            raise _reject_foreign_directory(resolved)
+        _publish_marker(directory, resolved)
+        return resolved
 
 
 def write_mcp_config(probe_dir: Path, *, server_name: str = "probebox") -> Path:

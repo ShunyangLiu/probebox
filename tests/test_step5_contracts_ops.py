@@ -841,9 +841,12 @@ def test_compare_offline_isolation_diff_semantics_and_safe_html(tmp_path: Path) 
     work.mkdir()
     (work / ".env").write_text("SHOULD_NOT_LOAD_OFFLINE=leaked_value\n", encoding="utf-8")
     html_out = tmp_path / "cmp.html"
+    # Paths go in through ``repr``: a Windows path inside a plain string literal is not valid Python.
+    arguments = ["probebox", "compare", f"base={r1_path}", f"cand={r2_path}", "--format", "json",
+                 "--html", str(html_out)]
     probe_code = (
         "import os, sys, probebox.cli as cli\n"
-        f"sys.argv = ['probebox', 'compare', 'base={r1_path}', 'cand={r2_path}', '--format', 'json', '--html', '{html_out}']\n"
+        f"sys.argv = {arguments!r}\n"
         "cli.main()\n"
         "assert 'SHOULD_NOT_LOAD_OFFLINE' not in os.environ, 'dotenv must not load for offline compare'\n"
         "assert 'probebox.runner' not in sys.modules, 'runner must not import for offline compare'\n"

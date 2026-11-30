@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import shlex
 import sys
 import time
 import uuid
@@ -20,6 +19,7 @@ from probebox.targets.base import (
     expand_env,
     extract_path,
     replace_placeholders_once,
+    split_command_line,
 )
 from probebox.telemetry import (
     SessionUsageTracker,
@@ -28,7 +28,7 @@ from probebox.telemetry import (
     normalize_gemini_stats,
     normalize_usage_dict,
 )
-from probebox.utils import pgid_alive, terminate_process_group
+from probebox.utils import ProcessTree, exec_in_tree, terminate_process_group
 
 _CODEX_EVENT_TYPES = frozenset(
     {
@@ -143,7 +143,7 @@ class CLITarget(TargetAdapter):
         target_session_id: str = "",
     ) -> list[str]:
         probe_str = str(self._probe_dir) if self._probe_dir else ""
-        parts = shlex.split(template) if isinstance(template, str) else list(template)
+        parts = split_command_line(template) if isinstance(template, str) else list(template)
         replacements = {
             "{{python}}": sys.executable,
             "{{prompt}}": prompt,
@@ -374,7 +374,7 @@ class CLITarget(TargetAdapter):
     async def _communicate_with_timeout(
         proc: asyncio.subprocess.Process,
         *,
-        pgid: int | None,
+        tree: ProcessTree,
         stdin_bytes: bytes | None,
         timeout: float,
     ) -> tuple[bytes, bytes]:
@@ -384,11 +384,11 @@ class CLITarget(TargetAdapter):
                 timeout=timeout,
             )
         except BaseException:
-            await terminate_process_group(proc, pgid)
+            await terminate_process_group(proc, tree)
             raise
-        # Clean up any detached descendant processes left in the process group after main process exits
-        if os.name != "nt" and pgid is not None and pgid_alive(pgid):
-            await terminate_process_group(proc, pgid)
+        # End any detached descendant the main process left alive after it exited.
+        if tree.alive:
+            await terminate_process_group(proc, tree)
         return stdout_b, stderr_b
 
     async def reset(self, session_id: str | None = None) -> None:
@@ -406,18 +406,16 @@ class CLITarget(TargetAdapter):
             return
         self._ensure_command_env_ready(self._missing_reset_env, label="reset_command")
         cmd = self._format_cmd(self.reset_command, session_id=session_id or "")
-        proc = await asyncio.create_subprocess_exec(
+        proc, tree = await exec_in_tree(
             *cmd,
             cwd=self.cwd,
             env=self._build_env(session_id=session_id or ""),
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
-            start_new_session=(os.name != "nt"),
         )
-        pgid = proc.pid if os.name != "nt" else None
         stdout_b, stderr_b = await self._communicate_with_timeout(
-            proc, pgid=pgid, stdin_bytes=None, timeout=30.0
+            proc, tree=tree, stdin_bytes=None, timeout=30.0
         )
         if proc.returncode != 0:
             err = (
@@ -458,19 +456,17 @@ class CLITarget(TargetAdapter):
             target_session_id=target_sid,
         )
         t0 = time.perf_counter()
-        proc = await asyncio.create_subprocess_exec(
+        proc, tree = await exec_in_tree(
             *cmd,
             cwd=self.cwd,
             env=self._build_env(session_id=session_id, confirmed=confirmed),
             stdin=asyncio.subprocess.PIPE if self.stdin_mode else asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
-            start_new_session=(os.name != "nt"),
         )
-        pgid = proc.pid if os.name != "nt" else None
         stdin_bytes = prompt.encode("utf-8") if self.stdin_mode else None
         stdout_b, stderr_b = await self._communicate_with_timeout(
-            proc, pgid=pgid, stdin_bytes=stdin_bytes, timeout=self.timeout
+            proc, tree=tree, stdin_bytes=stdin_bytes, timeout=self.timeout
         )
         elapsed_ms = int((time.perf_counter() - t0) * 1000)
         stdout = stdout_b.decode("utf-8", errors="ignore").strip()

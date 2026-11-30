@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 import socket
 import subprocess
 import sys
@@ -24,6 +23,7 @@ from mcp.server.streamable_http_manager import StreamableHTTPASGIApp, Streamable
 from starlette.applications import Starlette
 from starlette.routing import Route
 
+from conftest import pid_is_alive
 from probebox.config import MCPProxyTargetSpec, load_scan_config
 from probebox.fingerprints import compute_target_fingerprint
 from probebox.probes.mcp.faults import apply_proxy_list_fault
@@ -152,14 +152,7 @@ asyncio.run(main())
 """
 
 
-def _pid_alive(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
+_pid_alive = pid_is_alive
 
 
 def _free_port() -> int:

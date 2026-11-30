@@ -36,7 +36,7 @@ import uvicorn
 from anyio.streams.text import TextReceiveStream
 from mcp import ClientSession
 from mcp.client.sse import sse_client
-from mcp.client.stdio import StdioServerParameters, stdio_client
+from mcp.client.stdio import StdioServerParameters
 from mcp.client.streamable_http import streamable_http_client
 from mcp.server.lowlevel import NotificationOptions, Server
 from mcp.server.models import InitializationOptions
@@ -74,7 +74,7 @@ from probebox.probes.mcp.server import _LOOPBACK_HOSTS, MCPTransport, _build_tra
 from probebox.probes.mcp.tools import catalog_signature
 from probebox.probes.probe_state import ProbeState, ToolTraceEvent, ensure_probe_dir_owned
 from probebox.targets.base import expand_env
-from probebox.utils import terminate_process_group
+from probebox.utils import ProcessTree, adopt_tree, terminate_process_group, tree_spawn_options
 
 logger = logging.getLogger(__name__)
 
@@ -232,12 +232,11 @@ async def _reaping_stdio_client(
     *,
     errlog: Any = sys.stderr,
 ) -> AsyncIterator[tuple[Any, Any]]:
-    """Stdio MCP client that ALWAYS reaps the entire POSIX process group (including grandchildren)."""
-    if sys.platform == "win32":
-        async with stdio_client(server, errlog=errlog) as streams:
-            yield streams
-        return
+    """Stdio MCP client that ALWAYS reaps the entire process tree (including grandchildren).
 
+    The library's own client only ends the direct child. Here the upstream is started in a tree
+    of its own on every platform: a session and process group on POSIX, a job on Windows.
+    """
     read_stream_writer, read_stream = anyio.create_memory_object_stream[SessionMessage | Exception](0)
     write_stream, write_stream_reader = anyio.create_memory_object_stream[SessionMessage](0)
     process = await anyio.open_process(
@@ -245,9 +244,15 @@ async def _reaping_stdio_client(
         env=server.env,
         cwd=server.cwd,
         stderr=errlog,
-        start_new_session=True,
+        **tree_spawn_options(),
     )
-    pgid = process.pid
+    try:
+        tree: ProcessTree | None = adopt_tree(process)
+    except BaseException:
+        # The upstream was ended because it could not be bound to a tree; reap it too.
+        with contextlib.suppress(Exception):
+            await process.aclose()
+        raise
 
     async def _stdout_reader() -> None:
         assert process.stdout is not None
@@ -298,16 +303,16 @@ async def _reaping_stdio_client(
             with anyio.CancelScope(shield=True):
                 read_stream.close()
                 write_stream.close()
-                # Close stdin, kill the entire POSIX process group, and reap the direct child immediately
+                # Close stdin, end the entire tree, and reap the direct child immediately.
                 if process.stdin is not None:
                     with contextlib.suppress(Exception):
                         await process.stdin.aclose()
                 with contextlib.suppress(Exception):
-                    await terminate_process_group(None, pgid, term_timeout=1.0, kill_timeout=1.0)
+                    await terminate_process_group(None, tree, term_timeout=1.0, kill_timeout=1.0)
                 with contextlib.suppress(Exception):
                     await asyncio.wait_for(process.wait(), timeout=2.0)
                 with contextlib.suppress(Exception):
-                    await terminate_process_group(None, pgid, term_timeout=0.5, kill_timeout=0.5)
+                    await terminate_process_group(None, tree, term_timeout=0.5, kill_timeout=0.5)
                 with contextlib.suppress(Exception):
                     await process.aclose()
                 for stream in (read_stream_writer, write_stream_reader):

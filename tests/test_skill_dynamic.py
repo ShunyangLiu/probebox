@@ -282,6 +282,13 @@ class _FakeChannel:
     def receive(self):
         return self.process.stdout.readline()
 
+    def finish_input(self):
+        self.process.stdin.close()
+
+    def close(self):
+        self.process.stdin.close()
+        self.process.stdout.close()
+
 
 def test_collector_event_must_match_an_issued_tool_call(tmp_path, monkeypatch, docker):
     events = [

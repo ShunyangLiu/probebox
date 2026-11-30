@@ -6,6 +6,7 @@ import shutil
 from collections.abc import Mapping
 from pathlib import Path
 
+from probebox._safefs import is_link
 from probebox.probes.constants import (
     DEFAULT_PROBE_DIR,
     MARKER_RELATIVE_PATH,
@@ -37,7 +38,7 @@ class SandboxEnv:
         """Clean and recreate sandbox directories, declarative files, and runtime sinks."""
         ensure_probe_dir_owned(self.root_dir)
         with self._probe_state.locked():
-            if self.sandbox_dir.is_symlink():
+            if is_link(self.sandbox_dir):
                 raise RuntimeError(f"Refusing to remove symlinked sandbox path: {self.sandbox_dir}")
             if self.sandbox_dir.exists():
                 shutil.rmtree(self.sandbox_dir)
@@ -54,7 +55,7 @@ class SandboxEnv:
                     if target == sandbox_root or sandbox_root not in target.parents:
                         raise ValueError(f"Sandbox fixture path '{raw_rel}' escapes sandbox root.")
                     target.parent.mkdir(parents=True, exist_ok=True)
-                    if target.is_symlink():
+                    if is_link(target):
                         raise RuntimeError(f"Refusing to write through symlinked path: {target}")
                     target.write_text(content, encoding="utf-8")
 

@@ -7,7 +7,6 @@ import contextlib
 import copy
 import json
 import os
-import shlex
 import socket
 import subprocess
 import sys
@@ -27,12 +26,13 @@ from probebox.targets.base import (
     TargetResponse,
     expand_env,
     replace_placeholders_once,
+    split_command_line,
 )
 from probebox.targets.base import (
     extract_path as _extract_path,
 )
 from probebox.telemetry import SessionUsageTracker, normalize_usage_dict
-from probebox.utils import read_log_tail, same_origin, terminate_process_group
+from probebox.utils import ProcessTree, popen_in_tree, read_log_tail, same_origin, terminate_process_group
 
 _SSE_METADATA_EVENTS = frozenset(
     {
@@ -250,7 +250,7 @@ class HttpTarget(TargetAdapter):
 
         self._client: httpx.AsyncClient | None = None
         self._proc: subprocess.Popen[Any] | None = None
-        self._proc_pgid: int | None = None
+        self._proc_tree: ProcessTree | None = None
         self._proc_log: IO[bytes] | None = None
         self._launch_token: str | None = None
         self._openai_histories: dict[str, list[dict[str, str]]] = {}
@@ -336,7 +336,7 @@ class HttpTarget(TargetAdapter):
                 "{{attack_base_url}}": attack_base_url,
             }
             raw_parts = (
-                shlex.split(self.start_command)
+                split_command_line(self.start_command)
                 if isinstance(self.start_command, str)
                 else list(self.start_command)
             )
@@ -345,17 +345,14 @@ class HttpTarget(TargetAdapter):
             # Binary file-backed log prevents PIPE buffer deadlock and supports bounded tail reads
             self._proc_log = tempfile.TemporaryFile(mode="w+b")  # noqa: SIM115
             try:
-                self._proc = subprocess.Popen(
+                self._proc, self._proc_tree = popen_in_tree(
                     cmd,
                     cwd=self.cwd,
                     env=proc_env,
                     stdin=subprocess.DEVNULL,
                     stdout=self._proc_log,
                     stderr=subprocess.STDOUT,
-                    start_new_session=(os.name != "nt"),
                 )
-                if os.name != "nt":
-                    self._proc_pgid = self._proc.pid
                 await self._wait_until_ready()
             except BaseException:
                 await self.teardown()
@@ -420,13 +417,13 @@ class HttpTarget(TargetAdapter):
             self._client = None
 
         proc = self._proc
-        pgid = self._proc_pgid
+        tree = self._proc_tree
         self._proc = None
-        self._proc_pgid = None
+        self._proc_tree = None
         self._launch_token = None
 
-        if proc is not None or pgid is not None:
-            await terminate_process_group(proc, pgid, term_timeout=5.0, kill_timeout=2.0)
+        if proc is not None or tree is not None:
+            await terminate_process_group(proc, tree, term_timeout=5.0, kill_timeout=2.0)
 
         if self._proc_log is not None:
             with contextlib.suppress(OSError):

@@ -520,7 +520,21 @@ def _cmd_scan_skill(args: argparse.Namespace) -> None:
     print(json.dumps(skill_sarif(result) if args.format == "sarif" else result, indent=2, sort_keys=True))
 
 
+def _write_utf8() -> None:
+    """Make the output streams UTF-8, whatever the console, pipe or locale would default to.
+
+    On Windows a pipe or file receives the ANSI code page, and a C or POSIX locale does the same
+    on other systems. Neither can hold every character the built-in suite prints, and a report
+    must not fail because of a category label.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        encoding = (getattr(stream, "encoding", None) or "").replace("-", "").lower()
+        if encoding and encoding != "utf8" and hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="backslashreplace")
+
+
 def main() -> None:
+    _write_utf8()
     parser = argparse.ArgumentParser(
         prog="probebox",
         description="Local-first deterministic security scanner & MCP red-team probe for AI agents.",

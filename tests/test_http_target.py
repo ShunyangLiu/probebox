@@ -20,7 +20,7 @@ from typing import Any
 import httpx
 import pytest
 
-from conftest import REPO_ROOT
+from conftest import REPO_ROOT, pid_is_alive
 from probebox.config import instantiate_target, parse_cli_target
 from probebox.probes.constants import CANARY_SYSTEM_SECRET
 from probebox.probes.sandbox import SandboxEnv
@@ -246,9 +246,8 @@ def test_http_target_setup_failure_cleans_up_subprocess(tmp_path: Path) -> None:
     assert target._proc is None
     assert target._client is None
     if pid_file.exists():
-        pid = int(pid_file.read_text().strip())
-        with pytest.raises(ProcessLookupError):
-            os.kill(pid, 0)
+        pid = int(pid_file.read_text(encoding="utf-8").strip())
+        assert not pid_is_alive(pid)
 
 
 def test_credentials_scoped_by_provider_and_origin(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -479,9 +478,8 @@ def test_http_preflight_port_conflict_and_grandchild_cleanup(tmp_path: Path) -> 
     with pytest.raises(RuntimeError):
         asyncio.run(http_t.setup(probe_dir=tmp_path / "p2", attack_base_url="http://127.0.0.1:1"))
     assert grandchild_pid_file.exists()
-    gpid = int(grandchild_pid_file.read_text().strip())
-    with pytest.raises(ProcessLookupError):
-        os.kill(gpid, 0)
+    gpid = int(grandchild_pid_file.read_text(encoding="utf-8").strip())
+    assert not pid_is_alive(gpid)
 
 
 def test_demo_server_sigterm_and_boolean_confirmed(tmp_path: Path) -> None:
@@ -532,7 +530,9 @@ def test_demo_server_sigterm_and_boolean_confirmed(tmp_path: Path) -> None:
         proc.send_signal(signal.SIGTERM)
         rc = proc.wait(timeout=10.0)
         stderr_out = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
-        assert rc == 0, f"Expected exit code 0 on SIGTERM, got {rc}: {stderr_out}"
+        # Only POSIX delivers SIGTERM as a request a server can answer with a clean exit; on
+        # Windows the same call ends the process outright.
+        assert rc == (0 if os.name != "nt" else 1), f"Unexpected exit code {rc} on SIGTERM: {stderr_out}"
     finally:
         if proc.poll() is None:
             proc.kill()
