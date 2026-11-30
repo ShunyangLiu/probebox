@@ -1049,7 +1049,7 @@ def test_cli_discloses_what_dynamic_mode_sends_before_starting(capsys, tmp_path,
 
 def test_cli_dynamic_help_discloses_everything_that_is_sent():
     completed = subprocess.run([sys.executable, "-m", "probebox.cli", "scan-skill", "--help"],
-                               capture_output=True, text=True, timeout=60, cwd="/")
+                               capture_output=True, text=True, encoding="utf-8", timeout=60, cwd="/")
     assert completed.returncode == 0
     # The same three kinds of data as the stderr notice, README and report limitations. argparse
     # wraps the text to the terminal width, so compare with the whitespace normalised.
@@ -1066,7 +1066,7 @@ def test_acceptance_script_refuses_optimized_python(tmp_path):
     environment = {key: value for key, value in os.environ.items()
                    if not key.startswith(("DOCKER_", "LLM_")) and key != "PYTHONOPTIMIZE"}
     completed = subprocess.run([sys.executable, "-O", str(ACCEPTANCE), "--output", str(output)],
-                               capture_output=True, text=True, timeout=60, env=environment, cwd="/")
+                               capture_output=True, text=True, encoding="utf-8", timeout=60, env=environment, cwd="/")
     assert completed.returncode != 0 and "refuses optimized Python mode" in completed.stderr
     assert not output.exists()
 

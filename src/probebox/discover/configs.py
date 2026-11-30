@@ -97,6 +97,8 @@ def load_json(data: bytes, *, comments: bool = False) -> Any:
     text = decode(data)
     try:
         return json.loads(_without_comments(text) if comments else text)
+    except RecursionError as error:
+        raise Invalid("nested-too-deeply") from error
     except json.JSONDecodeError as error:
         # Only the position is reported: the message quotes the document.
         raise Invalid(f"invalid-json-line-{error.lineno}") from error
@@ -153,6 +155,8 @@ def parse_codex_toml(data: bytes) -> Parsed:
     """Codex CLI's ``~/.codex/config.toml``: ``[mcp_servers.<name>]`` tables."""
     try:
         document = tomllib.loads(decode(data))
+    except RecursionError as error:
+        raise Invalid("nested-too-deeply") from error
     except tomllib.TOMLDecodeError as error:
         raise Invalid("invalid-toml") from error
     return _entries(document.get("mcp_servers", {}), "mcp_servers", "mcp-servers-not-a-table")

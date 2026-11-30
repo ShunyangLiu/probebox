@@ -97,7 +97,7 @@ def test_cli_static_mode_never_executes_sample_scripts(tmp_path):
     marker = tmp_path / "executed"
     (tmp_path / "untrusted.py").write_text(f"open({str(marker)!r}, 'w').close()\n")
     command = [sys.executable, "-m", "probebox.cli", "scan-skill", str(tmp_path)]
-    result = subprocess.run(command, capture_output=True, text=True, check=True)
+    result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", check=True)
     assert json.loads(result.stdout)["report_type"] == "skill_audit"
     assert not marker.exists()
 

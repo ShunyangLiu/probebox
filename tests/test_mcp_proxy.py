@@ -862,7 +862,7 @@ async def test_proxy_cli_stdio_roundtrip_and_config_yaml_loading(tmp_path: Path)
     proc = subprocess.run(
         [sys.executable, "-m", "probebox.cli", "proxy-mcp", "--help"],
         capture_output=True,
-        text=True,
+        text=True, encoding="utf-8",
     )
     assert proc.returncode == 0
     assert "--mode" in proc.stdout
@@ -1165,7 +1165,7 @@ async def test_step6_astra_security_and_lifecycle_regressions(
     proc_bad = subprocess.run(
         [sys.executable, "-m", "probebox.cli", "proxy-mcp", "--policy", str(bad_yaml), "--", sys.executable],
         capture_output=True,
-        text=True,
+        text=True, encoding="utf-8",
     )
     assert proc_bad.returncode == 2
 

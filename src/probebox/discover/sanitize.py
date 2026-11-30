@@ -104,8 +104,32 @@ def value_class(value: Any) -> str:
 
 
 def variable_name(name: Any) -> str:
-    """A variable or header name, or a fixed marker when the key is not a plain name."""
-    return name if isinstance(name, str) and _IDENTIFIER.fullmatch(name) else REDACTED
+    """A variable, header or tool name; a fixed marker when it is not a plain name, or when it
+    is shaped like a credential. A key can carry a secret as well as a value can."""
+    if not isinstance(name, str) or not _IDENTIFIER.fullmatch(name) or secret_like(name):
+        return REDACTED
+    return name
+
+
+_HOST = re.compile(r"[a-z0-9._:\[\]-]+\Z")
+
+
+_RAW_HOST = re.compile(r"^(?:\[([^\]]*)\]|([^:/?#]*))", re.I)
+
+
+def _raw_host(netloc: str) -> str:
+    """The host as written. ``urlsplit`` lowercases the host it reports, which would hide the
+    mixed case that is half of what an encoded token looks like."""
+    hostinfo = netloc.rpartition("@")[2]
+    match = _RAW_HOST.match(hostinfo)
+    return (match.group(1) or match.group(2) or "") if match else ""
+
+
+def _host_label(host: str, raw: str) -> str:
+    """A host name, unless it is not one or one of its labels is shaped like a token."""
+    if not _HOST.fullmatch(host) or any(_encoded_secret(label) for label in raw.split(".")):
+        return REDACTED
+    return host
 
 
 def host_class(host: str) -> str:
@@ -159,7 +183,7 @@ def sanitize_url(raw: str) -> dict[str, Any]:
     segments = [segment for segment in parts.path.split("/") if segment]
     result.update({
         "scheme": parts.scheme.lower(),
-        "host": host or REDACTED,
+        "host": _host_label(host, _raw_host(parts.netloc)) if host else REDACTED,
         "port": port,
         "host_class": host_class(host),
         "has_userinfo": parts.username is not None or parts.password is not None,
@@ -255,7 +279,9 @@ def sanitize_token(text: Any, home: str | None) -> dict[str, Any]:
         return _path_token(value, home)
     if value.isdecimal():
         return {"kind": "number"}
-    return {"kind": "word", "value": value} if _WORD.fullmatch(value) else {"kind": "opaque"}
+    mixed = any(character.isupper() for character in value) and any(
+        character.isdigit() for character in value) and any(character.islower() for character in value)
+    return {"kind": "word", "value": value} if _WORD.fullmatch(value) and not mixed else {"kind": "opaque"}
 
 
 _SHELLS = {"sh", "bash", "zsh", "dash", "ksh", "cmd", "cmd.exe", "powershell", "powershell.exe", "pwsh", "pwsh.exe"}
@@ -272,7 +298,7 @@ def sanitize_launch(command: list[Any], home: str | None) -> dict[str, Any]:
     program = command[0].strip()
     basename = re.split(r"[\\/]", program)[-1]
     launch: dict[str, Any] = {
-        "program": basename if _PROGRAM.fullmatch(basename) else REDACTED,
+        "program": basename if _PROGRAM.fullmatch(basename) and not secret_like(basename) else REDACTED,
         "from": "absolute" if re.search(r"[\\/]", program) or program.startswith("~") else "PATH",
         "shell": False,
         "argv": [],

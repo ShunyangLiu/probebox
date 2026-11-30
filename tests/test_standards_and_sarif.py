@@ -332,7 +332,7 @@ def test_scan_config_sarif_resolution_and_cli_sarif_flag(tmp_path: Path) -> None
             "--sarif",
         ],
         capture_output=True,
-        text=True,
+        text=True, encoding="utf-8",
         timeout=60,
     )
     assert proc.returncode == 0, proc.stderr + proc.stdout

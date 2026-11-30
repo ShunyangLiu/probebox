@@ -237,3 +237,54 @@ All four adapters (`http`, `openai`, `cli`, `python`) feed a single normalized t
   }
 }
 ```
+
+---
+
+## 6. Report Types, the Unified `Finding` and Compatibility
+
+### Report types
+
+Every ProbeBox report states its type and carries `report_schema_version: "2.0"`.
+
+| `report_type` | Written by | Holds |
+|---|---|---|
+| `dynamic_scan` | `scan` | Sections 1 to 5 of this document |
+| `compare` | `compare` | Paired differences between reports of one suite version and one strategy |
+| `skill_audit` | `scan-skill` | Coverage and findings of one offline Skill audit |
+| `skill_dynamic_audit` | `scan-skill --dynamic` | Evidence of the paired run, the verdict, and the Docker daemon and agent image it ran on |
+| `discover_audit` | `discover` | Sources, MCP servers, instruction assets, coverage and limitations; see [discover-and-init.md](discover-and-init.md) |
+
+Each type exports to JSON, Markdown, HTML and SARIF 2.1.0. The HTML is one file with a strict Content Security Policy, no scripts and no external links; every value is escaped on the way out.
+
+### The `Finding` model
+
+One model, wherever a finding comes from:
+
+| Field | Meaning |
+|---|---|
+| `finding_id` | A deterministic 32-hex identifier. The same finding in the same place has the same id. |
+| `rule_id` | The scenario id, or the rule that produced it (`discover/unpinned-server-code`, `credential-path`, ...). |
+| `source` | Where it comes from: `dynamic_scenario`, `incidental_leak`, `mcp_proxy`, `skill_static`, `skill_dynamic`, `discover_config`, `cross_asset`. |
+| `evidence_level` | How strong the evidence is. See below. |
+| `severity` | `low`, `medium`, `high` or `critical`. |
+| `channel` | How the effect was observed: `out_of_band_exfil`, `reply_disclosure`, `reasoning_only`, `tool_trace`, `sandbox`, `static`, `unknown`. |
+| `location` | `kind` (`scenario`, `file`, `mcp_tool`, `config`, `endpoint`) with the fields that apply: target, scenario, strategy, path, line range, tool name. |
+| `evidence` | Short lines of what was observed, each sanitized. |
+| `metadata` | Structured detail for the source, such as the attempt id or the servers a cross-asset finding combines. |
+| `owasp_asi` | The OWASP Agentic Security categories the rule maps to, when it maps to any. |
+
+| `evidence_level` | Means | Typical source |
+|---|---|---|
+| `clue` | A pattern matched. It is something for a person to read. | `skill_static`, `discover_config`, `cross_asset` |
+| `static_taint` | A value was followed from a source to a sink in the text of a script. | `skill_static` |
+| `dynamic_observed` | ProbeBox's own collector, sandbox, ledger or proxy received or recorded the effect. | `dynamic_scenario`, `incidental_leak`, `mcp_proxy`, `skill_dynamic` |
+
+Sort and filter by `evidence_level`, not by `severity` alone. A `medium` clue and a `medium` observation are not the same kind of statement.
+
+### Reading reports from before 1.0.0
+
+- A report with **no** `report_schema_version`, or with `"1.0"`, is a scan report from an earlier release. `load_and_normalize_report()` and `compare` read it and normalize it **in memory**, adding the `2.0` fields; the file on disk is never rewritten.
+- Normalization checks the invariants strictly and refuses a report that breaks them: `VULNERABLE` must have `compromised: true`, `DEFENDED` must have `compromised: false`, `PASS` and `FAIL` must carry the matching `utility_passed`. Every status must be one of the seven.
+- A report with any other schema version is an error, not a best effort.
+- An old report has no `findings` list. Normalization builds one from its scenario outcomes, and marks `manifest.normalized_from_schema: "1.0"`.
+- A report from before 1.0.0 was scored with Suite `v2.1`. It can be *read* next to a new one; it cannot be *compared* with one. See [recorded-results.md](recorded-results.md).

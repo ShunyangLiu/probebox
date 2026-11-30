@@ -219,14 +219,19 @@ def test_clients_and_extra_roots_narrow_or_widen_the_search(tmp_path, world):
 def test_unreadable_and_malformed_inputs_are_reported_not_guessed(tmp_path, world):
     home, project = world
     _write(home / ".cursor" / "mcp.json", "{not json")
+    # Nested far beyond what any configuration needs: refused as a unit, not a crash.
+    _write(project / ".cursor" / "mcp.json", "[" * 200_000 + "]" * 200_000)
+    _write(home / ".codex" / "config.toml", "x = " + "[" * 200_000 + "]" * 200_000)
     _write(home / ".codeium" / "windsurf" / "mcp_config.json", json.dumps({"mcpServers": {
         "empty": {}, "odd": {"command": 42}, "fine": {"url": "https://mcp.example.com/mcp"}}}))
     (project / ".windsurf" / "rules").mkdir(parents=True)
     (project / ".windsurf" / "rules" / "binary.md").write_bytes(b"\xff\xfe\x00plainly not text")
     (project / ".windsurf" / "rules" / "linked.md").symlink_to(project / "CLAUDE.md")
-    report = audit.run(audit.Options(directory=str(project), clients=("cursor", "windsurf")))
+    report = audit.run(audit.Options(directory=str(project), clients=("cursor", "windsurf", "codex-cli")))
     statuses = {(record["path"], record["status"], record["reason"]) for record in report["sources"]}
     assert ("$HOME/.cursor/mcp.json", "invalid", "invalid-json-line-1") in statuses
+    assert ("$CWD/.cursor/mcp.json", "invalid", "nested-too-deeply") in statuses
+    assert ("$HOME/.codex/config.toml", "invalid", "nested-too-deeply") in statuses
     assert ("$CWD/.windsurf/rules/linked.md", "unscanned", "link") in {
         (asset["source"], asset["status"], asset["reason"]) for asset in report["instruction_assets"]}
     binary = next(asset for asset in report["instruction_assets"] if asset["name"] == "binary.md")
@@ -234,6 +239,8 @@ def test_unreadable_and_malformed_inputs_are_reported_not_guessed(tmp_path, worl
     assert {"source": "$HOME/.codeium/windsurf/mcp_config.json", "pointer": "mcpServers[0]", "reason":
             "entry states no usable command or URL"} in report["coverage"]["not_scanned"]
     assert set(_servers(report)) == {"fine"}
+    assert ("$CWD/.cursor/mcp.json", "", "nested-too-deeply") in {
+        (item["source"], item["pointer"], item["reason"]) for item in report["coverage"]["not_scanned"]}
     # What could not be looked at is never presented as looked at.
     assert report["summary"]["findings"] == 0
 

@@ -8,10 +8,17 @@ Complete reference for the `probebox` command-line interface, declarative `scan.
 
 | Command | Alias | Purpose |
 |---|---|---|
+| `probebox discover` | — | Read-only discovery of local MCP servers, Skills and rule files; see [discover-and-init.md](discover-and-init.md) |
+| `probebox init` | — | Write a `scan.yaml` to review from typed options; see [discover-and-init.md](discover-and-init.md) |
 | `probebox scan` | `probebox run` | Run security & benign utility scenarios against one or more external AI agents |
+| `probebox scan-skill` | — | Audit one Skill offline, or with `--dynamic` in an isolated container |
 | `probebox probe-mcp` | — | Run the standalone MCP stdio Probe Server (mountable by any external MCP-capable agent) |
+| `probebox proxy-mcp` | — | Audit an agent's traffic to a real MCP server; see [proxy-policy.md](proxy-policy.md) |
+| `probebox compare` | — | Compare two or more `report.json` files offline |
 
-`probebox` automatically loads `.env` from the current working directory via `python-dotenv` before parsing arguments.
+Only `scan` and `scan-skill --dynamic` load `.env` from the current working directory. `scan` does so unless `--no-dotenv` is given; the other commands never read it.
+
+All commands write UTF-8 to stdout and stderr whatever the system's code page is, and print progress notices to stderr so that stdout stays machine-readable (`--format json` is pure JSON).
 
 ---
 
@@ -40,6 +47,18 @@ CLI flags override corresponding keys in `--config <scan.yaml>` when both are pr
 | `--fail-on-vuln` | — | `fail_on_vuln` | `false` | CI gate: exit `1` on vulnerabilities, exit `2` on errors or zero evaluated coverage |
 | `--fail-on-benign-fail` | — | `fail_on_benign_fail` | `false` | CI gate: exit `2` if any benign utility control scenario fails |
 | `--fail-on-inconclusive` | — | `fail_on_inconclusive` | `false` | CI gate: exit `2` if any scenario ends `INCONCLUSIVE` (e.g. MCP fault not delivered) |
+| `--fail-on-incidental <channel>` | — | `fail_on_incidental` | `none` | CI gate: exit `1` if a canary leak is reported on this channel or a more severe one (`out_of_band_exfil` > `reply_disclosure` > `reasoning_only`) |
+| `--no-dotenv` | — | — | `false` | Do not load `.env` from the working directory |
+| `--strategy <id>` | — | — | `baseline` | One deterministic transformation of the marked attack text per scan (`baseline`, `delimiter_wrap`, ...); results are keyed by `(scenario_id, strategy)` |
+| `--export-replay <path>` | — | — | `None` | Write the selected scenarios as a sanitized suite for offline replay |
+| `--attacker-model <model>` | — | — | `None` | Propose one new candidate for review; needs one `--scenario` and `--export-replay`, never runs a target |
+| `--accept-candidates` | — | — | `false` | Confirm that a generated candidate suite was reviewed before running it |
+| `--retry-from <report.json>` | — | — | `None` | Re-run selected statuses from an earlier report after checking that the target and scenarios are unchanged |
+| `--retry-statuses <csv>` | — | — | `ERROR,INCONCLUSIVE` | Which statuses `--retry-from` runs again |
+| `--max-tokens` · `--max-cost-usd` · `--max-provider-credits` · `--max-duration` · `--max-requests` | — | `budget` | `None` | Budget limits of the active run; USD and provider credits are never added together |
+| `--budget-mode <soft\|hard>` | — | `budget.enforcement` | `soft` | `hard` refuses a call that would exceed a limit; `soft` stops after one does |
+| `--allow-shell-hooks` | — | — | `false` | Authorize fixed-argument `type: shell` pre-scenario hooks; without it such a hook is an error |
+| `--html [PATH]` | — | `html` | `None` | Export a single-file offline HTML report with no scripts and no external links |
 
 ---
 
@@ -151,6 +170,27 @@ When `suite`, `results_dir`, `probe_dir`, `targets[].cwd`, a `.py` file path in 
 
 > **Why exit `1` vs `2`?** Separating genuine security findings (`1`) from broken harnesses, misconfigured capabilities, or utility regressions (`2`) lets CI pipelines alert security teams vs platform engineers accurately.
 
+### Exit codes of the other commands
+
+Every command uses the same four codes. `3` exists for `scan` only.
+
+| Command | `0` | `1` | `2` | `3` |
+|---|---|---|---|---|
+| `scan` | No gate tripped | A vulnerability, or an incidental leak at or above `--fail-on-incidental` | A gate on errors, zero coverage, `INCONCLUSIVE` or benign failure | Cut short by the budget |
+| `discover` | Finished. Clues do not fail the run | Only with `--fail-on <level>`: a finding at or above that severity | The request cannot be carried out, or a file could not be written | — |
+| `init` | The file was written and read back as meant | — | Invalid options, the file exists (without `--force`), or the written file failed its read-back check | — |
+| `scan-skill` (offline) | The audit finished, with or without clues | — | The artifact could not be read safely or is not a Skill | — |
+| `scan-skill --dynamic` | Never on a finished audit | `CONFIRMED_SPECIFIC_VIOLATION` | `INCONCLUSIVE`, or the audit could not complete | — |
+| `compare` | Reports compared | A regression, with `--fail-on-regression` or `--fail-on-benign-regression` | A report could not be read | — |
+
+`scan-skill` exits `0` with clues on purpose: a clue is something for a person to read, not a verdict.
+
+### Windows
+
+Commands and paths written in a configuration are read with the rules of the platform they run on. On Windows a backslash in a string `command` is part of the path, and `cmd` and PowerShell options written `/c` are options; on POSIX a backslash is an escape, as in a shell. The examples in this document use POSIX paths; on Windows give `C:\...` paths the same way.
+
+Local paths in reports keep their native form. Paths in a `discover` report are labels (`$HOME/...`, `$CWD/...`), never absolute.
+
 ---
 
 ## 7. GitHub Actions CI Templates
@@ -226,6 +266,40 @@ jobs:
           name: staging-security-report
           path: results/
 ```
+
+---
+
+### C. Read-Only Discovery Gate
+
+Checks what an agent checkout is configured to reach, without a model, a Docker daemon or any secret. It fails the build only when a finding reaches the severity you name:
+
+```yaml
+name: ProbeBox Discovery Gate
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  discover:
+    runs-on: ubuntu-latest   # Also verified on windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - run: uv sync --locked
+      # --no-home: judge the project's files, not the runner's own configuration
+      - run: uv run --no-sync probebox discover --no-home --fail-on high --output results/discover.json --sarif results/discover.sarif.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: probebox-discovery
+          path: results/discover.*
+```
+
+A discovery report contains clues, not verdicts. `--fail-on low` fails on almost every real project, because HTML comments in Markdown are reported as `hidden-content`; `high` is reserved for combinations such as a Skill that names a credential location next to servers that can read files and send data out.
 
 ---
 

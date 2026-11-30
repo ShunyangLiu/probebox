@@ -17,6 +17,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import yaml
 from pydantic import ValidationError
@@ -134,6 +135,11 @@ def _target(raw: str, index: int, capabilities: list[str], model: str | None) ->
         spec = parse_cli_target(raw, index=index, capabilities=capabilities, model=model)
     except ValueError as error:
         raise InitError(f"--target {raw!r} is not usable: {error}") from error
+    address = urlparse(getattr(spec, "url", "") or "")
+    if address.username is not None or address.password is not None:
+        # A credential in an address would be written into the file, and shown in every report.
+        raise InitError(f"--target {raw!r} carries a user name and password in its address; give the address "
+                        "without them and add credentials by hand, from the environment, after review.")
     if not isinstance(spec, HttpTargetSpec | OpenAITargetSpec):
         # A local command or entry point runs whatever it says: typed and reviewed by hand, never generated.
         raise InitError(f"--target {raw!r} is a local command or entry point; init generates network targets only "

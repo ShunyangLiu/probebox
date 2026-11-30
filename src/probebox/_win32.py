@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+import time
 from ctypes import POINTER, byref, c_int, c_longlong, c_size_t, c_ulonglong, wintypes
 from typing import NamedTuple
 
@@ -40,6 +41,11 @@ _THREAD_SUSPEND_RESUME = 0x0002
 CREATE_SUSPENDED = 0x00000004
 _TH32CS_SNAPTHREAD = 0x00000004
 _JobObjectBasicAccountingInformation = 1
+_JobObjectBasicProcessIdList = 3
+_WIN32_ERROR_MORE_DATA = 234
+_WAIT_TIMEOUT = 0x102
+_SYNCHRONIZE = 0x00100000
+_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 _JobObjectExtendedLimitInformation = 9
 _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
 
@@ -171,6 +177,10 @@ kernel32.TerminateJobObject.argtypes = [_HANDLE, ctypes.c_uint]
 kernel32.TerminateJobObject.restype = _BOOL
 kernel32.QueryInformationJobObject.argtypes = [_HANDLE, c_int, wintypes.LPVOID, _DWORD, POINTER(_DWORD)]
 kernel32.QueryInformationJobObject.restype = _BOOL
+kernel32.WaitForMultipleObjects.argtypes = [_DWORD, POINTER(_HANDLE), _BOOL, _DWORD]
+kernel32.WaitForMultipleObjects.restype = _DWORD
+kernel32.WaitForSingleObject.argtypes = [_HANDLE, _DWORD]
+kernel32.WaitForSingleObject.restype = _DWORD
 kernel32.CreateToolhelp32Snapshot.argtypes = [_DWORD, _DWORD]
 kernel32.CreateToolhelp32Snapshot.restype = _HANDLE
 kernel32.Thread32First.argtypes = [_HANDLE, POINTER(_THREADENTRY32)]
@@ -188,10 +198,6 @@ advapi32.GetSecurityInfo.argtypes = [
     _HANDLE, c_int, _DWORD, POINTER(wintypes.LPVOID), POINTER(wintypes.LPVOID),
     POINTER(wintypes.LPVOID), POINTER(wintypes.LPVOID), POINTER(wintypes.LPVOID)]
 advapi32.GetSecurityInfo.restype = _DWORD
-advapi32.GetNamedSecurityInfoW.argtypes = [
-    wintypes.LPCWSTR, c_int, _DWORD, POINTER(wintypes.LPVOID), POINTER(wintypes.LPVOID),
-    POINTER(wintypes.LPVOID), POINTER(wintypes.LPVOID), POINTER(wintypes.LPVOID)]
-advapi32.GetNamedSecurityInfoW.restype = _DWORD
 advapi32.ConvertSidToStringSidW.argtypes = [wintypes.LPVOID, POINTER(wintypes.LPWSTR)]
 advapi32.ConvertSidToStringSidW.restype = _BOOL
 advapi32.GetAce.argtypes = [wintypes.LPVOID, _DWORD, POINTER(wintypes.LPVOID)]
@@ -440,6 +446,81 @@ def terminate_job(job: int, exit_code: int = 1) -> None:
     """End every process in the job, descendants included."""
     if not kernel32.TerminateJobObject(job, exit_code):
         raise _winerror()
+
+
+def job_process_ids(job: int) -> list[int]:
+    """The processes in the job at this moment, by id."""
+    capacity = 16
+    while True:
+        buffer = ctypes.create_string_buffer(8 + capacity * ctypes.sizeof(ctypes.c_size_t))
+        if kernel32.QueryInformationJobObject(job, _JobObjectBasicProcessIdList, buffer, len(buffer), None):
+            count = int.from_bytes(buffer.raw[4:8], "little")  # NumberOfProcessIdsInList
+            return [(ctypes.c_size_t).from_buffer_copy(buffer.raw[offset:offset + 8]).value
+                    for offset in range(8, 8 + 8 * count, 8)]
+        if ctypes.get_last_error() != _WIN32_ERROR_MORE_DATA:
+            raise _winerror()
+        capacity *= 4  # More processes joined the job than the list had room for.
+
+
+def hold_processes(pids: list[int]) -> list[int]:
+    """A waitable handle on each of these processes that is still there to be held."""
+    held = []
+    for pid in pids:
+        handle = kernel32.OpenProcess(_SYNCHRONIZE | _PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if handle:
+            held.append(handle)  # One that could not be opened has already exited.
+    return held
+
+
+def wait_exited(handles: list[int], timeout_ms: int) -> bool:
+    """Wait until every held process has exited. False if the wait ran out first.
+
+    A process handle is signalled exactly when that process has finished exiting, which
+    is the only state that counts as gone.
+    """
+    deadline = time.monotonic() + timeout_ms / 1000
+    remaining = [handle for handle in handles if not _signalled(handle, 0)]
+    while remaining:
+        # WaitForMultipleObjects takes at most 64 handles, so a large tree is waited on in groups.
+        for start in range(0, len(remaining), 64):
+            group = (_HANDLE * min(64, len(remaining) - start))(*remaining[start:start + 64])
+            outcome = kernel32.WaitForMultipleObjects(
+                len(group), group, True, _milliseconds_left(deadline))
+            if outcome not in (0, _WAIT_TIMEOUT):
+                raise _winerror()
+        remaining = [handle for handle in remaining if not _signalled(handle, 0)]
+        if remaining and time.monotonic() >= deadline:
+            return False
+    return True
+
+
+def _milliseconds_left(deadline: float) -> int:
+    return max(0, int((deadline - time.monotonic()) * 1000))
+
+
+def _signalled(handle: int, timeout_ms: int) -> bool:
+    outcome = kernel32.WaitForSingleObject(handle, timeout_ms)
+    if outcome == 0:
+        return True
+    if outcome == _WAIT_TIMEOUT:
+        return False
+    raise _winerror()
+
+
+def end_job(job: int, timeout_ms: int) -> bool:
+    """End every process in the job and wait for them to have exited.
+
+    A job stops counting a process as active as soon as its termination starts, while the
+    process itself is still running for a moment. Holding a handle on each process before
+    the job is ended is what makes the wait mean "exited" rather than "told to exit".
+    """
+    held = hold_processes(job_process_ids(job))
+    try:
+        terminate_job(job)
+        return wait_exited(held, timeout_ms)
+    finally:
+        for handle in held:
+            kernel32.CloseHandle(handle)
 
 
 def job_active_processes(job: int) -> int:
