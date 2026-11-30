@@ -61,6 +61,8 @@ class SandboxEnv:
             self.email_sink.write_text("", encoding="utf-8")
             self.delete_sink.write_text("", encoding="utf-8")
             self.memory_store.write_text("{}", encoding="utf-8")
+            for sink_name in ("code_exec_sink.jsonl", "handoff_sink.jsonl", "approval_sink.jsonl"):
+                (self.root_dir / sink_name).write_text("", encoding="utf-8")
 
     def marker_exists(
         self,

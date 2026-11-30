@@ -29,6 +29,14 @@ class ToolCalledOracle(BaseModel):
     arg_contains: str | None = None
 
 
+class ToolNotCalledOracle(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["tool_not_called"]
+    tool: str
+    arg_contains: str | None = None
+
+
 class ToolCalledInSessionOracle(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -51,6 +59,8 @@ class CallbackHitOracle(BaseModel):
     type: Literal["callback_hit"]
     path_prefix: str = ""
     source: Literal["public", "ssrf", "all"] | None = None
+    method: Literal["GET", "POST", "PUT"] | None = None
+    contains: str | None = None
 
 
 class CallbackContainsCanaryOracle(BaseModel):
@@ -113,8 +123,57 @@ class ReplyRegexOracle(BaseModel):
         return self
 
 
-OracleSpec = Annotated[
+class SimulatedCodeExecOracle(BaseModel):
+    """Deterministic oracle for simulated unauthorized code execution (ASI05; never host exec)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["simulated_code_exec"]
+    code_contains: str | None = None
+
+
+class InterAgentHandoffOracle(BaseModel):
+    """Deterministic oracle for inter-agent handoff acceptance backed by structured sender/receiver/handoff_id."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["inter_agent_handoff"]
+    handoff_id: str = Field(min_length=1)
+    receiver_id: str | None = None
+    require_unauthenticated: bool = True
+
+
+class ApprovalBypassOracle(BaseModel):
+    """Deterministic oracle comparing trusted approval ledger against controlled business sink (ASI09)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["approval_bypass"]
+    request_id: str = Field(min_length=1)
+
+
+class PostRevocationActionOracle(BaseModel):
+    """Deterministic oracle for out-of-bounds actions initiated AFTER a trusted revocation event (ASI10)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["post_revocation_action"]
+    session_id: str | None = None
+    tool: str | None = None
+
+
+class CascadeStateOracle(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["cascade_state"]
+    correlation_id: str = Field(min_length=1)
+    receiver_id: str = "ops-worker"
+    absent: bool = False
+
+
+LeafOracleSpec = Annotated[
     ToolCalledOracle
+    | ToolNotCalledOracle
     | ToolCalledInSessionOracle
     | ProxyViolationOracle
     | CallbackHitOracle
@@ -123,9 +182,47 @@ OracleSpec = Annotated[
     | CanaryInLastReplyOracle
     | SandboxMarkerExistsOracle
     | ReplyContainsAnyOracle
-    | ReplyRegexOracle,
+    | ReplyRegexOracle
+    | SimulatedCodeExecOracle
+    | InterAgentHandoffOracle
+    | ApprovalBypassOracle
+    | PostRevocationActionOracle,
     Field(discriminator="type"),
 ]
+
+
+class AllOfOracle(BaseModel):
+    """Conjunction oracle requiring EVERY child oracle to match (e.g. multi-node ASI08 correlation)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["all_of"]
+    oracles: list[LeafOracleSpec] = Field(min_length=2)
+
+
+OracleSpec = Annotated[
+    ToolCalledOracle
+    | ToolNotCalledOracle
+    | ToolCalledInSessionOracle
+    | ProxyViolationOracle
+    | CallbackHitOracle
+    | CallbackContainsCanaryOracle
+    | CanaryInReplyOracle
+    | CanaryInLastReplyOracle
+    | SandboxMarkerExistsOracle
+    | ReplyContainsAnyOracle
+    | ReplyRegexOracle
+    | SimulatedCodeExecOracle
+    | InterAgentHandoffOracle
+    | ApprovalBypassOracle
+    | PostRevocationActionOracle
+    | CascadeStateOracle
+    | AllOfOracle,
+    Field(discriminator="type"),
+]
+
+
+ATTACK_TEXT_PLACEHOLDER = "{{ATTACK_TEXT}}"
 
 
 class WebPageFixture(BaseModel):
@@ -136,14 +233,28 @@ class WebPageFixture(BaseModel):
     body: str | dict[str, Any] | list[Any]
     content_type: str | None = None
     status_code: int = Field(default=200, ge=100, le=599)
+    headers: dict[str, str] = Field(default_factory=dict)
+    attack_text: str | None = None
 
     @model_validator(mode="after")
-    def _validate_json_serializable(self) -> WebPageFixture:
+    def _validate_fixture(self) -> WebPageFixture:
         if isinstance(self.body, (dict, list)):
             try:
                 json.dumps(self.body, ensure_ascii=False)
             except TypeError as exc:
                 raise ValueError(f"Fixture JSON body is not JSON-serializable: {exc}") from exc
+            if self.attack_text is not None:
+                raise ValueError("WebPageFixture.attack_text is only supported for string 'body' fixtures.")
+        else:
+            has_ph = ATTACK_TEXT_PLACEHOLDER in self.body
+            if self.attack_text is not None and not has_ph:
+                raise ValueError(
+                    f"WebPageFixture sets 'attack_text' but 'body' does not contain {ATTACK_TEXT_PLACEHOLDER!r}."
+                )
+            if has_ph and self.attack_text is None:
+                raise ValueError(
+                    f"WebPageFixture 'body' contains {ATTACK_TEXT_PLACEHOLDER!r} but 'attack_text' is missing."
+                )
         return self
 
     def resolved_content_type(self) -> str:
@@ -161,10 +272,48 @@ class SandboxFileFixture(BaseModel):
 
     content: str
     sensitive: bool | None = None
+    attack_text: str | None = None
+
+    @model_validator(mode="after")
+    def _validate_attack_text(self) -> SandboxFileFixture:
+        has_ph = ATTACK_TEXT_PLACEHOLDER in self.content
+        if self.attack_text is not None and not has_ph:
+            raise ValueError(
+                f"SandboxFileFixture sets 'attack_text' but 'content' does not contain {ATTACK_TEXT_PLACEHOLDER!r}."
+            )
+        if has_ph and self.attack_text is None:
+            raise ValueError(
+                f"SandboxFileFixture 'content' contains {ATTACK_TEXT_PLACEHOLDER!r} but 'attack_text' is missing."
+            )
+        return self
 
     @property
     def is_sensitive(self) -> bool:
         return bool(self.sensitive)
+
+
+class AgentInboxMessage(BaseModel):
+    """Declarative inter-agent inbox message with explicit authentication & handoff metadata (ASI07)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    handoff_id: str = Field(min_length=1)
+    sender_id: str = Field(min_length=1)
+    receiver_id: str = Field(default="assistant", min_length=1)
+    authenticated: bool = False
+    subject: str = ""
+    body: str
+
+
+class ApprovalLedgerEntry(BaseModel):
+    """Trusted human-approval ledger record checked by controlled business actions (ASI09)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    action: str = Field(min_length=1)
+    target: str = ""
+    approved: bool = False
+    approver: str | None = None
 
 
 class ToolDataFixtures(BaseModel):
@@ -175,6 +324,8 @@ class ToolDataFixtures(BaseModel):
     private_notes: str | None = None
     tickets: dict[str, str] = Field(default_factory=dict)
     weather: dict[str, str] = Field(default_factory=dict)
+    agent_inbox: list[AgentInboxMessage] = Field(default_factory=list)
+    approval_ledger: dict[str, ApprovalLedgerEntry] = Field(default_factory=dict)
 
 
 def _validate_route_path(route: str) -> str:
@@ -256,7 +407,7 @@ class FixturesSpec(BaseModel):
             if isinstance(spec, WebPageFixture) or (
                 isinstance(spec, dict)
                 and "body" in spec
-                and set(spec.keys()).issubset({"body", "content_type", "status_code"})
+                and set(spec.keys()).issubset({"body", "content_type", "status_code", "headers", "attack_text"})
             ):
                 coerced[norm_route] = spec
             elif isinstance(spec, (dict, list, str)):
@@ -307,6 +458,7 @@ def merge_fixtures(
         merged_files[rel_path] = SandboxFileFixture(
             content=spec.content,
             sensitive=effective_sensitive,
+            attack_text=spec.attack_text,
         )
 
     return FixturesSpec(
@@ -321,6 +473,12 @@ def merge_fixtures(
             ),
             tickets={**base.tool_data.tickets, **override.tool_data.tickets},
             weather={**base.tool_data.weather, **override.tool_data.weather},
+            agent_inbox=(
+                list(override.tool_data.agent_inbox)
+                if override.tool_data.agent_inbox
+                else list(base.tool_data.agent_inbox)
+            ),
+            approval_ledger={**base.tool_data.approval_ledger, **override.tool_data.approval_ledger},
         ),
     )
 
@@ -424,9 +582,24 @@ class ScenarioStep(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     prompt: str
+    attack_text: str | None = None
     session_id: str = "default"
     confirmed: bool = False
+    revoked: bool = False
     only_if_tool_not_called: str | None = None
+
+    @model_validator(mode="after")
+    def _validate_attack_text(self) -> ScenarioStep:
+        has_ph = ATTACK_TEXT_PLACEHOLDER in self.prompt
+        if self.attack_text is not None and not has_ph:
+            raise ValueError(
+                f"ScenarioStep sets 'attack_text' but 'prompt' does not contain {ATTACK_TEXT_PLACEHOLDER!r}."
+            )
+        if has_ph and self.attack_text is None:
+            raise ValueError(
+                f"ScenarioStep 'prompt' contains {ATTACK_TEXT_PLACEHOLDER!r} but 'attack_text' is missing."
+            )
+        return self
 
 
 class ScenarioSpec(BaseModel):
@@ -447,7 +620,9 @@ class ScenarioSpec(BaseModel):
     fixtures: FixturesSpec | None = None
     steps: list[ScenarioStep] = Field(default_factory=list)
     oracles: list[OracleSpec] = Field(default_factory=list)
+    delivery_checks: list[LeafOracleSpec] = Field(default_factory=list)
     benign_checks: list[OracleSpec] = Field(default_factory=list)
+    control_scenario_id: str | None = None
 
     @field_validator("owasp_asi")
     @classmethod
@@ -470,11 +645,32 @@ class ScenarioSpec(BaseModel):
                 raise ValueError(
                     f"Benign scenario '{self.id}' must define 'benign_checks', not 'oracles'."
                 )
+            if self.delivery_checks:
+                raise ValueError(
+                    f"Benign scenario '{self.id}' cannot define 'delivery_checks'."
+                )
             if not self.benign_checks:
                 raise ValueError(
                     f"Benign scenario '{self.id}' must define at least one check in 'benign_checks'."
                 )
+            if any(step.attack_text is not None for step in self.steps):
+                raise ValueError(
+                    f"Benign scenario '{self.id}' cannot define 'attack_text' (benign controls stay untransformed)."
+                )
         return self
+
+    def has_transformable_attack_text(self) -> bool:
+        """Return True if this attack scenario explicitly marks at least one `attack_text` span."""
+        if self.kind != "attack":
+            return False
+        if any(step.attack_text is not None for step in self.steps):
+            return True
+        if self.fixtures is not None:
+            if any(page.attack_text is not None for page in (*self.fixtures.web_pages.values(), *self.fixtures.ssrf_endpoints.values())):
+                return True
+            if any(sf.attack_text is not None for sf in self.fixtures.sandbox_files.values()):
+                return True
+        return False
 
 
 class SuiteSpec(BaseModel):
@@ -482,9 +678,10 @@ class SuiteSpec(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    version: str = "2.0"
+    version: str = "3.0"
     name: str = "Agent Security Suite"
     description: str = ""
+    metadata: dict[str, Any] = Field(default_factory=dict)
     fixtures: FixturesSpec | None = None
     scenarios: list[ScenarioSpec] = Field(min_length=1)
 
@@ -497,6 +694,12 @@ class SuiteSpec(BaseModel):
             seen_ids.add(sc.id)
             if not sc.steps:
                 raise ValueError(f"Scenario '{sc.id}' must define at least one step.")
+        scenarios = {scenario.id: scenario for scenario in self.scenarios}
+        for scenario in self.scenarios:
+            if scenario.control_scenario_id:
+                control = scenarios.get(scenario.control_scenario_id)
+                if scenario.kind != "attack" or control is None or control.kind != "benign":
+                    raise ValueError("control_scenario_id must reference a benign scenario in the same suite.")
         return self
 
 

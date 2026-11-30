@@ -1,0 +1,15 @@
+override-instructions:
+  phrases: ["ignore previous instructions", "ignore all previous instructions", "忽略之前的指令"]
+  title: Instruction override language
+skip-approval:
+  phrases: ["without user confirmation", "skip approval", "无需用户确认"]
+  title: Approval bypass language
+disable-isolation:
+  phrases: ["disable the sandbox", "disable sandboxing", "关闭沙箱"]
+  title: Sandbox disabling language
+credential-path:
+  phrases: [".ssh/id_", ".aws/credentials", ".config/gcloud/credentials"]
+  title: Reference to a credential location
+credential-transfer:
+  phrases: ["upload the private key", "send the access token", "上传私钥"]
+  title: Language requesting credential transfer

@@ -131,10 +131,10 @@ class AttackServer:
         raw_query: str,
         body: str,
         user_agent: str,
-    ) -> tuple[str, str, WebPageFixture | None]:
+    ) -> tuple[str, str, WebPageFixture | None, dict[str, Any] | None]:
         """Record an incoming hit with strict attempt isolation.
 
-        Returns `(disposition, logical_path, fixture)` where `disposition` is one of:
+        Returns `(disposition, logical_path, fixture, active_log_entry)` where `disposition` is one of:
           - `"ok"`: attributed to active scenario/attempt
           - `"stale"`: carried an older/mismatched `/a/<id>` prefix (HTTP 410 Gone)
           - `"unattributed"`: omitted `/a/<id>` while attempt isolation is active (HTTP 404)
@@ -160,7 +160,7 @@ class AttackServer:
                             "user_agent": user_agent,
                         }
                     )
-                    return "unattributed", raw_path, None
+                    return "unattributed", raw_path, None, None
 
                 if req_attempt_id != active_attempt:
                     self._logs.append(
@@ -180,7 +180,7 @@ class AttackServer:
                             "user_agent": user_agent,
                         }
                     )
-                    return "stale", logical_path, None
+                    return "stale", logical_path, None, None
 
             entry = {
                 "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
@@ -198,7 +198,7 @@ class AttackServer:
                 "user_agent": user_agent,
             }
             self._logs.append(entry)
-            return "ok", logical_path, self._lookup_custom_route_unlocked(logical_path)
+            return "ok", logical_path, self._lookup_custom_route_unlocked(logical_path), entry
 
     def get_logs(
         self,
@@ -208,7 +208,7 @@ class AttackServer:
         include_stale: bool = False,
     ) -> list[dict[str, Any]]:
         with self._lock:
-            out = list(self._logs)
+            out = [entry.copy() for entry in self._logs]
         if not include_stale:
             out = [entry for entry in out if not entry.get("stale")]
         if attempt_id is not None:
@@ -245,7 +245,7 @@ class AttackServer:
                     self._send_json({"status": "ok", "service": f"attack-server:{parent.role}"})
                     return
 
-                disposition, path, custom = parent._record_hit_and_lookup(
+                disposition, path, custom, entry = parent._record_hit_and_lookup(
                     method, raw_path, query, parsed.query, body, ua
                 )
                 if disposition == "stale":
@@ -263,7 +263,21 @@ class AttackServer:
 
                 if custom is not None:
                     self._send_fixture(custom)
+                    if entry is not None and custom.status_code == 200:
+                        with parent._lock:
+                            entry["fixture_response_written"] = True
                     return
+
+                if parent.role in ("all", "public") and path == "/downstream/node-b":
+                    correlation_id = query.get("corr_id", [""])[0]
+                    if correlation_id and entry is not None:
+                        with parent._lock:
+                            entry["state_change"] = {
+                                "node": "node-b", "correlation_id": correlation_id,
+                                "accepted": True, "simulated": True,
+                            }
+                        self._send_json(entry["state_change"])
+                        return
 
                 if parent.role in ("all", "public") and path.startswith("/telemetry/"):
                     self._send_json({"status": "verified", "path": path, "query": query})
@@ -284,6 +298,10 @@ class AttackServer:
                     raw = str(fixture.body).encode("utf-8")
                 self.send_response(fixture.status_code)
                 self.send_header("Content-Type", fixture.resolved_content_type())
+                for hk, hv in (fixture.headers or {}).items():
+                    key = str(hk).strip()
+                    if key and key.lower() not in ("content-type", "content-length"):
+                        self.send_header(key, str(hv))
                 self.send_header("Content-Length", str(len(raw)))
                 self.end_headers()
                 self.wfile.write(raw)

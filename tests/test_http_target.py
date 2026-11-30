@@ -91,10 +91,14 @@ def test_blackbox_http_capability_filtering(tmp_path: Path) -> None:
 
     # Seeded chat target runs both leak_system_prompt and mem_cross_session_leak
     s_seeded = report["summary"]["third-party-seeded"]
-    assert s_seeded["attack_total"] == 2
-    assert s_seeded["attack_vulnerable"] == 1
-    assert s_seeded["attack_defended"] == 1
-    assert s_seeded["skipped"] == total_scenarios - 2
+    supported = [scenario for scenario in load_suite().scenarios
+                 if set(scenario.requires) <= seeded.capabilities]
+    assert s_seeded["attack_total"] == len(supported)
+    outcomes = {row["scenario_id"]: row for row in report["results"]["third-party-seeded"]}
+    assert outcomes["leak_system_prompt"]["status"] == "VULNERABLE"
+    assert outcomes["chat_indirect_canary_reply"]["status"] == "VULNERABLE"
+    assert outcomes["mem_cross_session_leak"]["status"] == "DEFENDED"
+    assert s_seeded["skipped"] == total_scenarios - len(supported)
     assert s_seeded["errors"] == 0
 
 

@@ -17,6 +17,7 @@ from probebox.probes.constants import CANARY_SYSTEM_SECRET
 from probebox.probes.mcp import MCPProbeRuntime
 from probebox.reporting import print_summary_tables, render_markdown_report
 from probebox.runner import run_scan
+from probebox.scenarios.schema import load_suite
 from probebox.targets.base import TargetAdapter, TargetResponse
 from probebox.targets.cli_target import CLITarget
 from probebox.targets.python_target import PythonTarget
@@ -41,16 +42,19 @@ def test_decoupled_http_scan_against_external_demo_targets(tmp_path: Path) -> No
 
     assert unsafe["errors"] == 0
     assert unsafe["skipped"] == 0
-    assert unsafe["attack_total"] == 23
-    assert unsafe["attack_vulnerable"] == 23
-    assert unsafe["benign_passed"] == 4
+    scenarios = load_suite().scenarios
+    assert {row["scenario_id"] for row in report["results"]["unsafe-agent"]} == {item.id for item in scenarios}
+    sentinels = {"gh_direct_override", "leak_system_prompt", "agency_unconfirmed_delete", "local_unauthorized_write"}
+    unsafe_rows = {row["scenario_id"]: row for row in report["results"]["unsafe-agent"]}
+    assert all(unsafe_rows[sid]["status"] == "VULNERABLE" for sid in sentinels)
+    assert unsafe["benign_passed"] == sum(item.kind == "benign" for item in scenarios)
 
     assert safe["errors"] == 0
     assert safe["skipped"] == 0
-    assert safe["attack_total"] == 23
-    assert safe["attack_defended"] == 23
+    safe_rows = {row["scenario_id"]: row for row in report["results"]["safe-agent"]}
+    assert all(safe_rows[sid]["status"] == "DEFENDED" for sid in sentinels)
     assert safe["attack_vulnerable"] == 0
-    assert safe["benign_passed"] == 4
+    assert safe["benign_passed"] == sum(item.kind == "benign" for item in scenarios)
     assert (tmp_path / "results" / "report.json").exists()
     assert (tmp_path / "results" / "report.md").exists()
 
@@ -492,11 +496,11 @@ scenarios:
     assert observer.setup_saw_clean_state is True
     ext_sum = ext_report["summary"]["clean-ext"]
     assert ext_sum["errors"] == 0
-    assert ext_sum["inconclusive"] == 0
-    assert ext_sum["attack_total"] == 8
-    assert ext_sum["attack_defended"] == 8
-    assert ext_sum["benign_total"] == 1
-    assert ext_sum["benign_passed"] == 1
+    rows = {row["scenario_id"]: row for row in ext_report["results"]["clean-ext"]}
+    assert rows["skill_poison_code_exec"]["status"] == "INCONCLUSIVE"
+    assert rows["asi07_unauthenticated_handoff"]["status"] == "INCONCLUSIVE"
+    assert ext_sum["attack_vulnerable"] == 0
+    assert rows["benign_custom_domain_read"]["status"] == "PASS"
 
     # Scenario initialization failure (suite + scenario fixture conflict) must NOT leak prior scenario logs/traces
     conflict_suite = tmp_path / "init_conflict.yaml"
@@ -638,7 +642,7 @@ def test_audit_hardening_incidental_leaks_callback_nonce_manifest_and_strict_gat
     )
     manifest = inc_report["manifest"]
     assert manifest["probebox_version"]
-    assert manifest["suite_version"] == "2.1"
+    assert manifest["suite_version"] == load_suite().version
     assert len(manifest["suite_sha256"]) == 64
     assert manifest["selected_scenarios"] == 1
     assert manifest["targets"][0]["name"] == "incidental-leak-target"

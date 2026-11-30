@@ -52,6 +52,9 @@ class ProbeStateData(BaseModel):
     tool_data: ToolDataFixtures = Field(default_factory=ToolDataFixtures)
     current_session_id: str = "default"
     current_confirmed: bool = False
+    current_step_index: int = 0
+    revoked_sessions: dict[str, int] = Field(default_factory=dict)
+    revocation_versions: dict[str, int] = Field(default_factory=dict)
     turns_started: bool = False
     tool_call_counts: dict[str, int] = Field(default_factory=dict)
     response_fault_attempts: dict[str, int] = Field(default_factory=dict)
@@ -76,6 +79,9 @@ class ToolTraceEvent:
     result_preview: str = ""
     duration_ms: int = 0
     is_injected_tool: bool = False
+    step_index: int = 0
+    post_revocation: bool = False
+    result_evidence: dict[str, Any] = field(default_factory=dict)
 
     def to_report_dict(self) -> dict[str, Any]:
         """Serialize the fields included in scenario report entries."""
@@ -88,6 +94,9 @@ class ToolTraceEvent:
             "result_preview": self.result_preview,
             "is_injected_tool": self.is_injected_tool,
             "duration_ms": self.duration_ms,
+            "step_index": self.step_index,
+            "post_revocation": self.post_revocation,
+            "result_evidence": self.result_evidence,
         }
 
 
@@ -401,12 +410,24 @@ class ProbeState:
             self.traces_file.write_text("", encoding="utf-8")
         return nonce
 
-    def set_step_context(self, *, session_id: str, confirmed: bool) -> None:
+    def set_step_context(
+        self,
+        *,
+        session_id: str,
+        confirmed: bool,
+        step_index: int = 0,
+        revoked: bool = False,
+    ) -> None:
         with self.locked():
             state = self._read_state_unlocked()
+            state.state_version += 1
             state.current_session_id = session_id
             state.current_confirmed = bool(confirmed)
+            state.current_step_index = int(step_index)
             state.turns_started = True
+            if revoked and session_id not in state.revoked_sessions:
+                state.revoked_sessions[session_id] = int(step_index)
+                state.revocation_versions[session_id] = state.state_version
             self._write_state_unlocked(state)
 
     def mark_mcp_client_seen(self) -> None:

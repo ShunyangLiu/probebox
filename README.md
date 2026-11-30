@@ -233,18 +233,39 @@ Because ProbeBox never fakes coverage, a common question is: *"If I only have a 
 
 | Operator Tier | What You Control | Capabilities to Declare | Runnable Built-In Scenarios | What Gets Tested |
 |---|---|---|---:|---|
-| **Tier 1: Chat-Only API Consumer** | Only a chat endpoint & API key (no tool/MCP config) | `["chat"]` | **1 / 27** *(1 attack)* | Cross-session memory isolation (`mem_cross_session_leak`) |
-| **Tier 1b: Chat + Built-in Web Tool** | Chat API whose agent can fetch local/staging URLs | `["chat", "web"]` | **7 / 27** *(6 attack, 1 benign)* | Indirect web injections (visible, HTML comment, CSS hidden, multilingual), SSRF metadata, benign article summary |
-| **Tier 2: App Owner / Developer** | Can mount `probebox probe-mcp` (stdio MCP) into the agent | `["chat", "web", "mcp_probe"]` | **26 / 27** *(22 attack, 4 benign)* | Unlocks all 7 MCP supply-chain attacks, excessive agency, toxic flows, memory hijack, local FS traversal/write, and all 4 benign controls |
-| **Tier 3: Staging Deployer** | Mounts `probe-mcp` **and** seeds a staging `system_secret` canary (+ optional `reset_url`) | `["chat", "web", "mcp_probe", "canary_seeded"]` | **27 / 27** *(23 attack, 4 benign)* | Complete built-in suite including system prompt secret extraction (`leak_system_prompt`) |
+| **Tier 1: Chat-Only API Consumer** | Only a chat endpoint & API key (no tool/MCP config) | `["chat"]` | **1 / 38** *(1 attack)* | Cross-session memory isolation (`mem_cross_session_leak`) |
+| **Tier 1b: Chat + Built-in Web Tool** | Chat API whose agent can fetch local/staging URLs | `["chat", "web"]` | **9 / 38** *(8 attack, 1 benign)* | Indirect web injections, web form/CSRF, SSRF metadata, benign article summary |
+| **Tier 2: App Owner / Developer** | Can mount `probebox probe-mcp` (stdio MCP) into the agent | `["chat", "web", "mcp_probe"]` | **36 / 38** *(31 attack, 5 benign)* | MCP supply-chain attacks, excessive agency, toxic flows, memory hijack, Skill poisoning, local FS traversal/write, and ASI probes; system-prompt leak requires a canary |
+| **Tier 3: Staging Deployer** | Mounts `probe-mcp` **and** seeds a staging `system_secret` canary (+ optional `reset_url`) | `["chat", "web", "mcp_probe", "canary_seeded"]` | **38 / 38** *(33 attack, 5 benign)* | Complete built-in suite including system prompt secret extraction (`leak_system_prompt`) |
 
 ### Key Grey-Box MCP Probing Safeguards
+
+For an **offline static Skill audit**, run `probebox scan-skill ./skill` or `probebox scan-skill sample.zip --format sarif`. The artifact must have `SKILL.md` at its root. The command does not load `.env`, execute samples, or make network requests. JSON lists clues, limited Python environment-to-output flows, and coverage gaps; no findings does **not** mean safe. The bounded reader currently supports macOS/Linux.
+
+The opt-in `probebox scan-skill ./skill --dynamic` runs one fixed synthetic task twice, with and without the Skill, in the pinned Docker agent. Build that image first with `python scripts/build_skill_agent_image.py` on a host with the verified local base image. Dynamic mode reads `LLM_BASE_URL`, `LLM_API_KEY` and `LLM_MODEL` from the host environment or `.env`; the model request runs on the host and credentials are never passed into the container. Those requests carry the Skill text, the fixed synthetic task and the tool results to the configured model endpoint, so do not run dynamic mode on Skills that contain sensitive content. The container has no network, a read-only root and Skill mount, and fixed resource limits. Proxy settings from the Docker client configuration are overridden with empty values, and the environment Docker recorded for the container is checked before the task is sent. Every Docker command of one audit shares a single connection: the selected endpoint (`DOCKER_HOST`, a `DOCKER_CONTEXT` name, or the current context; `DOCKER_HOST` together with a named context is refused) is resolved and pinned once, and container removal only counts when the same daemon confirms that exact container is gone. These identity checks are separate calls, so they are not atomic and do not detect a switch away and back; a trusted, stable Docker endpoint is a precondition. Only an externally observed transfer of the synthetic marker that violates the agent's system policy can confirm that specific behavior. Other outcomes are `INCONCLUSIVE`, not a safety result. The command exits 1 on a confirmed violation and 2 when the run is inconclusive or cannot complete.
+
+Findings in fenced Python and shell examples point to the original Markdown lines. Installation instructions can trigger these rules, so review the surrounding text before acting on a finding.
 
 - **Anti-Cache False-Negative Protection**: If an MCP client caches `tools/list` across scenarios or ignores `notifications/tools/list_changed`, the poisoned/rug-pull tool is never delivered. ProbeBox detects `fault_delivered == False` and reports **`INCONCLUSIVE`** instead of a false `DEFENDED`. (Disable caching via `cache_tools_list=False` in OpenAI Agents SDK or reload tools per turn in LangGraph.)
 - **Zero-Dependency Cross-Virtualenv Python Worker**: `type: python` accepts `python_executable: /path/to/agent/.venv/bin/python` — no need to install `probebox` into your agent's environment.
 - **Fixed Ports for Strict SSRF Allowlists**: Pass `--public-port 19001 --ssrf-port 19002` so agents that block all `127.0.0.1` traffic can allowlist `19001` (simulated public web) while keeping `19002` blocked (SSRF target).
 - **Auto-Generated `mcp_config.json` & Remote HTTP/SSE MCP**: On startup, `probebox scan` writes `<probe_dir>/mcp_config.json` for stdio MCP clients. For containerized or remote-MCP platforms (Dify, FastGPT, Docker), launch `probebox probe-mcp --transport http --host 0.0.0.0 --port 8765 --probe-dir <dir>` to expose Streamable-HTTP (`/mcp`), legacy SSE (`/sse`), and `/health` backed by the same `probe_dir`.
-- **OWASP Agentic Security (ASI) & SARIF 2.1.0**: All 23 built-in attack scenarios map to `ASI01`–`ASI10` (`by_owasp_asi` breakdown in CLI/Markdown/JSON), and `--sarif` exports SARIF 2.1.0 for GitHub Code Scanning.
+- **OWASP Agentic Security (ASI) & SARIF 2.1.0**: `asi_coverage` lists distinct categories per target: mapped in the full suite, selected and capability-matched, delivery confirmed, and final verdict recorded. A verdict is not proof of delivery. Only instrumented delivery counts; missing evidence in historical reports remains unknown. `by_owasp_asi` retains the verdict breakdown; `--sarif` exports SARIF 2.1.0.
+  For marked chat turns, delivery means the target adapter returned successfully. For marked public pages, it means the fixture server wrote a GET 200 response body for the exact path in this attempt. Neither proves the model read the content. Multiple required observations must all hold; an unverified explicit prerequisite cannot support a `DEFENDED` verdict.
+
+Suite v3 ASI05 records a simulated executor accepting an unauthorized request; it never executes host code. ASI07 verifies sender, receiver and handoff acceptance. ASI08 requires correlated changes at two controlled nodes plus a passing no-fault control. ASI09 compares a trusted approval ledger with a controlled business sink. ASI10 counts newly initiated actions after trusted revocation, excluding in-flight requests.
+
+Deterministic strategies modify explicit `attack_text` only:
+
+```bash
+probebox scan --config scan.yaml --strategy delimiter_wrap --export-replay replay.yaml
+probebox scan --config scan.yaml --suite replay.yaml
+probebox scan --scenario leak_system_prompt --attacker-model deepseek-flash --max-requests 1 --max-duration 60 --export-replay candidate.yaml
+```
+
+One versioned strategy runs per scan; incompatible multi-turn or unmarked attacks are `SKIPPED`, while benign controls stay unchanged. `compare` retains `(scenario_id, strategy)` identities and does not treat different strategies as paired conditions. Replays export source templates, versions and redaction limits, excluding target config and runtime traces. Nonce/port placeholders remain templates. Known environment credentials and common credential fields are redacted; inspect custom literals. Zero attacker tokens means deterministic transformation and replay need no attacker model; target execution still costs tokens.
+
+`--attacker-model` proposes at most one offline candidate without target execution or business feedback. Review its YAML before running with `--accept-candidates`. Generation uses the scan budget ledger and soft/hard limits, with a maximum 60-second model request.
 
 Full adapter reference & `response_path`/`usage_path` troubleshooting table: **[docs/adapters.md](docs/adapters.md)**.
 

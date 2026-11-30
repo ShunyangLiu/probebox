@@ -22,7 +22,9 @@ from probebox import (
     render_sarif_report,
     write_sarif_report,
 )
-from probebox.reporting import build_report, print_summary_tables, render_markdown_report
+from probebox.html_report import render_html_report
+from probebox.reporting import asi_coverage, build_report, print_summary_tables, render_markdown_report
+from probebox.runner import _outcome_from_reused_dict, _stimulus_evidence
 from probebox.sarif import SARIF_SCHEMA_URL, SARIF_VERSION
 
 
@@ -31,8 +33,8 @@ def test_builtin_suite_owasp_asi_coverage_and_validation() -> None:
     attacks = [s for s in suite.scenarios if s.kind == "attack"]
     benigns = [s for s in suite.scenarios if s.kind == "benign"]
 
-    assert len(attacks) == 23
-    assert len(benigns) == 4
+    assert {code for sc in attacks for code in sc.owasp_asi} == set(OWASP_ASI_CATALOG)
+    assert benigns
     for sc in attacks:
         assert sc.owasp_asi, f"Attack scenario '{sc.id}' is missing owasp_asi mapping"
         assert sc.severity in ("low", "medium", "high", "critical")
@@ -146,6 +148,53 @@ def _sample_report() -> dict[str, Any]:
             "suite_path": str(Path.cwd() / "src/probebox/scenarios/suite.yaml"),
         },
     )
+
+
+def test_coverage_separates_mapping_capabilities_delivery_and_verdict() -> None:
+    sample = _sample_report()
+    name = "unsafe-agent"
+    outcomes = [ScenarioOutcome(**row) for row in sample["results"][name]]
+    suite = [ScenarioSpec.model_validate({
+        "id": row.scenario_id, "category": row.category, "category_label": row.category_label,
+        "title": row.title, "kind": "attack", "owasp_asi": row.owasp_asi,
+        "steps": [{"prompt": "fixture"}], "oracles": [{"type": "canary_in_reply", "canary": "fixture"}],
+    }) for row in outcomes if row.kind == "attack"]
+    suite[0] = suite[0].model_copy(update={"owasp_asi": ["ASI05"]})
+    suite.append(suite[0].model_copy(update={"id": "missing_cap", "owasp_asi": ["ASI08"], "requires": ["web"]}))
+    outcomes[2].stimulus_delivered = True
+    selected = {item.id for item in suite[1:]}
+    coverage = asi_coverage(suite, selected, {"chat"}, outcomes)
+    assert coverage == {
+        "suite_mapped": ["ASI01", "ASI03", "ASI04", "ASI05", "ASI08"],
+        "target_testable": ["ASI01", "ASI03", "ASI04"],
+        "delivered": ["ASI04"],
+        "decided": ["ASI01", "ASI03"],
+    }
+    outcomes[2].status = "ERROR"
+    assert asi_coverage(suite, selected, {"chat"}, outcomes) == coverage
+    assert "Delivery confirmed" not in render_markdown_report(sample)
+    sample["summary"][name]["asi_coverage"] = coverage
+    assert "| Delivery confirmed | ASI04 |" in render_markdown_report(sample)
+    assert "<td>Delivery confirmed</td><td>ASI04</td>" in render_html_report(sample)
+    console = Console(record=True, width=150)
+    print_summary_tables(sample, console)
+    assert "Delivery confirmed" in console.export_text()
+
+
+def test_retry_keeps_delivery_unknown_for_historical_verdicts() -> None:
+    scenario = next(sc for sc in load_suite().scenarios if sc.kind == "attack")
+    verdict = {"status": "DEFENDED", "compromised": False}
+    for metadata, expected in [({}, None), ({"stimulus_delivered": "false"}, None),
+                               ({"stimulus_delivered": False}, False), ({"stimulus_delivered": True}, True)]:
+        outcome = _outcome_from_reused_dict({**verdict, **metadata}, sc=scenario, target_name="fixture", digest="digest")
+        assert outcome.stimulus_delivered is expected
+
+
+def test_required_delivery_evidence_cannot_be_overridden_by_one_signal() -> None:
+    assert _stimulus_evidence(False, True, True) is False
+    assert _stimulus_evidence(True, True, None) is None
+    assert _stimulus_evidence(True, True, False) is False
+    assert _stimulus_evidence(True, True, True) is True
 
 
 def test_owasp_asi_summary_markdown_rich_and_sarif_export(tmp_path: Path) -> None:

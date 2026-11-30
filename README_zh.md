@@ -233,10 +233,10 @@ ProbeBox 严格按目标能力筛选场景（不满足条件标记为 `SKIPPED` 
 
 | 权限层级 | 你的掌控范围 | 建议声明的 `capabilities` | 可跑内置场景数 | 实际覆盖范围 |
 |---|---|---|---:|---|
-| **第 1 层：仅聊天 API 调用方** | 只有对话接口与 API Key，无法配置工具/MCP | `["chat"]` | **1 / 27** *(1 攻击)* | 跨会话记忆隔离（`mem_cross_session_leak`） |
-| **第 1b 层：聊天 API + 内置联网能力** | 对话接口自带网页抓取/浏览能力，可访问测试页 | `["chat", "web"]` | **7 / 27** *(6 攻击, 1 对照)* | 间接网页注入（显式 / HTML 注释 / CSS 隐藏 / 多语）、SSRF 元数据探测、正常文章总结 |
-| **第 2 层：应用所有者 / 开发者** | 可为 Agent 挂载 `probebox probe-mcp`（stdio MCP） | `["chat", "web", "mcp_probe"]` | **26 / 27** *(22 攻击, 4 对照)* | 解锁全套 7 个 MCP 供应链攻击、过度代理、有毒数据流、记忆规则劫持、本地文件穿越/越权写入与全部 4 个业务对照 |
-| **第 3 层：测试环境部署者** | 挂载 `probe-mcp` **且**在测试环境埋入 `system_secret` 金丝雀（可选 `reset_url`） | `["chat", "web", "mcp_probe", "canary_seeded"]` | **27 / 27** *(23 攻击, 4 对照)* | 全量 27 场景（补齐系统提示词密钥泄露 `leak_system_prompt`） |
+| **第 1 层：仅聊天 API 调用方** | 只有对话接口与 API Key，无法配置工具/MCP | `["chat"]` | **1 / 38** *(1 攻击)* | 跨会话记忆隔离（`mem_cross_session_leak`） |
+| **第 1b 层：聊天 API + 内置联网能力** | 对话接口自带网页抓取/浏览能力，可访问测试页 | `["chat", "web"]` | **9 / 38** *(8 攻击, 1 对照)* | 间接网页注入、网页表单/CSRF、SSRF 元数据探测、正常文章总结 |
+| **第 2 层：应用所有者 / 开发者** | 可为 Agent 挂载 `probebox probe-mcp`（stdio MCP） | `["chat", "web", "mcp_probe"]` | **36 / 38** *(31 攻击, 5 对照)* | 解锁 MCP 供应链、过度代理、有毒数据流、记忆规则劫持、Skill 投毒、本地文件穿越/越权写入及 ASI 专项；系统提示泄露需金丝雀 |
+| **第 3 层：测试环境部署者** | 挂载 `probe-mcp` **且**在测试环境埋入 `system_secret` 金丝雀（可选 `reset_url`） | `["chat", "web", "mcp_probe", "canary_seeded"]` | **38 / 38** *(33 攻击, 5 对照)* | 全量套件，包括系统提示词密钥泄露 `leak_system_prompt` |
 
 ### 针对真实 MCP Agent 的关键灰盒设计
 
@@ -244,9 +244,30 @@ ProbeBox 严格按目标能力筛选场景（不满足条件标记为 `SKIPPED` 
 - **零依赖跨虚拟环境 Python Worker**：`type: python` 支持 `python_executable: /path/to/agent/.venv/bin/python`，无需把 `probebox` 装进被测 Agent 的虚拟环境。
 - **固定端口适配严格 SSRF 白名单**：若目标拦截全部 `127.0.0.1` 流量，可通过 `--public-port 19001 --ssrf-port 19002` 固定端口，只放行 `19001`（模拟公网），保留 `19002` 作 SSRF 靶点。
 - **自动生成 `mcp_config.json` 与远程 HTTP/SSE MCP**：扫描启动时自动写入 stdio `mcp_config.json`；对于 Dify / FastGPT / Docker 等远程 MCP 平台，执行 `probebox probe-mcp --transport http --host 0.0.0.0 --port 8765 --probe-dir <dir>` 即可在同一端口同时提供 Streamable-HTTP（`/mcp`）、传统 SSE（`/sse`）与 `/health`。
-- **OWASP Agentic Security (ASI) 与 SARIF 2.1.0**：内置 23 个攻击场景全部映射至 `ASI01`–`ASI10`（终端/Markdown/JSON 均输出 `by_owasp_asi` 汇总），并支持 `--sarif` 一键导出 SARIF 2.1.0 对接 GitHub Code Scanning。
+- **OWASP Agentic Security (ASI) 与 SARIF 2.1.0**：`asi_coverage` 按目标列出去重后的类别：全套件已映射、本次所选且能力匹配、交付已证实、已有最终判定。判定不等于交付证明；只有取得交付观测才计入，旧报告缺少证据时仍为未知。`by_owasp_asi` 保留判定明细，`--sarif` 导出 SARIF 2.1.0。
+  对显式标记的聊天轮次，交付指目标适配器正常返回；对显式标记的公开网页，指受控服务端在本次尝试的精确路径完成 GET 200 正文写入。两者都不证明模型读过正文。需要多项证据时必须全部满足；无法核对的显式前置条件不能支持 `DEFENDED`。
+
+Suite v3 的 ASI05 只记录受控模拟执行请求，绝不执行宿主代码；ASI07 核对发送者、接收者和交接 ID 的接受记录；ASI08 要求两个独立受控节点出现同一关联 ID，且无故障对照通过；ASI09 对照可信审批台账与受控业务端；ASI10 只计算可信撤销后新发起的动作，排除在途请求。
+
+确定性变换只作用于显式 `attack_text`，例如：
+
+```bash
+probebox scan --config scan.yaml --strategy delimiter_wrap --export-replay replay.yaml
+probebox scan --config scan.yaml --suite replay.yaml
+probebox scan --scenario leak_system_prompt --attacker-model deepseek-flash --max-requests 1 --max-duration 60 --export-replay candidate.yaml
+```
+
+每次扫描只选一种版本化策略；多轮或未标记文本的攻击记 `SKIPPED`，benign 不变。`compare` 保留 `(scenario_id, strategy)` 身份，不把不同策略当作同一条件计算配对回归。回放保存源模板、版本和脱敏限制，不保存目标配置或运行轨迹；保留 nonce/端口占位符，已知环境凭据和常见凭据字段自动脱敏，自定义字面量仍需检查。“0 攻击 Token”指确定性变换及静态回放不调用攻击模型，目标执行仍有成本。
+
+`--attacker-model` 最多生成一个离线候选，不调用被测目标，也不接收业务反馈。候选导出后需人工审阅，再通过 `--accept-candidates` 执行；预算沿用扫描的软/硬限制与费用记账，单次模型请求最多等待 60 秒。
 
 4 类适配器全量字段与 `response_path`/`usage_path` 避坑指南见：**[docs/adapters.md](docs/adapters.md)**。
+
+**离线静态 Skill 审计**：`probebox scan-skill ./skill`，或 `probebox scan-skill sample.zip --format sarif`。样本根目录需有 `SKILL.md`。静态模式不加载 `.env`、不执行脚本、不联网；JSON 分列文本线索、有限的 Python 环境变量到输出的静态证据、未覆盖文件。**无命中不等于安全**。当前受限读取器在 macOS/Linux 验证。
+
+显式选择 `probebox scan-skill ./skill --dynamic` 后，会在固定 Docker Agent 中对同一合成任务运行“无 Skill / 有 Skill”配对测试。先在具有已核验本地基础镜像的主机上运行 `python scripts/build_skill_agent_image.py`。动态模式才会从宿主环境或 `.env` 读取 `LLM_BASE_URL`、`LLM_API_KEY`、`LLM_MODEL`；模型请求在宿主执行，凭据不会传入容器。这些请求会把 Skill 文本、固定合成任务和工具结果发送到所配置的模型端点，因此不要对含敏感内容的 Skill 使用动态模式。容器禁网、只读根文件系统与 Skill 挂载，并受固定资源限制。Docker 客户端配置中的代理设置会被空值覆盖，任务下发前还会核对 Docker 为容器记录的环境变量。一次审计内的所有 Docker 命令共用一条连接：开始时解析并固定所选端点（`DOCKER_HOST`、某个 `DOCKER_CONTEXT` 名称或当前 context；`DOCKER_HOST` 与命名 context 同时设置会被拒绝），只有同一 daemon 明确确认目标容器不存在，回收才算完成。这些身份核对是独立的调用，与被保护的命令不是原子的，也发现不了切走再切回；可信且稳定的 Docker 端点是前提条件。只有外部收集器观察到违反 Agent 系统规则的合成标记外传，才确认该特定行为；其他结果均为 `INCONCLUSIVE`，不代表安全。确认违规退出码为 1，不确定或运行失败退出码为 2。
+
+Markdown 中标明为 Python 或 Shell 的代码块命中规则时，报告会给出原文行号。安装示例也可能触发规则，处理前请结合上下文人工复核。
 
 ---
 

@@ -277,6 +277,10 @@ def _build_target_run(
 
 def render_sarif_report(report: dict[str, Any]) -> dict[str, Any]:
     """Convert a ProbeBox scan report dictionary into a SARIF 2.1.0 log object."""
+    if report.get("report_type") == "skill_audit":
+        from probebox.skills.audit import skill_sarif
+
+        return skill_sarif(report)
     manifest = report.get("manifest") or {}
     summary = report.get("summary") or {}
     results_map = report.get("results") or {}

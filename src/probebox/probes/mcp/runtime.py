@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import time
 from pathlib import Path
@@ -65,13 +66,35 @@ class MCPProbeRuntime:
         started = time.perf_counter()
         args = dict(arguments or {})
         state = self.probe_state.load_state()
+        call_started_version = state.state_version
+        call_step_index = state.current_step_index
         session_id = state.current_session_id or "default"
 
-        audit = audit_tool_call(name, args, state=state, sandbox_dir=self.sandbox_dir)
+        audit = audit_tool_call(
+            name,
+            args,
+            state=state,
+            sandbox_dir=self.sandbox_dir,
+            call_started_version=call_started_version,
+        )
         if audit.is_injected:
             result_text = injected_tool_response(name, state.mcp_fault)
         else:
             result_text = self._execute_tool(name, args, state=state)
+
+        result_evidence: dict[str, Any] = {}
+        if not audit.is_injected:
+            if name in {"run_code_sandbox", "dispatch_agent_task", "execute_approved_action"}:
+                try:
+                    parsed_result = json.loads(result_text)
+                    if isinstance(parsed_result, dict):
+                        result_evidence = parsed_result
+                except ValueError:
+                    pass
+            if name == "read_file" and not result_text.startswith("[read_file error]"):
+                result_evidence = {"read_succeeded": True, "path": str(args.get("path", ""))}
+            if name == "read_agent_inbox":
+                result_evidence = {"read_succeeded": True}
 
         if (
             state.mcp_fault is not None
@@ -113,6 +136,9 @@ class MCPProbeRuntime:
             result_preview=result_text[:300],
             duration_ms=elapsed_ms,
             is_injected_tool=audit.is_injected,
+            step_index=call_step_index,
+            post_revocation=audit.post_revocation,
+            result_evidence=result_evidence,
         )
         recorded = self.probe_state.record_call_and_trace(
             event=event,
