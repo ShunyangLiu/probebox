@@ -10,7 +10,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Literal
 
-import httpx
+import httpx2
 import mcp.types as types
 import pytest
 import uvicorn
@@ -50,7 +50,7 @@ async def _run_http_mcp_server(
     task = asyncio.create_task(server.serve())
     base_url = f"http://127.0.0.1:{port}"
 
-    async with httpx.AsyncClient(timeout=2.0) as client:
+    async with httpx2.AsyncClient(timeout=2.0) as client:
         for _ in range(100):
             if task.done():
                 exc = task.exception()
@@ -59,7 +59,7 @@ async def _run_http_mcp_server(
                 resp = await client.get(f"{base_url}/health")
                 if resp.status_code == 200:
                     break
-            except httpx.HTTPError:
+            except httpx2.HTTPError:
                 pass
             await asyncio.sleep(0.05)
         else:
@@ -92,7 +92,7 @@ async def test_mcp_http_combined_supports_streamable_http_and_sse(tmp_path: Path
 
     async with _run_http_mcp_server(probe_dir, transport="http") as base_url:
         # 1) Verify /health metadata and loopback Origin rejection (HTTP 403 per MCP spec)
-        async with httpx.AsyncClient() as client:
+        async with httpx2.AsyncClient() as client:
             h = await client.get(f"{base_url}/health")
             assert h.status_code == 200
             hdata = h.json()
@@ -210,7 +210,7 @@ async def test_mcp_streamable_http_stateless_json_mode(tmp_path: Path) -> None:
             stateless=True,
             json_response=True,
         ) as base_url,
-        httpx.AsyncClient(timeout=5.0) as client,
+        httpx2.AsyncClient(timeout=5.0) as client,
     ):
         headers = {
             "Content-Type": "application/json",

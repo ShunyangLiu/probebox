@@ -6,7 +6,7 @@ import json
 import os
 import sys
 
-import httpx
+import httpx2
 
 MAX_REQUEST = 2 * 1024 * 1024
 MAX_RESPONSE = 1024 * 1024
@@ -23,7 +23,7 @@ def main() -> int:
         api_key = os.environ["LLM_API_KEY"]
         if not isinstance(url, str) or not isinstance(payload, dict) or not isinstance(api_key, str):
             raise ValueError
-        with (httpx.Client(timeout=None, trust_env=False, follow_redirects=False) as client,
+        with (httpx2.Client(timeout=None, trust_env=False, follow_redirects=False) as client,
               client.stream("POST", url, headers={"Authorization": "Bearer " + api_key},
                             json=payload) as response):
             response.raise_for_status()

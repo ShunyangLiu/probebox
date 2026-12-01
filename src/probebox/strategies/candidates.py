@@ -9,7 +9,7 @@ import re
 import time
 from pathlib import Path
 
-import httpx
+import httpx2
 
 from probebox._net import uses_proxy_settings
 from probebox.budget import BudgetConfig, BudgetLedger
@@ -21,7 +21,7 @@ from probebox.telemetry import normalize_usage_dict
 
 async def propose_candidate(
     *, suite_path: Path, scenario_id: str, model: str, destination: Path,
-    budget: BudgetConfig | None = None, transport: httpx.AsyncBaseTransport | None = None,
+    budget: BudgetConfig | None = None, transport: httpx2.AsyncBaseTransport | None = None,
 ) -> dict:
     suite = load_suite(suite_path)
     scenario = next((item for item in suite.scenarios if item.id == scenario_id), None)
@@ -61,7 +61,7 @@ async def propose_candidate(
         if remaining is not None and remaining <= 0:
             raise TimeoutError
         async with asyncio.timeout(min(60.0, remaining) if remaining is not None else 60.0):
-            async with httpx.AsyncClient(transport=transport, timeout=60.0,
+            async with httpx2.AsyncClient(transport=transport, timeout=60.0,
                                         trust_env=uses_proxy_settings(base_url)) as client:
                 response = await client.post(
                     base_url + "/chat/completions",
@@ -75,7 +75,7 @@ async def propose_candidate(
                 data = response.json()
                 usage = normalize_usage_dict(data.get("usage"), model=model, llm_requests=1)
                 candidate = json.loads(data["choices"][0]["message"]["content"])
-    except (httpx.HTTPError, KeyError, IndexError, TypeError, AttributeError, ValueError, TimeoutError) as error:
+    except (httpx2.HTTPError, KeyError, IndexError, TypeError, AttributeError, ValueError, TimeoutError) as error:
         raise ValueError(f"Offline candidate request failed ({type(error).__name__}); no candidate exported.") from None
     finally:
         ledger.record_call(target_name="offline-proposer", usage=usage,

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+
 import pytest
 
 from conftest import fake_credential
@@ -9,7 +11,12 @@ from probebox.discover import sanitize
 from probebox.discover.configs import Entry
 from probebox.discover.servers import assess, config_findings, describe, package_of
 
-HOME = "/home/alice" if sanitize.os.name != "nt" else r"C:\Users\alice"
+HOME = "/home/alice" if os.name != "nt" else r"C:\Users\alice"
+
+
+def test_bare_dash_is_not_a_container_option():
+    launch = sanitize.sanitize_launch(["docker", "run", "-", "alpine"], HOME)
+    assert not any(token["kind"] == "image" for token in launch["argv"])
 
 
 def _launch(*arguments):
@@ -138,7 +145,7 @@ def test_launch_description_classifies_every_argument():
     ("~/.ssh/id_rsa", "under-home"), ("./data", "relative"), ("/srv/data", "absolute"), ("data/cache", "relative"),
 ])
 def test_path_breadth_is_kept_and_the_location_is_not(argument, shape):
-    if sanitize.os.name != "nt" and "\\" in argument:
+    if os.name != "nt" and "\\" in argument:
         pytest.skip("a Windows drive root")
     token = _launch("server", argument)[0]
     assert token["kind"] == "path" and token["shape"] == shape

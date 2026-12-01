@@ -284,7 +284,7 @@ def _add_discover(sub: argparse._SubParsersAction) -> None:
     p_discover.add_argument("--html", default=None, metavar="PATH", help="Write an offline HTML report to PATH")
     p_discover.add_argument("--sarif", default=None, metavar="PATH", help="Write a SARIF 2.1.0 report to PATH")
     p_discover.add_argument(
-        "--fail-on", choices=("low", "medium", "high", "critical"), default="none",
+        "--fail-on", choices=("none", "low", "medium", "high", "critical"), default="none",
         help="Exit 1 when a finding is at or above this severity, and 3 when there is none but the audit did not "
         "finish within its limits (for CI gates)")
     p_discover.set_defaults(func=_cmd_discover)

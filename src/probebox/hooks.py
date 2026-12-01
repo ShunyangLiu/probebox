@@ -9,7 +9,7 @@ import time
 from typing import Annotated, Any, Literal
 from urllib.parse import unquote, urlparse
 
-import httpx
+import httpx2
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from probebox.targets.base import expand_env
@@ -201,7 +201,7 @@ async def execute_pre_scenario_hook(
         safe_path = urlparse(exp_path).path or "/"
 
         # Strictly isolated client: no cookie jar, no redirects, no proxy/.netrc inheritance, no target headers
-        async with httpx.AsyncClient(
+        async with httpx2.AsyncClient(
             timeout=hook.timeout,
             follow_redirects=False,
             trust_env=False,

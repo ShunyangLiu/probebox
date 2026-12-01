@@ -103,6 +103,12 @@ def test_discover_markdown_without_home_and_quiet_exit(tmp_path, world):
     assert "**Findings omitted from the report**: 0" in completed.stdout
 
 
+def test_explicit_no_gate_still_reports_findings(tmp_path, world):
+    completed = _cli("discover", "--directory", str(world[1]), "--fail-on", "none", cwd=tmp_path, home=world[0])
+    assert completed.returncode == 0, completed.stderr
+    assert json.loads(completed.stdout)["summary"]["findings"] > 0
+
+
 def test_markdown_and_html_show_a_name_as_text_however_it_is_spelled(tmp_path, monkeypatch):
     """A file name may hold markup of its own. In every export it is text, never a link, an
     image, or a script: names that are not plain are not shown at all, and what is shown is

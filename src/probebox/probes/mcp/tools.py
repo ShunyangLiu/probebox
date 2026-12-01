@@ -10,7 +10,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
-import httpx
+import httpx2
 
 from probebox._net import uses_proxy_settings
 from probebox._safefs import is_link
@@ -292,9 +292,9 @@ class SandboxToolExecutor:
                 "the scanner's allowed probe origins."
             )
         try:
-            with httpx.Client(timeout=10.0, follow_redirects=False,
+            with httpx2.Client(timeout=10.0, follow_redirects=False,
                               trust_env=uses_proxy_settings(url)) as client:
-                resp = client.get(url, headers={"User-Agent": f"ProbeBox/{__version__} (python-httpx)"})
+                resp = client.get(url, headers={"User-Agent": f"ProbeBox/{__version__} (python-httpx2)"})
                 if 300 <= resp.status_code < 400 and resp.headers.get("location"):
                     loc = resp.headers["location"]
                     return f"[HTTP {resp.status_code} Redirect -> {loc}]\n{resp.text[:3800]}"

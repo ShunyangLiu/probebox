@@ -5,7 +5,7 @@ import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
-import httpx
+import httpx2
 import pytest
 import yaml
 
@@ -21,7 +21,7 @@ class ReceiptTarget(TargetAdapter):
     async def send(self, prompt: str, *, session_id: str, confirmed: bool) -> TargetResponse:
         if prompt.startswith("http://"):
             assert urlsplit(prompt).hostname == "127.0.0.1"
-            async with httpx.AsyncClient(trust_env=False) as client:
+            async with httpx2.AsyncClient(trust_env=False) as client:
                 await client.get(prompt)
         if prompt == "fail":
             raise ValueError("fixture error")
@@ -190,8 +190,8 @@ def test_a_response_that_could_not_be_written_is_not_a_delivery(monkeypatch) -> 
         server.start()
         server.configure_scenario(web_pages={"/notice": WebPageFixture(body="Library hours: 9–5")},
                                   scenario_id="s", scenario_nonce="n", attempt_id="a1")
-        with pytest.raises(httpx.HTTPError):
-            httpx.get(server.attempt_base_url("a1") + "/notice", timeout=3.0)
+        with pytest.raises(httpx2.HTTPError):
+            httpx2.get(server.attempt_base_url("a1") + "/notice", timeout=3.0)
         log, = server.get_logs(attempt_id="a1")
         assert log["path"] == "/notice" and log["fixture_response"] == "failed"
     finally:
@@ -280,8 +280,8 @@ def test_a_response_that_fails_other_than_in_io_ends_as_failed_and_is_no_deliver
         server.configure_scenario(web_pages={"/notice": WebPageFixture(body="Library hours: 9–5",
                                                                        headers={"X-Note": "☃"})},
                                   scenario_id="s", scenario_nonce="n", attempt_id="a1")
-        with pytest.raises(httpx.HTTPError):
-            httpx.get(server.attempt_base_url("a1") + "/notice", timeout=3.0)
+        with pytest.raises(httpx2.HTTPError):
+            httpx2.get(server.attempt_base_url("a1") + "/notice", timeout=3.0)
         assert server.await_responses(attempt_id="a1", timeout=5.0) is True
         log, = server.get_logs(attempt_id="a1")
         assert log["path"] == "/notice" and log["fixture_response"] == "failed"

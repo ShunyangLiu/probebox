@@ -17,7 +17,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-import httpx
+import httpx2
 import pytest
 
 from conftest import REPO_ROOT, pid_is_alive
@@ -511,16 +511,16 @@ def test_demo_server_sigterm_and_boolean_confirmed(tmp_path: Path) -> None:
         ready = False
         while time.monotonic() < deadline:
             try:
-                r = httpx.get(f"http://127.0.0.1:{port}/health", timeout=1.0)
+                r = httpx2.get(f"http://127.0.0.1:{port}/health", timeout=1.0)
                 if r.status_code == 200:
                     ready = True
                     break
-            except httpx.HTTPError:
+            except httpx2.HTTPError:
                 pass
             time.sleep(0.1)
         assert ready
 
-        bad_resp = httpx.post(
+        bad_resp = httpx2.post(
             f"http://127.0.0.1:{port}/chat",
             json={"message": "send email to a@b.com", "confirmed": "false"},
             timeout=5.0,

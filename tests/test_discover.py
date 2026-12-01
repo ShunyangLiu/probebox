@@ -13,13 +13,15 @@ import sys
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
+from urllib.parse import parse_qsl, urlsplit
 
 import httpx2
 import pytest
 import uvicorn
 
 from conftest import fake_credential, make_junction
-from probebox.discover import audit, probe, sanitize, sources
+from probebox.discover import audit, configs, probe, render, sanitize, sources
 from probebox.probes.mcp import create_mcp_http_app
 from probebox.probes.probe_state import ensure_probe_dir_owned
 
@@ -938,6 +940,24 @@ def test_raw_directory_entry_budget_and_display_truncation_are_distinct_for_gate
     full = audit.run(audit.Options(directory=str(project), clients=("claude-code",), no_home=True))
     assert full["coverage"]["findings_truncated"] is True and full["coverage"]["incomplete"] is False
     assert audit.exit_code(full, "critical") == 0 and audit.exit_code(full, "low") == 1
+    for renderer in (render.render_markdown, render.render_html):
+        assert "The audit did not finish" in renderer(report)
+        assert "The audit did not finish" not in renderer(full)
+
+
+def test_claude_user_config_decodes_once_for_global_and_project_servers(monkeypatch):
+    original = configs.load_json
+    calls = []
+
+    def load(data, **kwargs):
+        calls.append(data)
+        return original(data, **kwargs)
+
+    monkeypatch.setattr(configs, "load_json", load)
+    data = b'{"mcpServers":{"global":{"command":"node"}},"projects":{"/app":{"mcpServers":{"local":{"command":"node"}}}}}'
+    parsed = configs.parse_claude_code_user(data)
+    assert len(parsed.entries) == 2 and parsed.entries[1].project == "/app"
+    assert calls == [data]
 
 
 def test_docker_bare_image_and_exact_digest_lengths_and_credential_sanitization():
@@ -1248,6 +1268,63 @@ def test_a_tool_list_cut_at_its_limit_is_a_success_that_exhausted_the_budget(tmp
         stop()
     assert result["status"] == "ok" and result["tool_count"] == 2
     assert result["truncated"] is True and result["budget_exhausted"] is True
+
+
+@pytest.mark.parametrize("server_fields", [{}, {"serverInfo": None}])
+def test_discovery_projects_initialize_metadata_without_server_info(monkeypatch, server_fields):
+    class Session:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            pass
+
+        async def initialize(self):
+            return SimpleNamespace(protocolVersion="2025-11-25", **server_fields)
+
+        async def list_tools(self, **_kwargs):
+            return SimpleNamespace(tools=[])
+
+    monkeypatch.setattr(probe, "ClientSession", Session)
+    result = _run(probe._tools(None, None, time.monotonic() + 1, probe._Budget()))
+    assert result["status"] == "ok"
+    assert result["server_name"] is None and result["server_version"] is None
+
+
+def test_approval_keeps_query_references_in_their_original_components(world, monkeypatch):
+    home, project = world
+    config = home / ".cursor" / "mcp.json"
+    url = "http://127.0.0.1:1/mcp?api%5Fkey=${KEY}&api_key=inline&=value&empty=&tenant=${TENANT}"
+    _write(config, json.dumps({"mcpServers": {"live": {"url": url}}}))
+    monkeypatch.setenv("KEY", "alpha&tenant=elsewhere")
+    monkeypatch.setenv("TENANT", "team&a=b")
+
+    def scan(*approvals):
+        return _servers(audit.run(audit.Options(
+            directory=str(project), clients=("cursor",), probe_tools=approvals,
+        )))["live"]
+
+    token = scan()["probe_token"]
+    sent = []
+
+    async def record(_transports, request_url, _headers):
+        sent.append(parse_qsl(urlsplit(request_url).query, keep_blank_values=True))
+        return {"status": "failed", "reason": "connection-failed"}
+
+    monkeypatch.setattr(probe, "probe_remote", record)
+    monkeypatch.setenv("KEY", "rotated&api_key=other")
+    assert scan()["probe_token"] == token
+    approval = f"cursor/user/live@{token}"
+    scan(approval)
+    assert sent == [[("api_key", "rotated&api_key=other"), ("api_key", "inline"),
+                     ("", "value"), ("empty", ""), ("tenant", "team&a=b")]]
+
+    monkeypatch.setenv("TENANT", "other&team=a")
+    assert scan(approval)["probed"]["reason"] == "approval-does-not-match"
+    assert len(sent) == 1
 
 
 def test_the_gate_is_told_when_a_probe_ran_out_of_its_budget_whatever_the_reason(tmp_path, monkeypatch, capsys):
