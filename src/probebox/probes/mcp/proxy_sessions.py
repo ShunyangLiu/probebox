@@ -79,13 +79,16 @@ class _StdoutWire:
 
     def __init__(self, stdout: AsyncFile[str], settle: Callable[[Any, bool], None]) -> None:
         self._stdout, self._settle = stdout, settle
+        self._lock = asyncio.Lock()
 
     async def send(self, item: SessionMessage) -> None:
-        await self._stdout.write(item.message.model_dump_json(by_alias=True, exclude_unset=True) + "\n")
-        await self._stdout.flush()
-        message = item.message
-        if isinstance(message, types.JSONRPCResponse | types.JSONRPCError):
-            self._settle(message.id, isinstance(message, types.JSONRPCResponse))
+        payload = item.message.model_dump_json(by_alias=True, exclude_unset=True) + "\n"
+        async with self._lock:
+            await self._stdout.write(payload)
+            await self._stdout.flush()
+            message = item.message
+            if isinstance(message, types.JSONRPCResponse | types.JSONRPCError):
+                self._settle(message.id, isinstance(message, types.JSONRPCResponse))
 
     async def aclose(self) -> None:
         # A wire that broke is closed all the same: what it could not take was raised by `send` already.
