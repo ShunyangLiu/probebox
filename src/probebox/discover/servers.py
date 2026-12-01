@@ -156,15 +156,13 @@ def package_of(view: dict[str, Any]) -> dict[str, Any] | None:
     if fetcher is None:
         return None
     for token in launch["argv"]:
-        if token.get("option_value"):
-            continue
         kind = token.get("kind")
         if kind in ("flag", "subcommand"):
             continue
         if fetcher == "image":
             if kind == "image":
                 return token
-            return None
+            continue
         if kind == "package" and token.get("ecosystem") == fetcher:
             return token
         return None
