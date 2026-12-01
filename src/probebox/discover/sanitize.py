@@ -398,15 +398,28 @@ _CONTAINER_BOOL_FLAGS = frozenset({
     "--read-only", "--publish-all", "--sig-proxy", "--no-healthcheck", "--oom-kill-disable",
 })
 _CONTAINER_SHORT_BOOL_CHARS = frozenset("itdP")
+_CONTAINER_SHORT_VALUE_CHARS = frozenset("evpwhulm")  # The one-letter forms of the value flags above.
 
 
-def _is_container_bool_flag(raw: str) -> bool:
-    low = raw.lower()
-    if low in _CONTAINER_BOOL_FLAGS or raw in _CONTAINER_BOOL_FLAGS:
-        return True
-    return len(raw) >= 2 and raw[0] == "-" and not raw.startswith("--") and all(
-        ch in _CONTAINER_SHORT_BOOL_CHARS for ch in raw[1:]
-    )
+def _container_option(raw: str) -> str:
+    """How ``docker run`` reads one option: ``"value"`` when the argument after it belongs to it,
+    ``"bool"`` when it stands alone, and ``""`` when it is not one this code knows, which leaves
+    where the image is uncertain.
+
+    Short options keep their case, as the runner reads them: ``-P`` publishes every port and takes
+    no value, ``-p`` publishes one and takes the next argument.
+    """
+    if raw in _CONTAINER_VALUE_FLAGS:
+        return "value"
+    if raw in _CONTAINER_BOOL_FLAGS:
+        return "bool"
+    letters = raw[1:]
+    if not raw.startswith("-") or letters.startswith("-"):
+        return ""
+    if letters[-1] in _CONTAINER_SHORT_VALUE_CHARS and all(
+            ch in _CONTAINER_SHORT_BOOL_CHARS for ch in letters[:-1]):
+        return "value"  # A group of short options that ends in one taking a value: ``-itp 8080:80``.
+    return "bool" if all(ch in _CONTAINER_SHORT_BOOL_CHARS for ch in letters) else ""
 
 
 def sanitize_launch(command: list[Any], home: str | None) -> dict[str, Any]:
@@ -440,6 +453,14 @@ def sanitize_launch(command: list[Any], home: str | None) -> dict[str, Any]:
             secret_option = False
             flag_takes_value = False
             continue
+        if raw == "--" and not flag_takes_value and not secret_option:
+            # The end of the options. For a container runner what follows is the image and then
+            # the container's own command line, so an option before it that is not known no
+            # longer leaves the position of the image uncertain.
+            launch["argv"].append({"kind": "flag", "name": raw})
+            if fetcher == "image" and not named:
+                image_ambiguous = False
+            continue
         name, separator, inline = raw.partition("=")
         if _FLAG.fullmatch(raw) or (launcher in WINDOWS_SHELLS and _SLASH_OPTION.fullmatch(raw)):
             # The option is a name of its own, unless a credential is stuck into that name; a
@@ -447,13 +468,9 @@ def sanitize_launch(command: list[Any], home: str | None) -> dict[str, Any]:
             launch["argv"].append({"kind": "secret"} if secret_like(raw.lstrip("-/")) else {"kind": "flag", "name": raw})
             secret_option = bool(_SECRET_OPTION.search(raw))
             if fetcher == "image" and not named:
-                if raw.lower() in _CONTAINER_VALUE_FLAGS:
-                    flag_takes_value = True
-                elif _is_container_bool_flag(raw):
-                    flag_takes_value = False
-                else:
-                    flag_takes_value = False
-                    image_ambiguous = True
+                option = _container_option(raw)
+                flag_takes_value = option == "value"
+                image_ambiguous = image_ambiguous or not option
             else:
                 flag_takes_value = False
             continue

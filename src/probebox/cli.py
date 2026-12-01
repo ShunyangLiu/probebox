@@ -548,7 +548,9 @@ def _cmd_discover(args: argparse.Namespace) -> None:
         print("Only the servers approved with --probe-tools are contacted, each at the endpoint its approval "
               "names, to list their tools; nothing is started and no tool is called.", file=sys.stderr)
     try:
-        probe_tools_arg = (args.probe_tools,) if args.probe_tools is not None else ()
+        # Every occurrence is kept: an earlier empty one, or a conflict between two, is for the
+        # shared validator to refuse rather than something a later occurrence can hide.
+        probe_tools_arg = tuple(args.probe_tools)
         report = audit.run(audit.Options(clients=tuple(args.client), no_home=args.no_home, roots=tuple(args.root),
                                          directory=args.directory, probe_tools=probe_tools_arg))
         if args.output:
@@ -983,11 +985,12 @@ def main() -> None:
     p_discover.add_argument("--no-home", action="store_true",
                             help="Read nothing under the home directory, and refuse any project root that is it, "
                                  "below it, or reaches it through a link")
-    p_discover.add_argument("--probe-tools", default=None, metavar="ID@TOKEN[,ID@TOKEN...]",
+    p_discover.add_argument("--probe-tools", action="append", default=[], metavar="ID@TOKEN[,ID@TOKEN...]",
                             help="Contact these already-running remote servers to list their tools. Each is named "
                                  "as <id>@<probe_token>, both copied from a discovery report: the token is the "
                                  "endpoint and credential references approved, and a server whose token has changed "
-                                 "is not contacted. stdio servers are never started and no tool is called")
+                                 "is not contacted. stdio servers are never started and no tool is called "
+                                 "(repeatable)")
     p_discover.add_argument("--format", choices=("json", "markdown"), default="json",
                             help="Report on stdout: pure JSON (default) or Markdown")
     p_discover.add_argument("--output", default=None, metavar="PATH", help="Write the JSON report to PATH")

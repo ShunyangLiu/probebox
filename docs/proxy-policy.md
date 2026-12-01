@@ -254,7 +254,7 @@ targets:
 | `allowed_hosts`, `allowed_origins` | Extra patterns for the Host and Origin checks. |
 | `audit_log` | Where events go. |
 
-For each scenario the runner starts the proxy, waits until it answers `/health`, gives the agent its address in `PROBEBOX_MCP_PROXY_URL` and the path of `mcp_config.json`, and removes from the agent's environment every variable the upstream's credentials refer to, so the agent cannot read what the proxy uses on its behalf. The upstream's process tree is ended when the scan ends, whatever else happens. The policy and upstream are part of the scan's fingerprint, so a rerun with a changed policy is a different scan.
+For each scenario the runner starts the proxy, waits until it answers `/health`, gives the agent its address in `PROBEBOX_MCP_PROXY_URL` and the path of `mcp_config.json`, and removes from the agent's environment every variable the upstream's credentials refer to, so the agent cannot read what the proxy uses on its behalf. The upstream's process tree is ended when the scan ends, whatever else happens. When the exit of an upstream session cannot be confirmed, that session is neither replaced nor reused, and the proxy fails on shutdown with a fixed error instead of reporting a clean exit. The policy and upstream are part of the scan's fingerprint, so a rerun with a changed policy is a different scan.
 
 `probebox init --mcp-proxy-upstream URL` writes this block, and a policy that allows nothing, for you to fill in.
 
