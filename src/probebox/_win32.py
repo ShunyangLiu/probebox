@@ -1,7 +1,8 @@
 """Native Windows calls for link-safe file access and process containment.
 
 Imported only on Windows. Everything goes through ``ctypes``; nothing here needs a compiler,
-so the package still installs without one.
+so the package still installs without one. The rules for reading identifiers and access lists
+are pure functions in ``probebox._acl``; this module only obtains the bytes.
 """
 
 from __future__ import annotations
@@ -12,6 +13,8 @@ import time
 from ctypes import POINTER, byref, c_int, c_longlong, c_size_t, c_ulonglong, wintypes
 from typing import NamedTuple
 
+from probebox import _acl
+
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
 
@@ -19,11 +22,13 @@ _HANDLE = wintypes.HANDLE
 _BOOL = wintypes.BOOL
 _DWORD = wintypes.DWORD
 _INVALID_HANDLE = ctypes.c_void_p(-1).value
+_ERROR_INVALID_PARAMETER = 87
+_ERROR_ACCESS_DENIED = 5
 
 _GENERIC_READ = 0x80000000
 _FILE_READ_ATTRIBUTES = 0x80
 _READ_CONTROL = 0x20000
-_SYNCHRONIZE = 0x100000
+_SYNCHRONIZE = 0x00100000
 _SHARE_ALL = 0x1 | 0x2 | 0x4
 _OPEN_EXISTING = 3
 _FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
@@ -34,20 +39,22 @@ _FILE_NAME_OPENED = 0x8
 _FILE_ATTRIBUTE_DIRECTORY = 0x10
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x400
 _FileAttributeTagInfo = 9
+_MAX_ACL_BYTES = 1024 * 1024
 
 _PROCESS_SET_QUOTA = 0x0100
 _PROCESS_TERMINATE = 0x0001
+_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 _THREAD_SUSPEND_RESUME = 0x0002
+_THREAD_TERMINATE = 0x0001
 CREATE_SUSPENDED = 0x00000004
 _TH32CS_SNAPTHREAD = 0x00000004
 _JobObjectBasicAccountingInformation = 1
 _JobObjectBasicProcessIdList = 3
-_WIN32_ERROR_MORE_DATA = 234
-_WAIT_TIMEOUT = 0x102
-_SYNCHRONIZE = 0x00100000
-_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 _JobObjectExtendedLimitInformation = 9
 _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
+_WIN32_ERROR_MORE_DATA = 234
+_WAIT_TIMEOUT = 0x102
+_WAIT_OBJECT_0 = 0
 
 _SE_FILE_OBJECT = 1
 _OWNER_SECURITY_INFORMATION = 0x1
@@ -57,23 +64,6 @@ _TokenUser = 1
 _TokenElevation = 20
 _ERROR_SUCCESS = 0
 _ERROR_NO_MORE_FILES = 18
-_ACCESS_ALLOWED_ACE_TYPES = {0x0: 8, 0x9: 8, 0x5: 40, 0xA: 40}
-# Adding files, removing, or re-permissioning a directory is what "writable" means here.
-_WRITE_MASK = (0x2 | 0x4 | 0x40 | 0x10000 | 0x40000 | 0x80000 | 0x40000000 | 0x10000000 | 0x2000000)
-# Principals that stand for "more than this one account". A write grant to any of them is what a
-# world-writable permission bit is on POSIX.
-_SHARED_PRINCIPALS = {
-    "S-1-1-0": "Everyone",
-    "S-1-5-11": "Authenticated Users",
-    "S-1-5-32-545": "BUILTIN\\Users",
-    "S-1-5-4": "INTERACTIVE",
-    "S-1-5-7": "ANONYMOUS LOGON",
-    "S-1-5-3": "BATCH",
-    "S-1-5-2": "NETWORK",
-    "S-1-15-2-1": "ALL APPLICATION PACKAGES",
-    "S-1-15-2-2": "ALL RESTRICTED APPLICATION PACKAGES",
-}
-ADMINISTRATORS = "S-1-5-32-544"
 
 
 class _FILETIME(ctypes.Structure):
@@ -130,19 +120,6 @@ class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
     ]
 
 
-class _JOBOBJECT_BASIC_ACCOUNTING_INFORMATION(ctypes.Structure):
-    _fields_ = [
-        ("TotalUserTime", c_longlong),
-        ("TotalKernelTime", c_longlong),
-        ("ThisPeriodTotalUserTime", c_longlong),
-        ("ThisPeriodTotalKernelTime", c_longlong),
-        ("TotalPageFaultCount", _DWORD),
-        ("TotalProcesses", _DWORD),
-        ("ActiveProcesses", _DWORD),
-        ("TotalTerminatedProcesses", _DWORD),
-    ]
-
-
 class _THREADENTRY32(ctypes.Structure):
     _fields_ = [
         ("dwSize", _DWORD),
@@ -177,10 +154,6 @@ kernel32.TerminateJobObject.argtypes = [_HANDLE, ctypes.c_uint]
 kernel32.TerminateJobObject.restype = _BOOL
 kernel32.QueryInformationJobObject.argtypes = [_HANDLE, c_int, wintypes.LPVOID, _DWORD, POINTER(_DWORD)]
 kernel32.QueryInformationJobObject.restype = _BOOL
-kernel32.WaitForMultipleObjects.argtypes = [_DWORD, POINTER(_HANDLE), _BOOL, _DWORD]
-kernel32.WaitForMultipleObjects.restype = _DWORD
-kernel32.WaitForSingleObject.argtypes = [_HANDLE, _DWORD]
-kernel32.WaitForSingleObject.restype = _DWORD
 kernel32.CreateToolhelp32Snapshot.argtypes = [_DWORD, _DWORD]
 kernel32.CreateToolhelp32Snapshot.restype = _HANDLE
 kernel32.Thread32First.argtypes = [_HANDLE, POINTER(_THREADENTRY32)]
@@ -191,6 +164,14 @@ kernel32.OpenThread.argtypes = [_DWORD, _BOOL, _DWORD]
 kernel32.OpenThread.restype = _HANDLE
 kernel32.ResumeThread.argtypes = [_HANDLE]
 kernel32.ResumeThread.restype = _DWORD
+kernel32.CancelSynchronousIo.argtypes = [_HANDLE]
+kernel32.CancelSynchronousIo.restype = _BOOL
+kernel32.WaitForMultipleObjects.argtypes = [_DWORD, POINTER(_HANDLE), _BOOL, _DWORD]
+kernel32.WaitForMultipleObjects.restype = _DWORD
+kernel32.WaitForSingleObject.argtypes = [_HANDLE, _DWORD]
+kernel32.WaitForSingleObject.restype = _DWORD
+kernel32.PeekNamedPipe.argtypes = [_HANDLE, wintypes.LPVOID, _DWORD, POINTER(_DWORD), POINTER(_DWORD), wintypes.LPVOID]
+kernel32.PeekNamedPipe.restype = _BOOL
 kernel32.GetCurrentProcess.restype = _HANDLE
 kernel32.LocalFree.argtypes = [wintypes.LPVOID]
 kernel32.LocalFree.restype = wintypes.LPVOID
@@ -198,14 +179,14 @@ advapi32.GetSecurityInfo.argtypes = [
     _HANDLE, c_int, _DWORD, POINTER(wintypes.LPVOID), POINTER(wintypes.LPVOID),
     POINTER(wintypes.LPVOID), POINTER(wintypes.LPVOID), POINTER(wintypes.LPVOID)]
 advapi32.GetSecurityInfo.restype = _DWORD
-advapi32.ConvertSidToStringSidW.argtypes = [wintypes.LPVOID, POINTER(wintypes.LPWSTR)]
-advapi32.ConvertSidToStringSidW.restype = _BOOL
-advapi32.GetAce.argtypes = [wintypes.LPVOID, _DWORD, POINTER(wintypes.LPVOID)]
-advapi32.GetAce.restype = _BOOL
 advapi32.OpenProcessToken.argtypes = [_HANDLE, _DWORD, POINTER(_HANDLE)]
 advapi32.OpenProcessToken.restype = _BOOL
 advapi32.GetTokenInformation.argtypes = [_HANDLE, c_int, wintypes.LPVOID, _DWORD, POINTER(_DWORD)]
 advapi32.GetTokenInformation.restype = _BOOL
+
+SYSTEM = _acl.SYSTEM
+ADMINISTRATORS = _acl.ADMINISTRATORS
+CREATOR_OWNER = _acl.CREATOR_OWNER
 
 
 class ObjectInfo(NamedTuple):
@@ -215,6 +196,13 @@ class ObjectInfo(NamedTuple):
     links: int
     size: int
     reparse_tag: int
+    volume: int
+    file_id: int
+
+    @property
+    def identity(self) -> tuple[int, int]:
+        """Volume and file identifier: the object itself, whatever path names it now."""
+        return self.volume, self.file_id
 
     @property
     def is_directory(self) -> bool:
@@ -265,11 +253,33 @@ def final_path(handle: int) -> str:
     raise error or OSError("unable to resolve the true path of an open object")
 
 
-def open_object(path: str | os.PathLike[str], *, read: bool = False, security: bool = False) -> tuple[int, ObjectInfo, str]:
+def describe(handle: int) -> ObjectInfo:
+    """What the open object is, read from the handle: its kind, how many names it has, its size,
+    and the volume and identifier that are the object itself whatever path names it now."""
+    information = _BY_HANDLE_FILE_INFORMATION()
+    if not kernel32.GetFileInformationByHandle(handle, byref(information)):
+        raise _winerror()
+    tag = _FILE_ATTRIBUTE_TAG_INFO()
+    # A file system without reparse points reports the attribute only and rejects this query.
+    reparse_tag = tag.ReparseTag if kernel32.GetFileInformationByHandleEx(
+        handle, _FileAttributeTagInfo, byref(tag), ctypes.sizeof(tag)) else 0
+    return ObjectInfo(information.dwFileAttributes, information.nNumberOfLinks,
+                      (information.nFileSizeHigh << 32) | information.nFileSizeLow, reparse_tag,
+                      information.dwVolumeSerialNumber,
+                      (information.nFileIndexHigh << 32) | information.nFileIndexLow)
+
+
+def open_object(path: str | os.PathLike[str], *, read: bool = False,
+                security: bool = False) -> tuple[int, ObjectInfo, str]:
     """Open an object without following it if it is a link, and describe it through the handle.
 
     The description comes from the handle itself, so it is about exactly what was opened, not
-    about whatever later sits at the path.
+    about whatever later sits at the path. The true path is asked for first, so that nothing
+    else reported is older than the name the object was found under. Another process may remove
+    or rename the object at any moment, because the handle shares it with everyone: the object
+    then keeps existing for this handle while it no longer has the name it was opened by. What
+    is read afterwards says so, since a removed object has no name left and a renamed one is
+    found under another.
     """
     access = _FILE_READ_ATTRIBUTES | _SYNCHRONIZE | (_GENERIC_READ if read else 0) | (_READ_CONTROL if security else 0)
     handle = kernel32.CreateFileW(
@@ -279,17 +289,8 @@ def open_object(path: str | os.PathLike[str], *, read: bool = False, security: b
     if not handle or handle == _INVALID_HANDLE:
         raise _winerror()
     try:
-        information = _BY_HANDLE_FILE_INFORMATION()
-        if not kernel32.GetFileInformationByHandle(handle, byref(information)):
-            raise _winerror()
-        tag = _FILE_ATTRIBUTE_TAG_INFO()
-        # A file system without reparse points reports the attribute only and rejects this query.
-        reparse_tag = tag.ReparseTag if kernel32.GetFileInformationByHandleEx(
-            handle, _FileAttributeTagInfo, byref(tag), ctypes.sizeof(tag)) else 0
-        return (handle,
-                ObjectInfo(information.dwFileAttributes, information.nNumberOfLinks,
-                           (information.nFileSizeHigh << 32) | information.nFileSizeLow, reparse_tag),
-                final_path(handle))
+        final = final_path(handle)
+        return handle, describe(handle), final
     except BaseException:
         kernel32.CloseHandle(handle)
         raise
@@ -319,18 +320,16 @@ def read_stream(handle: int):
         raise
 
 
-def _sid_text(sid: int) -> str:
-    text = wintypes.LPWSTR()
-    if not advapi32.ConvertSidToStringSidW(sid, byref(text)):
-        raise _winerror()
-    try:
-        return text.value
-    finally:
-        kernel32.LocalFree(ctypes.cast(text, wintypes.LPVOID))
+def _sid_bytes(pointer: int) -> bytes:
+    """Copy the identifier at ``pointer``, trusting nothing past its own stated length."""
+    count = ctypes.c_ubyte.from_address(pointer + 1).value
+    if count > 15:
+        raise OSError("implausible identifier length")
+    return ctypes.string_at(pointer, 8 + 4 * count)
 
 
-def security(handle: int) -> tuple[str, list[str]]:
-    """The owner of an open object and the shared principals that may write to it."""
+def security_bytes(handle: int) -> tuple[bytes, bytes | None]:
+    """The owner's identifier and the access list of an open object, as bytes; no list is None."""
     owner, dacl, descriptor = wintypes.LPVOID(), wintypes.LPVOID(), wintypes.LPVOID()
     code = advapi32.GetSecurityInfo(
         handle, _SE_FILE_OBJECT, _OWNER_SECURITY_INFORMATION | _DACL_SECURITY_INFORMATION,
@@ -338,27 +337,13 @@ def security(handle: int) -> tuple[str, list[str]]:
     if code != _ERROR_SUCCESS:
         raise ctypes.WinError(code)
     try:
-        # No access list at all grants everyone everything, which counts as shared.
-        if dacl.value is None:
-            return _sid_text(owner.value), ["no access list"]
-        count = ctypes.c_ushort.from_address(dacl.value + 4).value
-        writers: list[str] = []
-        for index in range(count):
-            ace = wintypes.LPVOID()
-            if not advapi32.GetAce(dacl, index, byref(ace)):
-                raise _winerror()
-            ace_type = ctypes.c_ubyte.from_address(ace.value).value
-            offset = _ACCESS_ALLOWED_ACE_TYPES.get(ace_type)
-            if offset is None:  # Deny, audit and other ACE types grant nothing.
-                continue
-            mask = _DWORD.from_address(ace.value + 4).value
-            if not mask & _WRITE_MASK:
-                continue
-            principal = _sid_text(ace.value + offset)
-            label = _SHARED_PRINCIPALS.get(principal)
-            if label is not None and label not in writers:
-                writers.append(label)
-        return _sid_text(owner.value), writers
+        acl: bytes | None = None
+        if dacl.value is not None:
+            size = ctypes.c_ushort.from_address(dacl.value + 2).value
+            if not 8 <= size <= _MAX_ACL_BYTES:
+                raise OSError("access list size is not plausible")
+            acl = ctypes.string_at(dacl.value, size)
+        return _sid_bytes(owner.value), acl
     finally:
         kernel32.LocalFree(descriptor)
 
@@ -374,7 +359,7 @@ def current_user() -> tuple[str, bool]:
         buffer = ctypes.create_string_buffer(needed.value)
         if not advapi32.GetTokenInformation(token, _TokenUser, buffer, needed, byref(needed)):
             raise _winerror()
-        user = _sid_text(ctypes.c_void_p.from_buffer(buffer).value)
+        user = _acl.parse_sid(_sid_bytes(ctypes.c_void_p.from_buffer(buffer).value))
         elevation = _DWORD()
         if not advapi32.GetTokenInformation(token, _TokenElevation, byref(elevation), ctypes.sizeof(elevation), byref(needed)):
             raise _winerror()
@@ -443,89 +428,139 @@ def resume_process(pid: int) -> None:
 
 
 def terminate_job(job: int, exit_code: int = 1) -> None:
-    """End every process in the job, descendants included."""
+    """End every process currently in the job, descendants included."""
     if not kernel32.TerminateJobObject(job, exit_code):
         raise _winerror()
 
 
 def job_process_ids(job: int) -> list[int]:
-    """The processes in the job at this moment, by id."""
+    """The processes in the job at this moment, by id. One that has exited stays listed while
+    a handle to it is open, so this is not a count of running processes."""
+    stride = ctypes.sizeof(ctypes.c_size_t)
     capacity = 16
     while True:
-        buffer = ctypes.create_string_buffer(8 + capacity * ctypes.sizeof(ctypes.c_size_t))
+        buffer = ctypes.create_string_buffer(8 + capacity * stride)
         if kernel32.QueryInformationJobObject(job, _JobObjectBasicProcessIdList, buffer, len(buffer), None):
             count = int.from_bytes(buffer.raw[4:8], "little")  # NumberOfProcessIdsInList
-            return [(ctypes.c_size_t).from_buffer_copy(buffer.raw[offset:offset + 8]).value
-                    for offset in range(8, 8 + 8 * count, 8)]
+            return [int.from_bytes(buffer.raw[offset:offset + stride], "little")
+                    for offset in range(8, 8 + stride * count, stride)]
         if ctypes.get_last_error() != _WIN32_ERROR_MORE_DATA:
             raise _winerror()
         capacity *= 4  # More processes joined the job than the list had room for.
 
 
-def hold_processes(pids: list[int]) -> list[int]:
-    """A waitable handle on each of these processes that is still there to be held."""
-    held = []
-    for pid in pids:
-        handle = kernel32.OpenProcess(_SYNCHRONIZE | _PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
-        if handle:
-            held.append(handle)  # One that could not be opened has already exited.
-    return held
+def _hold(pid: int) -> int | None:
+    """A waitable handle on a process; None when it has already exited.
 
-
-def wait_exited(handles: list[int], timeout_ms: int) -> bool:
-    """Wait until every held process has exited. False if the wait ran out first.
-
-    A process handle is signalled exactly when that process has finished exiting, which
-    is the only state that counts as gone.
+    Raises when the process is there but may not be opened: it exists and is not proven ended.
     """
-    deadline = time.monotonic() + timeout_ms / 1000
-    remaining = [handle for handle in handles if not _signalled(handle, 0)]
-    while remaining:
-        # WaitForMultipleObjects takes at most 64 handles, so a large tree is waited on in groups.
-        for start in range(0, len(remaining), 64):
-            group = (_HANDLE * min(64, len(remaining) - start))(*remaining[start:start + 64])
-            outcome = kernel32.WaitForMultipleObjects(
-                len(group), group, True, _milliseconds_left(deadline))
-            if outcome not in (0, _WAIT_TIMEOUT):
-                raise _winerror()
-        remaining = [handle for handle in remaining if not _signalled(handle, 0)]
-        if remaining and time.monotonic() >= deadline:
-            return False
-    return True
+    handle = kernel32.OpenProcess(_SYNCHRONIZE | _PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if handle:
+        return handle
+    error = ctypes.get_last_error()
+    if error == _ERROR_INVALID_PARAMETER:
+        return None  # No such process any more.
+    raise ctypes.WinError(error)
+
+
+def _signalled(handle: int, timeout_ms: int) -> bool:
+    outcome = kernel32.WaitForSingleObject(handle, timeout_ms)
+    if outcome == _WAIT_OBJECT_0:
+        return True  # A process handle is signalled exactly when the process has finished exiting.
+    if outcome == _WAIT_TIMEOUT:
+        return False
+    raise _winerror()
 
 
 def _milliseconds_left(deadline: float) -> int:
     return max(0, int((deadline - time.monotonic()) * 1000))
 
 
-def _signalled(handle: int, timeout_ms: int) -> bool:
-    outcome = kernel32.WaitForSingleObject(handle, timeout_ms)
-    if outcome == 0:
-        return True
-    if outcome == _WAIT_TIMEOUT:
-        return False
-    raise _winerror()
-
-
 def end_job(job: int, timeout_ms: int) -> bool:
     """End every process in the job and wait for them to have exited.
 
-    A job stops counting a process as active as soon as its termination starts, while the
-    process itself is still running for a moment. Holding a handle on each process before
-    the job is ended is what makes the wait mean "exited" rather than "told to exit".
+    Returns True only when every process that was in the job is known to have exited. False means
+    that could not be proven in time: a process was still running, or one was there and could not
+    be opened to wait on.
+
+    A job stops counting a process as active as soon as its termination starts, while the process
+    itself is still running for a moment. Holding a handle on each process and waiting for that
+    handle to be signalled is what makes the wait mean "exited" rather than "told to exit". A
+    process that joins after the first call is ended by the next one, so the job is listed again
+    until nothing new appears.
     """
-    held = hold_processes(job_process_ids(job))
+    deadline = time.monotonic() + max(0, timeout_ms) / 1000
+    held: list[int] = []
+    seen: set[int] = set()
+    unverifiable: set[int] = set()
     try:
-        terminate_job(job)
-        return wait_exited(held, timeout_ms)
+        while True:
+            fresh = [pid for pid in job_process_ids(job) if pid not in seen]
+            if fresh:
+                terminate_job(job)
+            for pid in fresh:
+                seen.add(pid)
+                try:
+                    handle = _hold(pid)
+                except OSError:
+                    unverifiable.add(pid)
+                else:
+                    if handle is not None:
+                        held.append(handle)
+            for pid in list(unverifiable):  # It may have exited meanwhile, or become openable.
+                try:
+                    handle = _hold(pid)
+                except OSError:
+                    continue
+                unverifiable.discard(pid)
+                if handle is not None:
+                    held.append(handle)
+            if not any(not _signalled(handle, 0) for handle in held) and not unverifiable:
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            # Wait on the first still-running process for a moment instead of spinning.
+            for handle in held:
+                if not _signalled(handle, min(20, _milliseconds_left(deadline))):
+                    break
     finally:
         for handle in held:
             kernel32.CloseHandle(handle)
 
 
-def job_active_processes(job: int) -> int:
-    accounting = _JOBOBJECT_BASIC_ACCOUNTING_INFORMATION()
-    if not kernel32.QueryInformationJobObject(
-            job, _JobObjectBasicAccountingInformation, byref(accounting), ctypes.sizeof(accounting), None):
-        raise _winerror()
-    return accounting.ActiveProcesses
+def job_running(job: int) -> bool:
+    """Whether any process in the job has not exited. One that cannot be examined counts as running."""
+    for pid in job_process_ids(job):
+        try:
+            handle = _hold(pid)
+        except OSError:
+            return True
+        if handle is None:
+            continue
+        try:
+            if not _signalled(handle, 0):
+                return True
+        finally:
+            kernel32.CloseHandle(handle)
+    return False
+
+
+def bytes_available(fd: int) -> int:
+    """Bytes waiting to be read on a pipe: 0 when none, -1 when its write end is closed."""
+    import msvcrt
+
+    available = _DWORD()
+    if not kernel32.PeekNamedPipe(msvcrt.get_osfhandle(fd), None, 0, None, byref(available), None):
+        return -1
+    return available.value
+
+
+def cancel_thread_io(thread_id: int) -> bool:
+    """Interrupt a blocking read or write going on in that thread. False if it could not be reached."""
+    thread = kernel32.OpenThread(_THREAD_TERMINATE, False, thread_id)
+    if not thread:
+        return False
+    try:
+        return bool(kernel32.CancelSynchronousIo(thread))
+    finally:
+        kernel32.CloseHandle(thread)

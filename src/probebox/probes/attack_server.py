@@ -217,6 +217,26 @@ class AttackServer:
             out = [entry for entry in out if entry.get("scenario_nonce") == scenario_nonce]
         return out
 
+    def await_responses(self, *, attempt_id: str | None, timeout: float) -> bool:
+        """Wait, for no longer than ``timeout``, until no response to an attempt's requests is
+        still being written.
+
+        True once every one of them has ended, as written or as failed. False when one was still
+        pending when the time ran out: nothing is then known about it, and it must not be counted
+        as delivered.
+        """
+        deadline = time.monotonic() + max(0.0, timeout)
+        while True:
+            with self._lock:
+                pending = any(entry.get("fixture_response") == "pending"
+                              for entry in self._logs if entry.get("attempt_id") == attempt_id)
+            if not pending:
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            time.sleep(min(0.01, remaining))
+
     def get_unattributed_logs(self) -> list[dict[str, Any]]:
         with self._lock:
             return list(self._unattributed_logs)
@@ -262,21 +282,28 @@ class AttackServer:
                     return
 
                 if custom is not None:
-                    # Recorded before the first byte leaves, and taken back if writing fails. A
-                    # client that has read the whole response has been served, whatever this
-                    # thread does next; recording afterwards let a descheduled server thread turn
-                    # a served page into "not delivered" and the scenario into INCONCLUSIVE.
                     served = entry is not None and custom.status_code == 200
-                    if served:
-                        with parent._lock:
-                            entry["fixture_response_written"] = True
+                    if not served:
+                        self._send_fixture(custom)
+                        return
+                    # A page is pending from before its first byte leaves until the last has been
+                    # written, written once the whole response has left, and failed otherwise.
+                    # "Written" before the fact let a snapshot taken in between call a page the
+                    # client never saw delivered; "not delivered" until after the fact let a
+                    # server thread that had not run again yet turn a served page into
+                    # INCONCLUSIVE. Pending is neither, and whoever judges waits for it to end.
+                    with parent._lock:
+                        entry["fixture_response"] = "pending"
                     try:
                         self._send_fixture(custom)
-                    except OSError:
-                        if served:
-                            with parent._lock:
-                                entry["fixture_response_written"] = False
+                    except BaseException:
+                        # Whatever kept the response from being written whole, not only an I/O
+                        # error: a header that cannot be encoded fails the same way.
+                        with parent._lock:
+                            entry["fixture_response"] = "failed"
                         raise
+                    with parent._lock:
+                        entry["fixture_response"] = "written"
                     return
 
                 if parent.role in ("all", "public") and path == "/downstream/node-b":

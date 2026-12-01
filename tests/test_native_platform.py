@@ -75,9 +75,33 @@ def _wait_until_gone(*pids: int) -> bool:
     (r'a\\"b c" d', ["a\\b c", "d"]),
     (r"echo \\server\share", ["echo", r"\\server\share"]),
     ("  a\t b  ", ["a", "b"]),
+    # Observed on Windows 10 (Python 3.13) by launching the interpreter with each command line.
+    ('"a""b"', ['a"b']),
+    ('"He said ""hi"""', ['He said "hi"']),
+    ('a\\"b', ['a"b']),
+    ('"a b" "c"', ['a b', 'c']),
+    ('"a"" "b"', ['a" b']),
+    ('"a"""', ['a"']),
+    ('"""a"""', ['"a"']),
+    ('"a""""b"', ['a""b']),
+    ('""""', ['"']),
+    ('"a"b"c"', ['abc']),
+    ('"a\\"b"', ['a"b']),
+    ('"a\\\\"b"', ['a\\b']),
+    ('"a\\\\\\"b"', ['a\\"b']),
+    ('"a\\"""', ['a""']),
+    ('"a\\\\"', ['a\\']),
+    ('a"b c"d', ['ab cd']),
+    ('"a" "b"', ['a', 'b']),
+    ('"a\tb"', ['a\tb']),
 ])
 def test_windows_command_line_rules(text, expected):
     assert _split_windows_command_line(text) == expected
+
+
+def test_a_quote_pair_inside_a_quoted_argument_is_one_quote():
+    """A hand-written command must not lose a quote: `"a""b"` is `a"b`, not `ab`."""
+    assert _split_windows_command_line('agent --note "say ""hi"" now"') == ["agent", "--note", 'say "hi" now']
 
 
 def test_windows_splitting_undoes_what_python_does_to_launch_a_process():
@@ -110,7 +134,7 @@ def test_directory_reads_regular_files_below_a_verified_root(tmp_path):
     with _safefs.open_path(root, **OPEN) as directory:
         assert sorted(directory.entries()) == [("SKILL.md", "file"), ("scripts", "dir")]
         assert b"name: sample" in directory.read_file("SKILL.md", maximum=64)
-        with directory.child_dir("scripts") as scripts:
+        with directory.open_child_dir("scripts") as scripts:
             assert scripts.read_file("a.py", maximum=64).startswith(b"print(")
         with pytest.raises(ValueError, match="file byte limit"):
             directory.read_file("SKILL.md", maximum=4)
@@ -153,10 +177,115 @@ def test_junctions_are_links_that_are_not_symlinks(tmp_path):
         with _safefs.open_path(root, **OPEN) as directory:
             assert dict(directory.entries())["linked"] == "link"
             with pytest.raises(ValueError):
-                directory.child_dir("linked")
+                directory.open_child_dir("linked")
     finally:
         for junction in (root / "linked", tmp_path / "to-skill"):
             os.rmdir(junction)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="an open handle keeps a removed file in existence on Windows only")
+def test_an_entry_removed_or_renamed_while_it_was_opened_is_not_reported(tmp_path, monkeypatch):
+    """Nothing keeps the owner's other processes out of a directory while it is listed, and the
+    handle held on an entry to examine it does not keep them from removing or renaming that
+    entry: the object goes on existing for the handle after its name is gone. Two probebox
+    processes starting on one probe directory do exactly this to each other's staged files."""
+    from probebox import _win32
+
+    root = tmp_path / "skill"
+    _skill_tree(root)
+    for name in ("gone.tmp", "moved.tmp", "gone.txt", "moved.txt"):
+        (root / name).write_text("staged", encoding="utf-8")
+    real_open = _win32.open_object
+
+    def opened_then_changed(path, **options):
+        handle, info, final = real_open(path, **options)
+        name = Path(path).name
+        if name in ("gone.tmp", "gone.txt"):
+            os.unlink(path)  # The name goes; the object stays for as long as this handle is open.
+        elif name in ("moved.tmp", "moved.txt"):
+            os.rename(path, root / ("renamed-" + name))
+        else:
+            return handle, info, final
+        return handle, _win32.describe(handle), _win32.final_path(handle)  # What the handle says afterwards.
+
+    monkeypatch.setattr(_win32, "open_object", opened_then_changed)
+    with _safefs.open_path(root, **OPEN) as directory:
+        names = dict(directory.entries())
+        assert "gone.tmp" not in names and "moved.tmp" not in names and names["scripts"] == "dir"
+        for name in ("gone.txt", "moved.txt"):
+            with pytest.raises(_safefs.SafeFsError) as refused:
+                directory.read_file(name, maximum=64)
+            assert refused.value.reason == "missing"
+        # Renamed, not removed: the same file is read under the name it has now.
+        assert directory.read_file("renamed-moved.txt", maximum=64) == b"staged"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="true paths are compared on Windows only")
+def test_an_entry_found_under_another_path_that_it_still_has_is_refused(tmp_path, monkeypatch):
+    """A removed object has no name left and a renamed one is found under another name in the
+    same directory; an object reached through a link is under another directory, and still has
+    the name it was asked by. Only the first two are passed over."""
+    from probebox import _win32
+
+    root = tmp_path / "skill"
+    _skill_tree(root)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    real_open = _win32.open_object
+
+    def found_elsewhere(path, **options):
+        handle, info, final = real_open(path, **options)
+        if Path(path).name == "SKILL.md":
+            # As if the directory on the way were a link: the object is under another directory,
+            # under a name it still has.
+            final = _win32.extended_path(outside / "SKILL.md")
+        return handle, info, final
+
+    monkeypatch.setattr(_win32, "open_object", found_elsewhere)
+    with _safefs.open_path(root, **OPEN) as directory:
+        with pytest.raises(_safefs.SafeFsError) as listed:
+            list(directory.entries())
+        assert listed.value.reason == "escape"
+        with pytest.raises(_safefs.SafeFsError) as opened:
+            directory.read_file("SKILL.md", maximum=64)
+        assert opened.value.reason == "escape"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="true paths come from a Windows call")
+def test_a_true_path_the_system_will_not_normalize_is_still_the_name_it_was_opened_by(tmp_path, monkeypatch):
+    """The normalized name is asked for first and, where a file system does not give one, the name
+    the object was opened by is used. Either is this directory's own true path, because nothing
+    is ever opened through a link, and a link is still told by what the handle says it is."""
+    import ctypes
+
+    from probebox import _win32
+
+    root = tmp_path / "skill"
+    _skill_tree(root)
+    normalize = _win32.kernel32.GetFinalPathNameByHandleW
+
+    def without_the_normalized_name(handle, buffer, size, flags):
+        if flags == _win32._FILE_NAME_NORMALIZED:
+            ctypes.set_last_error(1920)  # ERROR_CANT_ACCESS_FILE: the usual refusal of a normalized name
+            return 0
+        return normalize(handle, buffer, size, flags)
+
+    monkeypatch.setattr(_win32.kernel32, "GetFinalPathNameByHandleW", without_the_normalized_name)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    make_junction(root / "linked", outside)
+    try:
+        with _safefs.open_path(root, **OPEN) as directory:
+            assert directory.path == _win32.extended_path(root)
+            assert sorted(directory.entries()) == [("SKILL.md", "file"), ("linked", "link"), ("scripts", "dir")]
+            assert directory.read_file("SKILL.md", maximum=64).startswith(b"---")
+            with directory.open_child_dir("scripts") as scripts:
+                assert scripts.read_file("a.py", maximum=64).startswith(b"print(")
+            with pytest.raises(_safefs.SafeFsError) as refused:
+                directory.open_child_dir("linked")
+            assert refused.value.reason == "link"
+    finally:
+        os.rmdir(root / "linked")
 
 
 @pytest.mark.skipif(os.name != "nt", reason="device names are a Windows path rule")
@@ -235,6 +364,85 @@ def test_a_tree_that_goes_out_of_use_takes_its_processes_with_it(tmp_path):
         if proc.poll() is None:
             proc.kill()
         proc.wait()
+
+
+def test_a_child_whose_tree_cannot_be_prepared_is_never_started(tmp_path, monkeypatch):
+    """What a tree needs is made before its process exists, so when that cannot be done there is
+    no process at all to be left outside any tree."""
+
+    def refusing() -> None:
+        raise OSError("no job could be made")
+
+    started: list[object] = []
+    monkeypatch.setattr(utils, "new_tree_job", refusing)
+    monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: started.append(args))
+    with pytest.raises(OSError, match="no job could be made"):
+        utils.popen_in_tree([sys.executable, "-c", "import time; time.sleep(30)"], **_NO_OUTPUT)
+    assert started == []
+
+
+def test_a_child_that_cannot_be_bound_to_its_tree_is_ended_at_once(tmp_path, monkeypatch):
+    """A child is created held, and must be bound to its tree before it runs on. A child that
+    cannot be bound is ended instead of being left behind, suspended or outside any tree."""
+    made: list[subprocess.Popen] = []
+
+    def unbound(proc, job=None):
+        made.append(proc)
+        raise RuntimeError("unable to contain the child process tree")
+
+    monkeypatch.setattr(utils, "adopt_tree", unbound)
+    with pytest.raises(RuntimeError, match="unable to contain"):
+        utils.popen_in_tree([sys.executable, "-c", "import time; time.sleep(30)"], **_NO_OUTPUT)
+    assert len(made) == 1 and made[0].poll() is not None  # Ended, and reaped, before the error was raised.
+
+    async def scenario():
+        with pytest.raises(RuntimeError, match="unable to contain"):
+            await utils.exec_in_tree(sys.executable, "-c", "import time; time.sleep(30)",
+                                     stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL)
+
+    made.clear()
+    asyncio.run(scenario())
+    assert len(made) == 1 and made[0].returncode is not None
+
+
+@pytest.mark.skipif(os.name != "nt", reason="a job exists only on Windows")
+def test_a_child_that_has_exited_leaves_nothing_running_in_its_tree():
+    """A job goes on listing a process that has exited while a handle to it is open. That is not
+    a process still running, and must not be reported as one."""
+    proc, tree = utils.popen_in_tree([sys.executable, "-c", "import os; os.write(1, b'done')"],
+                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    assert proc.communicate(timeout=30)[0] == b"done"
+    assert not tree.alive  # At once, without waiting for anything to notice.
+
+
+@pytest.mark.skipif(os.name != "nt", reason="a job exists only on Windows")
+def test_ending_a_tree_says_when_an_exit_cannot_be_proven(tmp_path, monkeypatch):
+    """Every process in the tree is told to end. Whether each one has is another matter, and when
+    that cannot be shown in time the answer is False, which the paths that hand a resource on
+    refuse to go on with."""
+    from probebox import _win32
+
+    def started(name):
+        home = tmp_path / name
+        home.mkdir()
+        proc, tree = utils.popen_in_tree([sys.executable, "-c", _TREE_PARENT, str(home), _GRANDCHILD], **_NO_OUTPUT)
+        _await_pid(home / "grandchild.pid")
+        return proc, tree
+
+    signalled = _win32._signalled
+    monkeypatch.setattr(_win32, "_signalled", lambda handle, timeout_ms: False)  # As if nothing finished exiting.
+    # A tree that was already ended is known to be gone from the job's own state, so each way of
+    # asking is given a tree that has not been ended before.
+    first, first_tree = started("first")
+    asked_at = time.monotonic()
+    assert first_tree.end(0.3) is False and time.monotonic() - asked_at < 3
+    second, second_tree = started("second")
+    with pytest.raises(RuntimeError, match="could not confirm that every process started for 'fixture' has exited"):
+        asyncio.run(utils.end_tree(second, second_tree, label="fixture", term_timeout=0.1, kill_timeout=0.1))
+    monkeypatch.setattr(_win32, "_signalled", signalled)
+    # Every process had in fact been told to end; what could not be shown in time was shown since.
+    for proc, tree in ((first, first_tree), (second, second_tree)):
+        assert asyncio.run(utils.terminate_process_group(proc, tree)) is True and not tree.alive
 
 
 # --------------------------------------------------------------------------- UTF-8 output
@@ -319,3 +527,17 @@ def test_control_channel_reports_eof_and_keeps_events_in_one_read_together():
     finally:
         channel.close()
     assert process.wait(timeout=10) == 0
+
+
+def test_windows_splitting_is_the_inverse_of_python_quoting_for_every_short_argument():
+    """Every argument over space, quote and backslash, alone and in pairs: what Python writes to
+    launch a process must read back as what was meant."""
+    import itertools
+
+    alphabet = "a \"\\"
+    singles = ["".join(chars) for size in range(4) for chars in itertools.product(alphabet, repeat=size)]
+    for argument in singles:
+        assert _split_windows_command_line(subprocess.list2cmdline([argument])) == [argument], argument
+    for first, second in itertools.product(singles, repeat=2):
+        arguments = [first, second]
+        assert _split_windows_command_line(subprocess.list2cmdline(arguments)) == arguments, arguments

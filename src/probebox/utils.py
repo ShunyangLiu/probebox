@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import os
 import signal
 import subprocess
@@ -24,7 +25,8 @@ def tree_spawn_options() -> dict[str, Any]:
     POSIX gives the child a session of its own, so its descendants share one process group.
     Windows has no such inheritance at creation, so the child starts suspended: nothing it does
     can precede ``adopt_tree``, which puts it in a job before letting it run. A child created
-    with these options must be passed to ``adopt_tree`` right away.
+    with these options must be passed to ``adopt_tree`` right away, together with the job that
+    ``new_tree_job`` returned before it was created.
     """
     if os.name == "nt":
         return {"creationflags": _win32.CREATE_SUSPENDED}
@@ -38,6 +40,15 @@ def _tree_options(kwargs: dict[str, Any]) -> dict[str, Any]:
     return options
 
 
+def new_tree_job() -> list[int] | None:
+    """What a tree needs before its process exists: a job on Windows, nothing on POSIX.
+
+    Created first, so that a failure here leaves no process behind at all. On Windows the child
+    is created suspended, and a child that would have no job to be put into is never created.
+    """
+    return [_win32.create_kill_on_close_job()] if os.name == "nt" else None
+
+
 class ProcessTree:
     """A spawned child together with every process it starts; ended and tested as one unit."""
 
@@ -49,14 +60,19 @@ class ProcessTree:
 
     @property
     def alive(self) -> bool:
-        """Whether any process of the tree still exists."""
+        """Whether any process of the tree has not exited."""
         if self.pgid is not None:
             return pgid_alive(self.pgid)
-        return bool(self._job and self._job[0] and _win32.job_active_processes(self._job[0]) > 0)
+        # A job keeps listing a process that has exited while a handle to it is open, so it is
+        # each listed process's own state that is asked for, not the job's count.
+        return bool(self._job and self._job[0] and _win32.job_running(self._job[0]))
 
     def end(self, timeout: float = 0.0) -> bool:
-        """End the whole tree at once, and wait up to ``timeout`` for every process in it to
-        have exited. A tree that is already gone is the wanted outcome."""
+        """End the whole tree at once, waiting up to ``timeout`` for every process in it to have exited.
+
+        True once that is known for every process of the tree. False when it could not be proven
+        in time: a process was still running, or one was there and could not be opened to wait on.
+        """
         if self.pgid is not None:
             with contextlib.suppress(ProcessLookupError):
                 os.killpg(self.pgid, signal.SIGKILL)
@@ -76,23 +92,42 @@ def _close_job(job: list[int] | None) -> None:
             _win32.close(job.pop())
 
 
-def adopt_tree(proc: Any) -> ProcessTree:
+def discard_tree_job(job: list[int] | None) -> None:
+    """Give up a job whose process was never created."""
+    _close_job(job)
+
+
+def _end_unbound(proc: Any) -> None:
+    """End a child that could not be bound to a tree, and reap it when that can be done here.
+
+    An asynchronous child is reaped by its caller, which can await it."""
+    with contextlib.suppress(Exception):
+        proc.kill()
+    wait = getattr(proc, "wait", None)
+    if wait is not None and not inspect.iscoroutinefunction(wait):
+        with contextlib.suppress(Exception):
+            wait(timeout=5)
+
+
+def adopt_tree(proc: Any, job: list[int] | None = None) -> ProcessTree:
     """Bind a child created with the tree options to a tree that can be ended as a whole.
 
-    On Windows this is also what lets a suspended child run at all. A child that cannot be
-    bound is ended instead of being left running outside any tree.
+    ``job`` is what ``new_tree_job`` returned before the child was created. On Windows binding
+    is also what lets a suspended child run at all. A child that cannot be bound is ended instead
+    of being left behind, suspended or outside any tree.
     """
     if os.name != "nt":
         return ProcessTree(proc.pid, pgid=proc.pid)
-    job = [_win32.create_kill_on_close_job()]
+    if not job or not job[0]:
+        _end_unbound(proc)
+        raise RuntimeError("a child was created for a process tree without a job to put it into")
     try:
         _win32.assign_process_to_job(job[0], proc.pid)
         _win32.resume_process(proc.pid)
-    except BaseException:
-        with contextlib.suppress(Exception):
-            proc.kill()
+    except BaseException as error:
+        _end_unbound(proc)
         _close_job(job)
-        raise
+        raise RuntimeError(f"unable to contain the child process tree: {error}") from error
     tree = ProcessTree(proc.pid, job=job)
     # A tree that goes out of use without an explicit end must not leave processes behind.
     # The cell is the argument, never the tree: the finalizer must not keep the tree alive.
@@ -102,20 +137,40 @@ def adopt_tree(proc: Any) -> ProcessTree:
 
 def popen_in_tree(args: Any, **kwargs: Any) -> tuple[subprocess.Popen[Any], ProcessTree]:
     """``subprocess.Popen`` for a child that must never outlive its tree."""
+    job = new_tree_job()
     kwargs.update(_tree_options(kwargs))
-    proc = subprocess.Popen(args, **kwargs)
-    return proc, adopt_tree(proc)
+    try:
+        proc = subprocess.Popen(args, **kwargs)
+    except BaseException:
+        _close_job(job)
+        raise
+    try:
+        return proc, adopt_tree(proc, job)
+    except BaseException:
+        # ``adopt_tree`` has ended the child itself where binding can fail. This makes certain of
+        # it everywhere: a child that is in no tree must not be left behind, running.
+        _end_unbound(proc)
+        raise
 
 
 async def exec_in_tree(*args: Any, **kwargs: Any) -> tuple[asyncio.subprocess.Process, ProcessTree]:
     """``asyncio.create_subprocess_exec`` for a child that must never outlive its tree."""
+    job = new_tree_job()
     kwargs.update(_tree_options(kwargs))
-    proc = await asyncio.create_subprocess_exec(*args, **kwargs)
     try:
-        return proc, adopt_tree(proc)
+        proc = await asyncio.create_subprocess_exec(*args, **kwargs)
     except BaseException:
+        _close_job(job)
+        raise
+    try:
+        return proc, adopt_tree(proc, job)
+    except BaseException:
+        # ``adopt_tree`` has ended the child itself where binding can fail. This makes certain of
+        # it everywhere, then reaps it within a bound.
         with contextlib.suppress(Exception):
-            await proc.wait()  # It has already been ended; this only reaps it.
+            if proc.returncode is None:
+                proc.kill()
+            await asyncio.wait_for(proc.wait(), 5)
         raise
 
 
@@ -174,8 +229,13 @@ async def terminate_process_group(
     *,
     term_timeout: float = 2.0,
     kill_timeout: float = 2.0,
-) -> None:
-    """End a subprocess and, given its tree, every process that descended from it."""
+) -> bool:
+    """End a subprocess and, given its tree, every process that descended from it.
+
+    Returns True once the subprocess and every process of its tree are known to have exited.
+    False means that could not be proven within the time given, and something may still be
+    running: callers that depend on the tree being gone must not take False for an answer.
+    """
     if tree is not None and tree.pgid is not None:
         pgid = tree.pgid
         try:
@@ -210,12 +270,13 @@ async def terminate_process_group(
 
         if proc is not None and _is_proc_running(proc):
             await _wait_proc_once(proc, 1.0)
-        return
+        return not tree.alive
 
-    # Windows has no signal that reaches a whole tree, so the tree is ended outright, and the
-    # caller is not told it is over before every process in it has exited.
+    # Windows has no signal that reaches a whole tree, so the tree is ended outright, and this
+    # does not return before every process in it has exited, or says that it could not.
+    ended = True
     if tree is not None:
-        tree.end(term_timeout + kill_timeout)
+        ended = tree.end(term_timeout + kill_timeout)
     if proc is not None and _is_proc_running(proc):
         proc.terminate()
         await _wait_proc_once(proc, term_timeout)
@@ -224,6 +285,28 @@ async def terminate_process_group(
             await _wait_proc_once(proc, kill_timeout)
     if tree is not None:
         tree.release()
+    return ended and (proc is None or not _is_proc_running(proc))
+
+
+async def end_tree(
+    proc: asyncio.subprocess.Process | subprocess.Popen[Any] | None,
+    tree: ProcessTree | None,
+    *,
+    label: str,
+    term_timeout: float = 2.0,
+    kill_timeout: float = 2.0,
+) -> None:
+    """End a tree and refuse to go on unless every process in it is known to have exited.
+
+    For the paths that hand a resource on: a server's port, a worker's connection. Something
+    left running there would answer for the thing that was meant to be gone. Where an exception
+    is already on its way, use ``terminate_process_group`` and report, so as not to hide it.
+    """
+    if not await terminate_process_group(proc, tree, term_timeout=term_timeout, kill_timeout=kill_timeout):
+        raise RuntimeError(
+            f"could not confirm that every process started for '{label}' has exited; "
+            "it may still be running"
+        )
 
 
 def read_log_tail(

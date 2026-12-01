@@ -61,12 +61,14 @@ The built-in suite was replaced in place. There is one suite, `v3.0`, and no way
 | Command | `1` | `2` | `3` |
 |---|---|---|---|
 | `scan` | A vulnerability, or an incidental leak at or above `--fail-on-incidental` | A gate on errors, zero coverage, `INCONCLUSIVE` or benign failure | Budget exhausted |
-| `discover` | Only with `--fail-on` | The request cannot be carried out | — |
-| `init` | — | Invalid options, the file exists, or the read-back check failed | — |
+| `discover` | Only with `--fail-on`: a finding reached the level | The request cannot be carried out: an unknown client, a root that is not a directory or that `--no-home` refuses, a `--probe-tools` entry without its token | With `--fail-on`: no finding reached the level, but the audit did not finish within its limits, so that is not established |
+| `init` | — | Invalid options, the file exists, an existing policy that disagrees with what is asked for, or the read-back check failed | — |
 | `scan-skill` | Only with `--dynamic`, on a confirmed violation | Could not read the artifact; with `--dynamic`, inconclusive | — |
 | `compare` | A regression, with a `--fail-on-*-regression` flag | A report could not be read | — |
 
 `discover` and the offline `scan-skill` exit `0` with clues. A clue is for a person to read; it is not a verdict.
+
+`3` means two different things, and the command tells which: for `scan`, the budget was exhausted; for `discover` with `--fail-on`, a limit was reached (`coverage.truncated` is set) and something was left unexamined. For `discover` the count a gate decides on is of every finding produced, not only of those the report holds.
 
 ---
 
@@ -83,6 +85,12 @@ Several things that used to be possible without saying so now need to be asked f
 | HTTP hooks | Ran when configured | Unchanged: an isolated client with no cookies, no redirects and no proxy from the environment |
 
 `probebox discover` reads configuration files that hold credentials. It keeps names and shapes and never a value. With `--no-home` it reads nothing under your home directory and follows no link at any time.
+
+Three things about `discover` are stricter than a first look suggests:
+
+- **A root is reached without following a link.** Every component of the home directory, the working directory and each `--root` is opened relative to the one before it. A symbolic link or a junction on the way is refused, not resolved, and a root that cannot be reached that way is not read. On macOS, `/tmp` and `/var` are themselves links: give `/private/tmp/...`. With `--no-home`, a root that is the home directory, is below it, or is the home directory under another path is refused.
+- **Contacting a server takes an approval that names the endpoint.** `--probe-tools` takes `id@token`, where the token comes from a listing and is a digest of where the request goes and of which variables travel with it. If either changes, the server is refused until it is listed and approved again.
+- **A server's capabilities are what its tools can do.** That the client starts a local program or connects out is reported as a fact about the client, and is no longer counted as a capability of the agent or combined with an instruction file.
 
 ---
 
@@ -102,9 +110,11 @@ New in configuration: `mcp_proxy` on a target, which puts the audit proxy in fro
 
 Before 1.0.0 ProbeBox ran on Linux and macOS, and the offline Skill audit was limited to those. In 1.0.0 it installs and runs natively on Windows as well:
 
-- Files an agent controls are opened through handles that refuse a junction as well as a symbolic link.
+- Files an agent controls are opened through handles that refuse a junction as well as a symbolic link. A directory is not locked while it is listed, so programs that are changing it go on working: an entry removed or renamed while it is being examined is passed over.
 - A process ProbeBox starts is placed in a job object before it runs, so it is ended together with everything it starts.
 - A probe directory must be owned by the current account and must not be writable by other accounts, checked through its security descriptor.
 - Output is UTF-8 whatever the system's code page.
+- A request to an address on the machine itself goes straight to it, whatever proxy the system is set to use, on every platform. Windows reports a proxy set for the whole system to Python without the addresses the system itself leaves out of it, so without this every server a scan starts at `127.0.0.1` was reached through that program, which answered 502. A request to any other address follows the machine's proxy settings.
+- A file that Windows keeps as a placeholder for a cloud service (OneDrive "files on demand") is refused as a link and listed as not scanned.
 
 The dynamic Skill audit needs a Linux Docker host. It has not been exercised on Docker Desktop for macOS or Windows.

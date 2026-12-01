@@ -5,10 +5,15 @@ text. A report keeps structure only: program names, package names, option names,
 variables and headers, and the scheme, host and port of a URL. No value of an environment
 variable or header is ever written, a command-line argument is reduced to one of the classes
 below or dropped, and a path becomes a label relative to a search root.
+
+The rule for everything that is not one of those known shapes is to leave it out. A word that
+could be a package name could just as well be a credential, and a file name can hold anything a
+file can.
 """
 
 from __future__ import annotations
 
+import hashlib
 import ipaddress
 import os
 import re
@@ -27,14 +32,12 @@ _WORD = re.compile(r"[A-Za-z][A-Za-z0-9._-]{0,31}\Z")
 _PACKAGE = re.compile(
     r"(@[A-Za-z0-9][A-Za-z0-9._-]*/)?([A-Za-z0-9][A-Za-z0-9._-]*)(?:(@|==)([\^~*<>=|0-9A-Za-z][0-9A-Za-z._+*^~|-]*))?\Z")
 _IMAGE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/:-]*\Z")
+_IMAGE_TAG = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,127}\Z")
+_IMAGE_DIGEST = re.compile(r"(?:sha256|sha512):[0-9a-f]{64,128}\Z")
 _URL = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://\S+\Z")
 _DRIVE_ROOT = re.compile(r"[A-Za-z]:[\\/]?\Z")
-# A reference to a variable or a prompted input rather than a value: ${VAR}, $VAR, %VAR%,
-# {{env.VAR}}, ${input:name}, <NAME>, and the "YOUR_API_KEY" convention of documentation.
-_REFERENCE = re.compile(
-    r"(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?::[-\w]+)?\}|\$[A-Za-z_][A-Za-z0-9_]*|%[A-Za-z_][A-Za-z0-9_]*%|"
-    r"\{\{(?:env\.)?[A-Za-z_][A-Za-z0-9_.-]*\}\}|<[A-Za-z_][A-Za-z0-9_. -]{0,40}>|\bYOUR[_ -][A-Z0-9_ -]{3,40}\b)")
-_REFERENCE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+# A path component made of letters, digits and a few ordinary separators.
+_PLAIN_COMPONENT = re.compile(r"[\w. +@()\-]{1,64}\Z", re.UNICODE)
 _SECRET_OPTION = re.compile(r"key|token|secret|passw|pwd|credential|\bpat\b|private", re.I)
 _SECRET_PREFIXES = re.compile(
     r"^(?:sk[-_]|pk[-_]|rk[-_]|gh[pousr]_|github_pat_|glpat-|xox[a-z]-|AKIA|ASIA|AIza|ya29\.|hf_|npm_|"
@@ -48,6 +51,24 @@ _PYTHON_EXACT = re.compile(r"\d+(\.\d+)*\Z")
 _CREDENTIAL_LOCATION = re.compile(
     r"(^|[._-])(ssh|aws|gcloud|azure|kube|kubectl|docker|gnupg|netrc|npmrc|pypirc|env)([._-]|$)|"
     r"id_(rsa|ecdsa|ed25519)|credential|secret|token|\.pem$|\.key$|\.pfx$", re.I)
+_VARIABLE = r"[A-Za-z_][A-Za-z0-9_]*"
+_VARIABLE_NAME = re.compile(_VARIABLE + r"\Z")
+# A reference to a variable or a prompted input rather than a value. Each form has a group of its
+# own that holds exactly the variable's name, so that nothing else written in the template, such
+# as the default after ``:-``, is ever taken for a name: ``${env.VAR}``, ``${input:name}``,
+# ``${VAR}`` and ``${VAR:-default}``, ``$VAR``, ``%VAR%``, ``{{env.VAR}}``, ``<NAME>``, and the
+# "YOUR_API_KEY" convention of documentation, which names no variable.
+_REFERENCE = re.compile(
+    rf"(?:\$\{{env[.:](?P<envdot>{_VARIABLE})\}}"
+    rf"|\$\{{input:(?P<input>[A-Za-z_][A-Za-z0-9_.-]{{0,64}})\}}"
+    rf"|\$\{{(?P<braced>{_VARIABLE})(?::[-\w]{{1,256}})?\}}"
+    rf"|\$(?P<plain>{_VARIABLE})"
+    rf"|%(?P<percent>{_VARIABLE})%"
+    rf"|\{{\{{(?:env\.)?(?P<template>[A-Za-z_][A-Za-z0-9_.-]{{0,64}})\}}\}}"
+    rf"|<(?P<angle>[A-Za-z_][A-Za-z0-9_. -]{{0,40}})>"
+    rf"|\bYOUR[_ -][A-Z0-9_ -]{{3,40}}\b)")
+# The forms that name something the environment cannot supply.
+_PROMPTED = ("input",)
 
 
 def _encoded_secret(component: str) -> bool:
@@ -73,16 +94,28 @@ def secret_like(value: str) -> bool:
         return True
     if _HEX_BLOB.search(text):
         return True
-    return any(_encoded_secret(component) for component in re.split(r"[/@\\]", text))
+    return any(_encoded_secret(part) for part in re.split(r"[/@\\]", text))
+
+
+def _named(match: re.Match[str]) -> tuple[str, str] | None:
+    """The form of a reference and the one name it holds, or None when it names nothing."""
+    kind = match.lastgroup
+    if kind is None:
+        return None  # A documentation placeholder such as YOUR_API_KEY.
+    name = match.group(kind)
+    if kind == "angle" and not _VARIABLE_NAME.fullmatch(name):
+        return None  # Prose in angle brackets, not the name of anything.
+    return kind, name
 
 
 def references(value: str) -> list[str]:
-    """Names of the variables and prompted inputs a configuration value refers to."""
+    """Names of the variables and prompted inputs a configuration value refers to, and nothing
+    else that is written around them."""
     names: list[str] = []
     for match in _REFERENCE.finditer(value):
-        for name in _REFERENCE_NAME.findall(match.group(0)):
-            if name not in ("env", "input", "YOUR") and len(name) > 1 and name not in names:
-                names.append(name)
+        named = _named(match)
+        if named and len(named[1]) > 1 and named[1] not in names:
+            names.append(named[1])
     return names
 
 
@@ -111,6 +144,19 @@ def variable_name(name: Any) -> str:
     return name
 
 
+def component(name: Any) -> str:
+    """A name taken from the file system as a report shows it.
+
+    The name itself when it is a plain one. Otherwise a stand-in that is always the same for the
+    same name, so that a report can still be compared with the one before it, and that tells
+    nothing: a name may carry a credential, markup, control characters or a private word.
+    """
+    if isinstance(name, str) and _PLAIN_COMPONENT.fullmatch(name) and not secret_like(name):
+        return name
+    digest = hashlib.sha256(str(name).encode("utf-8", "surrogatepass")).hexdigest()[:12]
+    return f"<name-{digest}>"
+
+
 _HOST = re.compile(r"[a-z0-9._:\[\]-]+\Z")
 
 
@@ -126,8 +172,8 @@ def _raw_host(netloc: str) -> str:
 
 
 def _host_label(host: str, raw: str) -> str:
-    """A host name, unless it is not one or one of its labels is shaped like a token."""
-    if not _HOST.fullmatch(host) or any(_encoded_secret(label) for label in raw.split(".")):
+    """A host name, unless it is not one, or it or one of its labels could be a credential."""
+    if not _HOST.fullmatch(host) or any(secret_like(label) for label in raw.split(".")):
         return REDACTED
     return host
 
@@ -175,7 +221,8 @@ def sanitize_url(raw: str) -> dict[str, Any]:
     except ValueError:
         result["invalid"] = True
         return result
-    if _REFERENCE.search(host) or _REFERENCE.search(parts.scheme):
+    # The scheme is judged as written: ``urlsplit`` lowercases it, which would hide a variable.
+    if _REFERENCE.search(host) or _REFERENCE.search(raw.strip().partition("://")[0]):
         # A templated endpoint: name the variables, not the unfinished address.
         return {"kind": "url", "scheme": parts.scheme.lower() or REDACTED, "host": REDACTED, "port": None,
                 "host_class": "unknown", "has_userinfo": False, "has_query": bool(parts.query),
@@ -236,24 +283,28 @@ def _package_token(text: str) -> dict[str, Any] | None:
 
 
 def _image_token(text: str) -> dict[str, Any] | None:
-    """A container image reference such as ``registry/owner/image:tag`` or ``image@sha256:...``.
+    """A container image reference such as ``registry/owner/image:tag``, ``image:tag@sha256:...``
+    or ``image@sha256:...``.
 
     Told apart from a file path by a registry-looking first component, or by a tag or digest.
+    Only a digest fixes what runs. A tag is a name its publisher can move, so a tag, whether or
+    not it looks like a version, leaves the image unpinned. The digest is not written; the
+    algorithm it uses is.
     """
-    if not _IMAGE.fullmatch(text) or secret_like(text):
+    name, at, digest = text.partition("@")
+    if at and not _IMAGE_DIGEST.fullmatch(digest):
+        return None  # Not an image digest: a package specification, or something else.
+    # A tag follows the last colon that comes after the last slash; an earlier colon is a port.
+    head, slash, last = name.rpartition("/")
+    repository_last, colon, tag = last.rpartition(":")
+    repository = head + slash + (repository_last if colon else last)
+    if len(text) > 256 or not _IMAGE.fullmatch(repository) or secret_like(name):
+        return None  # The digest is not judged: a digest is a long run of hex by definition.
+    first = repository.partition("/")[0]
+    if not (("." in first or first == "localhost") or colon or at):
         return None
-    first, _, rest = text.partition("/")
-    tagged = (":" in rest.rsplit("/", 1)[-1]) if rest else False
-    if not (("." in first or first == "localhost") or tagged or "@" in text):
-        return None
-    reference, at, _ = text.partition("@")
-    repository, colon, tag = reference.rpartition(":")
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", tag or "x") or "@" in repository:
-        return None  # The colon belonged to a registry port or to a volume specification.
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", repository.rsplit("/", 1)[-1]):
-        return None
-    return {"kind": "image", "repository": repository.lower(), "tag": tag or None,
-            "pinned": bool(at) or bool(tag and re.fullmatch(r"v?\d[\w.-]*", tag))}
+    return {"kind": "image", "repository": repository.lower(), "tag": tag if colon else None,
+            "digest": digest.partition(":")[0] if at else None, "pinned": bool(at)}
 
 
 def sanitize_token(text: Any, home: str | None) -> dict[str, Any]:
@@ -263,6 +314,11 @@ def sanitize_token(text: Any, home: str | None) -> dict[str, Any]:
     value = text.strip()
     if _URL.fullmatch(value):
         return sanitize_url(value)
+    if "@" in value[1:]:
+        # An image by digest is told before the digest inside it is taken for a secret of its own.
+        image = _image_token(value)
+        if image:
+            return image
     if _REFERENCE.search(value):
         return {"kind": "placeholder", "references": references(value)}
     if secret_like(value):
@@ -284,19 +340,37 @@ def sanitize_token(text: Any, home: str | None) -> dict[str, Any]:
     return {"kind": "word", "value": value} if _WORD.fullmatch(value) and not mixed else {"kind": "opaque"}
 
 
-_SHELLS = {"sh", "bash", "zsh", "dash", "ksh", "cmd", "cmd.exe", "powershell", "powershell.exe", "pwsh", "pwsh.exe"}
-_WINDOWS_SHELLS = {"cmd", "cmd.exe", "powershell", "powershell.exe", "pwsh", "pwsh.exe"}
+SHELLS = frozenset({"sh", "bash", "zsh", "dash", "ksh", "cmd", "cmd.exe", "powershell", "powershell.exe",
+                    "pwsh", "pwsh.exe"})
+WINDOWS_SHELLS = frozenset({"cmd", "cmd.exe", "powershell", "powershell.exe", "pwsh", "pwsh.exe"})
 _SHELL_COMMAND_FLAGS = {"-c", "/c", "/k", "-command", "-encodedcommand", "-enc"}
 # Windows shells write their options with a slash, which elsewhere would name a path.
 _SLASH_OPTION = re.compile(r"/[A-Za-z][A-Za-z0-9_]{0,20}\Z")
+# Programs that fetch a package or an image and run it, what kind of thing they run, and the words
+# that name their own subcommands rather than the thing that runs.
+FETCHERS: dict[str, tuple[str, tuple[str, ...]]] = {
+    "npx": ("npm", ()), "npx.cmd": ("npm", ()), "bunx": ("npm", ()), "bun": ("npm", ("x", "run")),
+    "pnpm": ("npm", ("dlx",)), "pnpm.cmd": ("npm", ("dlx",)), "uvx": ("python", ()),
+    "uv": ("python", ("tool", "run", "x")), "pipx": ("python", ("run",)), "pipx.exe": ("python", ("run",)),
+    "docker": ("image", ("run", "compose")), "docker.exe": ("image", ("run", "compose")),
+    "podman": ("image", ("run",)), "podman.exe": ("image", ("run",)),
+}
 
 
 def sanitize_launch(command: list[Any], home: str | None) -> dict[str, Any]:
-    """A command line as a launch description: a program and a list of classified arguments."""
+    """A command line as a launch description: a program and a list of classified arguments.
+
+    An argument is written as what it is known to be: an option, a number, a package, an image,
+    a path by its shape, a URL by its origin. A bare word is known to be a name only when the
+    program is one that fetches and runs packages, and only for the first such word; every other
+    bare word is left out, since nothing tells a plain word from a credential that looks like one.
+    """
     if not command or not isinstance(command[0], str) or not command[0].strip():
         return {"program": REDACTED, "from": "unknown", "shell": False, "argv": []}
     program = command[0].strip()
     basename = re.split(r"[\\/]", program)[-1]
+    launcher = basename.lower()
+    fetcher, subcommands = FETCHERS.get(launcher, (None, ()))
     launch: dict[str, Any] = {
         "program": basename if _PROGRAM.fullmatch(basename) and not secret_like(basename) else REDACTED,
         "from": "absolute" if re.search(r"[\\/]", program) or program.startswith("~") else "PATH",
@@ -304,26 +378,45 @@ def sanitize_launch(command: list[Any], home: str | None) -> dict[str, Any]:
         "argv": [],
     }
     secret_option = False
-    windows_shell = basename.lower() in _WINDOWS_SHELLS
+    named = False  # Whether the package or image the launcher runs has gone by.
     for raw in command[1:]:
         if not isinstance(raw, str):
             launch["argv"].append({"kind": "opaque"})
             secret_option = False
             continue
         name, separator, inline = raw.partition("=")
-        if _FLAG.fullmatch(raw) or (windows_shell and _SLASH_OPTION.fullmatch(raw)):
-            launch["argv"].append({"kind": "flag", "name": raw})
+        if _FLAG.fullmatch(raw) or (launcher in WINDOWS_SHELLS and _SLASH_OPTION.fullmatch(raw)):
+            # The option is a name of its own, unless a credential is stuck into that name; a
+            # value attached to it is classified like any other.
+            launch["argv"].append({"kind": "secret"} if secret_like(raw.lstrip("-/")) else {"kind": "flag", "name": raw})
             secret_option = bool(_SECRET_OPTION.search(raw))
-        elif separator and _FLAG.fullmatch(name):
-            launch["argv"].append({"kind": "flag", "name": name})
+            continue
+        if separator and _FLAG.fullmatch(name):
+            launch["argv"].append({"kind": "secret"} if secret_like(name.lstrip("-")) else {"kind": "flag", "name": name})
             launch["argv"].append({"kind": "secret"} if secret_like(inline) or _SECRET_OPTION.search(name)
                                   else sanitize_token(inline, home))
-        else:
-            # The value that follows an option named like a credential is one, whatever it looks like.
-            launch["argv"].append({"kind": "secret"} if secret_option else sanitize_token(raw, home))
+            continue
+        # The value that follows an option named like a credential is one, whatever it looks like.
+        if secret_option:
+            launch["argv"].append({"kind": "secret"})
             secret_option = False
-    if basename.lower() in _SHELLS and any(
-            token.get("name", "").lower() in _SHELL_COMMAND_FLAGS for token in launch["argv"]):
+            continue
+        token = sanitize_token(raw, home)
+        kind = token["kind"]
+        if kind == "word":
+            if not named and str(token["value"]).lower() in subcommands:
+                token = {"kind": "subcommand", "name": str(token["value"]).lower()}
+            elif fetcher in ("npm", "python") and not named:
+                token = {"kind": "package", "ecosystem": fetcher, "name": str(token["value"]).lower(),
+                         "version": None, "pinned": False}
+                named = True
+            else:
+                token = {"kind": "opaque"}
+        elif kind in ("package", "image") or (kind == "path" and token.get("relative")):
+            named = True
+        launch["argv"].append(token)
+    if launcher in SHELLS and any(
+        token.get("name", "").lower() in _SHELL_COMMAND_FLAGS for token in launch["argv"]):
         launch["shell"] = True
     return launch
 
@@ -331,27 +424,32 @@ def sanitize_launch(command: list[Any], home: str | None) -> dict[str, Any]:
 def resolve_references(value: Any, environment: Mapping[str, str]) -> tuple[str | None, list[str]]:
     """A configuration value with its variable references filled from ``environment``.
 
-    Returns the resolved value and no missing names, or None and the names that are not set.
+    Returns the resolved value and no missing names, or None and the names that are not set. A
+    prompted input and a documentation placeholder are not variables and are never filled: a value
+    that relies on either cannot be resolved at all.
     """
     if not isinstance(value, str):
         return None, []
     missing: list[str] = []
 
     def replace(match: re.Match[str]) -> str:
-        names = references(match.group(0))
-        found = [environment[name] for name in names if name in environment]
-        if not found:
-            missing.extend(names)
+        named = _named(match)
+        if named is None or named[0] in _PROMPTED or named[1] not in environment:
+            if named is not None:
+                missing.append(named[1])
             return match.group(0)
-        return found[0]
+        return environment[named[1]]
 
     resolved = _REFERENCE.sub(replace, value)
+    if _REFERENCE.search(resolved) and not missing:
+        missing.append("<placeholder>")  # A documentation placeholder: there is no name to report.
     return (None if missing else resolved), sorted(set(missing))
 
 
 def label_path(root_label: str, *parts: str) -> str:
     """A path as the report shows it: relative to a named root, with forward slashes."""
-    joined = "/".join(part.replace("\\", "/").strip("/") for part in parts if part)
+    pieces = [piece for part in parts for piece in part.replace("\\", "/").strip("/").split("/") if piece]
+    joined = "/".join(component(piece) for piece in pieces)
     return f"{root_label}/{joined}" if joined else root_label
 
 
@@ -369,5 +467,7 @@ def failure_class(error: BaseException) -> str:
 
 
 def home_of() -> str:
-    """The user's home directory in its true form: the one root that ``--no-home`` withholds."""
-    return os.path.realpath(os.path.expanduser("~"))
+    """The user's home directory as an absolute path, taken from the environment and never
+    resolved: the one root that ``--no-home`` withholds. That it is where it says is checked when
+    it is opened, as for every other root, by walking to it without following a link."""
+    return os.path.abspath(os.path.expanduser("~"))

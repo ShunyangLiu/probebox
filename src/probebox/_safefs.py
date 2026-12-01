@@ -4,16 +4,34 @@ Nothing is concluded from a path alone. A file is read only from a handle that i
 regular file, reached without traversing a symbolic link, a junction or any other reparse
 point, so an entry swapped between listing and reading cannot redirect the read. Untrusted
 input must also have a single name: a hard link is refused. POSIX opens each component with
-``O_NOFOLLOW`` relative to its parent; Windows opens with ``FILE_FLAG_OPEN_REPARSE_POINT`` and
-checks the handle's attributes and true path.
+``O_NOFOLLOW`` relative to its parent and works through that descriptor from then on; Windows
+opens with ``FILE_FLAG_OPEN_REPARSE_POINT`` and checks, through the handle, the object's
+attributes and its true path.
+
+An opened directory is kept and used for everything done below it. Closing it and reopening
+the same path later would prove nothing about what the second open reached.
 """
 
 from __future__ import annotations
 
+import errno
 import os
 import stat
 from collections.abc import Iterator
 from typing import NamedTuple
+
+from probebox._acl import (
+    ADMINISTRATORS,
+    CREATOR_OWNER,
+    OWNER_RIGHTS,
+    PRINCIPAL_NAMES,
+    SYSTEM,
+    Ace,
+    AclError,
+    is_logon_session,
+    parse_acl,
+    parse_sid,
+)
 
 if os.name == "nt":
     from probebox import _win32
@@ -22,15 +40,25 @@ FILE = "file"
 DIR = "dir"
 LINK = "link"
 OTHER = "other"
-_ANY_SIZE = 2**63 - 1
+ANY_SIZE = 2**63 - 1
 
 
 class SafeFsError(ValueError):
-    """An object was refused before any of its content was read."""
+    """An object was refused before any of its content was read.
+
+    ``reason`` is a fixed word for callers to branch on: ``missing``, ``link``, ``escape``
+    (reached somewhere other than where it was asked for), ``special`` (not a regular file or a
+    directory), ``not-a-directory``, ``limit``, ``unverifiable`` (it is there but could not be
+    examined), ``unsafe-name``, ``unavailable``. The message is for people.
+    """
+
+    def __init__(self, message: str, reason: str = "special"):
+        super().__init__(message)
+        self.reason = reason
 
 
 class Ownership(NamedTuple):
-    """Who owns an object, and whether accounts other than the owner may write to it."""
+    """Who owns an object, and whether accounts other than its owner may write to it."""
 
     owner: str
     shared_writable: bool
@@ -49,15 +77,25 @@ def _is_reparse_point(info: os.stat_result) -> bool:
     return bool(getattr(info, "st_reparse_tag", 0) or getattr(info, "st_file_attributes", 0) & 0x400)
 
 
-def _check_file(regular: bool, size: int, links: int, maximum: int, kind_error: str, size_error: str,
-                single_link: bool) -> None:
+def _check_file(size: int, links: int, maximum: int, kind_error: str, size_error: str, single_link: bool) -> None:
     """A handle is accepted only as a regular file within the byte limit and, by default, with
     one name. ``single_link`` is dropped only for a file that another name cannot make less
     trustworthy, such as one published under a second name for a moment."""
-    if not regular or (single_link and links != 1):
-        raise SafeFsError(kind_error)
+    if (single_link and links != 1) or links < 1:
+        raise SafeFsError(kind_error, "special")
     if size > maximum:
-        raise SafeFsError(size_error)
+        raise SafeFsError(size_error, "limit")
+
+
+def _check_name(name: str) -> None:
+    """A single component: nothing that could name an object outside the directory."""
+    if (not isinstance(name, str) or not name or name in (".", "..") or "/" in name or "\\" in name
+            or "\0" in name):
+        raise SafeFsError("unsafe name", "unsafe-name")
+
+
+def _is_gone(error: OSError) -> bool:
+    return isinstance(error, FileNotFoundError) or getattr(error, "winerror", None) == 2
 
 
 class _Opened:
@@ -82,8 +120,7 @@ if os.name != "nt":
         def _take(cls, fd: int, *, maximum: int, kind_error: str, size_error: str, single_link: bool) -> OpenedFile:
             try:
                 info = os.fstat(fd)
-                _check_file(stat.S_ISREG(info.st_mode), info.st_size, info.st_nlink, maximum,
-                            kind_error, size_error, single_link)
+                _check_file(info.st_size, info.st_nlink, maximum, kind_error, size_error, single_link)
                 child = cls(fd)
                 child._single_link = single_link
                 return child
@@ -92,16 +129,28 @@ if os.name != "nt":
                 raise
 
         @classmethod
+        def _open_fd(cls, name: str, directory_fd: int | None) -> int:
+            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+            try:
+                return os.open(name, flags) if directory_fd is None else os.open(name, flags, dir_fd=directory_fd)
+            except FileNotFoundError as error:
+                raise SafeFsError("no such file", "missing") from error
+            except OSError as error:
+                if error.errno == errno.ELOOP:
+                    raise SafeFsError("linked or special file", "link") from error
+                raise
+
+        @classmethod
         def open(cls, path, *, maximum: int, kind_error: str, size_error: str) -> OpenedFile:
             if not hasattr(os, "O_NOFOLLOW"):
-                raise SafeFsError("safe filesystem reader unavailable on this platform")
-            return cls._take(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK),
-                             maximum=maximum, kind_error=kind_error, size_error=size_error, single_link=True)
+                raise SafeFsError("safe filesystem reader unavailable on this platform", "unavailable")
+            return cls._take(cls._open_fd(os.fspath(path), None), maximum=maximum, kind_error=kind_error,
+                             size_error=size_error, single_link=True)
 
         def read(self, *, maximum: int) -> bytes:
             info = os.fstat(self.fd)
-            _check_file(stat.S_ISREG(info.st_mode), info.st_size, info.st_nlink, maximum,
-                        "linked or special file", "file byte limit exceeded", self._single_link)
+            _check_file(info.st_size, info.st_nlink, maximum, "linked or special file", "file byte limit exceeded",
+                        self._single_link)
             if self._stream is None:
                 self._stream = os.fdopen(self.fd, "rb")
             return self._stream.read(maximum + 1)
@@ -119,48 +168,93 @@ if os.name != "nt":
     class OpenedDir(_Opened):
         """A directory held open by descriptor; children are opened relative to it."""
 
-        def __init__(self, fd: int):
+        def __init__(self, fd: int, location: str):
             self.fd = fd
+            self.location = location
+            info = os.fstat(fd)
+            self.identity = (info.st_dev, info.st_ino)
 
         @classmethod
         def open(cls, path) -> OpenedDir:
             if not hasattr(os, "O_NOFOLLOW") or os.scandir not in os.supports_fd:
-                raise SafeFsError("safe filesystem reader unavailable on this platform")
-            return cls(os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW))
+                raise SafeFsError("safe filesystem reader unavailable on this platform", "unavailable")
+            try:
+                fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            except OSError as error:
+                if error.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise SafeFsError("expected a directory", "link" if error.errno == errno.ELOOP else "not-a-directory") from error
+                raise
+            try:
+                return cls(fd, os.path.abspath(os.fspath(path)))
+            except BaseException:
+                os.close(fd)
+                raise
 
         def entries(self) -> Iterator[tuple[str, str]]:
             with os.scandir(self.fd) as listing:
                 for entry in listing:
-                    yield entry.name, _kind_from_mode(entry.stat(follow_symlinks=False).st_mode)
+                    try:
+                        mode = entry.stat(follow_symlinks=False).st_mode
+                    except FileNotFoundError:
+                        continue  # Gone between listing and examining: nothing is reported for it.
+                    yield entry.name, _kind_from_mode(mode)
 
-        def _child(self, name: str, *, maximum: int = _ANY_SIZE, size_error: str = "file byte limit exceeded",
-                   single_link: bool = True) -> OpenedFile:
-            return OpenedFile._take(
-                os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=self.fd),
-                maximum=maximum, kind_error="linked or special file", size_error=size_error, single_link=single_link)
+        def open_child_dir(self, name: str, *, spelled: bool = False) -> OpenedDir:
+            _check_name(name)
+            try:
+                fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=self.fd)
+            except FileNotFoundError as error:
+                raise SafeFsError("no such directory", "missing") from error
+            except OSError as error:
+                if error.errno in (errno.ELOOP, errno.ENOTDIR):
+                    # Some systems say "not a directory" of a link where none may be followed.
+                    try:
+                        kind = _kind_from_mode(os.stat(name, dir_fd=self.fd, follow_symlinks=False).st_mode)
+                    except OSError:
+                        raise SafeFsError("not a directory", "not-a-directory") from error
+                    raise SafeFsError("links and special files are not accepted" if kind == LINK else "not a directory",
+                                      "link" if kind == LINK else "not-a-directory") from error
+                raise
+            try:
+                return OpenedDir(fd, os.path.join(self.location, name))
+            except BaseException:
+                os.close(fd)
+                raise
+
+        def open_file(self, name: str, *, maximum: int = ANY_SIZE, size_error: str = "file byte limit exceeded",
+                      single_link: bool = True) -> OpenedFile:
+            _check_name(name)
+            return OpenedFile._take(OpenedFile._open_fd(name, self.fd), maximum=maximum,
+                                    kind_error="linked or special file", size_error=size_error, single_link=single_link)
 
         def read_file(self, name: str, *, maximum: int, single_link: bool = True) -> bytes:
-            with self._child(name, maximum=maximum, single_link=single_link) as child:
+            with self.open_file(name, maximum=maximum, single_link=single_link) as child:
                 return child.read(maximum=maximum)
-
-        def child_dir(self, name: str) -> OpenedDir:
-            return OpenedDir(os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=self.fd))
 
         def ownership(self) -> Ownership:
             info = os.fstat(self.fd)
             return Ownership(str(info.st_uid), bool(info.st_mode & stat.S_IWOTH))
 
-        def file_ownership(self, name: str) -> Ownership:
-            with self._child(name, single_link=False) as child:
-                return child.ownership()
+        def create_file(self, name: str):
+            """Create one new file, exclusively; a file of that name must not already exist."""
+            _check_name(name)
+            fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=self.fd)
+            return os.fdopen(fd, "wb")
+
+        def publish(self, source: str, destination: str) -> None:
+            """Give ``source`` the second name ``destination``; fails if ``destination`` exists."""
+            _check_name(source)
+            _check_name(destination)
+            os.link(source, destination, src_dir_fd=self.fd, dst_dir_fd=self.fd, follow_symlinks=False)
+
+        def remove(self, name: str) -> None:
+            _check_name(name)
+            os.unlink(name, dir_fd=self.fd)
 
         def close(self) -> None:
             os.close(self.fd)
 
 else:
-
-    def _same_path(left: str, right: str) -> bool:
-        return left.casefold() == right.casefold()
 
     class OpenedFile(_Opened):
         """A regular file held open by handle, never reached through a link."""
@@ -171,17 +265,24 @@ else:
             self._single_link = True
 
         @classmethod
-        def _take(cls, handle: int, info: _win32.ObjectInfo, *, maximum: int, kind_error: str, size_error: str,
-                  single_link: bool, expected: str | None = None) -> OpenedFile:
-            """Take ownership of an open handle once it has proved to be an acceptable file."""
+        def _take(cls, handle: int, info: _win32.ObjectInfo, final: str, *, maximum: int, kind_error: str,
+                  size_error: str, single_link: bool, expected: str) -> OpenedFile:
+            """Take ownership of an open handle once it has proved to be an acceptable file.
+
+            ``expected`` is the one path the handle is allowed to have: the directory's true path
+            plus the entry's name, or the operator's own path. ``final`` is where the handle says
+            its object is, read from the handle before anything else was. A handle found under
+            another path that still has a name was reached through a link that appeared after the
+            entry was listed, so it is not the object that was asked for.
+            """
             try:
                 if info.is_link or not info.is_regular_file:
-                    raise SafeFsError(kind_error)
-                # A handle whose true path is not the requested one was reached through a link
-                # that appeared after the entry was listed.
-                if expected is not None and not _same_path(_win32.final_path(handle), expected):
-                    raise SafeFsError(kind_error)
-                _check_file(True, info.size, info.links, maximum, kind_error, size_error, single_link)
+                    raise SafeFsError(kind_error, "link" if info.is_link else "special")
+                if _withdrawn(expected, final, info):
+                    raise SafeFsError(_WITHDRAWN_FILE, "missing")
+                if final != expected:
+                    raise SafeFsError(kind_error, "escape")
+                _check_file(info.size, info.links, maximum, kind_error, size_error, single_link)
                 child = cls(handle, info)
                 child._single_link = single_link
                 return child
@@ -191,21 +292,23 @@ else:
 
         @classmethod
         def open(cls, path, *, maximum: int, kind_error: str, size_error: str) -> OpenedFile:
-            handle, info, _ = _win32.open_object(path, read=True, security=True)
-            return cls._take(handle, info, maximum=maximum, kind_error=kind_error, size_error=size_error,
-                             single_link=True)
+            _refuse_devices(path)
+            handle, info, final = _win32.open_object(path, read=True, security=True)
+            # A file named by the operator is accepted wherever its own path leads; what must
+            # hold is that it is a regular file reached without a link in its last component.
+            return cls._take(handle, info, final, maximum=maximum, kind_error=kind_error, size_error=size_error,
+                             single_link=True, expected=final)
 
         def read(self, *, maximum: int) -> bytes:
             if not self.handle:
-                raise SafeFsError("file is no longer open")
-            _check_file(True, self.info.size, self.info.links, maximum, "linked or special file",
+                raise SafeFsError("file is no longer open", "special")
+            _check_file(self.info.size, self.info.links, maximum, "linked or special file",
                         "file byte limit exceeded", self._single_link)
             handle, self.handle = self.handle, 0  # The stream owns the handle from here on.
             return _win32.read_stream(handle).read(maximum + 1)
 
         def ownership(self) -> Ownership:
-            owner, writers = _win32.security(self.handle)
-            return Ownership(owner, bool(writers), ", ".join(writers))
+            return Ownership(_acl_owner(self.handle), False)
 
         def close(self) -> None:
             if self.handle:
@@ -213,95 +316,303 @@ else:
                 self.handle = 0
 
     class OpenedDir(_Opened):
-        """A verified directory; children are opened by its true path plus their own name."""
+        """A verified directory. Children are opened by its true path plus their own name, and
+        each open is checked through its handle, so a directory swapped for a link after it was
+        verified cannot hand out anything: nothing reached through it has the expected true path.
 
-        def __init__(self, path: str):
+        The object is identified by volume and file identifier, and that identity is confirmed
+        every time the directory is opened again to be examined or written to.
+        """
+
+        def __init__(self, path: str, identity: tuple[int, int]):
             self.path = path
+            self.location = display_path(path)
+            self.identity = identity
 
         @classmethod
         def open(cls, path) -> OpenedDir:
+            _refuse_devices(path)
+            if is_link(path):
+                raise SafeFsError("links and special files are not accepted", "link")
+            if not (os.path.isdir(path) or os.path.isfile(path)):
+                raise SafeFsError("expected a directory", "special")
             handle, info, final = _win32.open_object(path, security=True)
             try:
                 if info.is_link or not info.is_directory:
-                    raise SafeFsError("expected a directory")
-                return cls(final)
+                    raise SafeFsError("expected a directory", "link" if info.is_link else "not-a-directory")
+                return cls(final, info.identity)
             finally:
                 _win32.close(handle)
 
+        def _reopen(self) -> tuple[int, _win32.ObjectInfo]:
+            """Open this directory again and confirm it is still the same object."""
+            handle, info, final = _win32.open_object(self.path, security=True)
+            if info.identity != self.identity or final != self.path:
+                _win32.close(handle)
+                raise SafeFsError("the directory was replaced", "escape")
+            return handle, info
+
         def entries(self) -> Iterator[tuple[str, str]]:
+            """Every name in the directory with what it is, as far as each was proved.
+
+            The directory is confirmed to still be the verified object before and after it is
+            listed, and every name it lists is confirmed by opening it: a directory swapped for
+            a link in between has nothing to hand out under this one's path. The directory is
+            not locked while it is listed, so its owner's other processes go on changing it: an
+            entry that was removed, or renamed inside this directory, while it was being opened
+            is no longer there under the name it was listed by, and nothing is reported for it.
+            An entry found under any other path is a link's doing, and the listing is refused.
+            """
+            self._confirm()
             with os.scandir(self.path) as listing:
                 for entry in listing:
-                    info = entry.stat(follow_symlinks=False)
-                    yield entry.name, LINK if _is_reparse_point(info) else _kind_from_mode(info.st_mode)
+                    # Every name reported is the name of an object that was opened and found at
+                    # exactly this directory's true path. Listed names alone prove nothing.
+                    expected = _below(self.path, entry.name)
+                    try:
+                        handle, info, final = _win32.open_object(expected)
+                    except FileNotFoundError:
+                        continue  # Gone between listing and opening: nothing is reported for it.
+                    except OSError as error:
+                        raise SafeFsError("an entry could not be examined", "unverifiable") from error
+                    _win32.close(handle)
+                    if _withdrawn(expected, final, info):
+                        continue
+                    if final != expected:
+                        raise SafeFsError("links and special files are not accepted", "escape")
+                    kind = LINK if info.is_link else DIR if info.is_directory else FILE if info.is_regular_file else OTHER
+                    yield entry.name, kind
+            self._confirm()
 
-        def _child(self, name: str, *, maximum: int = _ANY_SIZE, size_error: str = "file byte limit exceeded",
-                   single_link: bool = True) -> OpenedFile:
-            # The parent's true path plus the entry name names exactly one object.
-            expected = self.path + "\\" + name
-            handle, info, _ = _win32.open_object(expected, read=True, security=True)
-            return OpenedFile._take(handle, info, maximum=maximum, kind_error="linked or special file",
+        def _confirm(self) -> None:
+            """Refuse unless this directory is still the object that was verified."""
+            try:
+                handle, _ = self._reopen()
+            except FileNotFoundError as error:
+                raise SafeFsError("the directory is no longer there", "missing") from error
+            _win32.close(handle)
+
+        def open_child_dir(self, name: str, *, spelled: bool = False) -> OpenedDir:
+            """``spelled`` accepts the child under the name the disk gives it rather than the one
+            asked for, for a directory the operator named: case and short names are spellings.
+            What is then required is that the child is directly inside this directory's true path
+            and that this directory is still the verified object once the child is open."""
+            _check_name(name)
+            expected = _below(self.path, name)
+            try:
+                handle, info, final = _win32.open_object(expected, security=True)
+            except FileNotFoundError as error:
+                raise SafeFsError("no such directory", "missing") from error
+            try:
+                if info.is_link:
+                    raise SafeFsError("links and special files are not accepted", "link")
+                if not info.is_directory:
+                    raise SafeFsError("not a directory", "not-a-directory")
+                if _withdrawn(expected, final, info, renamed=not spelled):
+                    raise SafeFsError(_WITHDRAWN_DIRECTORY, "missing")
+                if final != expected and not (spelled and _directly_inside(self.path, final)):
+                    raise SafeFsError("links and special files are not accepted", "escape")
+                child = OpenedDir(final, info.identity)
+                if spelled and final != expected:
+                    self._confirm()
+                return child
+            finally:
+                _win32.close(handle)
+
+        def open_file(self, name: str, *, maximum: int = ANY_SIZE, size_error: str = "file byte limit exceeded",
+                      single_link: bool = True) -> OpenedFile:
+            _check_name(name)
+            expected = _below(self.path, name)
+            try:
+                handle, info, final = _win32.open_object(expected, read=True, security=True)
+            except FileNotFoundError as error:
+                raise SafeFsError("no such file", "missing") from error
+            return OpenedFile._take(handle, info, final, maximum=maximum, kind_error="linked or special file",
                                     size_error=size_error, single_link=single_link, expected=expected)
 
         def read_file(self, name: str, *, maximum: int, single_link: bool = True) -> bytes:
-            with self._child(name, maximum=maximum, single_link=single_link) as child:
+            with self.open_file(name, maximum=maximum, single_link=single_link) as child:
                 return child.read(maximum=maximum)
 
-        def child_dir(self, name: str) -> OpenedDir:
-            expected = self.path + "\\" + name
-            handle, info, final = _win32.open_object(expected, security=True)
-            try:
-                if info.is_link or not info.is_directory or not _same_path(final, expected):
-                    raise SafeFsError("links and special files are not accepted")
-                return OpenedDir(final)
-            finally:
-                _win32.close(handle)
-
         def ownership(self) -> Ownership:
-            handle, _, _ = _win32.open_object(self.path, security=True)
+            handle, _ = self._reopen()
             try:
-                owner, writers = _win32.security(handle)
+                return _ownership_from(handle)
             finally:
                 _win32.close(handle)
-            return Ownership(owner, bool(writers), ", ".join(writers))
 
-        def file_ownership(self, name: str) -> Ownership:
-            with self._child(name, single_link=False) as child:
-                return child.ownership()
+        def create_file(self, name: str) -> object:
+            """Create one new file, exclusively; a file of that name must not already exist."""
+            _check_name(name)
+            # Under the extended path form this names a file in this directory or fails; a
+            # device or a link of the same name makes it fail, never opens something else.
+            descriptor = os.open(_below(self.path, name), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_BINARY, 0o600)
+            try:
+                return os.fdopen(descriptor, "wb")
+            except BaseException:
+                os.close(descriptor)
+                raise
+
+        def publish(self, source: str, destination: str) -> None:
+            """Give ``source`` the name ``destination``; fails if ``destination`` exists.
+
+            On Windows a rename never replaces an existing file, which is the same exclusive
+            claim a hard link makes on POSIX.
+            """
+            _check_name(source)
+            _check_name(destination)
+            os.rename(_below(self.path, source), _below(self.path, destination))
+
+        def remove(self, name: str) -> None:
+            _check_name(name)
+            os.unlink(_below(self.path, name))
 
         def close(self) -> None:
             return None
 
 
+def _below(parent: str, name: str) -> str:
+    """``name`` inside ``parent``, for a true path in the extended-length form. The root of a
+    drive already ends in a separator, and every other directory does not."""
+    return parent + name if parent.endswith("\\") else parent + "\\" + name
+
+
+def _directly_inside(parent: str, path: str) -> bool:
+    """Whether the true path ``path`` is that of something directly inside ``parent``."""
+    return path.startswith(parent if parent.endswith("\\") else parent + "\\")
+
+
+_WITHDRAWN_FILE = "the file was removed or renamed while it was being opened"
+_WITHDRAWN_DIRECTORY = "the directory was removed or renamed while it was being opened"
+
+
+def _withdrawn(expected: str, final: str, info: _win32.ObjectInfo, *, renamed: bool = True) -> bool:
+    """Whether the object opened as ``expected`` no longer has that name.
+
+    A listing never keeps the owner's other processes out of the directory, and this handle
+    shares the object with all of them, so it may be removed or renamed at any moment. A removed
+    object goes on existing for the handle that is open on it, with no name left at all; one
+    renamed inside its own directory is found under its new name there. In both cases the name
+    it was listed by is no longer its, and nothing may be reported under that name.
+
+    An object found under any other path still has a name, and one this directory did not give
+    it: that is what a link in the way leaves, and it is not this case. ``renamed`` is off where
+    another name in this directory is expected of a good object, as for a directory the operator
+    named in a spelling the disk does not use.
+    """
+    return info.links == 0 or (renamed and final != expected and _same_directory(expected, final))
+
+
+def _same_directory(one: str, other: str) -> bool:
+    """Whether two true paths are names of objects directly inside one directory."""
+    return one.rsplit("\\", 1)[0] == other.rsplit("\\", 1)[0]
+
+
+def _acl_owner(handle: int) -> str:
+    owner, _ = _win32.security_bytes(handle)
+    return parse_sid(owner)
+
+
+def untrusted_writers(aces: list[Ace], trusted: set[str]) -> tuple[list[str], list[int]]:
+    """Which write grants in an access list go to an account or group that is not trusted, and
+    which entries could not be read and might be one.
+
+    Trusted are the owner, SYSTEM, the Administrators group, the placeholders that resolve to
+    whoever creates or owns the object (which is the owner again), and this logon session. A grant
+    to anyone else, and any entry whose type cannot be read, makes the object shared.
+    """
+    others: list[str] = []
+    for ace in aces:
+        if not ace.grants_write:
+            continue
+        if ace.sid is None:
+            label = "an unreadable write grant"
+        elif ace.sid in trusted or is_logon_session(ace.sid):
+            continue
+        else:
+            label = PRINCIPAL_NAMES.get(ace.sid, "another account or group")
+        if label not in others:
+            others.append(label)
+    unreadable = sorted({ace.type for ace in aces if ace.unparsed and not ace.grants_write})
+    return others, unreadable
+
+
+def _ownership_from(handle: int) -> Ownership:
+    """Who owns an open object, and whether anyone but its owner may write to it.
+
+    Only the owner, SYSTEM, the Administrators group, the creator placeholders and this logon
+    session are trusted with write access. Any other trustee with a write grant makes the object
+    shared, and so does anything in its access list that could not be read.
+    """
+    owner_bytes, acl_bytes = _win32.security_bytes(handle)
+    user, _ = _win32.current_user()
+    trusted = {user, SYSTEM, ADMINISTRATORS, CREATOR_OWNER, OWNER_RIGHTS}
+    try:
+        owner = parse_sid(owner_bytes)
+        if acl_bytes is None:
+            return Ownership(owner, True, "no access list: everyone has full access")
+        aces = parse_acl(acl_bytes)
+    except AclError as error:
+        return Ownership(owner_bytes.hex(), True, f"security information could not be read: {error}")
+    others, unreadable = untrusted_writers(aces, trusted)
+    detail = "; ".join([*(f"writable by {other}" for other in others),
+                        *(f"entry of unknown type 0x{kind:X}" for kind in unreadable)])
+    return Ownership(owner, bool(others or unreadable), detail)
+
+
+_DEVICE_PREFIXES = ("\\\\?\\GLOBALROOT", "\\\\.\\", "\\??\\")
+
+
+def _refuse_devices(path) -> None:
+    """The device namespaces are never input, whatever a caller assembled."""
+    text = os.fspath(path) if not isinstance(path, bytes) else os.fsdecode(path)
+    if text.startswith(_DEVICE_PREFIXES):
+        raise SafeFsError("a device is not a file", "special")
+
+
 def open_path(path, *, file_maximum: int, file_kind_error: str, file_size_error: str):
     """Open ``path`` without following a link to it: a verified directory, or a regular file.
 
-    An open file says nothing about what it holds; callers decide by suffix whether it is input
-    they accept.
+    Nothing is opened before its kind is known from the path's own record, so a device or a
+    special file is refused without being opened. An open file says nothing about what it holds;
+    callers decide by suffix whether it is input they accept.
     """
     if os.name != "nt":
-        if stat.S_ISDIR(os.lstat(path).st_mode):
+        mode = os.lstat(path).st_mode
+        if stat.S_ISDIR(mode):
             return OpenedDir.open(path)
+        if not stat.S_ISREG(mode):
+            raise SafeFsError(file_kind_error, "link" if stat.S_ISLNK(mode) else "special")
         return OpenedFile.open(path, maximum=file_maximum, kind_error=file_kind_error, size_error=file_size_error)
-    handle, info, final = _win32.open_object(path, read=True, security=True)
-    if info.is_link or info.is_directory:
-        _win32.close(handle)
-        if info.is_link:
-            raise SafeFsError(file_kind_error)
-        return OpenedDir(final)
-    return OpenedFile._take(handle, info, maximum=file_maximum, kind_error=file_kind_error,
-                            size_error=file_size_error, single_link=True)
+    info = os.lstat(path)
+    if _is_reparse_point(info):
+        raise SafeFsError(file_kind_error, "link")
+    if stat.S_ISDIR(info.st_mode):
+        return OpenedDir.open(path)
+    if not stat.S_ISREG(info.st_mode):
+        raise SafeFsError(file_kind_error, "special")
+    return OpenedFile.open(path, maximum=file_maximum, kind_error=file_kind_error, size_error=file_size_error)
 
 
 def owned_by_current_account(ownership: Ownership) -> bool:
     """Whether the current account owns an object, as the platform counts ownership.
 
     On Windows an elevated administrator's objects are owned by the Administrators group rather
-    than by the administrator's own account, so that owner is accepted only while elevated.
+    than by the administrator's own account. That group, like SYSTEM, is trusted with ownership
+    on the machine.
     """
     if os.name != "nt":
         return ownership.owner == str(os.getuid())
-    user, elevated = _win32.current_user()
-    return ownership.owner == user or (elevated and ownership.owner == _win32.ADMINISTRATORS)
+    if ownership.owner in (ADMINISTRATORS, SYSTEM):
+        return True
+    user, _ = _win32.current_user()
+    return ownership.owner == user
+
+
+def normalize_lexical(path: str) -> str:
+    """A path in a comparable form without touching the file system: no link is resolved and no
+    share is contacted. Use it for paths that come from configuration files."""
+    return os.path.normcase(os.path.normpath(path))
 
 
 def display_path(path: str | os.PathLike[str]) -> str:

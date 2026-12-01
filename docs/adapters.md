@@ -40,6 +40,8 @@ Values inside `url`, `reset_url`, `health_url`, `headers`, `health_headers`, `re
 
 Connects to any synchronous JSON HTTP agent endpoint (FastAPI, LangServe, Flowise, internal gateways).
 
+**Proxies.** A request to an address on the machine itself (`localhost`, `127.0.0.0/8`, `::1`) is sent to it directly, whatever proxy the machine is set to use for its other traffic: the servers a scan starts are reached that way, and what a scan sends to the target is not another program's to see. A request to any other address follows the machine's proxy settings. The same holds for the OpenAI protocol, for what the probe's `web_fetch` fetches, and for the model endpoint of the example agents.
+
 ### Configuration Fields
 
 | Field | Type | Default | Description |

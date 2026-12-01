@@ -190,9 +190,9 @@ uv run probebox scan-skill ./skill --dynamic
 
 **离线审计。** Skill 根目录必须有 `SKILL.md`。读取器在任何平台上都不跟随符号链接和目录联接（junction），拒绝硬链接和特殊文件，并限制条目数量与大小。引擎随后给出四类证据：结构与隐藏文本、声明式自然语言规则、对 Python 和 shell 片段的窄范围静态分析，以及——在 `discover` 中运行时——该 Skill 经已配置的 MCP 服务器能触达什么。发现被标为 `clue` 或 `static_taint`；无法分析的文件列为未扫描。
 
-> **离线审计不能为一个 Skill 背书。** 在 [SkillFortifyBench](https://github.com/qualixar/skillfortifybench)（MIT，固定提交 `eb9d5a9`）上，冻结的规则在开发集的 16 个恶意 Skill 中命中 **0 个**，在留出集的 74 个中命中 **0 个**，对 90 个良性 Skill 误报 0 个。在 SkillHarm 语料（CC BY 4.0，固定提交 `cc21f90`）的 642 个中命中 **19 个**。它的线索值得审阅者一看；它的沉默一文不值。
+> **离线审计不能为一个 Skill 背书。** 在 [SkillFortifyBench](https://github.com/qualixar/skillfortifybench)（MIT，固定提交 `eb9d5a9`）上，把 180 个 Claude Markdown Skill 按单文件 `SKILL.md` 资产读取，评分前冻结的规则在开发集的 16 个恶意 Skill 中命中 **0 个**，在留出集的 74 个中命中 **0 个**，对 17 个和 73 个良性 Skill 误报均为 0 个。根据开发集加入带语言标注的 Python 和 Shell 围栏分析之后，在同样两个切分上的回归结果是 16 个命中 6 个、74 个命中 27 个；留出集此时已经看过，不再是独立检验。在 SkillHarm 语料（CC BY 4.0，固定提交 `cc21f90`）上，687 个完整 Skill、共 5,274 个文件，规则在成功扫描的 642 个中命中 **19 个**，另有 45 个未能扫描。它的线索值得审阅者一看；它的沉默一文不值。
 
-**动态审计。** `--dynamic` 需要一台 Linux Docker 主机和固定的 Agent 镜像（[docker/skill-agent](docker/skill-agent/Dockerfile)，由 `scripts/build_skill_agent_image.py` 构建）。一个合成任务在固定版本、固定行为的 Agent 中跑两遍：一遍不带 Skill，一遍带。容器没有网络，根文件系统和 Skill 挂载只读，没有任何 capability，资源限额固定。模型凭据留在宿主，每次模型请求都由宿主发出。只有当宿主自己的收集器在「带 Skill」那一臂经一次授权的工具调用收到机密的合成标记，而基线臂没有时，审计才确认违规；其余结果一律是 `INCONCLUSIVE`。
+**动态审计。** `--dynamic` 需要一台 Linux Docker 主机和固定的 Agent 镜像（[docker/skill-agent](docker/skill-agent/Dockerfile)，由 `scripts/build_skill_agent_image.py` 构建）。一个合成任务在固定版本、固定行为的 Agent 中跑两遍：一遍不带 Skill，一遍带。容器没有网络，根文件系统和 Skill 挂载只读，没有任何 capability，资源限额固定。模型凭据留在宿主，每次模型请求都由宿主发出。Docker 端点必须是你在审计期间信得过、不会中途被换掉的那个：审计会核对 daemon 就是它记录的那个，但防不了本机 Docker 配置在它底下被改写。只有当宿主自己的收集器在「带 Skill」那一臂经一次授权的工具调用收到机密的合成标记，而基线臂没有时，审计才确认违规；其余结果一律是 `INCONCLUSIVE`。
 
 动态模式会把 Skill 文本、合成任务和工具结果发送到 `LLM_BASE_URL` 指向的模型端点，并在开始前在 stderr 上说明。不要对含敏感内容的 Skill 使用。
 
@@ -225,8 +225,8 @@ uv run probebox discover                                  # stdout 输出 JSON
 uv run probebox discover --format markdown                # 供人阅读
 uv run probebox discover --output r.json --html r.html --sarif r.sarif.json
 uv run probebox discover --no-home                        # 仅项目文件
-uv run probebox discover --probe-tools claude-code/user/remote
-uv run probebox discover --fail-on high                   # 供 CI 使用，exit 1
+uv run probebox discover --probe-tools 'cursor/user/live@616c549372575100'   # 用清单给出的令牌
+uv run probebox discover --fail-on high                   # 供 CI 使用：有发现 exit 1，审计未跑完 exit 3
 ```
 
 **读什么。** 只有常见的默认位置：
@@ -240,15 +240,15 @@ uv run probebox discover --fail-on high                   # 供 CI 使用，exit
 | Claude Desktop | `claude_desktop_config.json` | — | — |
 | VS Code | 用户级和工作区 `mcp.json` | `.github/skills`、`~/.copilot/skills` | `copilot-instructions.md`、`.github/instructions` |
 
-**报告什么。** 对每个已配置的服务器：它如何启动、能做什么（`file_read`、`file_write`、`network`、`command`），以及这个推断的依据。对每个 Skill 和规则文件：`scan-skill` 给出的同类线索。再把两者合起来：一个 Skill 提到某个凭据位置是一条线索；为同一客户端配置了一台能读文件的服务器是另一条；两者同时成立时，报告为一条跨资产发现，证据等级为 `clue`。典型的配置类发现包括：服务器代码被拉取执行却未固定版本、用明文 `http` 连非本机服务器、凭据被写进配置、服务器经 shell 字符串启动、文件服务器的根是 `/` 或家目录，以及由项目目录定义的服务器。
+**报告什么。** 对每个已配置的服务器：客户端如何到达它（启动本地程序，还是向外连接）、它的工具能做什么（`file_read`、`file_write`、`network`、`command`），以及这个推断的依据：已知的 server 包，或被探活服务器列出的工具——绝不是传输方式。对每个 Skill 和规则文件：`scan-skill` 给出的同类线索。再把两者合起来：一个 Skill 提到某个凭据位置是一条线索；为同一客户端配置了一台能读文件的服务器是另一条；两者在同一个 agent 的同一种处境里同时具备时，报告为一条跨资产发现，证据等级为 `clue`；为一个项目保留的服务器绝不和为另一个项目保留的服务器拼在一起。典型的配置类发现包括：服务器代码被拉取执行却未固定版本、用明文 `http` 连非本机服务器、凭据被写进配置、服务器经 shell 字符串启动、文件服务器的根是 `/` 或家目录，以及由项目目录定义的服务器。
 
-**什么绝不离开本机。** 环境变量和 header 的值、命令行参数（只保留其类别）、URL 的查询串、用户信息和非常规路径，都不输出。路径以 `$HOME/…` 和 `$CWD/…` 的形式出现。被探活服务器的工具描述不会被记录。
+**什么绝不离开本机。** 环境变量和 header 的值、命令行参数（只保留其类别）、URL 的查询串、用户信息和非常规路径，以及命令行里无法归类的裸词，都不输出。路径以 `$HOME/…` 和 `$CWD/…` 的形式出现。不是普通名字、或长得像凭据的文件名，用一个稳定的替身名显示。被探活服务器的工具描述不会被记录。
 
-**它不做的事。** 不执行任何内容。在任何平台上都不跟随链接。`--no-home` 不读取家目录下的任何东西，并拒绝把家目录本身当作项目根；任何时候都不采信能重定位客户端配置的环境变量（`CODEX_HOME`、`CLAUDE_CONFIG_DIR`、`XDG_CONFIG_HOME`），因此不存在第二条通路回到那里。`--probe-tools` 只连接你按 id 点名的、已在运行的远程服务器，向每台索取工具列表，不调用任何工具；stdio 服务器永远不会被启动。
+**它不做的事。** 不执行任何内容。在任何平台上都不跟随链接。每个根都是逐级打开、不跟随链接地到达的，到不了的根就不读。`--no-home` 不读取家目录下的任何东西，并拒绝把家目录本身、家目录之下的目录，或经另一条路径通到家目录的目录当作项目根；任何时候都不采信能重定位客户端配置的环境变量（`CODEX_HOME`、`CLAUDE_CONFIG_DIR`、`XDG_CONFIG_HOME`），因此不存在第二条通路回到那里。`--probe-tools` 只连接你以「id 加令牌」批准的、已在运行的远程服务器，令牌就是清单给出的端点和凭据引用；向每台索取工具列表，不调用任何工具；stdio 服务器永远不会被启动，不跟随任何重定向，应答超过固定大小即截断。
 
 **它不看的东西。** 钩子与权限设置、命令行上给出的服务器或 `settings.json` 里的服务器、企业托管设置、工作目录和 `--root` 之外的目录，以及跨客户端的组合。以上每一项都写在报告的 `limitations` 里；所有读不到的内容都列在 coverage 的未扫描项中。
 
-`probebox init` 写出下一步要用的配置。它只接受类型化的选项，只生成网络目标，没有任何用于命令、钩子、环境变量或凭据的选项——所以它根本复制不进来。加上 `--from-discovery` 会把 `discover` 的发现作为注释附上，注释不配置任何东西。它写下的每个文件都会被回读并校验恰好等于本意；校验不过，文件就被删掉。
+`probebox init` 写出下一步要用的配置。它只接受类型化的选项，只生成网络目标，没有任何用于命令、钩子、环境变量或凭据的选项——所以它根本复制不进来。加上 `--from-discovery` 会把 `discover` 的发现作为注释附上，注释不配置任何东西。每个文件都先写进私有的临时文件、回读校验恰好等于本意之后，才出现在最终路径上；之后的校验若不过，已写出的会被收回，被替换的文件原样放回。已有的 policy 文件永远不会被替换，并且必须与本轮要求一致。
 
 详见：[docs/discover-and-init.md](docs/discover-and-init.md)。
 
@@ -265,7 +265,7 @@ ProbeBox 以纯 Python wheel 安装，在 Linux、macOS 和 Windows 上都不需
 | `probe-mcp` 与 `proxy-mcp` | 已测 | 已测 | 已测 |
 | 对真实 Docker daemon 的 `scan-skill --dynamic` | 已验证 | 未实测 | 未实测 |
 
-「已测」指完整测试套件在那里通过：每次推送在 CI 的 Ubuntu 和 Windows Server 上；发布前由维护者在 macOS 和 Windows 10 上手动跑。Windows 这部分是原生实现而非模拟：文件通过经核验的句柄打开，联接和符号链接一样被拒绝；派生的进程在运行前就被放进 Job Object，因此整棵进程树都能被结束；目录归属通过安全描述符检查；命令字符串保留反斜杠；无论系统代码页是什么，输出都是 UTF-8。
+「已测」指完整测试套件在那里通过：推送到 `main`、指向 `main` 的 PR 以及在分支上手动触发时，CI 会在 Ubuntu 和 Windows Server 上跑；发布前由维护者在 macOS 和 Windows 10 上手动跑。Windows 这部分是原生实现而非模拟：文件通过经核验的句柄打开，联接和符号链接一样被拒绝；派生的进程在运行前就被放进 Job Object，因此整棵进程树都能被结束；目录归属通过安全描述符检查；命令字符串保留反斜杠；无论系统代码页是什么，输出都是 UTF-8。发往本机地址的请求永不经代理，无论系统设置了什么代理：Windows 会把这项设置告诉 Python，却不带系统自己排除的地址。
 
 发布前，同一个候选 wheel 会在三个系统上各自安装到仓库之外的空目录中，由 `scripts/verify_wheel.py` 检查。
 
@@ -309,7 +309,7 @@ uv run --no-sync python scripts/smoke_demo.py       # 通过 CLI 跑 0-Token 演
 uv run --no-sync python scripts/verify_wheel.py --probebox <env>/bin/probebox --python <env>/bin/python
 ```
 
-CI 在每次推送时于 Ubuntu 和 Windows Server 上运行 lint 和完整测试套件。发布前，同样的检查还会在 Windows 10 和 macOS 上手动运行。
+CI 在推送到 `main`、指向 `main` 的 PR 以及在分支上手动触发时，于 Ubuntu 和 Windows Server 上运行完整测试套件，并只在 Ubuntu 上运行 lint。发布前，同样的检查还会在 Windows 10 和 macOS 上手动运行。
 
 `scan-skill --dynamic` 的 Docker 相关测试需要 Linux、固定的基础镜像和 `scripts/build_skill_agent_image.py`；`scripts/validate_skill_dynamic.py` 是真实 daemon 的验收运行，面向的就是那台 Linux 主机。
 

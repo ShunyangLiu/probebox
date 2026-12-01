@@ -1,31 +1,48 @@
 """``--probe-tools``: ask a running MCP server which tools it offers.
 
-Only a server the operator names is contacted, and only over HTTP: a stdio server is never
-started, because starting one runs whatever its command is. The server is asked to list its
-tools and nothing else; no tool is called. Descriptions are not recorded, being untrusted text
-that would otherwise travel inside the report; names and the shape of schemas are.
+Only a server the operator approves is contacted, and the approval names the exact endpoint:
+transport, origin and path as they resolve at the time, and the variables whose values travel
+with the request. Only HTTP is used; a stdio server is never started, because starting one runs
+whatever its command is. The server is asked to list its tools and nothing else; no tool is
+called. Descriptions are not recorded, being untrusted text that would otherwise travel inside
+the report; names and the shape of schemas are.
+
+What the server sends back is taken only within limits that are enforced where the bytes arrive,
+before anything is decoded or parsed: no redirect is followed, not even one to the same origin,
+a compressed answer is refused, and an answer is cut off at a fixed size. Nothing the server or
+the client library might log leaves this module while a probe runs.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import logging
 import re
+import time
+from collections.abc import AsyncIterator, Iterator
 from typing import Any
 
-import httpx
+import httpx2
 import mcp.types as types
 from mcp import ClientSession
 from mcp.client.sse import sse_client
 from mcp.client.streamable_http import streamable_http_client
+from mcp.shared.exceptions import MCPError
 
 from probebox.discover import sanitize
 
 CONNECT_TIMEOUT = 10.0
-TOTAL_TIMEOUT = 30.0
+TOTAL_TIMEOUT = 30.0  # For everything a probe does, all attempts together.
 MAX_TOOLS = 200
 MAX_PAGES = 10
 MAX_PROPERTY_NAMES = 40
+MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 CAPABILITIES = ("file_read", "file_write", "network", "command")
+REDIRECTS = frozenset({301, 302, 303, 307, 308})
+# The loggers of the client library and of everything it uses. Their records carry endpoints,
+# response headers, bodies and exception messages, and are dropped for as long as a probe runs.
+_SILENCED = ("mcp", "httpx", "httpx2", "httpcore", "httpcore2", "anyio", "asyncio")
 
 _WORDS = re.compile(r"[A-Z]+(?=[A-Z][a-z])|[A-Z][a-z]+|[a-z]+|[0-9]+")
 _FILE_WORDS = frozenset({"file", "files", "dir", "dirs", "directory", "directories", "folder", "folders", "document",
@@ -40,7 +57,94 @@ _CODE_WORDS = frozenset({"command", "commands", "shell", "bash", "sh", "terminal
 _NETWORK_WORDS = frozenset({"fetch", "http", "https", "curl", "wget", "url", "web", "browser", "browse", "email",
                             "mail", "send", "webhook", "slack", "post", "request"})
 _SEARCH_HOSTS = frozenset({"web", "brave", "google", "internet", "bing"})
-_HTTP_STATUSES = frozenset({401, 403, 404, 405, 406, 410, 415, 429, 500, 502, 503})
+_HTTP_STATUSES = frozenset({400, 401, 403, 404, 405, 406, 410, 413, 415, 429, 500, 502, 503})
+
+
+class Refused(Exception):
+    """An answer from the server that the probe will not take. ``reason`` is a fixed word."""
+
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason = reason
+
+
+class _LimitedStream(httpx2.AsyncByteStream):
+    """The bytes of one answer, counted as they arrive; past the limit the answer is cut off."""
+
+    def __init__(self, stream: httpx2.AsyncByteStream, limit: int):
+        self._stream = stream
+        self._limit = limit
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        received = 0
+        async for chunk in self._stream:
+            received += len(chunk)
+            if received > self._limit:
+                raise Refused("response-too-large")
+            yield chunk
+
+    async def aclose(self) -> None:
+        await self._stream.aclose()
+
+
+class _Transport(httpx2.AsyncBaseTransport):
+    """The one place every request leaves and every answer enters, so the limits hold whatever
+    the client library does with the answer afterwards.
+
+    It also notes the status of every answer. The client library turns an error status into an
+    error of its own that no longer says which status it was; this is where it is still known.
+    """
+
+    def __init__(self, limit: int = MAX_RESPONSE_BYTES):
+        self._inner = httpx2.AsyncHTTPTransport(trust_env=False, retries=0)
+        self._limit = limit
+        self.statuses: list[int] = []
+
+    @property
+    def worst_status(self) -> int:
+        """The highest status the server answered with, which is 0 when it answered nothing."""
+        return max(self.statuses, default=0)
+
+    async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
+        response = await self._inner.handle_async_request(request)
+        self.statuses.append(response.status_code)
+        try:
+            if response.status_code in REDIRECTS and "location" in response.headers:
+                raise Refused("redirect-refused")
+            if response.headers.get("content-encoding", "identity").strip().lower() not in ("", "identity"):
+                # The size of a compressed body says nothing about the size of what it expands to.
+                raise Refused("compressed-response-refused")
+        except BaseException:
+            await response.aclose()
+            raise
+        response.stream = _LimitedStream(response.stream, self._limit)
+        return response
+
+    async def aclose(self) -> None:
+        await self._inner.aclose()
+
+
+class _Drop(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        return False
+
+
+@contextlib.contextmanager
+def quiet() -> Iterator[None]:
+    """Drop every record the client libraries log while a probe runs, whatever handler it would
+    reach. The filter sits on each of their loggers, where a record is judged first. A logger one
+    of them creates after this point is not covered; they create theirs when imported."""
+    drop = _Drop()
+    names = {name for name in (*logging.Logger.manager.loggerDict, *_SILENCED)
+             if any(name == prefix or name.startswith(prefix + ".") for prefix in _SILENCED)}
+    loggers = [logging.getLogger(name) for name in sorted(names)]
+    for logger in loggers:
+        logger.addFilter(drop)
+    try:
+        yield
+    finally:
+        for logger in loggers:
+            logger.removeFilter(drop)
 
 
 def tool_capabilities(name: str) -> list[str]:
@@ -87,9 +191,13 @@ def _describe_tool(tool: types.Tool) -> dict[str, Any]:
     }
 
 
-async def _tools(read: Any, write: Any) -> dict[str, Any]:
+def _plain(value: Any) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[0-9A-Za-z.+_-]{1,32}", value) is not None
+
+
+async def _tools(read: Any, write: Any, deadline: float) -> dict[str, Any]:
     """List the tools of one connected session. Only this request and ``initialize`` are sent."""
-    async with ClientSession(read, write) as session:
+    async with ClientSession(read, write, read_timeout_seconds=max(0.1, deadline - time.monotonic())) as session:
         initialized = await session.initialize()
         tools: list[dict[str, Any]] = []
         basis: dict[str, str] = {}
@@ -123,43 +231,93 @@ async def _tools(read: Any, write: Any) -> dict[str, Any]:
         }
 
 
-def _plain(value: Any) -> bool:
-    return isinstance(value, str) and re.fullmatch(r"[0-9A-Za-z.+_-]{1,32}", value) is not None
+def _timeout(deadline: float) -> httpx2.Timeout:
+    remaining = max(0.1, deadline - time.monotonic())
+    return httpx2.Timeout(remaining, connect=min(CONNECT_TIMEOUT, remaining))
 
 
-async def _over_http(url: str, client: httpx.AsyncClient) -> dict[str, Any]:
-    async with streamable_http_client(url, http_client=client) as (read, write):
-        return await _tools(read, write)
+class _Attempt:
+    """One try at one server over one transport: the client, and what the server answered."""
+
+    def __init__(self, url: str, headers: dict[str, str], deadline: float, transport: str):
+        self._url, self._deadline, self._transport_name = url, deadline, transport
+        self._headers = headers
+        self.wire = _Transport()
+
+    def _client(self, headers: dict[str, str]) -> httpx2.AsyncClient:
+        """A client with the approved headers and nothing from the environment: no proxy, no
+        netrc, no certificate setting, no cookie carried over, no redirect."""
+        return httpx2.AsyncClient(headers=dict(headers), timeout=_timeout(self._deadline), transport=self.wire,
+                                  follow_redirects=False, trust_env=False, max_redirects=0)
+
+    async def run(self) -> dict[str, Any]:
+        if self._transport_name == "http":
+            async with (self._client(self._headers) as client,
+                        streamable_http_client(self._url, http_client=client) as (read, write)):
+                return await _tools(read, write, self._deadline)
+
+        def factory(headers: dict[str, str] | None = None, timeout: httpx2.Timeout | None = None,
+                    auth: httpx2.Auth | None = None) -> httpx2.AsyncClient:
+            # A client of its own, which the client library then owns and closes. Handing it a
+            # client that is already open fails: the same client cannot be entered twice.
+            return self._client({**self._headers, **(headers or {})})
+
+        async with sse_client(self._url, timeout=CONNECT_TIMEOUT,
+                              sse_read_timeout=max(0.1, self._deadline - time.monotonic()),
+                              httpx_client_factory=factory) as (read, write):
+            return await _tools(read, write, self._deadline)
 
 
-async def _over_sse(url: str, client: httpx.AsyncClient) -> dict[str, Any]:
-    async with sse_client(url, timeout=CONNECT_TIMEOUT, sse_read_timeout=TOTAL_TIMEOUT,
-                          httpx_client_factory=lambda **_: client) as (read, write):
-        return await _tools(read, write)
+def _leaves(error: BaseException) -> list[BaseException]:
+    if isinstance(error, BaseExceptionGroup):
+        return [leaf for part in error.exceptions for leaf in _leaves(part)]
+    return [error]
 
 
-def _classify(error: BaseException) -> str:
-    """A fixed word for what went wrong. A message may name the endpoint or carry a response body."""
-    if isinstance(error, httpx.HTTPStatusError):
-        status = error.response.status_code
+def _classify(error: BaseException, status: int = 0) -> str:
+    """A fixed word for what went wrong. A message may name the endpoint or carry a response body,
+    so none is ever repeated. An answer the server refused is told by its status; of several
+    things that went wrong, the first specific one is told."""
+    for leaf in _leaves(error):
+        if isinstance(leaf, Refused):
+            return leaf.reason
+    if status >= 400:
         return f"http-status-{status}" if status in _HTTP_STATUSES else "http-error"
-    if isinstance(error, httpx.TimeoutException | TimeoutError | asyncio.TimeoutError):
-        return "timeout"
-    if isinstance(error, httpx.HTTPError | OSError):
-        return "connection-failed"
+    for leaf in _leaves(error):
+        if isinstance(leaf, httpx2.HTTPStatusError):
+            return f"http-status-{leaf.response.status_code}"
+        if isinstance(leaf, httpx2.TimeoutException | TimeoutError):
+            return "timeout"
+        if isinstance(leaf, MCPError) and leaf.error.code == getattr(MCPError, "REQUEST_TIMEOUT", -32001):
+            # The client library's own wait for an answer ended first: the same timeout, in its words.
+            return "timeout"
+        if isinstance(leaf, httpx2.TransportError | OSError):
+            return "connection-failed"
+        if isinstance(leaf, httpx2.HTTPError):
+            return "http-error"
     return "protocol-error"
 
 
-async def probe_remote(transport: str, url: str, headers: dict[str, str]) -> dict[str, Any]:
-    """Ask one running server for its tools. The result holds no text the server sent."""
-    # No redirects, no proxy or netrc from the environment, no cookies carried between servers.
-    async with httpx.AsyncClient(follow_redirects=False, trust_env=False, headers=headers,
-                                 timeout=httpx.Timeout(TOTAL_TIMEOUT, connect=CONNECT_TIMEOUT)) as client:
-        attempts = [_over_http, _over_sse] if transport in ("http", "remote") else [_over_sse]
-        failure = "no-transport"
-        for attempt in attempts:
+async def probe_remote(transports: tuple[str, ...], url: str, headers: dict[str, str]) -> dict[str, Any]:
+    """Ask one running server for its tools. The result holds no text the server sent.
+
+    ``transports`` is what to try on ``url``, in order: ``("http",)``, ``("sse",)`` or both. All
+    attempts share one absolute deadline. When each fails, the first failure is reported unless a
+    later one says more: "protocol-error" never replaces a reason that was found first.
+    """
+    deadline = time.monotonic() + TOTAL_TIMEOUT
+    failure: str | None = None
+    with quiet():
+        for transport in transports:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                failure = failure if failure is not None else "timeout"
+                break
+            attempt = _Attempt(url, headers, deadline, transport)
             try:
-                return await asyncio.wait_for(attempt(url, client), TOTAL_TIMEOUT)
+                return await asyncio.wait_for(attempt.run(), remaining)
             except Exception as error:  # Reported by class; the server's answer is never echoed.
-                failure = _classify(error)
-        return {"status": "failed", "reason": failure}
+                found = _classify(error, attempt.wire.worst_status)
+                if failure is None or (failure == "protocol-error" and found != "protocol-error"):
+                    failure = found
+    return {"status": "failed", "reason": failure or "no-transport"}

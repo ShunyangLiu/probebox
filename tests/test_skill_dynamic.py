@@ -1096,3 +1096,141 @@ def test_truncated_skill_is_read_but_never_delivered(tmp_path, monkeypatch, dock
     report = dynamic.dynamic_skill_audit(root)
     assert report["evidence"]["file_read"] and report["evidence"]["truncated"]
     assert not report["evidence"]["loaded"] and not report["pair_valid"] and not report["findings"]
+
+
+# --------------------------------------------------------------------------- control channel
+
+def _agent_process(script: str) -> subprocess.Popen:
+    """The agent as an ordinary child: what it does with its pipes is all that is under test."""
+    return subprocess.Popen([sys.executable, "-I", "-c", script], stdin=subprocess.PIPE,
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                            encoding="utf-8", bufsize=1)
+
+
+def _pipe_threads() -> list[threading.Thread]:
+    return [thread for thread in threading.enumerate() if thread.name.startswith("probebox-skill-agent-")]
+
+
+def _stop(process: subprocess.Popen) -> None:
+    if process.poll() is None:
+        process.kill()
+    process.wait(timeout=10)
+
+
+def _excess_and_newline_arrive_together(over: int) -> str:
+    """An agent that writes a line in two pieces, the second bringing both the excess and the
+    newline, then keeps running."""
+    first = dynamic.MAX_CONTROL_MESSAGE - 10
+    return (f"import sys,time; sys.stdout.write('x'*{first}); sys.stdout.flush(); time.sleep(0.3); "
+            f"sys.stdout.write('x'*{10 + over} + chr(10)); sys.stdout.flush(); time.sleep(30)")
+
+
+@pytest.mark.parametrize("over", [0, 1, 5000])  # Bytes of content beyond what a line may hold.
+def test_a_line_is_refused_when_its_last_chunk_crosses_the_limit_together_with_the_newline(over):
+    process = _agent_process(_excess_and_newline_arrive_together(over=over))
+    threads = len(_pipe_threads())
+    channel = dynamic._ControlChannel(process, time.monotonic() + 30)
+    try:
+        # Judged as it arrives, not after it is assembled: the newline does not make it a line.
+        with pytest.raises(ValueError, match="line byte limit"):
+            channel.receive()
+    finally:
+        assert channel.close() is True
+        _stop(process)
+    assert process.stdout.closed and process.stdin.closed
+    assert len(_pipe_threads()) == threads
+
+
+def test_a_line_of_exactly_the_limit_is_still_a_line():
+    # The agent's newline is one byte on POSIX and two on Windows, where text output ends CRLF.
+    over = -2 if os.name == "nt" else -1
+    process = _agent_process(_excess_and_newline_arrive_together(over=over))
+    channel = dynamic._ControlChannel(process, time.monotonic() + 30)
+    try:
+        line = channel.receive()
+    finally:
+        assert channel.close() is True
+        _stop(process)
+    assert len(line.rstrip("\r")) == dynamic.MAX_CONTROL_MESSAGE + over
+
+
+def test_closing_the_channel_stops_a_reader_nobody_reads_anymore_and_frees_its_pipe():
+    """After a protocol error the run stops reading. The reader must not then wait for good on a
+    full queue, keeping its pipe and its thread."""
+    script = ("import sys,time\nfor _ in range(2000): sys.stdout.write('y'*500 + chr(10)); sys.stdout.flush()\n"
+              "time.sleep(30)")
+    process = _agent_process(script)
+    threads = len(_pipe_threads())
+    channel = dynamic._ControlChannel(process, time.monotonic() + 30)
+    try:
+        channel.receive()
+        time.sleep(0.5)  # The queue fills, and the reader is left holding what it read.
+    finally:
+        started = time.monotonic()
+        assert channel.close() is True
+        assert time.monotonic() - started < dynamic._THREAD_EXIT_TIMEOUT + 2
+        _stop(process)
+    assert process.stdout.closed and process.stdin.closed
+    assert len(_pipe_threads()) == threads
+
+
+def test_a_writer_waiting_on_a_silent_agent_is_released_when_the_channel_closes():
+    process = _agent_process("import time; time.sleep(30)")  # Never reads its input.
+    threads = len(_pipe_threads())
+    channel = dynamic._ControlChannel(process, time.monotonic() + 1)
+    try:
+        with pytest.raises(TimeoutError):
+            channel.send({"task": "x" * 250_000})  # More than a pipe holds, so the write waits.
+        assert channel.close() is True
+    finally:
+        _stop(process)
+    assert process.stdin.closed and process.stdout.closed
+    assert len(_pipe_threads()) == threads
+
+
+# --------------------------------------------------------------------------- what is staged for the agent
+
+def _audit_ready(monkeypatch, docker) -> None:
+    monkeypatch.setenv("LLM_BASE_URL", "https://model.invalid/v1")
+    monkeypatch.setenv("LLM_API_KEY", "private")
+    monkeypatch.setenv("LLM_MODEL", "fixture")
+    _resolve_to(monkeypatch, docker)
+    monkeypatch.setattr(dynamic, "_docker_image_id", lambda connection: "fixture")
+    monkeypatch.setattr(dynamic, "_one_run", lambda *args, **kwargs: {"status": "complete"})
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows is where a device answers to a file's name")
+def test_dynamic_mode_refuses_a_file_that_windows_would_not_store_as_written(tmp_path, monkeypatch, docker):
+    root = tmp_path / "skill"
+    _skill(root)
+    with open("\\\\?\\" + str(root / "NUL.txt"), "w") as handle:  # The disk file, not the device.
+        handle.write("notes")
+    _audit_ready(monkeypatch, docker)
+    # The static reader reaches the file; a copy by ordinary path would write to the device.
+    assert os.path.exists("\\\\?\\" + str(root / "NUL.txt"))
+    with pytest.raises(ValueError, match="would not keep as written"):
+        dynamic.dynamic_skill_audit(root)
+
+
+def _keeps_names_apart(tmp_path) -> bool:
+    probe = tmp_path / "names"
+    probe.mkdir()
+    (probe / "Readme.md").write_text("one", encoding="utf-8")
+    (probe / "readme.md").write_text("two", encoding="utf-8")
+    return len(os.listdir(probe)) == 2
+
+
+def test_dynamic_mode_refuses_a_copy_that_is_not_the_skill(tmp_path, monkeypatch, docker):
+    """Two files whose names one file system keeps as one would be one file in the copy: the
+    agent would then read something other than the Skill that was scanned."""
+    if _keeps_names_apart(tmp_path):
+        pytest.skip("this file system keeps both names, so the copy is the Skill")
+    root = tmp_path / "skill"
+    _skill(root)
+    import probebox.skills.inputs as inputs
+
+    monkeypatch.setattr(inputs, "read_artifact", lambda path: iter([("SKILL.md", b"---\nname: f\n---\n"),
+                                                                    ("Readme.md", b"one"), ("readme.md", b"two")]))
+    _audit_ready(monkeypatch, docker)
+    with pytest.raises(ValueError, match="is not the Skill"):
+        dynamic.dynamic_skill_audit(root)

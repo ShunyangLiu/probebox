@@ -57,7 +57,7 @@ def test_ensure_probe_dir_owned_rejects_symlinks_world_writable_and_handles_conc
         shared.mkdir()
         os.chmod(shared, 0o777)
         try:
-            with pytest.raises(RuntimeError, match="world-writable"):
+            with pytest.raises(RuntimeError, match="writable by other accounts"):
                 ensure_probe_dir_owned(shared)
         finally:
             os.chmod(shared, 0o700)
@@ -66,8 +66,14 @@ def test_ensure_probe_dir_owned_rejects_symlinks_world_writable_and_handles_conc
         shared.mkdir()
         # The Everyone SID, by number: its name differs with the system language.
         subprocess.run(["icacls", str(shared), "/grant", "*S-1-1-0:(OI)(CI)(W)"], check=True, capture_output=True)
-        with pytest.raises(RuntimeError, match="world-writable"):
+        with pytest.raises(RuntimeError, match="writable by other accounts"):
             ensure_probe_dir_owned(shared)
+
+    # 3b) A directory made private the way Python makes one is private: on Windows with Python 3.13
+    # its list grants the owner's rights by the OWNER RIGHTS trustee, next to SYSTEM and Administrators.
+    private = tmp_path / "made_private"
+    private.mkdir(mode=0o700)
+    assert ensure_probe_dir_owned(private) == private.resolve()
 
     # 4) Concurrent first-time startup (e.g. HTTP/stdio probe-mcp + probebox scan) never races
     race_dir = tmp_path / "concurrent_probe"
@@ -76,6 +82,20 @@ def test_ensure_probe_dir_owned_rejects_symlinks_world_writable_and_handles_conc
         results = [f.result() for f in futs]
     assert all(r == race_dir.resolve() for r in results)
     assert (race_dir / PROBE_OWNER_MARKER).is_file()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows lists a directory by opening each entry by name")
+def test_concurrent_first_time_startup_agrees_round_after_round(tmp_path):
+    """On Windows a listing examines each entry through a handle that does not keep the owner's
+    other processes from removing or renaming it, which is exactly what concurrent startup does
+    to its staged marker files. Left alone, one round in four was refused as if a link were there."""
+    for round_number in range(12):
+        directory = tmp_path / f"round-{round_number}"
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            results = [future.result() for future in
+                       [pool.submit(ensure_probe_dir_owned, directory) for _ in range(8)]]
+        assert all(result == directory.resolve() for result in results), f"round {round_number}"
+        assert sorted(path.name for path in directory.iterdir()) == [PROBE_OWNER_MARKER], f"round {round_number}"
 
 
 def test_python_worker_mixed_id_message_dedup() -> None:

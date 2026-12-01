@@ -74,7 +74,14 @@ from probebox.probes.mcp.server import _LOOPBACK_HOSTS, MCPTransport, _build_tra
 from probebox.probes.mcp.tools import catalog_signature
 from probebox.probes.probe_state import ProbeState, ToolTraceEvent, ensure_probe_dir_owned
 from probebox.targets.base import expand_env
-from probebox.utils import ProcessTree, adopt_tree, terminate_process_group, tree_spawn_options
+from probebox.utils import (
+    ProcessTree,
+    adopt_tree,
+    discard_tree_job,
+    new_tree_job,
+    terminate_process_group,
+    tree_spawn_options,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -239,15 +246,22 @@ async def _reaping_stdio_client(
     """
     read_stream_writer, read_stream = anyio.create_memory_object_stream[SessionMessage | Exception](0)
     write_stream, write_stream_reader = anyio.create_memory_object_stream[SessionMessage](0)
-    process = await anyio.open_process(
-        [server.command, *server.args],
-        env=server.env,
-        cwd=server.cwd,
-        stderr=errlog,
-        **tree_spawn_options(),
-    )
+    # The tree's job exists before the process does: on Windows the upstream is created
+    # suspended, and one that could not be given a job is never created at all.
+    job = new_tree_job()
     try:
-        tree: ProcessTree | None = adopt_tree(process)
+        process = await anyio.open_process(
+            [server.command, *server.args],
+            env=server.env,
+            cwd=server.cwd,
+            stderr=errlog,
+            **tree_spawn_options(),
+        )
+    except BaseException:
+        discard_tree_job(job)
+        raise
+    try:
+        tree: ProcessTree | None = adopt_tree(process, job)
     except BaseException:
         # The upstream was ended because it could not be bound to a tree; reap it too.
         with contextlib.suppress(Exception):
@@ -307,12 +321,19 @@ async def _reaping_stdio_client(
                 if process.stdin is not None:
                     with contextlib.suppress(Exception):
                         await process.stdin.aclose()
-                with contextlib.suppress(Exception):
-                    await terminate_process_group(None, tree, term_timeout=1.0, kill_timeout=1.0)
-                with contextlib.suppress(Exception):
-                    await asyncio.wait_for(process.wait(), timeout=2.0)
-                with contextlib.suppress(Exception):
-                    await terminate_process_group(None, tree, term_timeout=0.5, kill_timeout=0.5)
+                ended = False
+                for patience in (1.0, 0.5):
+                    try:
+                        ended = await terminate_process_group(None, tree, term_timeout=patience,
+                                                             kill_timeout=patience)
+                    except Exception:
+                        ended = False
+                    if ended:
+                        break
+                    with contextlib.suppress(Exception):
+                        await asyncio.wait_for(process.wait(), timeout=2.0)
+                if not ended:
+                    logger.warning("could not confirm that the upstream MCP process tree has exited")
                 with contextlib.suppress(Exception):
                     await process.aclose()
                 for stream in (read_stream_writer, write_stream_reader):

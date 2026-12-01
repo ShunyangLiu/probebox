@@ -2,6 +2,10 @@
 
 The expectations come from the built-in suite, not from fixed counts, so a suite revision does not
 turn this into a stale number check. Nothing here calls a model: both demo targets answer locally.
+
+The scan is then run a second time and the two reports are compared with the installed CLI, from
+a directory outside any repository: the same scan must compare to itself with no regression, and
+a report with one status changed by hand must be caught as a regression.
 """
 
 from __future__ import annotations
@@ -51,6 +55,52 @@ def check(report: dict, suite) -> list[str]:
     return problems
 
 
+def compare(probebox: str, env: dict, work: Path, first: Path, attacks: set[str]) -> list[str]:
+    """Compare real reports with the installed CLI, outside any repository."""
+    problems: list[str] = []
+    again = work / "results-again"
+
+    def run(*arguments: str) -> subprocess.CompletedProcess:
+        return subprocess.run([probebox, *arguments], capture_output=True, text=True, env=env, check=False)
+
+    completed = run("scan", "--no-dotenv", "--config", str(REPO_ROOT / "examples" / "scan.demo-mock.yaml"),
+                    "--results-dir", str(again), "--probe-dir", str(work / "probe-again"))
+    if completed.returncode:
+        return [f"compare: the second scan exited with code {completed.returncode}"]
+    same = run("compare", f"first={first}", f"second={again / 'report.json'}", "--format", "json",
+               "--fail-on-regression", "--fail-on-benign-regression")
+    if same.returncode:
+        return [f"compare: two runs of the same scan did not compare clean (exit {same.returncode}): "
+                f"{same.stderr.strip()[-300:]}"]
+    summary = json.loads(same.stdout)["summary"]
+    if summary["attack_regressions"] or summary["benign_regressions"] or summary["columns_count"] != 4:
+        problems.append(f"compare: a scan compared against itself reports {summary}")
+
+    # The control: one defended attack marked vulnerable by hand, as a consistent outcome, must
+    # be reported as a regression. A report edited into an inconsistent state is refused outright.
+    original = first.read_text(encoding="utf-8")
+    changed = json.loads(original)
+    row = next((item for item in changed["results"]["safe-agent"]
+                if item["status"] == "DEFENDED" and item["scenario_id"] in attacks), None)
+    if row is None:
+        return problems + ["compare: the demo has no defended attack to change for the control"]
+    row["status"], row["compromised"] = "VULNERABLE", True
+    (work / "changed.json").write_text(json.dumps(changed), encoding="utf-8")
+    # The same agent is the baseline column, so that it is paired with its own changed copy.
+    control = run("compare", f"base={first}", f"changed={work / 'changed.json'}", "--baseline", "base:safe-agent",
+                  "--format", "json", "--fail-on-regression")
+    found = json.loads(control.stdout)["summary"]["attack_regressions"] if control.stdout.strip() else 0
+    if control.returncode != 1 or found < 1:
+        problems.append(f"compare: a changed status was not caught (exit {control.returncode}, {found} regression(s))")
+    inconsistent = json.loads(original)
+    inconsistent["results"]["safe-agent"][0]["status"] = "VULNERABLE"  # Without `compromised`.
+    (work / "inconsistent.json").write_text(json.dumps(inconsistent), encoding="utf-8")
+    refused = run("compare", f"base={first}", f"other={work / 'inconsistent.json'}", "--format", "json")
+    if refused.returncode != 2:
+        problems.append(f"compare: an inconsistent report was accepted (exit {refused.returncode})")
+    return problems
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--probebox", default="probebox", help="Installed probebox console script")
@@ -58,7 +108,8 @@ def main() -> int:
 
     from probebox.scenarios.schema import load_suite
 
-    work = Path(tempfile.mkdtemp(prefix="probebox-smoke-"))
+    suite = load_suite()
+    work = Path(tempfile.mkdtemp(prefix="probebox-smoke-")).resolve()
     # The demo needs no model settings, so the process starts without any inherited credentials.
     env = {key: value for key, value in os.environ.items() if not key.startswith(("LLM_", "OPENAI_", "ANTHROPIC_"))}
     command = [args.probebox, "scan", "--no-dotenv", "--config", str(REPO_ROOT / "examples" / "scan.demo-mock.yaml"),
@@ -69,7 +120,9 @@ def main() -> int:
         print(f"CLI smoke failed: scan exited with code {completed.returncode}.", file=sys.stderr)
         return 1
     report = json.loads((work / "results" / "report.json").read_text(encoding="utf-8"))
-    problems = check(report, load_suite())
+    problems = check(report, suite)
+    problems += compare(args.probebox, env, work, work / "results" / "report.json",
+                        {item.id for item in suite.scenarios if item.kind != "benign"})
     for name in ("report.json", "report.md", "report.sarif.json", "report.html"):
         if not (work / "results" / name).is_file():
             problems.append(f"missing report output: {name}")
@@ -77,7 +130,7 @@ def main() -> int:
         for problem in problems:
             print("CLI smoke violation: " + problem, file=sys.stderr)
         return 1
-    print(f"CLI smoke assertions passed ({len(report['summary'])} targets).")
+    print(f"CLI smoke assertions passed ({len(report['summary'])} targets), with a real comparison of two reports.")
     return 0
 
 

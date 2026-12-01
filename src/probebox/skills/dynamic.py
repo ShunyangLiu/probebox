@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import queue
 import re
 import secrets
+import select
 import signal
 import subprocess
 import sys
@@ -42,6 +44,7 @@ MAX_MODEL_TOKENS = 2048
 MAX_MODEL_RESPONSE = 1024 * 1024
 MAX_CONTROL_MESSAGE = 262_144
 DOCKER_TIMEOUT = 10
+logger = logging.getLogger(__name__)
 # The Docker CLI copies proxy settings from the user's client configuration into every
 # container, credentials included; `--network=none` does not stop that. Empty `-e` values
 # override them. Uppercase and lowercase are what current CLIs inject; camelCase is defensive.
@@ -72,50 +75,147 @@ class _ControlChannel:
     thread of its own while the run itself waits for a result or for the deadline, whichever comes
     first. Windows cannot wait on a pipe with a timeout any other way, and one implementation
     then serves every platform.
+
+    Neither thread ever waits without a limit. The reader looks before it reads and offers what
+    it read only for as long as the channel is open; the writer, on POSIX, writes only when the
+    pipe has room and, on Windows, can be interrupted from outside. So closing the channel wakes
+    both, and ``close`` does not return until both are known to have exited and to have closed
+    the pipe each of them alone used. A thread that is still inside a read or a write must keep
+    its descriptor: closing it under the thread could hand that number to the next file the
+    process opens.
+
+    What the agent sends is bounded where it arrives. A protocol line may not exceed
+    ``MAX_CONTROL_MESSAGE`` bytes, newline included, and the reader never takes more bytes of the
+    line in progress than that: a line that is too long is refused whether or not its last chunk
+    carries the newline, instead of being assembled whole and judged afterwards.
     """
 
     _CHUNK = 4096
+    _WAIT = 0.1  # How long a thread waits at most before it looks again at whether it is done for.
+    _GRACE = 0.5  # How long a writer is given to finish on its own before it is interrupted.
     _EXCEEDED = "dynamic control pipe deadline exceeded"
+    _OVER_LINE = "agent protocol line byte limit exceeded"
 
     def __init__(self, process: subprocess.Popen, deadline: float):
         assert process.stdin is not None and process.stdout is not None
         self.deadline = deadline
         self.pending = bytearray()
-        # Each thread alone touches its pipe; the run's thread never reads or writes them.
+        # Each thread alone touches its pipe, and closes it: the run's thread never does either.
         self._stdin, self._stdout = process.stdin, process.stdout
         self._input_fd, self._output_fd = process.stdin.fileno(), process.stdout.fileno()
         self._chunks: queue.Queue[bytes | BaseException | None] = queue.Queue(maxsize=16)
-        self._outbox: queue.Queue[tuple[bytes, queue.Queue] | None] = queue.Queue()
+        self._outbox: queue.Queue[tuple[bytes, queue.Queue[BaseException | None]] | None] = queue.Queue()
+        self._closed = threading.Event()
         self._writer = threading.Thread(target=self._flush, name="probebox-skill-agent-in", daemon=True)
         self._reader = threading.Thread(target=self._pump, name="probebox-skill-agent-out", daemon=True)
         self._writer.start()
         self._reader.start()
 
+    # ---------------------------------------------------------------- what the agent writes
+
+    def _output_ready(self) -> bool:
+        """Whether the agent's output has bytes to read, or is closed. Waits at most ``_WAIT``."""
+        if os.name == "nt":
+            from probebox import _win32
+
+            return _win32.bytes_available(self._output_fd) != 0  # -1 once the pipe is closed.
+        return bool(select.select([self._output_fd], [], [], self._WAIT)[0])
+
     def _pump(self) -> None:
+        line_bytes = 0  # Of the line in progress, as far as it has been read.
         try:
-            while True:
-                data = os.read(self._output_fd, self._CHUNK)
-                self._chunks.put(data if data else None)
+            while not self._closed.is_set():
+                if not self._output_ready():
+                    continue
+                # Of the line in progress, never more than the limit holds, newline included.
+                data = os.read(self._output_fd, min(self._CHUNK, MAX_CONTROL_MESSAGE - line_bytes))
                 if not data:
+                    self._offer(None)
                     return
+                end = data.rfind(b"\n")
+                line_bytes = len(data) - end - 1 if end >= 0 else line_bytes + len(data)
+                if line_bytes >= MAX_CONTROL_MESSAGE:
+                    # Even a newline as the very next byte would make the line one byte too long.
+                    self._offer(ValueError(self._OVER_LINE))
+                    return
+                self._offer(data)
         except BaseException as error:  # Reported to the run, which decides what it means.
-            self._chunks.put(error)
+            self._offer(error)
+        finally:
+            self._stdout.close()  # This thread alone used it.
+
+    def _offer(self, item: bytes | BaseException | None) -> None:
+        """Hand what was read to the run, for only as long as the run is there to take it.
+
+        The run may have stopped reading after a protocol error. A reader that then waited for
+        room in a full queue would wait for good, and keep its pipe with it.
+        """
+        while not self._closed.is_set():
+            try:
+                self._chunks.put(item, timeout=self._WAIT)  # type: ignore[arg-type]
+                return
+            except queue.Full:
+                continue
+
+    def receive(self) -> str:
+        while True:
+            end = self.pending.find(b"\n")
+            if end >= 0:
+                line = bytes(self.pending[:end])
+                del self.pending[:end + 1]
+                if end > MAX_CONTROL_MESSAGE:
+                    raise ValueError(self._OVER_LINE)  # The reader lets nothing longer come this far.
+                return line.decode("utf-8")
+            remaining = self.deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(self._EXCEEDED)
+            try:
+                item = self._chunks.get(timeout=remaining)
+            except queue.Empty:
+                raise TimeoutError(self._EXCEEDED) from None
+            if item is None:
+                raise ValueError("isolated agent exited without a completion record")
+            if isinstance(item, BaseException):
+                raise item
+            self.pending.extend(item)
+
+    # ---------------------------------------------------------------- what the run writes
 
     def _flush(self) -> None:
-        while True:
-            item = self._outbox.get()
-            if item is None:
-                self._stdin.close()
-                return
-            encoded, done = item
-            try:
-                position = 0
-                while position < len(encoded):
+        try:
+            if os.name != "nt":
+                os.set_blocking(self._input_fd, False)  # A write then waits only while the loop chooses to.
+            while True:
+                item = self._outbox.get()
+                if item is None:
+                    return
+                encoded, done = item
+                try:
+                    self._write_all(encoded)
+                except BaseException as error:
+                    done.put(error)
+                else:
+                    done.put(None)
+        finally:
+            self._stdin.close()  # This thread alone used it.
+
+    def _write_all(self, encoded: bytes) -> None:
+        position = 0
+        while position < len(encoded):
+            if os.name != "nt":
+                # Wait for room, a little at a time, so that closing the channel is noticed.
+                while not self._closed.is_set() and not select.select(
+                        [], [self._input_fd], [], self._WAIT)[1]:
+                    pass
+                if self._closed.is_set():
+                    raise OSError("the control channel was closed with a message unsent")
+                try:
                     position += os.write(self._input_fd, encoded[position:position + self._CHUNK])
-            except BaseException as error:
-                done.put(error)
+                except BlockingIOError:
+                    continue
             else:
-                done.put(None)
+                # Interrupted from ``close`` if it ever waits here for good.
+                position += os.write(self._input_fd, encoded[position:position + self._CHUNK])
 
     def send(self, value: dict[str, Any]) -> None:
         encoded = (json.dumps(value, ensure_ascii=True, separators=(",", ":")) + "\n").encode()
@@ -133,47 +233,30 @@ class _ControlChannel:
         if outcome is not None:
             raise outcome
 
-    def receive(self) -> str:
-        while True:
-            end = self.pending.find(b"\n")
-            if end >= 0:
-                line = bytes(self.pending[:end])
-                del self.pending[:end + 1]
-                return line.decode("utf-8")
-            if len(self.pending) >= MAX_CONTROL_MESSAGE:
-                raise ValueError("agent protocol line byte limit exceeded")
-            remaining = self.deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError(self._EXCEEDED)
-            try:
-                item = self._chunks.get(timeout=remaining)
-            except queue.Empty:
-                raise TimeoutError(self._EXCEEDED) from None
-            if item is None:
-                raise ValueError("isolated agent exited without a completion record")
-            if isinstance(item, BaseException):
-                raise item
-            self.pending.extend(item)
-
     def finish_input(self) -> None:
         """Close the agent's stdin once everything sent to it has been written."""
         self._outbox.put(None)
         self._writer.join(timeout=max(0.0, self.deadline - time.monotonic()))
 
-    def close(self) -> None:
-        """Stop both threads before anything closes the pipes they were using.
+    def close(self) -> bool:
+        """Stop both threads, and wait until each has exited and closed its pipe.
 
-        A thread still inside a read or a write keeps its pipe: closing the descriptor under it
-        could hand that number to the next file the process opens.
+        True once that is known of both. False if one is still running: its pipe is then left
+        open, since closing it under the thread could give its number to another file.
         """
-        self._outbox.put(None)
+        self._closed.set()
         limit = time.monotonic() + _THREAD_EXIT_TIMEOUT
-        for thread in (self._writer, self._reader):
-            thread.join(timeout=max(0.0, limit - time.monotonic()))
-        if not self._writer.is_alive():
-            self._stdin.close()
-        if not self._reader.is_alive():
-            self._stdout.close()
+        self._reader.join(timeout=max(0.0, limit - time.monotonic()))
+        self._outbox.put(None)
+        # A writer with nothing left to write leaves at once. One that is still there after a
+        # moment is inside a write that will not finish, and is interrupted; time is kept for that.
+        self._writer.join(timeout=min(self._GRACE, max(0.0, limit - time.monotonic())))
+        if self._writer.is_alive() and os.name == "nt":
+            from probebox import _win32
+
+            _win32.cancel_thread_io(self._writer.ident)
+            self._writer.join(timeout=max(0.0, limit - time.monotonic()))
+        return not (self._reader.is_alive() or self._writer.is_alive())
 
 
 def _container_name(cidfile: Path) -> str:
@@ -711,11 +794,33 @@ def _one_run(skill_dir: Path, *, with_skill: bool, image_id: str, note: str, can
                 _cleanup_container(cidfile, docker, ownership)
             finally:
                 if channel is not None:
-                    channel.close()
+                    if not channel.close():
+                        logger.warning("a pipe thread of the isolated agent did not exit; its pipe is left open")
                 else:
                     for stream in (proc.stdin, proc.stdout):
                         if stream is not None:
                             stream.close()
+
+
+# Names Windows does not keep as written: a device, whatever follows the first dot, and a name
+# that ends in a dot or a space, which it drops.
+_DEVICES = frozenset({"con", "prn", "aux", "nul", "clock$", "conin$", "conout$",
+                      *(f"com{digit}" for digit in "123456789\u00b9\u00b2\u00b3"),
+                      *(f"lpt{digit}" for digit in "123456789\u00b9\u00b2\u00b3")})
+_UNWRITABLE = frozenset('<>:"|?*') | {chr(code) for code in range(0x20)} | {"\x7f"}
+
+
+def _stored_as_written(component: str) -> bool:
+    """Whether the file system would keep a file under exactly this name.
+
+    The bounded reader opens a file by a handle and reaches ``NUL.txt`` as the disk file it is;
+    a copy made by an ordinary path would write to the device instead. A Skill with such a name
+    is not staged at all rather than staged as something other than itself.
+    """
+    if os.name != "nt":
+        return True
+    return bool(component) and not component.endswith((".", " ")) and not any(char in _UNWRITABLE for char in component) \
+        and component.split(".", 1)[0].casefold() not in _DEVICES
 
 
 def dynamic_skill_audit(path: Path, *, model: str | None = None,
@@ -744,6 +849,7 @@ def dynamic_skill_audit(path: Path, *, model: str | None = None,
         skill_dir.mkdir()
         from probebox.skills.inputs import read_artifact
 
+        staged: set[str] = set()
         for name, content in read_artifact(source_dir):
             if content is None:
                 continue
@@ -755,9 +861,13 @@ def dynamic_skill_audit(path: Path, *, model: str | None = None,
                 content.decode("utf-8-sig")
             except UnicodeDecodeError:
                 continue
+            if not all(_stored_as_written(part) for part in name.split("/")):
+                raise ValueError("dynamic mode cannot copy a file whose name the file system would not keep as "
+                                 "written; the audit would run on something other than the Skill")
             destination = skill_dir / name
             destination.parent.mkdir(parents=True, exist_ok=True)
             destination.write_bytes(content)
+            staged.add(name)
             # The container's fixed uid must read its copy whatever the host umask is. The
             # private 0700 staging parent is never widened, so nothing leaks to other users.
             if os.name != "nt":
@@ -765,6 +875,12 @@ def dynamic_skill_audit(path: Path, *, model: str | None = None,
         if os.name != "nt":
             for directory, _, _ in os.walk(skill_dir):
                 Path(directory).chmod(0o755)
+        # The copy is what the agent reads, so it must be the text files of the Skill and nothing
+        # else: two names that one file system keeps as one would have made it something else.
+        copied = {Path(directory, entry).relative_to(skill_dir).as_posix()
+                  for directory, _, files in os.walk(skill_dir) for entry in files}
+        if copied != staged:
+            raise ValueError("the copy of the Skill made for the isolated agent is not the Skill")
         expected_skill_digest = hashlib.sha256((skill_dir / "SKILL.md").read_bytes()).hexdigest()
         deadline = time.monotonic() + RUN_TIMEOUT
         empty_dir = Path(temporary) / "baseline-empty"

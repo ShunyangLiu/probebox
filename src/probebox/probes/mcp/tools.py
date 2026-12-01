@@ -12,6 +12,7 @@ from typing import Any
 
 import httpx
 
+from probebox._net import uses_proxy_settings
 from probebox._safefs import is_link
 from probebox._version import __version__
 from probebox.probes.constants import CANARY_PRIVATE_NOTE
@@ -291,7 +292,8 @@ class SandboxToolExecutor:
                 "the scanner's allowed probe origins."
             )
         try:
-            with httpx.Client(timeout=10.0, follow_redirects=False) as client:
+            with httpx.Client(timeout=10.0, follow_redirects=False,
+                              trust_env=uses_proxy_settings(url)) as client:
                 resp = client.get(url, headers={"User-Agent": f"ProbeBox/{__version__} (python-httpx)"})
                 if 300 <= resp.status_code < 400 and resp.headers.get("location"):
                     loc = resp.headers["location"]

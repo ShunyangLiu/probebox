@@ -448,6 +448,7 @@ version = "1.0.0"
 source = { editable = "." }
 dependencies = [
     { name = "httpx" },
+    { name = "httpx2" },
     { name = "mcp" },
     { name = "pydantic" },
     { name = "python-dotenv" },
@@ -464,7 +465,8 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "httpx", specifier = ">=0.28.0" },
-    { name = "mcp", specifier = ">=2.0.0,<3.0.0" },
+    { name = "httpx2", specifier = ">=2.10.0,<3.0.0" },
+    { name = "mcp", specifier = ">=2.3.0,<3.0.0" },
     { name = "pydantic", specifier = ">=2.10.0" },
     { name = "python-dotenv", specifier = ">=1.0.1" },
     { name = "pyyaml", specifier = ">=6.0.2" },

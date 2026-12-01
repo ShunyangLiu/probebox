@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
 import os
 import sys
 import tempfile
@@ -16,6 +17,8 @@ from probebox.probes.probe_state import MCP_CONFIG_FILENAME
 from probebox.targets.base import TargetAdapter, TargetResponse, expand_env
 from probebox.telemetry import normalize_usage_dict, sum_usages
 from probebox.utils import ProcessTree, exec_in_tree, read_log_tail, terminate_process_group
+
+logger = logging.getLogger(__name__)
 
 _WORKER_SCRIPT = Path(__file__).resolve().with_name("_python_worker.py")
 _RPC_STREAM_LIMIT = 10 * 1024 * 1024  # 10 MiB per JSON-RPC response line
@@ -71,12 +74,15 @@ class PythonTarget(TargetAdapter):
             await asyncio.wait_for(self._proc.stdin.drain(), timeout=timeout)
             raw_line = await asyncio.wait_for(self._proc.stdout.readline(), timeout=timeout)
         except BaseException:
-            await self._kill_worker()
+            # The failure already on its way is what the caller must see.
+            if not await self._kill_worker():
+                logger.warning(str(self._unconfirmed()))
             raise
 
         if not raw_line:
             stderr_preview = self._read_stderr_tail()
-            await self._kill_worker()
+            if not await self._kill_worker():
+                logger.warning(str(self._unconfirmed()))
             raise RuntimeError(
                 f"PythonTarget '{self.name}' worker exited unexpectedly"
                 + (f": {stderr_preview}" if stderr_preview else "")
@@ -87,17 +93,26 @@ class PythonTarget(TargetAdapter):
             raise RuntimeError(f"PythonTarget '{self.name}' error: {resp.get('error', 'unknown error')}")
         return resp
 
-    async def _kill_worker(self) -> None:
+    async def _kill_worker(self) -> bool:
+        """End the worker and every process it started. True once all are known to have exited."""
         proc = self._proc
         tree = self._tree
         self._proc = None
         self._tree = None
+        ended = True
         if proc is not None or tree is not None:
-            await terminate_process_group(proc, tree)
+            ended = await terminate_process_group(proc, tree)
         if self._stderr_log is not None:
             with contextlib.suppress(OSError):
                 self._stderr_log.close()
             self._stderr_log = None
+        return ended
+
+    def _unconfirmed(self) -> RuntimeError:
+        return RuntimeError(
+            f"could not confirm that every process started for Python target '{self.name}' has exited; "
+            "it may still be running"
+        )
 
     async def setup(self, *, probe_dir: Path, attack_base_url: str) -> None:
         resolved_probe = probe_dir.resolve()
@@ -136,7 +151,9 @@ class PythonTarget(TargetAdapter):
                 timeout=max(self.timeout, 30.0),
             )
         except BaseException:
-            await self._kill_worker()
+            # The failure already on its way is what the caller must see.
+            if not await self._kill_worker():
+                logger.warning(str(self._unconfirmed()))
             raise
 
     async def teardown(self) -> None:
@@ -148,7 +165,8 @@ class PythonTarget(TargetAdapter):
         except Exception:
             pass
         finally:
-            await self._kill_worker()
+            if not await self._kill_worker():
+                raise self._unconfirmed()
 
     async def reset(self, session_id: str | None = None) -> None:
         if self._proc is None:

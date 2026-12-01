@@ -3,20 +3,28 @@
 The table lists well-known default locations only. No environment variable that moves a
 client's configuration elsewhere is honoured (``CODEX_HOME``, ``CLAUDE_CONFIG_DIR``,
 ``XDG_CONFIG_HOME`` and the like), because an alternate root is another way back into HOME,
-which ``--no-home`` exists to close. Every path below a root is opened through the link-safe
-reader, so a symbolic link or junction on the way is refused rather than followed.
+which ``--no-home`` exists to close.
+
+A root is reached by walking to it: from the top of its file system, one component at a time,
+each opened relative to the one before it without following a link. A link anywhere on the way,
+in the root's own path as much as below it, is refused rather than followed, and every directory
+on the way is kept open for as long as anything is read below it. Nothing is concluded from a
+path, and no path is ever resolved through the file system to find out where it leads: a path
+that comes from a configuration file is compared as text with the roots that were opened, and
+nothing else.
 """
 
 from __future__ import annotations
 
 import contextlib
 import os
+import re
 import sys
-from collections.abc import Iterator, Sequence
-from dataclasses import dataclass, field
-from pathlib import Path
+from collections.abc import Callable, Iterator, Sequence
+from dataclasses import dataclass, field, replace
+from typing import Any
 
-from probebox._safefs import DIR, FILE, LINK, OpenedDir, SafeFsError, open_path
+from probebox._safefs import DIR, FILE, LINK, OpenedDir, SafeFsError, normalize_lexical, open_path
 from probebox.discover import sanitize
 
 HOME_LABEL = "$HOME"
@@ -28,6 +36,7 @@ MAX_DIRECTORIES_PER_ROOT = 2000
 MAX_DIRECTORY_ENTRIES = 500
 MAX_FILES_PER_DIRECTORY = 200
 _SKIPPED_DIRECTORIES = {"node_modules", "__pycache__", ".git"}
+_OPEN_ROOT = {"file_maximum": 0, "file_kind_error": "not a directory", "file_size_error": "not a directory"}
 
 
 @dataclass(frozen=True)
@@ -117,7 +126,7 @@ CLIENTS: tuple[str, ...] = ("claude-code", "codex-cli", "cursor", "windsurf", "c
 
 
 class Rejected(Exception):
-    """A path could not be reached as expected. The reason is a fixed word, never a message."""
+    """A location could not be reached as expected. The reason is a fixed word, never a message."""
 
     def __init__(self, reason: str):
         super().__init__(reason)
@@ -126,148 +135,263 @@ class Rejected(Exception):
 
 @dataclass(frozen=True)
 class Root:
-    """A search root: a directory verified to be real each time it is opened."""
+    """A search root.
+
+    ``path`` is the root as it was asked for, absolute and never resolved. ``identity`` is what
+    the directory turned out to be once it was opened, and is demanded again every time the root
+    is opened after that. ``problem`` is why the root could not be opened at all, when it could not.
+    """
 
     label: str
-    path: Path  # In its true form; no link is on the way down from here.
+    path: str
     scope: str
+    identity: tuple[int, int] | None = None
+    problem: str | None = None
+
+    @property
+    def key(self) -> str:
+        """The path in the form paths are compared in, without touching the file system."""
+        return normalize_lexical(self.path)
 
 
-def roots_for(home: str | None, project_roots: Sequence[tuple[str, Path]]) -> list[Root]:
-    """The roots a scan may read: HOME unless withheld, then the working directory and explicit roots."""
-    roots = [Root(HOME_LABEL, Path(home), USER)] if home is not None else []
-    return roots + [Root(label, Path(path), PROJECT) for label, path in project_roots]
-
-
-def inside(path: Path, parent: Path) -> bool:
-    """Whether ``path`` is ``parent`` or below it, comparing true forms."""
-    left, right = os.path.normcase(str(path)), os.path.normcase(str(parent))
+def inside(path: str, parent: str) -> bool:
+    """Whether ``path`` is ``parent`` or below it, as written. Text only: nothing is resolved."""
+    left, right = normalize_lexical(path), normalize_lexical(parent)
     return left == right or left.startswith(right.rstrip(os.sep) + os.sep)
 
 
-@contextlib.contextmanager
-def open_directory(root: Root, parts: Sequence[str]) -> Iterator[tuple[OpenedDir, Path]]:
-    """A verified directory ``parts`` below ``root``, or ``Rejected`` saying why not.
+def split_path(path: str) -> tuple[str, tuple[str, ...]]:
+    """An absolute path as the anchor it starts from and the components below it."""
+    if os.name != "nt":
+        anchor, rest = os.sep, path
+    else:
+        drive, rest = os.path.splitdrive(path)
+        anchor = drive + os.sep
+        rest = rest.lstrip("\\")
+    parts = tuple(part for part in re.split(r"[\\/]", rest) if part)
+    if any(part in (".", "..") for part in parts):
+        raise ValueError("a root is given as a plain absolute path")
+    return anchor, parts
 
-    Each component is opened relative to the one before it without following links, so the
-    directory yielded is reached through real directories only.
+
+def _directory(opened: Any) -> OpenedDir:
+    if isinstance(opened, OpenedDir):
+        return opened
+    opened.close()
+    raise Rejected("not-a-directory")
+
+
+def _reason(error: SafeFsError) -> str:
+    """Why an object below a root was refused, as one fixed word."""
+    if error.reason in ("missing", "link", "not-a-directory", "escape"):
+        return {"missing": "absent", "escape": "replaced"}.get(error.reason, error.reason)
+    return "unsafe-or-invalid"
+
+
+def _descend(directory: OpenedDir, part: str, *, spelled: bool = False) -> OpenedDir:
+    try:
+        return directory.open_child_dir(part, spelled=spelled)
+    except SafeFsError as error:
+        raise Rejected(_reason(error)) from None
+    except OSError as error:
+        raise Rejected(sanitize.failure_class(error)) from error
+
+
+@contextlib.contextmanager
+def _walk(root: Root, parts: Sequence[str]) -> Iterator[list[OpenedDir]]:
+    """The directories from the top of the file system down through ``root`` and ``parts`` below
+    it, all open at once.
+
+    Every component is opened relative to the one before it, so nothing on the way is a link. A
+    root that was opened before must be the same directory it was then.
     """
     chain: list[OpenedDir] = []
     try:
-        current = open_path(root.path, file_maximum=0, file_kind_error="not a directory",
-                            file_size_error="not a directory")
-        if not isinstance(current, OpenedDir):
-            current.close()
-            raise Rejected("not-a-directory")
-        chain.append(current)
-        path = root.path
+        if root.problem:
+            raise Rejected(root.problem)
+        try:
+            anchor, components = split_path(root.path)
+        except ValueError as error:
+            raise Rejected("unsafe-path") from error
+        chain.append(_directory(open_path(anchor, **_OPEN_ROOT)))
+        for component in components:
+            chain.append(_descend(chain[-1], component, spelled=True))
+        if root.identity is not None and chain[-1].identity != root.identity:
+            raise Rejected("replaced")
         for part in parts:
-            kinds = dict(current.entries())
-            if part not in kinds:
-                raise Rejected("absent")
-            if kinds[part] == LINK:
-                raise Rejected("link")
-            if kinds[part] != DIR:
-                raise Rejected("not-a-directory")
-            current = current.child_dir(part)
-            chain.append(current)
-            path = path / part
-        yield current, path
+            chain.append(_descend(chain[-1], part))
     except SafeFsError as error:
-        raise Rejected("unsafe-or-invalid") from error
+        _close(chain)
+        raise Rejected(_reason(error)) from error
     except OSError as error:
+        _close(chain)
         raise Rejected(sanitize.failure_class(error)) from error
+    except BaseException:
+        _close(chain)
+        raise
+    # Only the opening is translated into ``Rejected``. Whatever the caller does with the
+    # directories once they are open is the caller's own error, and reaches the caller as it is.
+    try:
+        yield chain
     finally:
-        for opened in reversed(chain):
-            opened.close()
+        _close(chain)
+
+
+def _close(chain: list[OpenedDir]) -> None:
+    for opened in reversed(chain):
+        opened.close()
+
+
+@contextlib.contextmanager
+def open_root(root: Root) -> Iterator[tuple[OpenedDir, tuple[tuple[int, int], ...]]]:
+    """A verified root: its directory open, and the identities of every directory on the way to
+    it, for asking whether any of them is somewhere that is withheld."""
+    with _walk(root, ()) as chain:
+        yield chain[-1], tuple(opened.identity for opened in chain)
+
+
+def locate(root: Root) -> Root:
+    """Open the root and record what it is, so that every later opening can demand the same."""
+    with open_root(root) as (directory, _):
+        return replace(root, identity=directory.identity, problem=None)
+
+
+def withered(root: Root, reason: str) -> Root:
+    """A root that cannot be opened: nothing below it will be read, and every location under it
+    is reported with the reason."""
+    return replace(root, problem=reason)
+
+
+@contextlib.contextmanager
+def open_directory(root: Root, parts: Sequence[str]) -> Iterator[OpenedDir]:
+    """A verified directory ``parts`` below ``root``, or ``Rejected`` saying why not.
+
+    The root and every directory between it and this one stay open for as long as the directory
+    is used, and everything below it is opened through it.
+    """
+    with _walk(root, parts) as chain:
+        yield chain[-1]
 
 
 def read_config(root: Root, parts: Sequence[str], maximum: int = sanitize.MAX_CONFIG_BYTES) -> bytes:
-    """Read one configuration file below a root, or raise ``Rejected``."""
-    return read_file_below(root, parts, maximum)
+    """Read one configuration file below a root, or raise ``Rejected``.
+
+    The file is read through its own directory, which is open, and is never a link or a file of
+    more than one name.
+    """
+    with open_directory(root, parts[:-1]) as directory:
+        try:
+            return directory.read_file(parts[-1], maximum=maximum)
+        except SafeFsError as error:
+            raise Rejected(_file_reason(error)) from None
 
 
-def read_asset(root: Root, path: Path, maximum: int = sanitize.MAX_TEXT_BYTES) -> bytes:
-    """Read one instruction file at a verified location below a root, or raise ``Rejected``."""
-    return read_file_below(root, path.relative_to(root.path).parts, maximum)
+def _file_reason(error: SafeFsError) -> str:
+    if error.reason == "limit":
+        return "too-large"
+    if error.reason == "special":
+        return "linked-or-special-file"
+    return _reason(error)
 
 
-def read_file_below(root: Root, parts: Sequence[str], maximum: int) -> bytes:
-    """Read one regular file by its path below a root. Each directory on the way and the file
-    itself are checked through handles; a link is refused, never followed."""
-    with open_directory(root, parts[:-1]) as (directory, _):
-        kinds = dict(directory.entries())
-        if parts[-1] not in kinds:
-            raise Rejected("absent")
-        if kinds[parts[-1]] == LINK:
-            raise Rejected("link")
-        if kinds[parts[-1]] != FILE:
-            raise Rejected("not-a-regular-file")
-        return directory.read_file(parts[-1], maximum=maximum)
+def bounded_entries(directory: OpenedDir, limit: int) -> Iterator[tuple[str, str]]:
+    """At most ``limit`` + 1 entries: one more than the limit, so that the caller can tell."""
+    for count, entry in enumerate(directory.entries()):
+        if count > limit:
+            return
+        yield entry
 
 
 def list_files(directory: OpenedDir, suffix: str, limit: int = MAX_FILES_PER_DIRECTORY
-                ) -> tuple[list[tuple[str, str]], bool]:
-    """Files ending in ``suffix`` directly in a directory, by name and kind, and whether that is
-    all of them."""
-    names = sorted((name, kind) for name, kind in directory.entries() if name.endswith(suffix))
-    return (names[:limit], True) if len(names) > limit else (names, False)
+                ) -> tuple[list[str], bool]:
+    """Names of files ending in ``suffix`` directly in a directory, and whether that is all of
+    them. The listing stops as soon as the limit is past."""
+    names: list[str] = []
+    for name, _kind in bounded_entries(directory, MAX_DIRECTORY_ENTRIES):
+        if name.endswith(suffix):
+            names.append(name)
+            if len(names) > limit:
+                break
+    return sorted(names[:limit]), len(names) > limit
 
 
 @dataclass
 class SkillSearch:
     """What a search below one Skills directory found."""
 
-    skills: list[Path] = field(default_factory=list)  # Directories holding a SKILL.md.
+    found: int = 0  # Skills visited.
     rejected: list[tuple[str, str]] = field(default_factory=list)  # (relative path, reason)
     truncated: bool = False
     root: str = ""  # Why the Skills directory itself could not be opened, when it could not.
 
 
-def find_skills(root: Root, parts: Sequence[str], depth: int) -> SkillSearch:
-    """Skill directories below one Skills root.
+def find_skills(root: Root, parts: Sequence[str], depth: int,
+                visit: Callable[[str, OpenedDir], None]) -> SkillSearch:
+    """Find the Skills below one Skills root and visit each where it is found.
 
     A directory holding ``SKILL.md`` is a Skill and is not descended into: Skills may carry
     sample Skills of their own under tests or examples. The search is bounded in depth, in the
     number of directories visited and in the number of Skills reported.
+
+    ``visit`` is called with each Skill's path relative to the Skills directory and with the
+    Skill's own directory, while every directory from the root down to it is open; whatever is to
+    be read from the Skill must be read through that directory, before ``visit`` returns. The
+    directory found and verified is the one that is read, never a later opening of its path.
     """
     found = SkillSearch()
+    state = _Search(found, [MAX_DIRECTORIES_PER_ROOT])
     try:
-        with open_directory(root, parts) as (directory, path):
-            _search_skills(directory, path, path, 0, depth, found, [MAX_DIRECTORIES_PER_ROOT])
+        with open_directory(root, parts) as directory:
+            _search(directory, "", 0, depth, state, visit)
     except Rejected as error:
         found.root = error.reason
     return found
 
 
-def _search_skills(directory: OpenedDir, path: Path, base: Path, level: int, depth: int, found: SkillSearch,
-                   budget: list[int]) -> None:
+@dataclass
+class _Search:
+    result: SkillSearch
+    budget: list[int]
+
+
+def _search(directory: OpenedDir, relative: str, level: int, depth: int, state: _Search,
+            visit: Callable[[str, OpenedDir], None]) -> None:
     """``level`` is 0 at the Skills directory itself and counts one per directory below it."""
-    if len(found.skills) >= MAX_SKILLS_PER_ROOT or budget[0] <= 0:
+    found = state.result
+    if found.found >= MAX_SKILLS_PER_ROOT or state.budget[0] <= 0:
         found.truncated = True
         return
-    budget[0] -= 1
-    entries = sorted(directory.entries())
-    if len(entries) > MAX_DIRECTORY_ENTRIES:
-        found.truncated = True
-        entries = entries[:MAX_DIRECTORY_ENTRIES]
-    if ("SKILL.md", LINK) in entries:
-        found.rejected.append((path.relative_to(base).joinpath("SKILL.md").as_posix(), "link"))
+    state.budget[0] -= 1
+    manifest = None
+    below: list[str] = []
+    for count, (name, kind) in enumerate(bounded_entries(directory, MAX_DIRECTORY_ENTRIES)):
+        if count == MAX_DIRECTORY_ENTRIES:
+            found.truncated = True  # More entries than are examined; the directory is too large.
+            break
+        if name == "SKILL.md":
+            manifest = kind
+        elif kind == LINK:
+            if not name.startswith("."):
+                found.rejected.append((relative + name, "link"))
+        elif kind == DIR and not name.startswith(".") and name not in _SKIPPED_DIRECTORIES:
+            below.append(name)
+    if manifest == LINK:
+        found.rejected.append((relative + "SKILL.md", "link"))
         return
-    if ("SKILL.md", FILE) in entries:
-        found.skills.append(path)
+    if manifest == FILE:
+        found.found += 1
+        visit(relative.rstrip("/"), directory)
         return
     if level >= depth:
         return
-    for name, kind in entries:
-        if name.startswith(".") or name in _SKIPPED_DIRECTORIES:
-            continue
-        relative = path.relative_to(base) / name
-        if kind == LINK:
-            found.rejected.append((relative.as_posix(), "link"))
-        elif kind == DIR:
-            try:
-                with directory.child_dir(name) as child:
-                    _search_skills(child, path / name, base, level + 1, depth, found, budget)
-            except SafeFsError:
-                found.rejected.append((relative.as_posix(), "unsafe-or-invalid"))
+    for name in sorted(below):
+        if found.found >= MAX_SKILLS_PER_ROOT or state.budget[0] <= 0:
+            found.truncated = True
+            return
+        try:
+            with directory.open_child_dir(name) as child:
+                _search(child, relative + name + "/", level + 1, depth, state, visit)
+        except SafeFsError as error:
+            found.rejected.append((relative + name, _reason(error)))
+        except OSError as error:
+            found.rejected.append((relative + name, sanitize.failure_class(error)))

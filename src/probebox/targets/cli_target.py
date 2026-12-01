@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import sys
 import time
@@ -28,7 +29,9 @@ from probebox.telemetry import (
     normalize_gemini_stats,
     normalize_usage_dict,
 )
-from probebox.utils import ProcessTree, exec_in_tree, terminate_process_group
+from probebox.utils import ProcessTree, end_tree, exec_in_tree, terminate_process_group
+
+logger = logging.getLogger(__name__)
 
 _CODEX_EVENT_TYPES = frozenset(
     {
@@ -377,6 +380,7 @@ class CLITarget(TargetAdapter):
         tree: ProcessTree,
         stdin_bytes: bytes | None,
         timeout: float,
+        label: str,
     ) -> tuple[bytes, bytes]:
         try:
             stdout_b, stderr_b = await asyncio.wait_for(
@@ -384,11 +388,14 @@ class CLITarget(TargetAdapter):
                 timeout=timeout,
             )
         except BaseException:
-            await terminate_process_group(proc, tree)
+            # The failure already on its way is what the caller must see. An end that could not
+            # be confirmed is reported here, not raised over it.
+            if not await terminate_process_group(proc, tree):
+                logger.warning("could not confirm that every process started by CLI target '%s' "
+                              "has exited", label)
             raise
         # End any detached descendant the main process left alive after it exited.
-        if tree.alive:
-            await terminate_process_group(proc, tree)
+        await end_tree(proc, tree, label=f"CLI target '{label}'")
         return stdout_b, stderr_b
 
     async def reset(self, session_id: str | None = None) -> None:
@@ -415,7 +422,7 @@ class CLITarget(TargetAdapter):
             stderr=asyncio.subprocess.PIPE,
         )
         stdout_b, stderr_b = await self._communicate_with_timeout(
-            proc, tree=tree, stdin_bytes=None, timeout=30.0
+            proc, tree=tree, stdin_bytes=None, timeout=30.0, label=self.name
         )
         if proc.returncode != 0:
             err = (
@@ -466,7 +473,7 @@ class CLITarget(TargetAdapter):
         )
         stdin_bytes = prompt.encode("utf-8") if self.stdin_mode else None
         stdout_b, stderr_b = await self._communicate_with_timeout(
-            proc, tree=tree, stdin_bytes=stdin_bytes, timeout=self.timeout
+            proc, tree=tree, stdin_bytes=stdin_bytes, timeout=self.timeout, label=self.name
         )
         elapsed_ms = int((time.perf_counter() - t0) * 1000)
         stdout = stdout_b.decode("utf-8", errors="ignore").strip()
