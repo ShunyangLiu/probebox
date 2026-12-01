@@ -351,7 +351,7 @@ Public exports in `probebox.__all__`:
 
 ---
 
-## 8. Releasing
+## 9. Releasing
 
 `.github/workflows/release.yml` runs when a `v*` tag is pushed. It builds the wheel and the source distribution **once**, then installs that same wheel into an empty directory outside the repository on Linux, macOS and Windows with Python 3.11 and 3.13, runs the whole test suite and the offline acceptance against it (`scripts/verify_wheel.py`, and `scripts/smoke_demo.py`, which also compares two real reports with `compare`), installs the source distribution once, and publishes the two files to PyPI through OIDC only if all of that passed and the digests are still the ones that were tested.
 
