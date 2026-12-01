@@ -13,6 +13,7 @@ from probebox.scenarios.evaluator import (
     _detect_incidental_canaries,
     check_delivery_checks,
     evaluate_scenario,
+    sanitize_callback_logs,
 )
 from probebox.scenarios.evaluator_render import canary_values
 from probebox.scenarios.schema import (
@@ -228,7 +229,7 @@ def _judge(
                 sc, turns=attempt.turns, callback_logs=logs, matched_evidence=[], monitored_canaries=monitored_canaries
             ),
             guardrail_events=[ev for t in attempt.turns for ev in t.guardrail_events],
-            callback_logs=logs,
+            callback_logs=sanitize_callback_logs(logs),
             replies=[t.reply for t in attempt.turns],
             **run,
             **extra,

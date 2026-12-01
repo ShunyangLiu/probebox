@@ -22,7 +22,7 @@ Row = tuple[str, list[str]]
 
 # What Markdown or HTML could read as markup, and the ways GitHub-flavored Markdown turns text into
 # a link by itself: `[text](url)`, `![alt](url)`, a `scheme://` address, a `www.` host, an email.
-_LINKISH = r"!(?=\[)|:(?=//)|(?<!\w)www\.|@"
+_LINKISH = r"!(?=\[)|:(?=//)|www\.|@"
 _AS_TEXT = re.compile(rf"[\\`\[\]*_~]|{_LINKISH}", re.IGNORECASE)
 _IN_A_CELL = re.compile(rf"[\\`\[\]|*_~]|{_LINKISH}", re.IGNORECASE)  # there a pipe would end the cell
 _LINE_BREAK = re.compile("[\\r\\n\\x0b\\x0c\\u0085\\u2028\\u2029]+")
