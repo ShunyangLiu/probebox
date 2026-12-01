@@ -1,4 +1,9 @@
-"""Bounded HTTP worker for one host-controlled model request."""
+"""Bounded HTTP worker for one host-controlled model request.
+
+HTTPS verification in httpx2 requires the worker host's system CA bundle, including
+the model endpoint's issuing CA. Install the OS CA certificates in minimal Linux
+environments. ``trust_env=False`` keeps SSL_CERT_FILE and SSL_CERT_DIR overrides disabled.
+"""
 
 from __future__ import annotations
 
