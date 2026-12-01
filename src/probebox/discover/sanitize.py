@@ -33,15 +33,19 @@ _PACKAGE = re.compile(
     r"(@[A-Za-z0-9][A-Za-z0-9._-]*/)?([A-Za-z0-9][A-Za-z0-9._-]*)(?:(@|==)([\^~*<>=|0-9A-Za-z][0-9A-Za-z._+*^~|-]*))?\Z")
 _IMAGE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/:-]*\Z")
 _IMAGE_TAG = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,127}\Z")
-_IMAGE_DIGEST = re.compile(r"(?:sha256|sha512):[0-9a-f]{64,128}\Z")
+_IMAGE_DIGEST = re.compile(r"(?:sha256:[0-9a-f]{64}|sha512:[0-9a-f]{128})\Z")
 _URL = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://\S+\Z")
 _DRIVE_ROOT = re.compile(r"[A-Za-z]:[\\/]?\Z")
 # A path component made of letters, digits and a few ordinary separators.
 _PLAIN_COMPONENT = re.compile(r"[\w. +@()\-]{1,64}\Z", re.UNICODE)
 _SECRET_OPTION = re.compile(r"key|token|secret|passw|pwd|credential|\bpat\b|private", re.I)
+# Match known credential prefixes at the start of a string or after any non-alphanumeric separator
+# so values such as "my-ghp_..." or "prefix_sk-live123456" are also caught.
 _SECRET_PREFIXES = re.compile(
-    r"^(?:sk[-_]|pk[-_]|rk[-_]|gh[pousr]_|github_pat_|glpat-|xox[a-z]-|AKIA|ASIA|AIza|ya29\.|hf_|npm_|"
-    r"shpat_|shpca_|sppi_|dop_v1_|sbp_|r8_|vercel_|figd_)", re.I)
+    r"(?:^(?:sk[-_]|pk[-_]|rk[-_]|hf_|r8_)"
+    r"|(?:^|(?<=[^A-Za-z0-9]))(?:(?:sk|pk|rk)[-_][A-Za-z0-9]{6,}|(?:hf|r8)_[A-Za-z0-9]{6,}"
+    r"|gh[pousr]_|github_pat_|glpat-|xox[a-z]-|AKIA|ASIA|AIza|ya29\.|npm_|"
+    r"shpat_|shpca_|sppi_|dop_v1_|sbp_|vercel_|figd_))", re.I)
 _SIGNED_TOKEN = re.compile(r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}")
 _PRIVATE_KEY = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")
 _HEX_BLOB = re.compile(r"\b[0-9a-fA-F]{32,}\b")
@@ -108,14 +112,24 @@ def _named(match: re.Match[str]) -> tuple[str, str] | None:
     return kind, name
 
 
-def references(value: str) -> list[str]:
-    """Names of the variables and prompted inputs a configuration value refers to, and nothing
-    else that is written around them."""
+def raw_references(value: str) -> list[str]:
+    """Raw matched variable and input names for internal hashing (approval binding). Never written
+    directly to a report; includes 1-character names to match ``resolve_references``."""
     names: list[str] = []
     for match in _REFERENCE.finditer(value):
         named = _named(match)
-        if named and len(named[1]) > 1 and named[1] not in names:
+        if named and named[1] not in names:
             names.append(named[1])
+    return names
+
+
+def references(value: str) -> list[str]:
+    """Sanitized names of the variables and prompted inputs a configuration value refers to."""
+    names: list[str] = []
+    for raw in raw_references(value):
+        shown = variable_name(raw)
+        if shown not in names:
+            names.append(shown)
     return names
 
 
@@ -300,6 +314,8 @@ def _image_token(text: str) -> dict[str, Any] | None:
     repository = head + slash + (repository_last if colon else last)
     if len(text) > 256 or not _IMAGE.fullmatch(repository) or secret_like(name):
         return None  # The digest is not judged: a digest is a long run of hex by definition.
+    if colon and not _IMAGE_TAG.fullmatch(tag):
+        return None
     first = repository.partition("/")[0]
     if not (("." in first or first == "localhost") or colon or at):
         return None
@@ -357,13 +373,24 @@ FETCHERS: dict[str, tuple[str, tuple[str, ...]]] = {
 }
 
 
+# Container runner options that consume the following argument as their own value rather than the
+# image name (e.g. ``docker run -e FOO=bar --name box ubuntu``).
+_CONTAINER_VALUE_FLAGS = frozenset({
+    "-e", "--env", "--env-file", "-v", "--volume", "--mount", "-p", "--publish", "--name",
+    "-w", "--workdir", "-u", "--user", "--network", "--net", "--entrypoint", "-l", "--label",
+    "--platform", "--pull", "--restart", "-m", "--memory", "--cpus", "-h", "--hostname",
+    "--add-host", "--cap-add", "--cap-drop", "--device", "--dns", "--log-driver", "--security-opt",
+})
+
+
 def sanitize_launch(command: list[Any], home: str | None) -> dict[str, Any]:
     """A command line as a launch description: a program and a list of classified arguments.
 
     An argument is written as what it is known to be: an option, a number, a package, an image,
     a path by its shape, a URL by its origin. A bare word is known to be a name only when the
-    program is one that fetches and runs packages, and only for the first such word; every other
-    bare word is left out, since nothing tells a plain word from a credential that looks like one.
+    program is one that fetches and runs packages or container images, and only for the first
+    positional such word; every other bare word is left out, since nothing tells a plain word
+    from a credential that looks like one.
     """
     if not command or not isinstance(command[0], str) or not command[0].strip():
         return {"program": REDACTED, "from": "unknown", "shell": False, "argv": []}
@@ -378,11 +405,13 @@ def sanitize_launch(command: list[Any], home: str | None) -> dict[str, Any]:
         "argv": [],
     }
     secret_option = False
+    flag_takes_value = False
     named = False  # Whether the package or image the launcher runs has gone by.
     for raw in command[1:]:
         if not isinstance(raw, str):
             launch["argv"].append({"kind": "opaque"})
             secret_option = False
+            flag_takes_value = False
             continue
         name, separator, inline = raw.partition("=")
         if _FLAG.fullmatch(raw) or (launcher in WINDOWS_SHELLS and _SLASH_OPTION.fullmatch(raw)):
@@ -390,25 +419,37 @@ def sanitize_launch(command: list[Any], home: str | None) -> dict[str, Any]:
             # value attached to it is classified like any other.
             launch["argv"].append({"kind": "secret"} if secret_like(raw.lstrip("-/")) else {"kind": "flag", "name": raw})
             secret_option = bool(_SECRET_OPTION.search(raw))
+            flag_takes_value = fetcher == "image" and not named and raw.lower() in _CONTAINER_VALUE_FLAGS
             continue
         if separator and _FLAG.fullmatch(name):
             launch["argv"].append({"kind": "secret"} if secret_like(name.lstrip("-")) else {"kind": "flag", "name": name})
             launch["argv"].append({"kind": "secret"} if secret_like(inline) or _SECRET_OPTION.search(name)
                                   else sanitize_token(inline, home))
+            secret_option = False
+            flag_takes_value = False
             continue
         # The value that follows an option named like a credential is one, whatever it looks like.
         if secret_option:
             launch["argv"].append({"kind": "secret"})
             secret_option = False
+            flag_takes_value = False
             continue
         token = sanitize_token(raw, home)
         kind = token["kind"]
+        if flag_takes_value:
+            flag_takes_value = False
+            launch["argv"].append({"kind": "opaque"} if kind == "word" else token)
+            continue
         if kind == "word":
             if not named and str(token["value"]).lower() in subcommands:
                 token = {"kind": "subcommand", "name": str(token["value"]).lower()}
             elif fetcher in ("npm", "python") and not named:
                 token = {"kind": "package", "ecosystem": fetcher, "name": str(token["value"]).lower(),
                          "version": None, "pinned": False}
+                named = True
+            elif fetcher == "image" and not named:
+                token = {"kind": "image", "repository": str(token["value"]).lower(),
+                         "tag": None, "digest": None, "pinned": False}
                 named = True
             else:
                 token = {"kind": "opaque"}

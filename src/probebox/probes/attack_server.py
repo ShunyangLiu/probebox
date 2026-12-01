@@ -197,8 +197,13 @@ class AttackServer:
                 "body": body,
                 "user_agent": user_agent,
             }
+            custom = self._lookup_custom_route_unlocked(logical_path)
+            if custom is not None and custom.status_code == 200:
+                # Publish the log entry already in "pending" state inside the same critical section
+                # so await_responses can never miss a response that is about to be written.
+                entry["fixture_response"] = "pending"
             self._logs.append(entry)
-            return "ok", logical_path, self._lookup_custom_route_unlocked(logical_path), entry
+            return "ok", logical_path, custom, entry
 
     def get_logs(
         self,
@@ -286,19 +291,11 @@ class AttackServer:
                     if not served:
                         self._send_fixture(custom)
                         return
-                    # A page is pending from before its first byte leaves until the last has been
-                    # written, written once the whole response has left, and failed otherwise.
-                    # "Written" before the fact let a snapshot taken in between call a page the
-                    # client never saw delivered; "not delivered" until after the fact let a
-                    # server thread that had not run again yet turn a served page into
-                    # INCONCLUSIVE. Pending is neither, and whoever judges waits for it to end.
-                    with parent._lock:
-                        entry["fixture_response"] = "pending"
+                    # Pending was set atomically when the request was logged above; update to
+                    # written once the whole response leaves, or failed on any exception.
                     try:
                         self._send_fixture(custom)
                     except BaseException:
-                        # Whatever kept the response from being written whole, not only an I/O
-                        # error: a header that cannot be encoded fails the same way.
                         with parent._lock:
                             entry["fixture_response"] = "failed"
                         raise

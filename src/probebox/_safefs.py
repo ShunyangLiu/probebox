@@ -17,6 +17,7 @@ from __future__ import annotations
 import errno
 import os
 import stat
+import weakref
 from collections.abc import Iterator
 from typing import NamedTuple
 
@@ -28,7 +29,6 @@ from probebox._acl import (
     SYSTEM,
     Ace,
     AclError,
-    is_logon_session,
     parse_acl,
     parse_sid,
 )
@@ -120,6 +120,8 @@ if os.name != "nt":
         def _take(cls, fd: int, *, maximum: int, kind_error: str, size_error: str, single_link: bool) -> OpenedFile:
             try:
                 info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode):
+                    raise SafeFsError(kind_error, "special")
                 _check_file(info.st_size, info.st_nlink, maximum, kind_error, size_error, single_link)
                 child = cls(fd)
                 child._single_link = single_link
@@ -149,11 +151,16 @@ if os.name != "nt":
 
         def read(self, *, maximum: int) -> bytes:
             info = os.fstat(self.fd)
+            if not stat.S_ISREG(info.st_mode):
+                raise SafeFsError("linked or special file", "special")
             _check_file(info.st_size, info.st_nlink, maximum, "linked or special file", "file byte limit exceeded",
                         self._single_link)
             if self._stream is None:
                 self._stream = os.fdopen(self.fd, "rb")
-            return self._stream.read(maximum + 1)
+            data = self._stream.read(maximum + 1)
+            if len(data) > maximum:
+                raise SafeFsError("file byte limit exceeded", "limit")
+            return data
 
         def ownership(self) -> Ownership:
             return Ownership(str(os.fstat(self.fd).st_uid), False)
@@ -247,6 +254,12 @@ if os.name != "nt":
             _check_name(destination)
             os.link(source, destination, src_dir_fd=self.fd, dst_dir_fd=self.fd, follow_symlinks=False)
 
+        def replace_file(self, source: str, destination: str) -> None:
+            """Atomically replace ``destination`` with ``source`` inside this directory."""
+            _check_name(source)
+            _check_name(destination)
+            os.replace(source, destination, src_dir_fd=self.fd, dst_dir_fd=self.fd)
+
         def remove(self, name: str) -> None:
             _check_name(name)
             os.unlink(name, dir_fd=self.fd)
@@ -305,7 +318,10 @@ else:
             _check_file(self.info.size, self.info.links, maximum, "linked or special file",
                         "file byte limit exceeded", self._single_link)
             handle, self.handle = self.handle, 0  # The stream owns the handle from here on.
-            return _win32.read_stream(handle).read(maximum + 1)
+            data = _win32.read_stream(handle).read(maximum + 1)
+            if len(data) > maximum:
+                raise SafeFsError("file byte limit exceeded", "limit")
+            return data
 
         def ownership(self) -> Ownership:
             return Ownership(_acl_owner(self.handle), False)
@@ -315,19 +331,32 @@ else:
                 _win32.close(self.handle)
                 self.handle = 0
 
-    class OpenedDir(_Opened):
-        """A verified directory. Children are opened by its true path plus their own name, and
-        each open is checked through its handle, so a directory swapped for a link after it was
-        verified cannot hand out anything: nothing reached through it has the expected true path.
+    def _close_win_handle(cell: list[int]) -> None:
+        if cell and cell[0]:
+            handle = cell.pop()
+            if handle:
+                _win32.close(handle)
 
-        The object is identified by volume and file identifier, and that identity is confirmed
-        every time the directory is opened again to be examined or written to.
+    class OpenedDir(_Opened):
+        """A verified directory held open and pinned against rename or deletion.
+
+        The directory is opened with ``FILE_LIST_DIRECTORY`` and without ``FILE_SHARE_DELETE``,
+        and its handle stays open until ``close()``. While held, Windows refuses any rename or
+        removal of this directory or its ancestors, so its verified true path cannot be swapped
+        out for another directory underneath subsequent reads, writes, or listings.
         """
 
-        def __init__(self, path: str, identity: tuple[int, int]):
+        def __init__(self, path: str, identity: tuple[int, int], handle: int):
             self.path = path
             self.location = display_path(path)
             self.identity = identity
+            self._handle_cell: list[int] = [handle]
+            weakref.finalize(self, _close_win_handle, self._handle_cell)
+
+        def _require_handle(self) -> int:
+            if not self._handle_cell or not self._handle_cell[0]:
+                raise SafeFsError("directory is no longer open", "unavailable")
+            return self._handle_cell[0]
 
         @classmethod
         def open(cls, path) -> OpenedDir:
@@ -336,38 +365,28 @@ else:
                 raise SafeFsError("links and special files are not accepted", "link")
             if not (os.path.isdir(path) or os.path.isfile(path)):
                 raise SafeFsError("expected a directory", "special")
-            handle, info, final = _win32.open_object(path, security=True)
+            handle, info, final = _win32.open_object(path, security=True, pin_dir=True)
             try:
                 if info.is_link or not info.is_directory:
                     raise SafeFsError("expected a directory", "link" if info.is_link else "not-a-directory")
-                return cls(final, info.identity)
-            finally:
+                return cls(final, info.identity, handle)
+            except BaseException:
                 _win32.close(handle)
-
-        def _reopen(self) -> tuple[int, _win32.ObjectInfo]:
-            """Open this directory again and confirm it is still the same object."""
-            handle, info, final = _win32.open_object(self.path, security=True)
-            if info.identity != self.identity or final != self.path:
-                _win32.close(handle)
-                raise SafeFsError("the directory was replaced", "escape")
-            return handle, info
+                raise
 
         def entries(self) -> Iterator[tuple[str, str]]:
             """Every name in the directory with what it is, as far as each was proved.
 
-            The directory is confirmed to still be the verified object before and after it is
-            listed, and every name it lists is confirmed by opening it: a directory swapped for
-            a link in between has nothing to hand out under this one's path. The directory is
-            not locked while it is listed, so its owner's other processes go on changing it: an
-            entry that was removed, or renamed inside this directory, while it was being opened
-            is no longer there under the name it was listed by, and nothing is reported for it.
-            An entry found under any other path is a link's doing, and the listing is refused.
+            Because this directory's handle is held open without ``FILE_SHARE_DELETE``, the
+            directory itself cannot be replaced while listed. Child files still share delete so
+            concurrent processes using this directory can operate normally: an entry removed or
+            renamed inside this directory while being opened is skipped; anything found outside
+            this directory's pinned true path is refused as an escape.
             """
-            self._confirm()
+            self._require_handle()
             with os.scandir(self.path) as listing:
                 for entry in listing:
-                    # Every name reported is the name of an object that was opened and found at
-                    # exactly this directory's true path. Listed names alone prove nothing.
+                    self._require_handle()
                     expected = _below(self.path, entry.name)
                     try:
                         handle, info, final = _win32.open_object(expected)
@@ -382,25 +401,18 @@ else:
                         raise SafeFsError("links and special files are not accepted", "escape")
                     kind = LINK if info.is_link else DIR if info.is_directory else FILE if info.is_regular_file else OTHER
                     yield entry.name, kind
-            self._confirm()
-
-        def _confirm(self) -> None:
-            """Refuse unless this directory is still the object that was verified."""
-            try:
-                handle, _ = self._reopen()
-            except FileNotFoundError as error:
-                raise SafeFsError("the directory is no longer there", "missing") from error
-            _win32.close(handle)
 
         def open_child_dir(self, name: str, *, spelled: bool = False) -> OpenedDir:
-            """``spelled`` accepts the child under the name the disk gives it rather than the one
+            """Open a direct child directory and keep it pinned until closed.
+
+            ``spelled`` accepts the child under the name the disk gives it rather than the one
             asked for, for a directory the operator named: case and short names are spellings.
-            What is then required is that the child is directly inside this directory's true path
-            and that this directory is still the verified object once the child is open."""
+            """
+            self._require_handle()
             _check_name(name)
             expected = _below(self.path, name)
             try:
-                handle, info, final = _win32.open_object(expected, security=True)
+                handle, info, final = _win32.open_object(expected, security=True, pin_dir=True)
             except FileNotFoundError as error:
                 raise SafeFsError("no such directory", "missing") from error
             try:
@@ -412,15 +424,14 @@ else:
                     raise SafeFsError(_WITHDRAWN_DIRECTORY, "missing")
                 if final != expected and not (spelled and _directly_inside(self.path, final)):
                     raise SafeFsError("links and special files are not accepted", "escape")
-                child = OpenedDir(final, info.identity)
-                if spelled and final != expected:
-                    self._confirm()
-                return child
-            finally:
+                return OpenedDir(final, info.identity, handle)
+            except BaseException:
                 _win32.close(handle)
+                raise
 
         def open_file(self, name: str, *, maximum: int = ANY_SIZE, size_error: str = "file byte limit exceeded",
                       single_link: bool = True) -> OpenedFile:
+            self._require_handle()
             _check_name(name)
             expected = _below(self.path, name)
             try:
@@ -435,16 +446,13 @@ else:
                 return child.read(maximum=maximum)
 
         def ownership(self) -> Ownership:
-            handle, _ = self._reopen()
-            try:
-                return _ownership_from(handle)
-            finally:
-                _win32.close(handle)
+            return _ownership_from(self._require_handle())
 
         def create_file(self, name: str) -> object:
             """Create one new file, exclusively; a file of that name must not already exist."""
+            self._require_handle()
             _check_name(name)
-            # Under the extended path form this names a file in this directory or fails; a
+            # Under the extended path form this names a file in this pinned directory or fails; a
             # device or a link of the same name makes it fail, never opens something else.
             descriptor = os.open(_below(self.path, name), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_BINARY, 0o600)
             try:
@@ -459,16 +467,25 @@ else:
             On Windows a rename never replaces an existing file, which is the same exclusive
             claim a hard link makes on POSIX.
             """
+            self._require_handle()
             _check_name(source)
             _check_name(destination)
             os.rename(_below(self.path, source), _below(self.path, destination))
 
+        def replace_file(self, source: str, destination: str) -> None:
+            """Atomically replace ``destination`` with ``source`` inside this pinned directory."""
+            self._require_handle()
+            _check_name(source)
+            _check_name(destination)
+            os.replace(_below(self.path, source), _below(self.path, destination))
+
         def remove(self, name: str) -> None:
+            self._require_handle()
             _check_name(name)
             os.unlink(_below(self.path, name))
 
         def close(self) -> None:
-            return None
+            _close_win_handle(self._handle_cell)
 
 
 def _below(parent: str, name: str) -> str:
@@ -527,7 +544,7 @@ def untrusted_writers(aces: list[Ace], trusted: set[str]) -> tuple[list[str], li
             continue
         if ace.sid is None:
             label = "an unreadable write grant"
-        elif ace.sid in trusted or is_logon_session(ace.sid):
+        elif ace.sid in trusted:
             continue
         else:
             label = PRINCIPAL_NAMES.get(ace.sid, "another account or group")
@@ -540,13 +557,16 @@ def untrusted_writers(aces: list[Ace], trusted: set[str]) -> tuple[list[str], li
 def _ownership_from(handle: int) -> Ownership:
     """Who owns an open object, and whether anyone but its owner may write to it.
 
-    Only the owner, SYSTEM, the Administrators group, the creator placeholders and this logon
-    session are trusted with write access. Any other trustee with a write grant makes the object
-    shared, and so does anything in its access list that could not be read.
+    Only the owner, SYSTEM, the Administrators group, the creator placeholders and this exact
+    process's own logon session SID are trusted with write access. Any other trustee (including
+    another account's logon session) or unreadable entry makes the object shared.
     """
     owner_bytes, acl_bytes = _win32.security_bytes(handle)
     user, _ = _win32.current_user()
     trusted = {user, SYSTEM, ADMINISTRATORS, CREATOR_OWNER, OWNER_RIGHTS}
+    logon_sid = _win32.current_logon_sid()
+    if logon_sid:
+        trusted.add(logon_sid)
     try:
         owner = parse_sid(owner_bytes)
         if acl_bytes is None:
@@ -607,6 +627,17 @@ def owned_by_current_account(ownership: Ownership) -> bool:
         return True
     user, _ = _win32.current_user()
     return ownership.owner == user
+
+
+def path_identity(path: str | os.PathLike[str]) -> tuple[int, int] | None:
+    """Directory/file identity in the exact same tuple representation as ``OpenedDir.identity``."""
+    if os.name == "nt":
+        return _win32.path_identity(path)
+    try:
+        info = os.stat(path)
+    except OSError:
+        return None
+    return info.st_dev, info.st_ino
 
 
 def normalize_lexical(path: str) -> str:

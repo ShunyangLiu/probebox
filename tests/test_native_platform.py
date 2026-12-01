@@ -550,3 +550,107 @@ def test_windows_splitting_is_the_inverse_of_python_quoting_for_every_short_argu
     for first, second in itertools.product(singles, repeat=2):
         arguments = [first, second]
         assert _split_windows_command_line(subprocess.list2cmdline(arguments)) == arguments, arguments
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX FIFO and S_ISREG fstat check")
+def test_posix_opened_file_refuses_fifo_and_growing_file(tmp_path):
+    """P1-2: OpenedFile._take refuses non-regular files (FIFO) via fstat S_ISREG, and read()
+    refuses bytes exceeding maximum."""
+    fifo = tmp_path / "pipe.txt"
+    os.mkfifo(fifo)
+    with _safefs.open_path(tmp_path, **OPEN) as directory:
+        with pytest.raises(_safefs.SafeFsError) as err:
+            directory.open_file("pipe.txt", maximum=64)
+        assert err.value.reason == "special"
+
+    sample = tmp_path / "grow.txt"
+    sample.write_bytes(b"0123456789")
+    with _safefs.open_path(tmp_path, **OPEN) as directory, directory.open_file("grow.txt", maximum=64) as opened:
+        # File grows past the limit passed to read().
+        sample.write_bytes(b"x" * 20)
+        with pytest.raises(_safefs.SafeFsError) as err:
+            opened.read(maximum=10)
+        assert err.value.reason == "limit"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows directory handle pinning check")
+def test_windows_opened_dir_pins_directory_against_rename_and_removal(tmp_path):
+    """P1-3: While OpenedDir is open on Windows, neither rename nor removal of the directory is
+    permitted by the kernel; closing the handle releases it cleanly."""
+    target = tmp_path / "pinned"
+    target.mkdir()
+    (target / "a.txt").write_text("ok", encoding="utf-8")
+    with _safefs.open_path(target, **OPEN) as directory:
+        with pytest.raises(PermissionError):
+            os.rename(target, tmp_path / "moved")
+        with pytest.raises(PermissionError):
+            os.rmdir(target)
+        # Child operations inside the pinned directory still work normally.
+        assert directory.read_file("a.txt", maximum=64) == b"ok"
+    os.rename(target, tmp_path / "moved")
+    assert (tmp_path / "moved" / "a.txt").read_text(encoding="utf-8") == "ok"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows Job retry and unconfirmed release check")
+def test_windows_process_tree_failed_end_keeps_job_for_retry_and_released_unconfirmed_returns_false(monkeypatch):
+    """P1-5: When end_job returns False, terminate_process_group must NOT release the Job so a
+    retry still talks to the live Job; a tree released without confirmed exit returns False."""
+    from probebox import _win32
+
+    proc, tree = utils.popen_in_tree([sys.executable, "-c", "import time; time.sleep(60)"], **_NO_OUTPUT)
+    try:
+        calls = 0
+        real_end = _win32.end_job
+
+        def fail_once(job, timeout_ms):
+            nonlocal calls
+            calls += 1
+            return False if calls == 1 else real_end(job, timeout_ms)
+
+        monkeypatch.setattr(_win32, "end_job", fail_once)
+        first = asyncio.run(utils.terminate_process_group(None, tree, term_timeout=0.05, kill_timeout=0.05))
+        assert first is False and tree._job and tree._job[0]  # Job kept alive for retry!
+        second = asyncio.run(utils.terminate_process_group(proc, tree, term_timeout=2.0, kill_timeout=2.0))
+        assert second is True and calls == 2
+
+        # Separate tree released without ever proving exit: end() must return False, not True.
+        proc2, tree2 = utils.popen_in_tree([sys.executable, "-c", "import time; time.sleep(60)"], **_NO_OUTPUT)
+        try:
+            tree2.release()
+            assert tree2.end(0.1) is False and tree2.alive is True
+        finally:
+            proc2.kill()
+            proc2.wait(timeout=5)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+        tree.release()
+
+
+def test_probe_dir_two_phase_claim_prevents_concurrent_startup_from_rejecting_valid_files(tmp_path):
+    """P2-4: A concurrent ensure_probe_dir_owned waits while the marker is in 'claiming' state so
+    no peer writes business files before the emptiness check finishes."""
+    from probebox.probes.probe_state import PROBE_OWNER_MARKER, ensure_probe_dir_owned
+
+    probe_dir = tmp_path / "concurrent-probe"
+    errors: list[BaseException] = []
+    barrier = threading.Barrier(4)
+
+    def worker(idx: int) -> None:
+        try:
+            barrier.wait(timeout=5)
+            resolved = ensure_probe_dir_owned(probe_dir)
+            # Immediately write a legitimate probe state file once owned, reproducing real startup.
+            (resolved / f"peer_{idx}.tmp").write_text("ok", encoding="utf-8")
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=15)
+    assert not errors, errors
+    marker = json.loads((probe_dir / PROBE_OWNER_MARKER).read_text(encoding="utf-8"))
+    assert marker.get("owner") == "probebox" and marker.get("state", "owned") == "owned"

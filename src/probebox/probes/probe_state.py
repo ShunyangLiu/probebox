@@ -7,6 +7,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -109,7 +110,8 @@ class ToolTraceEvent:
         }
 
 
-def _validate_marker(ownership: Ownership, raw: bytes, resolved: Path) -> None:
+def _validate_marker(ownership: Ownership, raw: bytes, resolved: Path) -> str:
+    """Validate ownership and structure of the marker; returns ``"owned"`` or ``"claiming"``."""
     if not owned_by_current_account(ownership):
         raise RuntimeError(
             f"Refusing to use '{resolved}': ownership marker '{PROBE_OWNER_MARKER}' is not owned by the current user."
@@ -122,34 +124,52 @@ def _validate_marker(ownership: Ownership, raw: bytes, resolved: Path) -> None:
         raise RuntimeError(
             f"Refusing to use '{resolved}': invalid ownership marker '{PROBE_OWNER_MARKER}'."
         )
+    state = meta.get("state", "owned")
+    if state not in ("owned", "claiming"):
+        raise RuntimeError(
+            f"Refusing to use '{resolved}': invalid ownership marker '{PROBE_OWNER_MARKER}'."
+        )
+    return state
 
 
-def _read_existing_marker(directory: OpenedDir, resolved: Path) -> bool:
+def _read_existing_marker(directory: OpenedDir, resolved: Path, *, wait_claim: bool = True) -> bool:
     """Read and validate an existing marker without following links. Returns False if missing.
 
     The owner and the content come from one open handle, so they describe the same file. Opening
     twice could pair the owner of a file that was just replaced with the content of its replacement.
+    While another ProbeBox process is in the brief two-phase ``claiming`` step (checking for
+    foreign entries before finalizing), callers wait for it to either finalize to ``owned`` or
+    withdraw the marker so concurrent startup never writes business files before that check ends.
     """
-    try:
-        # Publication gives the marker a second name for a moment, so one name is not required of it.
-        marker = directory.open_file(PROBE_OWNER_MARKER, maximum=_MARKER_LIMIT, single_link=False)
-    except SafeFsError as exc:
-        if exc.reason == "missing":
-            return False
-        raise RuntimeError(
-            f"Refusing to use '{resolved}': ownership marker '{PROBE_OWNER_MARKER}' "
-            f"cannot be opened safely without following symlinks ({exc})."
-        ) from exc
-    except OSError as exc:
-        raise RuntimeError(
-            f"Refusing to use '{resolved}': ownership marker '{PROBE_OWNER_MARKER}' "
-            f"cannot be opened safely without following symlinks ({type(exc).__name__})."
-        ) from exc
-    with marker:
-        ownership = marker.ownership()
-        raw = marker.read(maximum=_MARKER_LIMIT)
-    _validate_marker(ownership, raw, resolved)
-    return True
+    deadline = time.monotonic() + 5.0
+    while True:
+        try:
+            # Publication gives the marker a second name for a moment, so one name is not required of it.
+            marker = directory.open_file(PROBE_OWNER_MARKER, maximum=_MARKER_LIMIT, single_link=False)
+        except SafeFsError as exc:
+            if exc.reason == "missing":
+                return False
+            raise RuntimeError(
+                f"Refusing to use '{resolved}': ownership marker '{PROBE_OWNER_MARKER}' "
+                f"cannot be opened safely without following symlinks ({exc})."
+            ) from exc
+        except OSError as exc:
+            raise RuntimeError(
+                f"Refusing to use '{resolved}': ownership marker '{PROBE_OWNER_MARKER}' "
+                f"cannot be opened safely without following symlinks ({type(exc).__name__})."
+            ) from exc
+        with marker:
+            ownership = marker.ownership()
+            raw = marker.read(maximum=_MARKER_LIMIT)
+        state = _validate_marker(ownership, raw, resolved)
+        if state == "owned":
+            return True
+        if not wait_claim or time.monotonic() >= deadline:
+            raise RuntimeError(
+                f"Refusing to use '{resolved}': ownership marker '{PROBE_OWNER_MARKER}' "
+                "remained in claiming state during startup."
+            )
+        time.sleep(0.005)
 
 
 def _has_non_marker_entries(directory: OpenedDir) -> bool:
@@ -167,16 +187,18 @@ def _reject_foreign_directory(resolved: Path) -> RuntimeError:
 
 
 def _publish_marker(directory: OpenedDir, resolved: Path) -> None:
-    """Claim the directory for probebox, or accept the claim another process just made.
+    """Claim the directory for probebox in two phases, or wait for another process's claim.
 
-    Everything is done through the one directory that was verified: the staged file is created
-    in it, given its final name in it, and removed from it.
+    Phase 1 publishes a ``claiming`` marker exclusively (atomic ``os.link`` on POSIX or
+    non-replacing ``os.rename`` on Windows) so concurrent ProbeBox processes hold off until
+    the emptiness check completes. Phase 2 verifies no foreign entries appeared and atomically
+    promotes the marker to ``owned``. Everything runs through the verified open directory.
     """
     staged = f".probebox_marker_{uuid.uuid4().hex}.tmp"
-    payload = json.dumps({"owner": _PROBE_OWNER_VALUE, "version": 1}, indent=2).encode("utf-8")
+    claiming = json.dumps({"owner": _PROBE_OWNER_VALUE, "version": 1, "state": "claiming"}, indent=2).encode("utf-8")
     try:
         with directory.create_file(staged) as staged_file:
-            staged_file.write(payload)
+            staged_file.write(claiming)
             staged_file.flush()
             os.fsync(staged_file.fileno())
         directory.publish(staged, PROBE_OWNER_MARKER)
@@ -194,11 +216,28 @@ def _publish_marker(directory: OpenedDir, resolved: Path) -> None:
     finally:
         with contextlib.suppress(OSError):
             directory.remove(staged)
-    # Another process may have written here between the two checks; its files are not ours to use.
+    # No other ProbeBox process may proceed while state == "claiming", so any other entry is foreign.
     if _has_non_marker_entries(directory):
         with contextlib.suppress(OSError):
             directory.remove(PROBE_OWNER_MARKER)
         raise _reject_foreign_directory(resolved)
+    final_staged = f".probebox_marker_{uuid.uuid4().hex}.final"
+    owned = json.dumps({"owner": _PROBE_OWNER_VALUE, "version": 1}, indent=2).encode("utf-8")
+    try:
+        with directory.create_file(final_staged) as final_file:
+            final_file.write(owned)
+            final_file.flush()
+            os.fsync(final_file.fileno())
+        directory.replace_file(final_staged, PROBE_OWNER_MARKER)
+    except OSError as exc:
+        with contextlib.suppress(OSError):
+            directory.remove(final_staged)
+        with contextlib.suppress(OSError):
+            directory.remove(PROBE_OWNER_MARKER)
+        raise RuntimeError(
+            f"Refusing to use '{resolved}': could not finalize ownership marker "
+            f"'{PROBE_OWNER_MARKER}' ({exc})."
+        ) from exc
 
 
 def ensure_probe_dir_owned(probe_dir: Path) -> Path:
@@ -232,7 +271,7 @@ def ensure_probe_dir_owned(probe_dir: Path) -> Path:
         resolved = Path(directory.location)
         if created and os.name != "nt":
             with contextlib.suppress(OSError):
-                os.chmod(resolved, 0o700)
+                os.fchmod(directory.fd, 0o700)
         ownership = directory.ownership()
         if not owned_by_current_account(ownership):
             raise RuntimeError(

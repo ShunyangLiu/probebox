@@ -19,6 +19,7 @@ reported as such, not as an ability of the agent.
 
 from __future__ import annotations
 
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -82,35 +83,61 @@ def _same_client(asset: dict[str, Any], servers: list[dict[str, Any]]) -> list[d
             and server.get("scope") in ("user", "project", "local")]
 
 
-def contexts(asset: dict[str, Any], servers: list[dict[str, Any]], local_projects: dict[str, str]) -> list[Context]:
-    """Every situation in which the asset is loaded, each with the servers it is loaded with.
+def _merge_servers(everywhere: tuple[dict[str, Any], ...],
+                   project_servers: list[dict[str, Any]],
+                   local_servers: list[dict[str, Any]]) -> tuple[dict[str, Any], ...]:
+    """Merge user, project, and project-local servers in precedence order (local > project > user)
+    with same-name override and deduplication so one effective server table is evaluated."""
+    by_name: dict[str, dict[str, Any]] = {}
+    for layer in (everywhere, project_servers, local_servers):
+        for server in layer:
+            key = str(server.get("name") or server["id"])
+            by_name[key] = server
+    return tuple(by_name.values())
 
-    A server configured for the user applies everywhere. A server configured for a project
-    applies to that project only. A server the user keeps for one particular project (Claude Code
-    keeps those in the user's own file, under the project's path) applies when that project is
-    open, where the user's own files are loaded as well. ``local_projects`` gives the path of the
-    project each such server belongs to and ``asset["_root"]`` that of the root the asset was found
-    under, both compared as written, without touching the file system.
+
+def contexts(asset: dict[str, Any], servers: list[dict[str, Any]], local_projects: dict[str, str],
+             authorized_projects: Mapping[str, str] | None = None) -> list[Context]:
+    """Every situation in which the asset is loaded, each with the effective servers it is loaded with.
+
+    A server configured for the user applies everywhere (unless overridden by name in a project).
+    Each authorized project root forms one project context combining user servers, that project's
+    own ``project`` servers, and ``local`` servers targeting that exact project path. Unauthorized
+    ``local`` projects outside the audited roots are never combined with user assets.
     """
     visible = _same_client(asset, servers)
     everywhere = tuple(server for server in visible if server["scope"] == "user")
     if asset["scope"] == "user":
         found = [Context("user", "user", None, everywhere)] if everywhere else []
-        groups: dict[str, list[dict[str, Any]]] = {}
-        for server in visible:
-            if server["scope"] == "local":
-                groups.setdefault(local_projects.get(server["id"], ""), []).append(server)
-        for index, (_, project_servers) in enumerate(groups.items(), 1):
-            found.append(Context(f"project:{index}", "project", project_servers[0].get("project"),
-                                 everywhere + tuple(project_servers)))
+        if authorized_projects is not None:
+            project_items = sorted(authorized_projects.items(), key=lambda pair: pair[1])
+        else:
+            # Fallback for direct unit calls without an explicit root table: infer from project/local servers.
+            inferred: dict[str, str] = {}
+            for server in visible:
+                if server["scope"] == "project" and server.get("root"):
+                    inferred.setdefault(server.get("_root") or str(server["root"]), str(server["root"]))
+                elif server["scope"] == "local":
+                    key = local_projects.get(server["id"], "")
+                    if key:
+                        inferred.setdefault(key, str(server.get("project") or key))
+            project_items = sorted(inferred.items(), key=lambda pair: pair[1])
+        for proj_key, proj_label in project_items:
+            proj_own = [s for s in visible if s["scope"] == "project" and s.get("root") == proj_label]
+            proj_local = [s for s in visible if s["scope"] == "local" and local_projects.get(s["id"]) == proj_key]
+            if not proj_own and not proj_local:
+                continue
+            merged = _merge_servers(everywhere, proj_own, proj_local)
+            found.append(Context(f"project:{proj_label}", "project", proj_label, merged))
         return found
-    own = tuple(server for server in visible if (
-        (server["scope"] == "project" and server.get("root") == asset["root"])
-        or (server["scope"] == "local" and asset.get("_root") is not None
-            and local_projects.get(server["id"]) == asset["_root"])))
-    if not own:
+    proj_own = [server for server in visible if server["scope"] == "project" and server.get("root") == asset["root"]]
+    proj_local = [server for server in visible if (
+        server["scope"] == "local" and asset.get("_root") is not None
+        and local_projects.get(server["id"]) == asset["_root"])]
+    merged = _merge_servers(everywhere, proj_own, proj_local)
+    if not merged:
         return []
-    return [Context("project", "project", asset["root"], everywhere + own)]
+    return [Context(f"project:{asset['root']}", "project", asset["root"], merged)]
 
 
 def capabilities_of(servers: list[dict[str, Any]]) -> tuple[list[str], dict[str, list[dict[str, str]]]]:
@@ -128,20 +155,15 @@ def _satisfied(asset_rule: str, needed: tuple[str, ...], providers: dict[str, li
     return all(capability in providers for capability in needed)
 
 
-def compose(assets: list[dict[str, Any]], servers: list[dict[str, Any]],
-            local_projects: dict[str, str]) -> list[Finding]:
-    """One finding per instruction asset, composition and context that the configuration makes
-    possible.
-
-    A context adds a finding only for what it makes possible that the asset's other contexts do
-    not: a user's Skill that can be acted on anywhere is reported once, and again only for a
-    project whose servers make a further composition possible.
-    """
-    results: list[Finding] = []
+def iter_compose(assets: list[dict[str, Any]], servers: list[dict[str, Any]],
+                 local_projects: dict[str, str],
+                 authorized_projects: Mapping[str, str] | None = None) -> Iterator[Finding]:
+    """Yield one finding per instruction asset, composition and context that the configuration makes
+    possible, without materializing an unbounded intermediate list."""
     for asset in assets:
         if asset.get("status") != "scanned" or not asset.get("rules"):
             continue
-        situations = contexts(asset, servers, local_projects)
+        situations = contexts(asset, servers, local_projects, authorized_projects)
         if not situations:
             continue
         base = next((situation for situation in situations if situation.kind == "user"), None)
@@ -156,7 +178,7 @@ def compose(assets: list[dict[str, Any]], servers: list[dict[str, Any]],
                 serving = [provider for capability in needed for provider in providers[capability]]
                 location = asset["first_location"][asset_rule]
                 where = (f" In the project '{situation.project}', " if situation.project is not None else " ")
-                results.append(Finding(
+                yield Finding(
                     finding_id=make_finding_id("cross_asset", rule_id, f"{asset['id']}:{situation.key}"),
                     rule_id=rule_id, source="cross_asset", evidence_level="clue", severity=severity, title=title,
                     summary=f"{asset['kind']} '{asset['source']}' carries the clue '{asset_rule}';"
@@ -173,5 +195,12 @@ def compose(assets: list[dict[str, Any]], servers: list[dict[str, Any]],
                               "context": {"kind": situation.kind, "project": situation.project},
                               "servers": sorted({provider["server"] for provider in serving}),
                               "basis": {provider["server"]: provider["basis"] for provider in serving}},
-                ))
-    return results
+                )
+
+
+def compose(assets: list[dict[str, Any]], servers: list[dict[str, Any]],
+            local_projects: dict[str, str],
+            authorized_projects: Mapping[str, str] | None = None) -> list[Finding]:
+    """One finding per instruction asset, composition and context that the configuration makes
+    possible."""
+    return list(iter_compose(assets, servers, local_projects, authorized_projects))

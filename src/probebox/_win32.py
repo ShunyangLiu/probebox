@@ -26,10 +26,12 @@ _ERROR_INVALID_PARAMETER = 87
 _ERROR_ACCESS_DENIED = 5
 
 _GENERIC_READ = 0x80000000
+_FILE_LIST_DIRECTORY = 0x0001
 _FILE_READ_ATTRIBUTES = 0x80
 _READ_CONTROL = 0x20000
 _SYNCHRONIZE = 0x00100000
 _SHARE_ALL = 0x1 | 0x2 | 0x4
+_SHARE_PINNED = 0x1 | 0x2  # Share reads and writes, not delete/rename, so the directory stays pinned.
 _OPEN_EXISTING = 3
 _FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
 _FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
@@ -62,6 +64,7 @@ _DACL_SECURITY_INFORMATION = 0x4
 _TOKEN_QUERY = 0x0008
 _TokenUser = 1
 _TokenElevation = 20
+_TokenLogonSid = 28
 _ERROR_SUCCESS = 0
 _ERROR_NO_MORE_FILES = 18
 
@@ -270,20 +273,22 @@ def describe(handle: int) -> ObjectInfo:
 
 
 def open_object(path: str | os.PathLike[str], *, read: bool = False,
-                security: bool = False) -> tuple[int, ObjectInfo, str]:
+                security: bool = False, pin_dir: bool = False) -> tuple[int, ObjectInfo, str]:
     """Open an object without following it if it is a link, and describe it through the handle.
 
     The description comes from the handle itself, so it is about exactly what was opened, not
     about whatever later sits at the path. The true path is asked for first, so that nothing
-    else reported is older than the name the object was found under. Another process may remove
-    or rename the object at any moment, because the handle shares it with everyone: the object
-    then keeps existing for this handle while it no longer has the name it was opened by. What
-    is read afterwards says so, since a removed object has no name left and a renamed one is
-    found under another.
+    else reported is older than the name the object was found under. When ``pin_dir`` is True,
+    the directory is opened with ``FILE_LIST_DIRECTORY`` and without ``FILE_SHARE_DELETE``, so
+    neither the directory nor its ancestors can be renamed or removed while the handle is held.
     """
-    access = _FILE_READ_ATTRIBUTES | _SYNCHRONIZE | (_GENERIC_READ if read else 0) | (_READ_CONTROL if security else 0)
+    access = (_FILE_READ_ATTRIBUTES | _SYNCHRONIZE
+              | (_FILE_LIST_DIRECTORY if pin_dir else 0)
+              | (_GENERIC_READ if read else 0)
+              | (_READ_CONTROL if security else 0))
+    share = _SHARE_PINNED if pin_dir else _SHARE_ALL
     handle = kernel32.CreateFileW(
-        extended_path(path), access, _SHARE_ALL, None, _OPEN_EXISTING,
+        extended_path(path), access, share, None, _OPEN_EXISTING,
         _FILE_FLAG_OPEN_REPARSE_POINT | _FILE_FLAG_BACKUP_SEMANTICS
         | (_FILE_FLAG_SEQUENTIAL_SCAN if read else 0), None)
     if not handle or handle == _INVALID_HANDLE:
@@ -294,6 +299,21 @@ def open_object(path: str | os.PathLike[str], *, read: bool = False,
     except BaseException:
         kernel32.CloseHandle(handle)
         raise
+
+
+def path_identity(path: str | os.PathLike[str]) -> tuple[int, int] | None:
+    """Volume and file identifier matching ``ObjectInfo.identity`` (follows links on ``path``)."""
+    handle = kernel32.CreateFileW(
+        extended_path(path), _FILE_READ_ATTRIBUTES | _SYNCHRONIZE, _SHARE_ALL, None, _OPEN_EXISTING,
+        _FILE_FLAG_BACKUP_SEMANTICS, None)
+    if not handle or handle == _INVALID_HANDLE:
+        return None
+    try:
+        return describe(handle).identity
+    except OSError:
+        return None
+    finally:
+        kernel32.CloseHandle(handle)
 
 
 def close(handle: int) -> None:
@@ -364,6 +384,31 @@ def current_user() -> tuple[str, bool]:
         if not advapi32.GetTokenInformation(token, _TokenElevation, byref(elevation), ctypes.sizeof(elevation), byref(needed)):
             raise _winerror()
         return user, bool(elevation.value)
+    finally:
+        kernel32.CloseHandle(token)
+
+
+def current_logon_sid() -> str | None:
+    """This process's exact logon session SID (``S-1-5-5-...``), or None if the token has none."""
+    token = _HANDLE()
+    if not advapi32.OpenProcessToken(kernel32.GetCurrentProcess(), _TOKEN_QUERY, byref(token)):
+        return None
+    try:
+        needed = _DWORD()
+        advapi32.GetTokenInformation(token, _TokenLogonSid, None, 0, byref(needed))
+        if not needed.value:
+            return None
+        buffer = ctypes.create_string_buffer(needed.value)
+        if not advapi32.GetTokenInformation(token, _TokenLogonSid, buffer, needed, byref(needed)):
+            return None
+        count = int.from_bytes(buffer.raw[:4], "little")
+        if count < 1:
+            return None
+        # TOKEN_GROUPS layout: DWORD GroupCount, [padding to pointer alignment], PSID Sid, DWORD Attributes.
+        sid_ptr = ctypes.c_void_p.from_buffer(buffer, ctypes.sizeof(ctypes.c_void_p)).value
+        return _acl.parse_sid(_sid_bytes(sid_ptr)) if sid_ptr else None
+    except (OSError, ValueError):
+        return None
     finally:
         kernel32.CloseHandle(token)
 
@@ -515,11 +560,14 @@ def end_job(job: int, timeout_ms: int) -> bool:
                 unverifiable.discard(pid)
                 if handle is not None:
                     held.append(handle)
-            if not any(not _signalled(handle, 0) for handle in held) and not unverifiable:
+            # Require a clean re-enumeration with zero newly joined PIDs after termination before
+            # concluding the job is empty: a descendant could join between snapshot and terminate.
+            if not fresh and not any(not _signalled(handle, 0) for handle in held) and not unverifiable:
                 return True
             if time.monotonic() >= deadline:
                 return False
-            # Wait on the first still-running process for a moment instead of spinning.
+            # Wait on the first still-running process for a moment instead of spinning; if every
+            # held handle already exited on a pass that saw `fresh`, loop right away to re-list.
             for handle in held:
                 if not _signalled(handle, min(20, _milliseconds_left(deadline))):
                     break

@@ -13,6 +13,7 @@ ACE type     Value   Contents after the 4-byte header
 allowed      0x00    mask (4), SID
 denied       0x01    mask (4), SID
 audit        0x02    mask (4), SID
+compound     0x04    mask (4), compound access type (2), reserved (2), server & client SIDs (fail-closed)
 allowed +    0x05    mask (4), flags (4), [object type GUID], [inherited type GUID], SID
   object
 allowed +    0x09    mask (4), SID, [application data]
@@ -20,13 +21,16 @@ allowed +    0x09    mask (4), SID, [application data]
 allowed +    0x0B    mask (4), flags (4), [GUIDs as above], SID, [application data]
   callback
   + object
-compound     0x11    mask (4), compound access type (4), SID
+mandatory    0x11    integrity label (grants no directory write access)
+  label
 ===========  ======  ==========================================================
 
-Every other type grants nothing to a trustee on a directory. That includes the mandatory
-label (0x04), whose mask bits happen to overlap the file write bits, and the audit types.
-The values are those of the ``ACE_TYPE`` enumeration: 0x05 is the allowed *object* ACE and
-0x09 the allowed *callback* ACE, not the other way round.
+Every other known non-allow type (denied, audit, alarm, mandatory label 0x11, resource
+attribute 0x12, scoped policy 0x13, process trust label 0x14, access filter 0x15) grants
+nothing to a trustee on a directory. Compound allow (0x04) and any unknown ACE type are
+treated conservatively as unreadable potential write grants.
+The values are those of the Windows ``ACE_TYPE`` enumeration: 0x05 is the allowed *object* ACE
+and 0x09 the allowed *callback* ACE, not the other way round.
 
 """
 
@@ -66,9 +70,10 @@ PRINCIPAL_NAMES = {
 # ACE types that grant access, with the offset of the SID counted from the start of the ACE.
 _PLAIN_ALLOWED = {0x00: 8, 0x09: 8}
 _OBJECT_ALLOWED = {0x05, 0x0B}
-_COMPOUND_ALLOWED = 0x11
-# ACE types known to grant nothing to anyone, or nothing on a directory.
-_INERT = {0x01, 0x02, 0x03, 0x04, 0x06, 0x07, 0x08, 0x0A, 0x0C, 0x0D, 0x0E, 0x0F, 0x10, 0x12, 0x13}
+_COMPOUND_ALLOWED = 0x04
+# ACE types known to grant nothing to anyone, or nothing on a directory (denied, audit, alarm,
+# mandatory label 0x11, resource attribute 0x12, scoped policy 0x13, trust label 0x14, filter 0x15).
+_INERT = {0x01, 0x02, 0x03, 0x06, 0x07, 0x08, 0x0A, 0x0C, 0x0D, 0x0E, 0x0F, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15}
 _OBJECT_TYPE_PRESENT = 0x1
 _INHERITED_TYPE_PRESENT = 0x2
 
@@ -150,13 +155,9 @@ def _parse_ace(ace: bytes) -> Ace:
         sid, bad = _ace_sid(ace, offset)
         return Ace(ace_type, flags, len(ace), mask, sid, bad)
     if ace_type == _COMPOUND_ALLOWED:
-        if len(ace) < 12:
-            return Ace(ace_type, flags, len(ace), mask, None, True)
-        compound = int.from_bytes(ace[8:12], "little") & 0x3
-        if compound != 1:  # 2 is "access denied to the compound trustee": grants nothing.
-            return Ace(ace_type, flags, len(ace), None, None, False)
-        sid, bad = _ace_sid(ace, 12)
-        return Ace(ace_type, flags, len(ace), mask, sid, bad)
+        # ACCESS_ALLOWED_COMPOUND_ACE (0x04) grants access to a server/client SID pair; treat it
+        # fail-closed as an unreadable potential grant rather than guessing which trustee applies.
+        return Ace(ace_type, flags, len(ace), mask, None, True)
     # A type this parser does not know. Whether it grants anything cannot be told from here.
     return Ace(ace_type, flags, len(ace), None, None, True)
 
@@ -165,7 +166,7 @@ def parse_acl(data: bytes) -> list[Ace]:
     """Every access control entry of an access list, in order."""
     if len(data) < 8:
         raise AclError("access list truncated")
-    if data[0] != 2:
+    if data[0] not in (2, 4):  # ACL_REVISION (2) and ACL_REVISION_DS (4, used with object ACEs).
         raise AclError("unsupported access list revision")
     size = int.from_bytes(data[2:4], "little")
     count = int.from_bytes(data[4:6], "little")
@@ -180,8 +181,7 @@ def parse_acl(data: bytes) -> list[Ace]:
             raise AclError("access control entry size does not fit the list")
         aces.append(_parse_ace(data[offset:offset + ace_size]))
         offset += ace_size
-    if size - offset > 3:  # Entries are aligned on 32-bit boundaries; only padding may remain.
-        raise AclError("unaccounted bytes at the end of the access list")
+    # Windows ACL buffers routinely reserve free space past the last ACE inside AclSize.
     return aces
 
 

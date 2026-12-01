@@ -465,3 +465,99 @@ def test_help_states_what_each_command_does():
     assert "<id>@<probe_token>" in discover
     init = " ".join(_cli("init", "--help", cwd=REPO_ROOT).stdout.split())
     assert "Network target (repeatable)" in init and "<id>@<probe_token>" not in init
+
+
+def test_init_first_creation_rollback_removes_both_config_and_policy(tmp_path, monkeypatch):
+    """P1-9: When first-time creation fails final read-back, both scan.yaml and proxy-policy.yaml are removed."""
+    work = tmp_path / "config"
+    work.mkdir()
+    checked = init_config._checked
+
+    def fail_final(*args, **kwargs):
+        checked(*args, **kwargs)
+        if args[0] == work / "scan.yaml":
+            raise init_config.InitError("final readback failed")
+
+    monkeypatch.setattr(init_config, "_checked", fail_final)
+    with pytest.raises(init_config.InitError, match="final readback failed"):
+        _init(work)
+    assert _names(work) == set()  # Neither scan.yaml nor proxy-policy.yaml remains!
+
+
+def test_init_force_restore_failure_keeps_backup_and_names_it(tmp_path, monkeypatch):
+    """P1-9: If restoring the old configuration fails on --force rollback, keep the backup intact."""
+    work = tmp_path / "config"
+    work.mkdir()
+    _init(work)
+    checked = init_config._checked
+    real_replace = os.replace
+
+    def fail_final(*args, **kwargs):
+        checked(*args, **kwargs)
+        if args[0] == work / "scan.yaml":
+            raise init_config.InitError("final check failed")
+
+    def fail_restore(src, dst):
+        if str(src).endswith(".bak"):
+            raise PermissionError("sharing violation")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(init_config, "_checked", fail_final)
+    monkeypatch.setattr(os, "replace", fail_restore)
+    with pytest.raises(init_config.InitError, match="could not restore.*kept as"):
+        _init(work, force=True)
+    backups = [name for name in _names(work) if name.endswith(".bak")]
+    assert len(backups) == 1
+    assert "name: Agent Security Scan" in (work / backups[0]).read_text(encoding="utf-8")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX os.link atomic publish check")
+def test_init_refuses_non_atomic_fallback_when_hard_link_fails(tmp_path, monkeypatch):
+    """P1-9: POSIX claim never falls back to copying directly into the final path."""
+    work = tmp_path / "config"
+    work.mkdir()
+    monkeypatch.setattr(os, "link", lambda *a, **kw: (_ for _ in ()).throw(OSError("EXDEV")))
+    with pytest.raises(init_config.InitError, match="cannot atomically publish"):
+        _init(work)
+    assert _names(work) == set()
+
+
+def test_init_rejects_credential_prefix_query_and_policy_change_and_redacts_report_comments(tmp_path, monkeypatch):
+    """P2-3: Credential-shaped query values, existing policy tampering, and secret-like report text."""
+    work = tmp_path / "config"
+    work.mkdir()
+    secret = "ghp_lowercaseonlysecretvalue"
+    with pytest.raises(init_config.InitError, match="query carries a credential"):
+        init_config.generate(init_config.Options(
+            output=work / "scan.yaml", targets=(f"http://127.0.0.1:8000/chat?q={secret}",)))
+
+    # Discovery comment redaction: even crafted external JSON with secret-shaped ID is redacted.
+    crafted = work / "discover.json"
+    crafted.write_text(json.dumps({
+        "report_type": "discover_audit", "report_schema_version": "2.0",
+        "summary": {"skills": 0, "rule_files": 0, "findings_by_severity": {"critical": 0, "high": 0, "medium": 0, "low": 0}},
+        "coverage": {"instruction_assets": {"with_clues": 0}},
+        "mcp_servers": [{"id": f"cursor/user/{secret}", "transport": "http", "capabilities": [], "basis_kind": "transport"}],
+    }), encoding="utf-8")
+    comments = "\n".join(init_config.discovery_comments(crafted))
+    assert secret not in comments and "<redacted>" in comments
+
+    # Existing policy changed (same mode: audit_readonly, removed allowed_tool) before final check -> refused!
+    policy_file = work / "proxy-policy.yaml"
+    policy_file.write_text("mode: audit_readonly\nallowed_tools:\n- name: read_file\n", encoding="utf-8")
+    real_checked = init_config._checked
+    calls = 0
+
+    def mutate_before_final(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            policy_file.write_text("mode: audit_readonly\nallowed_tools: []\n", encoding="utf-8")
+        return real_checked(*args, **kwargs)
+
+    monkeypatch.setattr(init_config, "_checked", mutate_before_final)
+    with pytest.raises(init_config.InitError, match="changed during generation|does not allow"):
+        init_config.generate(init_config.Options(
+            output=work / "scan.yaml", targets=("http://127.0.0.1:8000/chat",),
+            proxy_upstream="https://mcp.example.com/mcp", allow_tools=("read_file",)))
+    assert not (work / "scan.yaml").exists()

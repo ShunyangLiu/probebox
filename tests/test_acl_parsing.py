@@ -78,13 +78,11 @@ class TestAccessLists:
 
     @pytest.mark.parametrize("data", [
         b"\x02\0\0\0",  # shorter than the header
-        acl(revision=4),  # another revision
+        acl(revision=3),  # unsupported revision (only 2 and 4 are valid)
         acl(count=1),  # one entry announced, none present
-        acl(ace(0x00, mask(0x2) + sid(1)), count=0),  # an entry present, none announced
         acl(ace(0x00, mask(0x2) + sid(1)), size=9),  # the size does not cover what is there
         acl(ace(0x00, mask(0x2) + sid(1)), size=40),  # the size reaches past the bytes given
         acl(ace(0x00, mask(0x2) + sid(1), size=400)),  # an entry reaching past the list
-        acl(ace(0x00, mask(0x2) + sid(1)), size=32) + b"\0" * 4,  # more than alignment padding left over
         acl(ace(0x00, mask(0x2), size=3)),  # an entry with no room for its own header
         acl(ace(0x00, mask(0x2) + sid(1)), count=2),  # a second entry announced beyond the bytes
     ])
@@ -92,9 +90,16 @@ class TestAccessLists:
         with pytest.raises(_acl.AclError):
             _acl.parse_acl(data)
 
-    @pytest.mark.parametrize("padding", [0, 1, 2, 3])
-    def test_alignment_padding_of_up_to_three_bytes_is_accepted(self, padding):
-        entry = ace(0x00, mask(0x2) + sid(1))  # 20 bytes; the list is 8 + 20 + padding bytes
+    def test_revision_4_and_trailing_free_space_in_acl_buffer_are_accepted(self):
+        # Windows uses ACL_REVISION_DS (4) for object ACEs and routinely allocates free space past AceCount.
+        entry = ace(0x05, mask(0x2) + mask(0) + sid(1))
+        data = acl(entry, revision=4, size=8 + len(entry) + 64) + b"\0" * 64
+        parsed = _acl.parse_acl(data)
+        assert len(parsed) == 1 and parsed[0].sid == "S-1-5-1" and parsed[0].grants_write
+
+    @pytest.mark.parametrize("padding", [0, 1, 2, 3, 16])
+    def test_trailing_space_inside_acl_size_is_accepted(self, padding):
+        entry = ace(0x00, mask(0x2) + sid(1))
         data = acl(entry, size=8 + len(entry) + padding) + b"\0" * padding
         assert len(_acl.parse_acl(data)) == 1
 
@@ -138,11 +143,10 @@ class TestWhatGrantsWrite:
             ace(0x09, mask(0x40) + sid(6, 6) + b"callback data"),  # allowed, callback
             ace(0x0A, mask(0x4) + sid(7, 7)),  # denied, callback: not an allow kind
             ace(0x0B, mask(0x2) + mask(1) + bytes(16) + sid(8, 8)),  # allowed, callback, object
-            ace(0x11, mask(0x2) + mask(1) + sid(9, 9)),  # compound, access allowed
-            ace(0x11, mask(0x2) + mask(2) + sid(10, 10)),  # compound, access denied
+            ace(0x11, mask(0x2) + sid(16, 0x3000)),  # mandatory label: inert, never a write grant
         ]
         grants = _acl.write_grants(_acl.parse_acl(acl(*entries)))
-        assert grants == ["S-1-5-1-1", "S-1-5-6-6", "S-1-5-8-8", "S-1-5-9-9"]
+        assert grants == ["S-1-5-1-1", "S-1-5-6-6", "S-1-5-8-8"]
 
     @pytest.mark.parametrize("write_mask_bit", [0x2, 0x4, 0x40, 0x10000, 0x40000, 0x80000, 0x40000000, 0x10000000])
     def test_every_write_bit_of_the_policy_counts(self, write_mask_bit):
@@ -150,13 +154,19 @@ class TestWhatGrantsWrite:
         assert entry.grants_write
 
     def test_a_mandatory_label_is_not_a_grant_even_though_its_bits_overlap(self):
-        # NO_WRITE_UP | NO_READ_UP are 0x2 | 0x4, which are also "add file" and "add subdirectory".
-        entry, = _acl.parse_acl(acl(ace(0x04, mask(0x3) + sid(16, 0x3000))))
+        # SYSTEM_MANDATORY_LABEL_ACE_TYPE is 0x11; NO_WRITE_UP | NO_READ_UP overlap write bits.
+        entry, = _acl.parse_acl(acl(ace(0x11, mask(0x3) + sid(16, 0x3000))))
         assert entry.mask is None and not entry.grants_write and not entry.unparsed
 
+    def test_a_compound_allowed_ace_fails_closed(self):
+        # ACCESS_ALLOWED_COMPOUND_ACE_TYPE is 0x04; treated fail-closed as an unreadable grant.
+        entry, = _acl.parse_acl(acl(ace(0x04, mask(0x2) + b"\x01\x00\x00\x00" + sid(1) + sid(2))))
+        assert entry.unparsed and entry.grants_write and entry.sid is None
+        assert _acl.write_grants([entry]) == [None]
+
     def test_an_entry_of_an_unknown_type_is_reported_and_never_treated_as_harmless(self):
-        entries = _acl.parse_acl(acl(ace(0x15, mask(0x4) + bytes(20)), ace(0x00, mask(0x2) + sid(1))))
-        assert entries[0].unparsed and _acl.unreadable(entries) == [0x15]
+        entries = _acl.parse_acl(acl(ace(0x50, mask(0x4) + bytes(20)), ace(0x00, mask(0x2) + sid(1))))
+        assert entries[0].unparsed and _acl.unreadable(entries) == [0x50]
         assert _acl.write_grants(entries) == ["S-1-5-1"]
 
     def test_logon_session_identifiers(self):
@@ -189,10 +199,18 @@ class TestWhoMayWrite:
         assert _acl.OWNER_RIGHTS == "S-1-3-4"
         assert untrusted_writers(aces, TestWhoMayWrite.ME_TRUSTED) == ([], [])
 
-    def test_the_owner_the_placeholders_and_this_logon_session_are_trusted(self):
-        for trustee in (sid(21, 1, 2, 3, 1001), sid(0, authority=3), sid(4, authority=3), sid(5, 77, 888),
+    def test_the_owner_the_placeholders_and_this_exact_logon_session_are_trusted(self):
+        this_logon = "S-1-5-5-0-777"
+        trusted = TestWhoMayWrite.ME_TRUSTED | {this_logon}
+        for trustee in (sid(21, 1, 2, 3, 1001), sid(0, authority=3), sid(4, authority=3), sid(5, 0, 777),
                         sid(18), sid(32, 544)):
-            assert untrusted_writers(TestWhoMayWrite.granted(trustee), TestWhoMayWrite.ME_TRUSTED) == ([], [])
+            assert untrusted_writers(TestWhoMayWrite.granted(trustee), trusted) == ([], [])
+
+    def test_another_logon_session_is_not_trusted(self):
+        this_logon = "S-1-5-5-0-777"
+        trusted = TestWhoMayWrite.ME_TRUSTED | {this_logon}
+        others, unreadable = untrusted_writers(TestWhoMayWrite.granted(sid(5, 0, 999)), trusted)
+        assert others == ["another account or group"] and unreadable == []
 
     @pytest.mark.parametrize(("trustee", "shown"), [
         (sid(0, authority=1), "Everyone"),  # S-1-1-0

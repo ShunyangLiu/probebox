@@ -43,8 +43,10 @@ def summarize(findings: list[dict[str, Any]]) -> dict[str, Any]:
 
 def _record(asset_id: str, kind: str, name: str, source: str, findings: list[dict[str, Any]],
             digest: str | None, coverage: dict[str, Any] | None, extra: dict[str, Any]) -> dict[str, Any]:
+    # Findings live in the top-level bounded `findings` list; each asset keeps only compact counts,
+    # distinct rule IDs, and first locations so the report stays strictly within the display budget.
     return {"id": asset_id, "kind": kind, "name": name, "source": source, "status": "scanned", "reason": "",
-            "sha256": digest, "coverage": coverage, **summarize(findings), "findings": findings, **extra}
+            "sha256": digest, "coverage": coverage, "findings_count": len(findings), **summarize(findings), **extra}
 
 
 def _shown_coverage(coverage: dict[str, Any]) -> dict[str, Any]:
@@ -106,7 +108,7 @@ def scan_rule_text(name: str, text: str, rules: dict, asset_id: str, label: str,
 def unscanned(asset_id: str, kind: str, name: str, label: str, reason: str, extra: dict[str, Any]) -> dict[str, Any]:
     """The record of an asset that was found but could not be scanned."""
     return {"id": asset_id, "kind": kind, "name": name, "source": label, "status": "unscanned", "reason": reason,
-            "sha256": None, "coverage": None, "counts": {}, "rules": [], "first_location": {}, "findings": [],
+            "sha256": None, "coverage": None, "findings_count": 0, "counts": {}, "rules": [], "first_location": {},
             **extra}
 
 

@@ -37,8 +37,9 @@ def _text(value: Any) -> str:
 
 def _md_span(value: Any) -> str:
     """Markdown text that is only text: every character Markdown or HTML could read as markup is
-    escaped, and control and invisible characters are removed."""
-    text = _CONTROL.sub("", _FORMAT.sub("", _text(value)))
+    escaped, control and invisible characters are removed, and newlines are collapsed so untrusted
+    text cannot break out of a list item or heading."""
+    text = re.sub(r"[\r\n]+", " ", _CONTROL.sub("", _FORMAT.sub("", _text(value))))
     return _MARKDOWN.sub(lambda match: "\\" + match.group(0), html.escape(text, quote=False)) or "—"
 
 
@@ -98,7 +99,7 @@ def render_markdown(report: dict[str, Any]) -> str:
             "| Asset | Kind | Client | Scope | Status | Clues | Static evidence | Rules |", "|---|---|---|---|---|---|---|---|"]
     for asset in _rows(report, "instruction_assets"):
         counts = asset.get("counts") or {}
-        rules = sorted({item["rule_id"] for item in asset.get("findings") or []})
+        rules = sorted(asset.get("rules") or {item["rule_id"] for item in asset.get("findings") or []})
         out.append("| {source} | {kind} | {client} | {scope} | {status} {reason} | {clue} | {taint} | {rules} |".format(
             source=_md(asset.get("source")), kind=_md(asset.get("kind")), client=_md(asset.get("client")),
             scope=_md(asset.get("scope")), status=_md(asset.get("status")), reason=_md(asset.get("reason")),
@@ -181,7 +182,7 @@ def render_html(report: dict[str, Any]) -> str:
           _cell(asset.get("scope")),
           _cell(asset.get("status")) + (f" ({html.escape(_text(asset.get('reason')))})" if asset.get("reason") else ""),
           _cell((asset.get("counts") or {}).get("clue", 0)), _cell((asset.get("counts") or {}).get("static_taint", 0)),
-          _cell(sorted({item["rule_id"] for item in asset.get("findings") or []}))]
+          _cell(sorted(asset.get("rules") or {item["rule_id"] for item in asset.get("findings") or []}))]
          for asset in _rows(report, "instruction_assets")]
         or [[_cell("none found"), "", "", "", "", "", "", ""]]))
 

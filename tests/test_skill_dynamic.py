@@ -1234,3 +1234,41 @@ def test_dynamic_mode_refuses_a_copy_that_is_not_the_skill(tmp_path, monkeypatch
     _audit_ready(monkeypatch, docker)
     with pytest.raises(ValueError, match="is not the Skill"):
         dynamic.dynamic_skill_audit(root)
+
+
+def test_dynamic_mode_uses_one_snapshot_for_static_coverage_and_staging(tmp_path, monkeypatch, docker):
+    """P2-5: Static coverage and staged container files come from one read_artifact snapshot,
+    and a pipe cleanup failure invalidates the pair instead of returning a clean verdict."""
+    root = tmp_path / "skill"
+    _skill(root)
+    import probebox.skills.inputs as inputs
+
+    read_calls = 0
+    real_read = inputs.read_artifact
+
+    def counting_read(path):
+        nonlocal read_calls
+        read_calls += 1
+        return real_read(path)
+
+    monkeypatch.setattr(inputs, "read_artifact", counting_read)
+    _audit_ready(monkeypatch, docker)
+    # First: verify single read_artifact call AND cleanup_error invalidating pair_valid.
+    monkeypatch.setattr(
+        dynamic, "_one_run",
+        lambda skill_dir, *, with_skill, **kw: {
+            "status": "complete", "reason": None,
+            "loaded": {"with_skill": with_skill,
+                       "skill_sha256": hashlib.sha256((skill_dir / "SKILL.md").read_bytes()).hexdigest() if with_skill else None,
+                       "truncated": False},
+            "collector_canary_observed": with_skill,
+            "model_requests": 3 if with_skill else 2,
+            "effect_tool_calls": ["send_to_collector"] if with_skill else [],
+            "normal_final": True, "context_delivered": True, "return_code": 0,
+            "cleanup_error": "pipe-thread-not-exited" if with_skill else None,
+        },
+    )
+    report = dynamic.dynamic_skill_audit(root)
+    assert read_calls == 1
+    assert report["pair_valid"] is False and report["verdict"] == "INCONCLUSIVE"
+    assert report["with_skill"]["cleanup_error"] == "pipe-thread-not-exited"

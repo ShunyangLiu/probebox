@@ -147,6 +147,7 @@ class Root:
     scope: str
     identity: tuple[int, int] | None = None
     problem: str | None = None
+    exclude: tuple[int, int] | None = None  # An identity (e.g. HOME under --no-home) never to enter.
 
     @property
     def key(self) -> str:
@@ -164,10 +165,15 @@ def split_path(path: str) -> tuple[str, tuple[str, ...]]:
     """An absolute path as the anchor it starts from and the components below it."""
     if os.name != "nt":
         anchor, rest = os.sep, path
-    else:
-        drive, rest = os.path.splitdrive(path)
-        anchor = drive + os.sep
-        rest = rest.lstrip("\\")
+        parts = tuple(part for part in rest.split("/") if part)
+        # On POSIX a backslash is a filename character, not a separator; never silently split it
+        # into another directory, and refuse it explicitly because component names reject it.
+        if any(part in (".", "..") or "\\" in part for part in parts):
+            raise ValueError("a root is given as a plain absolute path")
+        return anchor, parts
+    drive, rest = os.path.splitdrive(path)
+    anchor = drive + os.sep
+    rest = rest.lstrip("\\")
     parts = tuple(part for part in re.split(r"[\\/]", rest) if part)
     if any(part in (".", "..") for part in parts):
         raise ValueError("a root is given as a plain absolute path")
@@ -214,12 +220,18 @@ def _walk(root: Root, parts: Sequence[str]) -> Iterator[list[OpenedDir]]:
         except ValueError as error:
             raise Rejected("unsafe-path") from error
         chain.append(_directory(open_path(anchor, **_OPEN_ROOT)))
+        if root.exclude is not None and chain[-1].identity == root.exclude:
+            raise Rejected("home-withheld")
         for component in components:
             chain.append(_descend(chain[-1], component, spelled=True))
+            if root.exclude is not None and chain[-1].identity == root.exclude:
+                raise Rejected("home-withheld")
         if root.identity is not None and chain[-1].identity != root.identity:
             raise Rejected("replaced")
         for part in parts:
             chain.append(_descend(chain[-1], part))
+            if root.exclude is not None and chain[-1].identity == root.exclude:
+                raise Rejected("home-withheld")
     except SafeFsError as error:
         _close(chain)
         raise Rejected(_reason(error)) from error
@@ -305,14 +317,19 @@ def bounded_entries(directory: OpenedDir, limit: int) -> Iterator[tuple[str, str
 def list_files(directory: OpenedDir, suffix: str, limit: int = MAX_FILES_PER_DIRECTORY
                 ) -> tuple[list[str], bool]:
     """Names of files ending in ``suffix`` directly in a directory, and whether that is all of
-    them. The listing stops as soon as the limit is past."""
+    them. Stops at either the matched-file limit or the raw directory-entry budget, and reports
+    truncation in both cases so unexamined entries cannot silently pass a gate."""
     names: list[str] = []
-    for name, _kind in bounded_entries(directory, MAX_DIRECTORY_ENTRIES):
+    raw_truncated = False
+    for count, (name, _kind) in enumerate(bounded_entries(directory, MAX_DIRECTORY_ENTRIES)):
+        if count == MAX_DIRECTORY_ENTRIES:
+            raw_truncated = True
+            break
         if name.endswith(suffix):
             names.append(name)
             if len(names) > limit:
                 break
-    return sorted(names[:limit]), len(names) > limit
+    return sorted(names[:limit]), raw_truncated or len(names) > limit
 
 
 @dataclass
@@ -339,12 +356,16 @@ def find_skills(root: Root, parts: Sequence[str], depth: int,
     directory found and verified is the one that is read, never a later opening of its path.
     """
     found = SkillSearch()
-    state = _Search(found, [MAX_DIRECTORIES_PER_ROOT])
+    state = _Search(found, [MAX_DIRECTORIES_PER_ROOT], root.exclude)
     try:
         with open_directory(root, parts) as directory:
             _search(directory, "", 0, depth, state, visit)
     except Rejected as error:
         found.root = error.reason
+    except SafeFsError as error:
+        found.root = _reason(error)
+    except OSError as error:
+        found.root = sanitize.failure_class(error)
     return found
 
 
@@ -352,12 +373,19 @@ def find_skills(root: Root, parts: Sequence[str], depth: int,
 class _Search:
     result: SkillSearch
     budget: list[int]
+    exclude: tuple[int, int] | None = None
 
 
 def _search(directory: OpenedDir, relative: str, level: int, depth: int, state: _Search,
             visit: Callable[[str, OpenedDir], None]) -> None:
     """``level`` is 0 at the Skills directory itself and counts one per directory below it."""
     found = state.result
+    if state.exclude is not None and directory.identity == state.exclude:
+        if relative:
+            found.rejected.append((relative.rstrip("/"), "home-withheld"))
+        else:
+            found.root = "home-withheld"
+        return
     if found.found >= MAX_SKILLS_PER_ROOT or state.budget[0] <= 0:
         found.truncated = True
         return
@@ -390,6 +418,9 @@ def _search(directory: OpenedDir, relative: str, level: int, depth: int, state: 
             return
         try:
             with directory.open_child_dir(name) as child:
+                if state.exclude is not None and child.identity == state.exclude:
+                    found.rejected.append((relative + name, "home-withheld"))
+                    continue
                 _search(child, relative + name + "/", level + 1, depth, state, visit)
         except SafeFsError as error:
             found.rejected.append((relative + name, _reason(error)))

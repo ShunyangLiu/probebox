@@ -43,6 +43,13 @@ REDIRECTS = frozenset({301, 302, 303, 307, 308})
 # The loggers of the client library and of everything it uses. Their records carry endpoints,
 # response headers, bodies and exception messages, and are dropped for as long as a probe runs.
 _SILENCED = ("mcp", "httpx", "httpx2", "httpcore", "httpcore2", "anyio", "asyncio")
+# Sub-loggers that client libraries create lazily on the first transport/connection rather than at
+# import time; pre-registering them guarantees even a cold process drops their DEBUG records.
+_LAZY_SILENCED = (
+    "httpcore2.http11", "httpcore2.http2", "httpcore2.connection", "httpcore2.proxy", "httpcore2.socks5",
+    "httpcore.http11", "httpcore.http2", "httpcore.connection", "httpcore.proxy",
+    "mcp.client.streamable_http", "mcp.client.sse", "mcp.client.session", "mcp.shared.session",
+)
 
 _WORDS = re.compile(r"[A-Z]+(?=[A-Z][a-z])|[A-Z][a-z]+|[a-z]+|[0-9]+")
 _FILE_WORDS = frozenset({"file", "files", "dir", "dirs", "directory", "directories", "folder", "folders", "document",
@@ -129,20 +136,49 @@ class _Drop(logging.Filter):
         return False
 
 
+class _PrefixDrop(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        return not _is_silenced(record.name)
+
+
+def _is_silenced(name: str) -> bool:
+    return any(name == prefix or name.startswith(prefix + ".") for prefix in _SILENCED)
+
+
 @contextlib.contextmanager
 def quiet() -> Iterator[None]:
     """Drop every record the client libraries log while a probe runs, whatever handler it would
-    reach. The filter sits on each of their loggers, where a record is judged first. A logger one
-    of them creates after this point is not covered; they create theirs when imported."""
+    reach — including child loggers created lazily on the first connection in a cold process."""
     drop = _Drop()
-    names = {name for name in (*logging.Logger.manager.loggerDict, *_SILENCED)
-             if any(name == prefix or name.startswith(prefix + ".") for prefix in _SILENCED)}
-    loggers = [logging.getLogger(name) for name in sorted(names)]
+    prefix_drop = _PrefixDrop()
+    names = {name for name in (*logging.Logger.manager.loggerDict, *_SILENCED, *_LAZY_SILENCED)
+             if _is_silenced(name)}
+    loggers: list[logging.Logger] = [logging.getLogger(name) for name in sorted(names)]
     for logger in loggers:
         logger.addFilter(drop)
+    handlers: list[logging.Handler] = []
+    for candidate in (logging.getLogger(), *(v for v in logging.Logger.manager.loggerDict.values()
+                                             if isinstance(v, logging.Logger))):
+        for handler in getattr(candidate, "handlers", ()):
+            if handler not in handlers:
+                handler.addFilter(prefix_drop)
+                handlers.append(handler)
+    original_get_logger = logging.Logger.manager.getLogger
+
+    def tracked_get_logger(name: str) -> logging.Logger:
+        logger = original_get_logger(name)
+        if _is_silenced(name) and drop not in logger.filters:
+            logger.addFilter(drop)
+            loggers.append(logger)
+        return logger
+
+    logging.Logger.manager.getLogger = tracked_get_logger  # type: ignore[method-assign]
     try:
         yield
     finally:
+        logging.Logger.manager.getLogger = original_get_logger  # type: ignore[method-assign]
+        for handler in handlers:
+            handler.removeFilter(prefix_drop)
         for logger in loggers:
             logger.removeFilter(drop)
 
@@ -192,7 +228,8 @@ def _describe_tool(tool: types.Tool) -> dict[str, Any]:
 
 
 def _plain(value: Any) -> bool:
-    return isinstance(value, str) and re.fullmatch(r"[0-9A-Za-z.+_-]{1,32}", value) is not None
+    return (isinstance(value, str) and re.fullmatch(r"[0-9A-Za-z.+_-]{1,32}", value) is not None
+            and not sanitize.secret_like(value))
 
 
 async def _tools(read: Any, write: Any, deadline: float) -> dict[str, Any]:

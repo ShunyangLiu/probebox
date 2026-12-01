@@ -19,14 +19,18 @@ import json
 import os
 import platform
 import re
+import stat
 from collections import Counter
+from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import parse_qsl, urlsplit
 
+import httpx2
+
 from probebox import __version__
-from probebox._safefs import FILE, LINK, SafeFsError, display_path, normalize_lexical
+from probebox._safefs import FILE, LINK, SafeFsError, display_path, is_link, normalize_lexical, path_identity
 from probebox.contracts import EXIT_BUDGET_EXCEEDED, REPORT_SCHEMA_VERSION
 from probebox.discover import cross_asset, probe, sanitize, servers
 from probebox.discover.configs import PARSERS, Invalid
@@ -125,26 +129,31 @@ class _State:
     not_scanned: list[dict[str, str]] = field(default_factory=list)
     rules: dict = field(default_factory=dict)
     ids: set[str] = field(default_factory=set)
-    truncated: bool = False
+    incomplete: bool = False  # Budget or size limit prevented evaluating some input.
+    findings_truncated: bool = False  # Every finding was counted, but display list hit MAX_FINDINGS.
 
-    def add_findings(self, items: list[dict[str, Any]]) -> None:
+    @property
+    def authorized_projects(self) -> dict[str, str]:
+        return {root.key: root.label for root in self.roots if root.scope == PROJECT and root.problem is None}
+
+    def add_findings(self, items: Iterable[dict[str, Any]]) -> None:
         """Count every finding, and keep the most severe ones when there are more than a report
-        holds. What a gate decides on is the count, so dropping a finding from the report never
-        drops it from the decision."""
+        holds. Streams items incrementally so callers never need to materialize an unbounded list.
+        Dropping a lower-severity finding from display never changes the counts a gate decides on."""
+        held = sum(len(bucket) for bucket in self.kept.values())
         for item in items:
-            self.totals[item["severity"]] += 1
+            level = item["severity"]
+            self.totals[level] += 1
             self.by_source[item["source"]] += 1
-            self.kept[item["severity"]].append(item)
-        held = sum(len(items) for items in self.kept.values())
-        over = held - MAX_FINDINGS
-        for level in reversed(LEVELS):
-            if over <= 0:
-                break
-            drop = min(over, len(self.kept[level]))
-            if drop:
-                del self.kept[level][:drop]
-                self.truncated = True
-            over -= drop
+            self.kept[level].append(item)
+            held += 1
+            if held > MAX_FINDINGS:
+                for drop_level in reversed(LEVELS):
+                    if self.kept[drop_level]:
+                        self.kept[drop_level].pop(0)
+                        self.findings_truncated = True
+                        held -= 1
+                        break
 
     def omitted(self) -> int:
         """How many of the findings produced the report does not hold."""
@@ -180,8 +189,10 @@ def run(options: Options) -> dict[str, Any]:
         asyncio.run(_probe(state, approved))
     state.rules = load_rules()
     _collect_instructions(state)
-    state.add_findings([item.model_dump(exclude_none=True)
-                        for item in cross_asset.compose(state.assets, state.servers, state.local_projects)])
+    state.add_findings(
+        item.model_dump(exclude_none=True)
+        for item in cross_asset.iter_compose(state.assets, state.servers, state.local_projects,
+                                             state.authorized_projects))
     for asset in state.assets:
         asset.pop("_root", None)
     return _report(state, options, list(approved), started)
@@ -196,35 +207,32 @@ def _approvals(raw: tuple[str, ...]) -> dict[str, str]:
     """
     approved: dict[str, str] = {}
     for entry in raw:
-        for item in re.split(r"[,\s]+", entry.strip()):
-            if not item:
-                continue
-            name, _, token = item.partition("@")
-        if not _TOKEN.fullmatch(token):
+        items = [part for part in re.split(r"[,\s]+", entry.strip()) if part]
+        if not items:
             raise DiscoveryError("--probe-tools names each server as <id>@<probe_token>, both copied from a "
-                                 "discovery report; an id alone approves nothing.")
-        approved[name] = token
+                                 "discovery report; an empty approval is not valid.")
+        for item in items:
+            name, sep, token = item.partition("@")
+            if not sep or not name or not _TOKEN.fullmatch(token):
+                raise DiscoveryError("--probe-tools names each server as <id>@<probe_token>, both copied from a "
+                                     "discovery report; an id alone approves nothing.")
+            approved[name] = token
     return approved
 
 
 def _identity_of(path: str | None) -> tuple[int, int] | None:
     """What the home directory itself is, wherever its path leads. Only the directory's own
-    identity is looked at, never anything below it, and only to recognise a root that reaches it
-    by another path."""
-    if path is None:
-        return None
-    try:
-        info = os.stat(path)
-    except OSError:
-        return None
-    return info.st_dev, info.st_ino
+    identity is looked at, never anything below it, and in the exact same representation used by
+    ``OpenedDir.identity`` on every platform."""
+    return None if path is None else path_identity(path)
 
 
 def _project_roots(options: Options, home: str | None) -> list[Root]:
     """The working directory and the explicit roots, each opened once and remembered by what it is.
 
     With ``--no-home`` a root that is the home directory, below it, or reaches it through another
-    path is refused. Nothing below the home directory is read to find that out.
+    path is refused before opening anything inside HOME, and HOME's identity is excluded from every
+    subsequent descent. Duplicate roots resolving to the same directory identity are collapsed.
     """
     directory = options.directory or os.getcwd()
     wanted = [(CWD_LABEL, os.path.abspath(directory))]
@@ -234,18 +242,31 @@ def _project_roots(options: Options, home: str | None) -> list[Root]:
         path = os.path.abspath(os.path.expanduser(raw))
         wanted.append((path, path))
     home_identity = _identity_of(home) if options.no_home else None
+    exclude = home_identity if options.no_home else None
     roots: list[Root] = []
+    seen_identities: set[tuple[int, int]] = set()
     for label, path in wanted:
+        if options.no_home and home is not None and inside(path, home):
+            raise DiscoveryError("--no-home refuses a project root that is the home directory or below it: "
+                                 f"'{label}'. Its project files are the user's own configuration.")
+        candidate = Root(label, path, PROJECT, exclude=exclude)
         try:
-            with open_root(Root(label, path, PROJECT)) as (_, identities):
-                root = replace(Root(label, path, PROJECT), identity=identities[-1])
+            with open_root(candidate) as (_, identities):
+                root = replace(candidate, identity=identities[-1])
         except Rejected as error:
+            if error.reason == "home-withheld":
+                raise DiscoveryError("--no-home refuses a project root that is the home directory or below it: "
+                                     f"'{label}'. Its project files are the user's own configuration.") from None
             hint = _plain_hint(path) if error.reason == "link" else ""
             raise DiscoveryError(f"project root '{label}' is not a directory that can be read: {error.reason}. "
                                  f"A root is reached without following a link; give its plain path{hint}.") from None
-        if home is not None and (inside(path, home) or (home_identity is not None and home_identity in identities)):
+        if options.no_home and home_identity is not None and home_identity in identities:
             raise DiscoveryError("--no-home refuses a project root that is the home directory or below it: "
                                  f"'{label}'. Its project files are the user's own configuration.")
+        if root.identity is not None and root.identity in seen_identities:
+            continue
+        if root.identity is not None:
+            seen_identities.add(root.identity)
         roots.append(root)
     return roots
 
@@ -254,10 +275,9 @@ def _plain_hint(path: str) -> str:
     """Where a path that runs through a link leads, to say so in the message that refuses it.
 
     Nothing is looked for where the link leads. The path is walked as the operator wrote it up to
-    its first link, which is read, and the rest is joined on as text: where a link leads is not
-    the operator's to have asked for, and may be another machine's disk, so much as looking there
-    would be a request to that machine. The path is therefore a hint and not a finding: it is
-    tried like any other when given back.
+    its first link, which is read, and the rest is joined on as text. If any earlier component is
+    not a plain non-link directory (or cannot be inspected), the hint is omitted rather than
+    probing further.
     """
     try:
         anchor, parts = split_path(path)
@@ -269,7 +289,13 @@ def _plain_hint(path: str) -> str:
         try:
             target = os.readlink(step)
         except OSError:
-            reached = step  # Not a link, or not one that can be read: on down the path as written.
+            try:
+                info = os.lstat(step)
+            except OSError:
+                return ""
+            if not stat.S_ISDIR(info.st_mode) or is_link(step):
+                return ""
+            reached = step
             continue
         remainder = os.path.join(*parts[position + 1:]) if position + 1 < len(parts) else ""
         if not os.path.isabs(target):
@@ -373,46 +399,79 @@ def _resolved(connection: dict[str, Any]) -> tuple[str | None, dict[str, str], l
     return url, headers, sorted(set(absent))
 
 
+_ROUTING_HEADERS = frozenset({"host", "x-forwarded-host", "forwarded", "proxy-authorization"})
+
+
+def _headers_problem(headers: dict[str, Any]) -> str | None:
+    """Refuse headers that alter virtual-host or proxy routing or carry control characters."""
+    for name, value in headers.items():
+        text_name = str(name)
+        if text_name.strip().lower() in _ROUTING_HEADERS:
+            return "routing-header-refused"
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in text_name):
+            return "routing-header-refused"
+        if isinstance(value, str) and any(ch in "\r\n\0" for ch in value):
+            return "routing-header-refused"
+    return None
+
+
 def _url_problem(url: str) -> str | None:
     """Why a resolved URL is not something the probe will send a request to."""
     try:
         parts = urlsplit(url)
         host, _ = parts.hostname, parts.port
-    except ValueError:
+        parsed = httpx2.URL(url)
+    except (ValueError, httpx2.InvalidURL):
         return "url-not-usable"
-    if (parts.scheme.lower() not in ("http", "https") or not host or parts.fragment or len(url) > 4096
-            or any(ord(character) < 0x20 or ord(character) == 0x7f for character in url)):
+    if (parts.scheme.lower() not in ("http", "https") or not host or not parsed.host or parts.fragment
+            or len(url) > 4096 or any(ord(character) < 0x20 or ord(character) == 0x7f for character in url)):
         return "url-not-usable"
     return None
 
 
 def approval_token(transports: tuple[str, ...], url: str, connection: dict[str, Any]) -> str | None:
     """What the operator approves for one remote server: a digest of where the request goes and of
-    what travels with it.
+    what travels with it, canonicalized with the actual HTTP client (``httpx2.URL``).
 
-    Bound are the transports tried, the scheme, host, port and path of the endpoint as they
-    resolve at the time, and, for the headers and the query, names and the *kind* of each value.
-    No value is bound, so none can be recovered from the digest. Change any of what is bound, by
-    editing the configuration or by changing an environment variable the endpoint is built from,
-    and the token changes with it: an approval given before no longer applies.
+    Bound are the transports tried, the canonical scheme, host, port, raw path, non-secret routing
+    query parameters (secret-looking query values are bound only by class so secrets cannot be
+    recovered from the digest), and for each header its name, value class, and exact referenced
+    variable names. Rotating an env variable's secret value keeps the approval valid; changing a
+    routing parameter, virtual host, or which variable feeds which header invalidates it.
     """
     try:
+        parsed = httpx2.URL(url)
         parts = urlsplit(url)
-        host, port = parts.hostname, parts.port
-    except ValueError:
+        host = parsed.host
+        port = parsed.port
+    except (ValueError, httpx2.InvalidURL):
         return None
     if not host:
         return None
-    query = sorted((sanitize.variable_name(name), sanitize.value_class(value))
-                   for name, value in parse_qsl(parts.query, keep_blank_values=True))
-    headers = sorted((name, sanitize.value_class(template)) for name, template in connection.get("headers", {}).items())
-    material = {"transports": list(transports), "scheme": parts.scheme.lower(), "host": host.lower(),
-                "port": port or (443 if parts.scheme.lower() == "https" else 80), "path": parts.path,
-                "has_userinfo": parts.username is not None, "query": query, "headers": headers,
-                # Every variable a value of which would travel with the request, by name.
-                "references": sorted({*sanitize.references(str(connection.get("url") or "")),
-                                      *(name for template in connection.get("headers", {}).values()
-                                        for name in sanitize.references(str(template)))})}
+    if _headers_problem(connection.get("headers") or {}):
+        return None
+    query_str = parsed.query.decode("ascii", "replace")
+    query_binding = []
+    for qname, qvalue in parse_qsl(query_str, keep_blank_values=True):
+        if sanitize._SECRET_OPTION.search(qname) or sanitize.secret_like(qvalue):
+            query_binding.append((qname.lower(), "secret"))
+        else:
+            query_binding.append((qname.lower(), "literal", qvalue))
+    headers_binding = sorted(
+        (str(name).lower(), sanitize.value_class(template), sanitize.raw_references(str(template)))
+        for name, template in (connection.get("headers") or {}).items()
+    )
+    material = {
+        "transports": list(transports),
+        "scheme": parsed.scheme.lower(),
+        "host": host.lower(),
+        "port": port or (443 if parsed.scheme.lower() == "https" else 80),
+        "path": parsed.raw_path.decode("ascii", "replace"),
+        "has_userinfo": parts.username is not None or parts.password is not None,
+        "query": query_binding,
+        "headers": headers_binding,
+        "url_references": sanitize.raw_references(str(connection.get("url") or "")),
+    }
     return hashlib.sha256(json.dumps(material, sort_keys=True).encode()).hexdigest()[:16]
 
 
@@ -420,6 +479,8 @@ def _describe_probe(view: dict[str, Any], connection: dict[str, Any]) -> None:
     """Say in the listing whether and how a remote server could be probed, and with what approval."""
     transports = _TRANSPORTS.get(str(connection.get("transport")), ())
     if not transports:
+        return
+    if _headers_problem(connection.get("headers") or {}):
         return
     url, _, absent = _resolved(connection)
     if url is not None and (view.get("url") or {}).get("references"):
@@ -444,12 +505,16 @@ async def _probe(state: _State, approved: dict[str, str]) -> None:
         if not transports:
             view["probed"] = {"status": "refused", "reason": "stdio-servers-are-never-started"}
             continue
+        header_issue = _headers_problem(connection.get("headers") or {})
+        if header_issue:
+            view["probed"] = {"status": "refused", "reason": header_issue}
+            continue
         url, headers, absent = _resolved(connection)
         if url is None or absent:
             view["probed"] = {"status": "refused", "reason": "unresolved-variable-references",
-                              "references": absent}
+                              "references": [sanitize.variable_name(item) for item in absent]}
             continue
-        problem = _url_problem(url)
+        problem = _url_problem(url) or _headers_problem(headers)
         if problem:
             view["probed"] = {"status": "refused", "reason": problem}
             continue
@@ -460,6 +525,8 @@ async def _probe(state: _State, approved: dict[str, str]) -> None:
         result = await probe.probe_remote(transports, url, headers)
         view["probed"] = {key: result.get(key) for key in (
             "status", "reason", "server_name", "server_version", "protocol_version", "tool_count", "truncated")}
+        if result.get("truncated") or result.get("reason") == "response-too-large":
+            state.incomplete = True
         if result["status"] != "ok":
             continue
         view["tools"] = result["tools"]
@@ -477,6 +544,8 @@ def _collect_servers(state: _State) -> None:
         try:
             data = read_config(root, source.parts)
         except Rejected as error:
+            if error.reason == "too-large":
+                state.incomplete = True
             state.sources.append(_rejected(source, root, error.reason))
             continue
         except OSError as error:
@@ -544,7 +613,7 @@ def _extra(source, root: Root) -> dict[str, Any]:
 
 def _capabilities(state: _State, extra: dict[str, Any]) -> list[str]:
     """What the tools of the servers the asset is presented with can do, over every situation."""
-    situations = cross_asset.contexts(extra, state.servers, state.local_projects)
+    situations = cross_asset.contexts(extra, state.servers, state.local_projects, state.authorized_projects)
     return sorted({capability for situation in situations
                    for capability in cross_asset.capabilities_of(list(situation.servers))[0]})
 
@@ -552,7 +621,7 @@ def _capabilities(state: _State, extra: dict[str, Any]) -> list[str]:
 def _keep(state: _State, asset: dict[str, Any], findings: list[dict[str, Any]]) -> None:
     coverage = asset.get("coverage") or {}
     if any(str(reason).startswith("finding limit exceeded") for reason in coverage.get("partial", {}).values()):
-        state.truncated = True  # A document of this asset was cut short; the rest was not examined.
+        state.incomplete = True  # A document of this asset was cut short; the rest was not examined.
     state.assets.append(asset)
     state.add_findings(findings)
 
@@ -569,7 +638,7 @@ def _skills(state: _State, source, root: Root) -> None:
         return
     state.sources.append(_record(source, root, "found" if search.found else "absent", "", search.found))
     if search.truncated:
-        state.truncated = True
+        state.incomplete = True
 
 
 def _skill(state: _State, source, root: Root, relative: str, directory) -> None:
@@ -582,8 +651,11 @@ def _skill(state: _State, source, root: Root, relative: str, directory) -> None:
         asset, findings = scan_skill_directory(
             directory, name, asset_label, asset_id, _capabilities(state, extra), extra)
     except (ValueError, OSError) as error:
-        state.assets.append(unscanned(asset_id, "skill", sanitize.component(name), asset_label, safe_failure(error),
-                                      extra))
+        reason = "too-large" if (isinstance(error, SafeFsError) and error.reason == "limit") or (
+            "limit exceeded" in str(error).lower() or "too many" in str(error).lower()) else safe_failure(error)
+        if reason == "too-large":
+            state.incomplete = True
+        state.assets.append(unscanned(asset_id, "skill", sanitize.component(name), asset_label, reason, extra))
         return
     _keep(state, asset, findings)
 
@@ -603,7 +675,7 @@ def _rules(state: _State, source, root: Root) -> None:
             state.sources.append(_record(source, root, "unreadable", sanitize.failure_class(error)))
             return
         if truncated:
-            state.truncated = True
+            state.incomplete = True
         state.sources.append(_record(source, root, "found" if names else "absent", "", scanned))
         return
     try:
@@ -611,6 +683,8 @@ def _rules(state: _State, source, root: Root) -> None:
             label = sanitize.label_path(root.label, *source.parts)
             scanned = _rule_file(state, source, root, directory, source.parts[-1], label=label)
     except Rejected as error:
+        if error.reason == "too-large":
+            state.incomplete = True
         state.sources.append(_rejected(source, root, error.reason))
         return
     except OSError as error:
@@ -632,6 +706,8 @@ def _rule_file(state: _State, source, root: Root, directory, name: str, label: s
         data = directory.read_file(name, maximum=sanitize.MAX_TEXT_BYTES)
     except SafeFsError as error:
         reason = _reasons.get(error.reason, "unsafe-or-invalid")
+        if reason == "too-large":
+            state.incomplete = True
         if not source.pattern:
             raise Rejected(reason) from None
         state.assets.append(unscanned(asset_id, "rule", sanitize.component(name), label, reason, extra))
@@ -695,16 +771,16 @@ def _report(state: _State, options: Options, approved: list[str], started: datet
                 "scanned": len(scanned),
                 "unscanned": [{"asset": asset["source"], "reason": asset["reason"]}
                               for asset in assets if asset["status"] != "scanned"],
-                "with_clues": sum(any(item["evidence_level"] == "clue" for item in asset["findings"])
-                                  for asset in scanned),
-                "with_static_taint": sum(any(item["evidence_level"] == "static_taint" for item in asset["findings"])
-                                         for asset in scanned),
+                "with_clues": sum((asset.get("counts") or {}).get("clue", 0) > 0 for asset in scanned),
+                "with_static_taint": sum((asset.get("counts") or {}).get("static_taint", 0) > 0 for asset in scanned),
                 "text_files_scanned": sum(item.get("scanned", 0) for item in coverages),
                 "text_files_not_scanned": sum(len(item.get("skipped", {})) for item in coverages),
             },
             "not_scanned": state.not_scanned,
             "findings_omitted": state.omitted(),
-            "truncated": state.truncated,
+            "findings_truncated": state.findings_truncated,
+            "incomplete": state.incomplete,
+            "truncated": state.incomplete or state.findings_truncated,
         },
         "limitations": list(LIMITATIONS),
     }
@@ -714,8 +790,10 @@ def exit_code(report: dict[str, Any], fail_on: str = "none") -> int:
     """0 unless a finding is at or above ``fail_on``, which makes it 1 as for every other command.
 
     The count is of every finding produced, not only of those the report holds. When none reached
-    the level and the audit did not finish within its limits, the answer is INCOMPLETE (3) rather
-    than 0: what was left unexamined might have held one.
+    the level and a budget limit left part of the input unexamined (``coverage.incomplete``), the
+    answer is INCOMPLETE (3) rather than 0: what was left unexamined might have held one. Display
+    truncation alone (``findings_truncated`` without ``incomplete``) still evaluated and counted
+    every finding, so it exits 0 when no finding reached ``fail_on``.
     """
     if fail_on == "none":
         return 0
@@ -723,4 +801,5 @@ def exit_code(report: dict[str, Any], fail_on: str = "none") -> int:
     if any(count for level, count in report["summary"]["findings_by_severity"].items()
            if SEVERITY_RANK[level] >= floor):
         return 1
-    return INCOMPLETE if report["coverage"]["truncated"] else 0
+    coverage = report["coverage"]
+    return INCOMPLETE if coverage.get("incomplete", coverage.get("truncated", False)) else 0

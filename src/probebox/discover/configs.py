@@ -124,6 +124,9 @@ def load_json(data: bytes, *, comments: bool = False) -> Any:
     except json.JSONDecodeError as error:
         # Only the position is reported: the message quotes the document.
         raise Invalid(f"invalid-json-line-{error.lineno}") from error
+    except ValueError as error:
+        # E.g. Python's integer string conversion digit limit (CVE-2020-10735 safeguard).
+        raise Invalid("invalid-json") from error
 
 
 def _document(data: bytes, *, comments: bool = False) -> dict[str, Any]:
@@ -215,12 +218,24 @@ def _scalars(value: Any) -> list[str] | None:
 
 
 def transport_of(body: dict[str, Any]) -> str:
-    stated = body.get("type", body.get("transport"))
+    raw_type = body.get("type")
+    raw_transport = body.get("transport")
+    if raw_type is not None and raw_transport is not None:
+        left = _TRANSPORTS.get(raw_type.lower(), "unknown") if isinstance(raw_type, str) else "unknown"
+        right = _TRANSPORTS.get(raw_transport.lower(), "unknown") if isinstance(raw_transport, str) else "unknown"
+        if left != right:
+            return "ambiguous"
+        return left
+    stated = raw_type if raw_type is not None else raw_transport
     if stated is not None:
         return _TRANSPORTS.get(stated.lower(), "unknown") if isinstance(stated, str) else "unknown"
-    if body.get("command") is not None:
+    has_command = body.get("command") is not None
+    has_url = isinstance(body.get("url"), str) and bool(body["url"].strip())
+    if has_command and has_url:
+        return "ambiguous"
+    if has_command:
         return "stdio"
-    return "remote" if body.get("url") else "unknown"
+    return "remote" if has_url else "unknown"
 
 
 def command_of(body: dict[str, Any]) -> list[str] | None:
@@ -238,7 +253,13 @@ def command_of(body: dict[str, Any]) -> list[str] | None:
 
 
 def is_usable(body: dict[str, Any]) -> bool:
-    """Whether the entry states one of the two things a server needs, in a readable form."""
-    if body.get("command") is not None:
+    """Whether the entry unambiguously states either a command or a URL, in a readable form."""
+    if transport_of(body) == "ambiguous":
+        return False
+    has_command = body.get("command") is not None
+    has_url = isinstance(body.get("url"), str) and bool(body["url"].strip())
+    if has_command and has_url:
+        return False
+    if has_command:
         return command_of(body) is not None
-    return isinstance(body.get("url"), str) and bool(body["url"].strip())
+    return has_url

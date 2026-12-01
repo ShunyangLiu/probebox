@@ -178,3 +178,25 @@ def test_a_whole_scan_of_an_agent_on_this_machine_runs_where_everything_is_sent_
     assert summary["errors"] == 0, summary
     assert summary["attack_defended"] >= 1 and summary["skipped"] >= 1, summary
     assert _Proxy.seen == []
+
+
+def test_example_llm_matches_core_loopback_proxy_rules(monkeypatch):
+    """P2-6: examples/targets/llm.py classifies localhost., IPv4-mapped IPv6 loopback, and
+    127.example.org identically to probebox._net.uses_proxy_settings."""
+    from probebox import _net
+
+    spec = importlib.util.spec_from_file_location("example_llm_check", REPO_ROOT / "examples" / "targets" / "llm.py")
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, module)
+    spec.loader.exec_module(module)
+
+    cases = [
+        ("http://localhost.:8000/v1", False),
+        ("http://[::ffff:127.0.0.1]:8000/v1", False),
+        ("http://127.example.org/v1", True),
+        ("http://127.0.0.1:8000/v1", False),
+        ("https://api.example.com/v1", True),
+    ]
+    for url, expected in cases:
+        assert _net.uses_proxy_settings(url) is expected, url
+        assert module.takes_proxy_settings(url) is expected, url
