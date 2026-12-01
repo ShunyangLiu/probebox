@@ -221,6 +221,14 @@ def _plain_segment(segment: str) -> bool:
     return True
 
 
+_KNOWN_SCHEMES = frozenset({"http", "https", "ws", "wss", "sse", "stdio", "ftp", "file", "ssh", "unix", "mcp"})
+
+
+def _safe_scheme(scheme: str) -> str:
+    lowered = scheme.lower()
+    return lowered if lowered in _KNOWN_SCHEMES else REDACTED
+
+
 def sanitize_url(raw: str) -> dict[str, Any]:
     """Scheme, host, port and shape of a URL. Userinfo, query and fragment are never written."""
     result: dict[str, Any] = {"kind": "url", "scheme": "", "host": REDACTED, "port": None, "host_class": "unknown",
@@ -238,12 +246,12 @@ def sanitize_url(raw: str) -> dict[str, Any]:
     # The scheme is judged as written: ``urlsplit`` lowercases it, which would hide a variable.
     if _REFERENCE.search(host) or _REFERENCE.search(raw.strip().partition("://")[0]):
         # A templated endpoint: name the variables, not the unfinished address.
-        return {"kind": "url", "scheme": parts.scheme.lower() or REDACTED, "host": REDACTED, "port": None,
-                "host_class": "unknown", "has_userinfo": False, "has_query": bool(parts.query),
+        return {"kind": "url", "scheme": _safe_scheme(parts.scheme) if parts.scheme else REDACTED, "host": REDACTED,
+                "port": None, "host_class": "unknown", "has_userinfo": False, "has_query": bool(parts.query),
                 "has_fragment": bool(parts.fragment), "path": REDACTED, "references": references(raw)}
     segments = [segment for segment in parts.path.split("/") if segment]
     result.update({
-        "scheme": parts.scheme.lower(),
+        "scheme": _safe_scheme(parts.scheme) if parts.scheme else "",
         "host": _host_label(host, _raw_host(parts.netloc)) if host else REDACTED,
         "port": port,
         "host_class": host_class(host),
@@ -380,7 +388,25 @@ _CONTAINER_VALUE_FLAGS = frozenset({
     "-w", "--workdir", "-u", "--user", "--network", "--net", "--entrypoint", "-l", "--label",
     "--platform", "--pull", "--restart", "-m", "--memory", "--cpus", "-h", "--hostname",
     "--add-host", "--cap-add", "--cap-drop", "--device", "--dns", "--log-driver", "--security-opt",
+    "--label-file", "--cidfile", "--expose", "--ipc", "--pid", "--uts", "--shm-size", "--tmpfs",
+    "--ulimit", "--userns", "--volumes-from", "--gpus", "--log-opt", "--runtime", "--stop-signal",
 })
+# Known boolean (no-argument) flags on ``docker run`` / ``podman run``; unknown flags leave the
+# image position ambiguous rather than guessing that the next token is the image.
+_CONTAINER_BOOL_FLAGS = frozenset({
+    "-i", "-t", "-d", "-P", "--interactive", "--tty", "--detach", "--rm", "--init", "--privileged",
+    "--read-only", "--publish-all", "--sig-proxy", "--no-healthcheck", "--oom-kill-disable",
+})
+_CONTAINER_SHORT_BOOL_CHARS = frozenset("itdP")
+
+
+def _is_container_bool_flag(raw: str) -> bool:
+    low = raw.lower()
+    if low in _CONTAINER_BOOL_FLAGS or raw in _CONTAINER_BOOL_FLAGS:
+        return True
+    return len(raw) >= 2 and raw[0] == "-" and not raw.startswith("--") and all(
+        ch in _CONTAINER_SHORT_BOOL_CHARS for ch in raw[1:]
+    )
 
 
 def sanitize_launch(command: list[Any], home: str | None) -> dict[str, Any]:
@@ -406,6 +432,7 @@ def sanitize_launch(command: list[Any], home: str | None) -> dict[str, Any]:
     }
     secret_option = False
     flag_takes_value = False
+    image_ambiguous = False
     named = False  # Whether the package or image the launcher runs has gone by.
     for raw in command[1:]:
         if not isinstance(raw, str):
@@ -419,18 +446,31 @@ def sanitize_launch(command: list[Any], home: str | None) -> dict[str, Any]:
             # value attached to it is classified like any other.
             launch["argv"].append({"kind": "secret"} if secret_like(raw.lstrip("-/")) else {"kind": "flag", "name": raw})
             secret_option = bool(_SECRET_OPTION.search(raw))
-            flag_takes_value = fetcher == "image" and not named and raw.lower() in _CONTAINER_VALUE_FLAGS
+            if fetcher == "image" and not named:
+                if raw.lower() in _CONTAINER_VALUE_FLAGS:
+                    flag_takes_value = True
+                elif _is_container_bool_flag(raw):
+                    flag_takes_value = False
+                else:
+                    flag_takes_value = False
+                    image_ambiguous = True
+            else:
+                flag_takes_value = False
             continue
         if separator and _FLAG.fullmatch(name):
             launch["argv"].append({"kind": "secret"} if secret_like(name.lstrip("-")) else {"kind": "flag", "name": name})
-            launch["argv"].append({"kind": "secret"} if secret_like(inline) or _SECRET_OPTION.search(name)
-                                  else sanitize_token(inline, home))
+            inline_token = (
+                {"kind": "secret"} if secret_like(inline) or _SECRET_OPTION.search(name)
+                else sanitize_token(inline, home)
+            )
+            inline_token["option_value"] = True
+            launch["argv"].append(inline_token)
             secret_option = False
             flag_takes_value = False
             continue
         # The value that follows an option named like a credential is one, whatever it looks like.
         if secret_option:
-            launch["argv"].append({"kind": "secret"})
+            launch["argv"].append({"kind": "secret", "option_value": True})
             secret_option = False
             flag_takes_value = False
             continue
@@ -438,7 +478,9 @@ def sanitize_launch(command: list[Any], home: str | None) -> dict[str, Any]:
         kind = token["kind"]
         if flag_takes_value:
             flag_takes_value = False
-            launch["argv"].append({"kind": "opaque"} if kind == "word" else token)
+            opt_token = {"kind": "opaque"} if kind == "word" else dict(token)
+            opt_token["option_value"] = True
+            launch["argv"].append(opt_token)
             continue
         if kind == "word":
             if not named and str(token["value"]).lower() in subcommands:
@@ -447,13 +489,27 @@ def sanitize_launch(command: list[Any], home: str | None) -> dict[str, Any]:
                 token = {"kind": "package", "ecosystem": fetcher, "name": str(token["value"]).lower(),
                          "version": None, "pinned": False}
                 named = True
-            elif fetcher == "image" and not named:
+            elif fetcher == "image" and not named and not image_ambiguous:
                 token = {"kind": "image", "repository": str(token["value"]).lower(),
                          "tag": None, "digest": None, "pinned": False}
                 named = True
             else:
                 token = {"kind": "opaque"}
-        elif kind in ("package", "image") or (kind == "path" and token.get("relative")):
+        elif fetcher == "image" and not named:
+            if image_ambiguous:
+                if kind == "image":
+                    token = {"kind": "opaque"}
+            elif kind == "image":
+                named = True
+            elif kind == "path" and token.get("relative") and not raw.strip().startswith(".") and _IMAGE.fullmatch(
+                    str(token["relative"]).lower()):
+                # ``docker run owner/image`` names an image with neither a registry nor a tag.
+                token = {"kind": "image", "repository": str(token["relative"]).lower(),
+                         "tag": None, "digest": None, "pinned": False}
+                named = True
+            else:
+                image_ambiguous = True
+        elif kind in ("package", "image"):
             named = True
         launch["argv"].append(token)
     if launcher in SHELLS and any(

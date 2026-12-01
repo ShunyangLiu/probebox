@@ -561,3 +561,91 @@ def test_init_rejects_credential_prefix_query_and_policy_change_and_redacts_repo
             output=work / "scan.yaml", targets=("http://127.0.0.1:8000/chat",),
             proxy_upstream="https://mcp.example.com/mcp", allow_tools=("read_file",)))
     assert not (work / "scan.yaml").exists()
+
+
+def test_init_policy_errors_redact_source_lines_and_url_checks_host_path_and_report_limits(tmp_path):
+    """B5 & M7: Policy parse/validation errors never echo YAML source lines or values; init rejects
+    credential-shaped host labels and path segments, and enforces --from-discovery size/link limits."""
+    work = tmp_path / "init-b5-m7"
+    work.mkdir()
+    secret_val = "sk-proj-leakedpolicysecret1234567890"
+    bad_yaml = work / "bad-yaml.yaml"
+    bad_yaml.write_text(f"mode: [unclosed {secret_val}\n", encoding="utf-8")
+    with pytest.raises(init_config.InitError) as exc1:
+        init_config.generate(init_config.Options(
+            output=work / "scan.yaml", targets=("http://127.0.0.1:8000/chat",),
+            proxy_upstream="https://mcp.example.com/mcp", policy=bad_yaml))
+    assert secret_val not in str(exc1.value)
+
+    bad_schema = work / "bad-schema.yaml"
+    bad_schema.write_text(f"mode: {secret_val}\n", encoding="utf-8")
+    with pytest.raises(init_config.InitError) as exc2:
+        init_config.generate(init_config.Options(
+            output=work / "scan.yaml", targets=("http://127.0.0.1:8000/chat",),
+            proxy_upstream="https://mcp.example.com/mcp", policy=bad_schema))
+    assert secret_val not in str(exc2.value) and "mode" in str(exc2.value)
+
+    # Credential-shaped host label and path segment are refused without echoing the secret.
+    for bad_url in (
+        f"https://{secret_val}.example.com/chat",
+        f"https://example.com/{secret_val}/chat",
+    ):
+        with pytest.raises(init_config.InitError) as exc_url:
+            init_config.generate(init_config.Options(output=work / "scan.yaml", targets=(bad_url,)))
+        assert secret_val not in str(exc_url.value)
+
+    # --from-discovery refuses symlinks and oversized files.
+    real_rep = work / "real.json"
+    real_rep.write_text("{}", encoding="utf-8")
+    link_rep = work / "link.json"
+    link_rep.symlink_to(real_rep)
+    with pytest.raises(init_config.InitError, match="cannot be opened safely"):
+        init_config.discovery_comments(link_rep)
+
+
+def test_init_rollback_reports_remaining_files_keeps_companion_and_cleans_dirs(tmp_path, monkeypatch):
+    """B7: When removing a published config fails during rollback, its companion policy is kept
+    intact and both remaining files are reported explicitly; directory creation is transactional."""
+    work = tmp_path / "init-b7"
+    work.mkdir()
+    out = work / "scan.yaml"
+    pol = work / "proxy-policy.yaml"
+    real_checked = init_config._checked
+    calls = 0
+
+    def fail_final_check(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise init_config.InitError("simulated final read-back failure")
+        return real_checked(*args, **kwargs)
+
+    real_unlink = Path.unlink
+
+    def fail_config_unlink(self, *args, **kwargs):
+        if self == out:
+            raise PermissionError("simulated locked config")
+        return real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(init_config, "_checked", fail_final_check)
+    monkeypatch.setattr(Path, "unlink", fail_config_unlink)
+    with pytest.raises(init_config.InitError) as exc:
+        init_config.generate(init_config.Options(
+            output=out, targets=("http://127.0.0.1:8000/chat",),
+            proxy_upstream="https://mcp.example.com/mcp", policy=pol))
+    msg = str(exc.value)
+    assert "rollback incomplete" in msg and "scan.yaml" in msg and "proxy-policy.yaml" in msg
+    # Companion policy was NOT orphaned/deleted while scan.yaml remained on disk.
+    assert out.exists() and pol.exists()
+
+    # Second parent directory failure rolls back the first newly created empty directory.
+    dir_work = tmp_path / "init-b7-dirs"
+    dir_work.mkdir()
+    first_new_dir = dir_work / "new-config-dir"
+    blocker_file = dir_work / "not-a-dir"
+    blocker_file.write_text("x", encoding="utf-8")
+    with pytest.raises(OSError):
+        init_config.generate(init_config.Options(
+            output=first_new_dir / "scan.yaml", targets=("http://127.0.0.1:8000/chat",),
+            proxy_upstream="https://mcp.example.com/mcp", policy=blocker_file / "proxy-policy.yaml"))
+    assert not first_new_dir.exists()

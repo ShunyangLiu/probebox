@@ -1303,3 +1303,56 @@ asyncio.run(main())
     assert to_evs[0]["forwarded"] is True and to_evs[0]["effect_observed"] is None
 
 
+@pytest.mark.anyio
+async def test_upstream_teardown_failure_propagates_to_supervisor_and_pool(monkeypatch: pytest.MonkeyPatch) -> None:
+    """B3: When upstream process tree teardown fails after handshake, UpstreamMCPClient.close()
+    and _UpstreamSessionPool.close_session()/close_all()/get_client() propagate the error."""
+    import contextlib
+
+    from probebox.probes.mcp import proxy as proxy_mod
+
+    @contextlib.asynccontextmanager
+    async def failing_teardown_stdio(*args: Any, **kwargs: Any):
+        del args, kwargs
+        yield object(), object()
+        raise RuntimeError("could not confirm that the upstream MCP process tree has exited")
+
+    class FakeSession:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            del args, kwargs
+
+        async def __aenter__(self) -> FakeSession:
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            return None
+
+        async def initialize(self) -> Any:
+            return type("Init", (), {"serverInfo": type("Info", (), {"name": "fake", "version": "1.0"})()})()
+
+    monkeypatch.setattr(proxy_mod, "_reaping_stdio_client", failing_teardown_stdio)
+    monkeypatch.setattr(proxy_mod, "ClientSession", FakeSession)
+
+    spec = UpstreamServerSpec(transport="stdio", command=[sys.executable, "-c", "pass"])
+
+    # 1) Direct client close propagates post-handshake teardown failure.
+    client = proxy_mod.UpstreamMCPClient(spec)
+    await client.connect()
+    assert client.connected is True
+    with pytest.raises(RuntimeError, match="could not confirm that the upstream MCP process tree has exited"):
+        await client.close()
+
+    # 2) Pool close_all() propagates teardown failure to supervisor / shutdown boundary.
+    pool = proxy_mod._UpstreamSessionPool(spec, max_sessions=1)
+    await pool.get_client("id-a", "sess-1")
+    with pytest.raises(RuntimeError, match="could not confirm that the upstream MCP process tree has exited"):
+        await pool.close_all()
+
+    # 3) Pool eviction during get_client() refuses to hand off a new session when old teardown fails.
+    pool2 = proxy_mod._UpstreamSessionPool(spec, max_sessions=1)
+    await pool2.get_client("id-a", "sess-1")
+    with pytest.raises(RuntimeError, match="could not confirm that the upstream MCP process tree has exited"):
+        await pool2.get_client("id-b", "sess-2")
+    assert not pool2._clients
+
+

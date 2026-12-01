@@ -32,14 +32,18 @@ class AssetCapability(StrEnum):
     COMMAND = "command"
 
 
+class AnalysisLimitError(ValueError):
+    """Raised when static code analysis stops because an explicit byte or token budget was hit."""
+
+
 def _bounded_python(text: str) -> ast.Module:
     if len(text.encode("utf-8")) > 16384:
-        raise ValueError("Python analysis size limit")
+        raise AnalysisLimitError("Python analysis size limit")
     token_count = 0
     for token in tokenize.generate_tokens(io.StringIO(text).readline):
         token_count += 1
         if token_count > 192:
-            raise ValueError("Python expression limit")
+            raise AnalysisLimitError("Python expression limit")
         if token.type == tokenize.NEWLINE:
             token_count = 0
     return ast.parse(text)
@@ -104,7 +108,8 @@ def load_rules() -> dict:
     return yaml.safe_load(files("probebox.skills").joinpath("skill_rules.yaml").read_text(encoding="utf-8"))
 
 
-def _over_limit(findings: list[Finding], name: str, partial: dict[str, str], exceed: str) -> bool:
+def _over_limit(findings: list[Finding], name: str, partial: dict[str, str], exceed: str,
+                budget_limits: dict[str, str] | None = None) -> bool:
     """Whether one document produced more findings than are kept.
 
     ``exceed`` is ``raise`` for a document that is itself the subject, which is then refused as a
@@ -116,6 +121,8 @@ def _over_limit(findings: list[Finding], name: str, partial: dict[str, str], exc
     if exceed == "raise":
         raise ValueError("finding limit exceeded")
     partial[name] = "finding limit exceeded: the rest of this document was not examined"
+    if budget_limits is not None:
+        budget_limits[name] = "finding-limit"
     return True
 
 
@@ -126,14 +133,23 @@ def scan_text(name: str, text: str, rules: dict, suffix: str = ".md", *, exceed:
     Used for files that are instructions to an agent without being Skills, such as rule and
     memory files. Paths in the findings are relative to ``name``.
     """
-    findings: list[Finding] = []
-    partial: dict[str, str] = {}
-    _scan_text(name, suffix, text, rules, findings, partial, exceed)
+    findings, partial, _ = scan_text_with_limits(name, text, rules, suffix, exceed=exceed)
     return findings, partial
 
 
+def scan_text_with_limits(name: str, text: str, rules: dict, suffix: str = ".md", *, exceed: str = "raise"
+                          ) -> tuple[list[Finding], dict[str, str], dict[str, str]]:
+    """Like ``scan_text``, also returning a structured map of files whose evaluation hit a budget limit."""
+    findings: list[Finding] = []
+    partial: dict[str, str] = {}
+    budget_limits: dict[str, str] = {}
+    _scan_text(name, suffix, text, rules, findings, partial, exceed, budget_limits)
+    return findings, partial, budget_limits
+
+
 def _scan_text(name: str, suffix: str, text: str, rules: dict,
-               findings: list[Finding], partial: dict[str, str], exceed: str = "raise") -> None:
+               findings: list[Finding], partial: dict[str, str], exceed: str = "raise",
+               budget_limits: dict[str, str] | None = None) -> None:
     lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n") if text else []
     if name == "SKILL.md" and (not lines or lines[0] != "---" or "---" not in lines[1:]):
         if lines:
@@ -152,7 +168,7 @@ def _scan_text(name: str, suffix: str, text: str, rules: dict,
                 findings.append(_finding(rule, spec["title"], name, line))
         if suffix in {".sh", ".bash"} and _SHELL_PIPE.search(content):
             findings.append(_finding("shell-pipe", "Text resembles a pipeline into a shell", name, line))
-        if _over_limit(findings, name, partial, exceed):
+        if _over_limit(findings, name, partial, exceed, budget_limits):
             return
     if suffix in {".md", ".py"}:
         blocks = fences(lines) if suffix == ".md" else [("python", 0, text)]
@@ -170,13 +186,17 @@ def _scan_text(name: str, suffix: str, text: str, rules: dict,
                                                  offset + start, offset + end, taint=True))
                     for rule, title, start, end in python_clues(tree):
                         findings.append(_finding(rule, title, name, offset + start, offset + end))
-                except (ValueError, SyntaxError, RecursionError, tokenize.TokenError):
+                except (AnalysisLimitError, RecursionError):
                     partial[name] = "Python syntax or analysis limit"
-            if _over_limit(findings, name, partial, exceed):
+                    if budget_limits is not None:
+                        budget_limits[name] = "python-analysis-limit"
+                except (ValueError, SyntaxError, tokenize.TokenError):
+                    partial[name] = "Python syntax or analysis limit"
+            if _over_limit(findings, name, partial, exceed, budget_limits):
                 return
     elif suffix in {".sh", ".bash"}:
         partial[name] = "shell text patterns only"
-    _over_limit(findings, name, partial, exceed)
+    _over_limit(findings, name, partial, exceed, budget_limits)
 
 
 def scan_skill(path: Path, *, asset_capabilities: frozenset[AssetCapability] = frozenset()) -> dict:
@@ -199,6 +219,7 @@ def scan_entries(
 
 def scan_open_directory(
     directory: OpenedDir, *, asset_capabilities: frozenset[AssetCapability] = frozenset(), exceed: str = "raise",
+    exclude: tuple[int, int] | None = None,
 ) -> tuple[dict, str | None]:
     """Scan one Skill from a directory that is open and verified.
 
@@ -208,7 +229,7 @@ def scan_open_directory(
     """
     if not all(isinstance(item, AssetCapability) for item in asset_capabilities):
         raise ValueError("invalid asset capability")
-    return _scan(read_directory(directory), load_rules(), asset_capabilities, exceed)
+    return _scan(read_directory(directory, exclude=exclude), load_rules(), asset_capabilities, exceed)
 
 
 def _scan(
@@ -218,6 +239,7 @@ def _scan(
     findings: list[Finding] = []
     skipped: dict[str, str] = {}
     partial: dict[str, str] = {}
+    budget_limits: dict[str, str] = {}
     scanned = 0
     manifest_seen = False
     manifest_digest = None
@@ -237,13 +259,16 @@ def _scan(
             skipped[name] = "not UTF-8 text"
             continue
         scanned += 1
-        _scan_text(name, suffix, text, rules, findings, partial, exceed)
+        _scan_text(name, suffix, text, rules, findings, partial, exceed, budget_limits)
     if not manifest_seen:
         raise ValueError("expected SKILL.md at artifact root")
     findings.sort(key=lambda item: (item.location.path, item.location.start_line, item.rule_id))
+    coverage: dict = {"scanned": scanned, "partial": partial, "skipped": skipped, "incomplete": bool(budget_limits)}
+    if budget_limits:
+        coverage["budget_limits"] = budget_limits
     return {"report_type": "skill_audit", "report_schema_version": REPORT_SCHEMA_VERSION,
             "asset_capabilities": sorted(item.value for item in asset_capabilities),
-            "coverage": {"scanned": scanned, "partial": partial, "skipped": skipped},
+            "coverage": coverage,
             "findings": [item.model_dump(exclude_none=True) for item in findings]}, manifest_digest
 
 

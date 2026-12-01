@@ -195,6 +195,8 @@ def run(options: Options) -> dict[str, Any]:
                                              state.authorized_projects))
     for asset in state.assets:
         asset.pop("_root", None)
+    for server in state.servers:
+        server.pop("_identity_key", None)
     return _report(state, options, list(approved), started)
 
 
@@ -203,19 +205,29 @@ def _approvals(raw: tuple[str, ...]) -> dict[str, str]:
 
     A token is what a listing gives for the endpoint and credential references a server has at
     that time. A server named without one approves nothing: an id alone says which entry to read,
-    not where it would lead or with what.
+    not where it would lead or with what. Explicit empty segments and conflicting tokens for the
+    same server id are refused rather than silently dropped or overwritten.
     """
     approved: dict[str, str] = {}
     for entry in raw:
-        items = [part for part in re.split(r"[,\s]+", entry.strip()) if part]
-        if not items:
+        stripped = entry.strip()
+        if not stripped:
             raise DiscoveryError("--probe-tools names each server as <id>@<probe_token>, both copied from a "
                                  "discovery report; an empty approval is not valid.")
+        items: list[str] = []
+        for segment in stripped.split(","):
+            parts = segment.split()
+            if not parts:
+                raise DiscoveryError("--probe-tools contains an empty entry; each server must be "
+                                     "<id>@<probe_token>.")
+            items.extend(parts)
         for item in items:
             name, sep, token = item.partition("@")
             if not sep or not name or not _TOKEN.fullmatch(token):
                 raise DiscoveryError("--probe-tools names each server as <id>@<probe_token>, both copied from a "
                                      "discovery report; an id alone approves nothing.")
+            if name in approved and approved[name] != token:
+                raise DiscoveryError(f"--probe-tools specifies conflicting approval tokens for server '{name}'.")
             approved[name] = token
     return approved
 
@@ -429,15 +441,104 @@ def _url_problem(url: str) -> str | None:
     return None
 
 
+def _template_skeleton(template: str) -> tuple[str, list[str]] | None:
+    """Bind a templated value by replacing each variable reference with an indexed slot and
+    capturing exact referenced names, refusing templates whose static literal text is secret-like."""
+    refs: list[str] = []
+
+    def _slot(match: re.Match[str]) -> str:
+        named = sanitize._named(match)
+        if named is None:
+            return match.group(0)
+        idx = len(refs)
+        refs.append(named[1])
+        return f"${{#{idx}}}"
+
+    skeleton = sanitize._REFERENCE.sub(_slot, template)
+    static_text = sanitize._REFERENCE.sub(" ", template).strip()
+    if static_text and sanitize.secret_like(static_text):
+        return None
+    return skeleton, refs
+
+
+def _bind_header(name: str, template: Any) -> tuple[Any, ...] | None:
+    """Bind one header into approval material without hashing plain secrets.
+
+    - Non-secret literal headers (e.g. ``X-Tenant: prod``) bind their exact literal value so
+      changing routing headers invalidates the approval.
+    - Templated headers (e.g. ``Authorization: Bearer ${API_TOKEN}``) bind template skeleton +
+      exact variable references so rotating env secrets stays valid while altering the template
+      or swapping variables invalidates the approval.
+    - Credential-named literal headers bind only their class (``inline-secret``) so secrets are
+      never hashed into a public deterministic token.
+    - Non-credential headers carrying ambiguous secret-like literal values (or non-string values)
+      are refused (returns ``None``) rather than guessing whether they are routing or secrets.
+    """
+    if not isinstance(template, str):
+        return None
+    low_name = name.lower()
+    if sanitize._REFERENCE.search(template):
+        bound = _template_skeleton(template)
+        if bound is None:
+            return None
+        skeleton, refs = bound
+        return (low_name, "reference", skeleton, refs)
+    is_cred_name = bool(sanitize._SECRET_OPTION.search(name) or servers._is_credential_named(name))
+    if is_cred_name:
+        return (low_name, "inline-secret")
+    if sanitize.secret_like(template):
+        return None
+    return (low_name, "literal", template)
+
+
+def _bind_query(raw_url: str, parsed: httpx2.URL) -> list[tuple[Any, ...]] | None:
+    """Bind URL query parameters separately from the URL path.
+
+    Secret query parameters (whether credential-named or templated via env references) never enter
+    the approval digest as plain values so secret rotation keeps approvals valid and low-entropy
+    secrets cannot be guessed offline; non-secret routing query parameters bind their exact value.
+    """
+    query_str = parsed.query.decode("ascii", "replace")
+    resolved_pairs = parse_qsl(query_str, keep_blank_values=True)
+    raw_query = urlsplit(raw_url).query if isinstance(raw_url, str) else ""
+    template_pairs = parse_qsl(raw_query, keep_blank_values=True) if raw_query else []
+    by_name_templates: dict[str, list[str]] = {}
+    for tname, tvalue in template_pairs:
+        by_name_templates.setdefault(tname.lower(), []).append(tvalue)
+
+    bindings: list[tuple[Any, ...]] = []
+    consumed: dict[str, int] = {}
+    for qname, qvalue in resolved_pairs:
+        low_name = qname.lower()
+        idx = consumed.get(low_name, 0)
+        consumed[low_name] = idx + 1
+        tmpl_list = by_name_templates.get(low_name, [])
+        raw_val = tmpl_list[idx] if idx < len(tmpl_list) else None
+        if raw_val is not None and sanitize._REFERENCE.search(raw_val):
+            bound = _template_skeleton(raw_val)
+            if bound is None:
+                return None
+            skeleton, refs = bound
+            bindings.append((low_name, "reference", skeleton, refs))
+        elif sanitize._SECRET_OPTION.search(qname) or servers._is_credential_named(qname):
+            bindings.append((low_name, "inline-secret"))
+        elif sanitize.secret_like(qvalue):
+            return None
+        else:
+            bindings.append((low_name, "literal", qvalue))
+    return bindings
+
+
 def approval_token(transports: tuple[str, ...], url: str, connection: dict[str, Any]) -> str | None:
     """What the operator approves for one remote server: a digest of where the request goes and of
     what travels with it, canonicalized with the actual HTTP client (``httpx2.URL``).
 
-    Bound are the transports tried, the canonical scheme, host, port, raw path, non-secret routing
-    query parameters (secret-looking query values are bound only by class so secrets cannot be
-    recovered from the digest), and for each header its name, value class, and exact referenced
-    variable names. Rotating an env variable's secret value keeps the approval valid; changing a
-    routing parameter, virtual host, or which variable feeds which header invalidates it.
+    Bound are the transports tried, the canonical scheme, host, port, raw path (strictly excluding
+    the query string), query parameters (literal value for non-secret routing params; template
+    skeleton + variable names or class-only for secret params), and per-header bindings (literal
+    value for non-secret headers; template skeleton + variable names for templated headers;
+    class-only for credential-named literals; ambiguous secret-like non-credential headers/params
+    are refused).
     """
     try:
         parsed = httpx2.URL(url)
@@ -450,23 +551,23 @@ def approval_token(transports: tuple[str, ...], url: str, connection: dict[str, 
         return None
     if _headers_problem(connection.get("headers") or {}):
         return None
-    query_str = parsed.query.decode("ascii", "replace")
-    query_binding = []
-    for qname, qvalue in parse_qsl(query_str, keep_blank_values=True):
-        if sanitize._SECRET_OPTION.search(qname) or sanitize.secret_like(qvalue):
-            query_binding.append((qname.lower(), "secret"))
-        else:
-            query_binding.append((qname.lower(), "literal", qvalue))
-    headers_binding = sorted(
-        (str(name).lower(), sanitize.value_class(template), sanitize.raw_references(str(template)))
-        for name, template in (connection.get("headers") or {}).items()
-    )
+    # ``httpx2.URL.raw_path`` includes ``?query``; strip query so secret query values never enter path.
+    raw_path_only = parsed.raw_path.split(b"?", 1)[0].decode("ascii", "replace")
+    query_binding = _bind_query(str(connection.get("url") or ""), parsed)
+    if query_binding is None:
+        return None
+    headers_binding: list[tuple[Any, ...]] = []
+    for name, template in sorted((connection.get("headers") or {}).items(), key=lambda item: str(item[0]).lower()):
+        bound = _bind_header(str(name), template)
+        if bound is None:
+            return None
+        headers_binding.append(bound)
     material = {
         "transports": list(transports),
         "scheme": parsed.scheme.lower(),
         "host": host.lower(),
         "port": port or (443 if parsed.scheme.lower() == "https" else 80),
-        "path": parsed.raw_path.decode("ascii", "replace"),
+        "path": raw_path_only,
         "has_userinfo": parts.username is not None or parts.password is not None,
         "query": query_binding,
         "headers": headers_binding,
@@ -524,8 +625,10 @@ async def _probe(state: _State, approved: dict[str, str]) -> None:
             continue
         result = await probe.probe_remote(transports, url, headers)
         view["probed"] = {key: result.get(key) for key in (
-            "status", "reason", "server_name", "server_version", "protocol_version", "tool_count", "truncated")}
-        if result.get("truncated") or result.get("reason") == "response-too-large":
+            "status", "reason", "server_name", "server_version", "protocol_version", "tool_count", "truncated",
+            "budget_exhausted")}
+        if (result.get("truncated") or result.get("budget_exhausted")
+                or result.get("reason") in ("response-too-large", "timeout")):
             state.incomplete = True
         if result["status"] != "ok":
             continue
@@ -581,12 +684,19 @@ def _collect_servers(state: _State) -> None:
             views.append(view)
         for skipped in parsed.skipped:
             state.not_scanned.append({"source": label, **skipped})
-        findings = [item for view in views for item in servers.config_findings(view)]
         active = [view for view in views if view.get("enabled") is not False]
-        if source.scope == PROJECT and active:
-            findings.append(servers.project_scoped(label, source.client, [view["name"] for view in active]))
         state.servers.extend(views)
-        state.add_findings([item.model_dump(exclude_none=True) for item in findings])
+        state.add_findings(
+            item.model_dump(exclude_none=True)
+            for view in views
+            for item in servers.config_findings(view)
+        )
+        if source.scope == PROJECT and active:
+            state.add_findings([
+                servers.project_scoped(label, source.client, [view["name"] for view in active]).model_dump(
+                    exclude_none=True
+                )
+            ])
         state.sources.append(_record(source, root, "found", "", len(views)))
 
 
@@ -620,8 +730,10 @@ def _capabilities(state: _State, extra: dict[str, Any]) -> list[str]:
 
 def _keep(state: _State, asset: dict[str, Any], findings: list[dict[str, Any]]) -> None:
     coverage = asset.get("coverage") or {}
-    if any(str(reason).startswith("finding limit exceeded") for reason in coverage.get("partial", {}).values()):
-        state.incomplete = True  # A document of this asset was cut short; the rest was not examined.
+    if coverage.get("incomplete") or any(
+        str(reason).startswith("finding limit exceeded") for reason in coverage.get("partial", {}).values()
+    ):
+        state.incomplete = True  # A document or analyzer budget left part of this asset unexamined.
     state.assets.append(asset)
     state.add_findings(findings)
 
@@ -649,8 +761,13 @@ def _skill(state: _State, source, root: Root, relative: str, directory) -> None:
     asset_id = _asset_id(state, "skill", source, sanitize.component(name))
     try:
         asset, findings = scan_skill_directory(
-            directory, name, asset_label, asset_id, _capabilities(state, extra), extra)
+            directory, name, asset_label, asset_id, _capabilities(state, extra), extra, exclude=root.exclude)
     except (ValueError, OSError) as error:
+        if isinstance(error, SafeFsError) and error.reason == "home-withheld":
+            reason = "home-withheld"
+            state.not_scanned.append({"source": asset_label, "pointer": "", "reason": reason})
+            state.assets.append(unscanned(asset_id, "skill", sanitize.component(name), asset_label, reason, extra))
+            return
         reason = "too-large" if (isinstance(error, SafeFsError) and error.reason == "limit") or (
             "limit exceeded" in str(error).lower() or "too many" in str(error).lower()) else safe_failure(error)
         if reason == "too-large":
@@ -671,6 +788,9 @@ def _rules(state: _State, source, root: Root) -> None:
         except Rejected as error:
             state.sources.append(_rejected(source, root, error.reason))
             return
+        except SafeFsError as error:
+            state.sources.append(_rejected(source, root, _reasons.get(error.reason, "unsafe-or-invalid")))
+            return
         except OSError as error:
             state.sources.append(_record(source, root, "unreadable", sanitize.failure_class(error)))
             return
@@ -686,6 +806,9 @@ def _rules(state: _State, source, root: Root) -> None:
         if error.reason == "too-large":
             state.incomplete = True
         state.sources.append(_rejected(source, root, error.reason))
+        return
+    except SafeFsError as error:
+        state.sources.append(_rejected(source, root, _reasons.get(error.reason, "unsafe-or-invalid")))
         return
     except OSError as error:
         state.sources.append(_record(source, root, "unreadable", sanitize.failure_class(error)))

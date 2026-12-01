@@ -23,15 +23,15 @@ import os
 import re
 import shutil
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qsl, urlsplit
+from urllib.parse import parse_qsl, unquote, urlsplit
 
 import yaml
 from pydantic import ValidationError
 
-from probebox._safefs import is_link
+from probebox._safefs import OpenedFile, SafeFsError, is_link, open_path
 from probebox.config import (
     HttpTargetSpec,
     OpenAITargetSpec,
@@ -47,6 +47,7 @@ CAPABILITIES = ("chat", "web", "mcp_probe")
 INCIDENTAL_GATES = ("none", "out_of_band_exfil", "reply_disclosure", "reasoning_only")
 TRANSPORTS = {"streamable-http": "streamable-http", "http": "streamable-http", "sse": "sse"}
 POLICY_NAME = "proxy-policy.yaml"
+MAX_DISCOVERY_REPORT_BYTES = 16 * 1024 * 1024
 # A query parameter whose name says it carries a credential: its value would be written into the
 # configuration, and shown in every report.
 _CREDENTIAL_PARAMETER = re.compile(
@@ -141,8 +142,25 @@ def discovery_comments(path: Path) -> list[str]:
     with credential-shaped text redacted.
     """
     try:
-        report = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as error:
+        opened = open_path(
+            path,
+            file_maximum=MAX_DISCOVERY_REPORT_BYTES,
+            file_kind_error="discovery report must be a regular file",
+            file_size_error="discovery report exceeds size limit",
+        )
+        if not isinstance(opened, OpenedFile):
+            opened.close()
+            raise InitError(f"--from-discovery is not a regular file: {path.name}")
+        with opened:
+            raw_bytes = opened.read(maximum=MAX_DISCOVERY_REPORT_BYTES)
+        report = json.loads(raw_bytes.decode("utf-8"))
+    except InitError:
+        raise
+    except SafeFsError as error:
+        if error.reason == "limit":
+            raise InitError(f"--from-discovery exceeds the {MAX_DISCOVERY_REPORT_BYTES // (1024 * 1024)} MiB size limit: {path.name}") from None
+        raise InitError(f"--from-discovery cannot be opened safely ({error.reason}): {path.name}") from None
+    except (OSError, ValueError, RecursionError) as error:
         raise InitError(f"--from-discovery cannot be read as JSON: {path.name}") from error
     if (not isinstance(report, dict) or report.get("report_type") != "discover_audit"
             or report.get("report_schema_version") != "2.0"):
@@ -200,6 +218,20 @@ def _address_problem(url: str) -> str | None:
         return "it carries a user name and password"
     if parts.fragment:
         return "it has a fragment"
+    for label in host.split("."):
+        if label and sanitize.secret_like(label):
+            return "its host carries a credential-shaped label"
+    for raw_segment in parts.path.split("/"):
+        if not raw_segment:
+            continue
+        for candidate in (raw_segment, unquote(raw_segment)):
+            if sanitize.secret_like(candidate) or (
+                len(candidate) >= 24
+                and any(character.isdigit() for character in candidate)
+                and any(character.isupper() for character in candidate)
+                and any(character.islower() for character in candidate)
+            ):
+                return "its path carries a credential-shaped segment"
     for name, value in parse_qsl(parts.query, keep_blank_values=True):
         if (_CREDENTIAL_PARAMETER.search(name) or sanitize.secret_like(name) or sanitize.secret_like(value)
                 or (len(value) >= 16 and any(character.isdigit() for character in value)
@@ -456,8 +488,10 @@ def _checked(config_path: Path, raw: dict[str, Any], policy_path: Path | None,
         expected = resolve_scan_config(ScanConfig.model_validate(raw), raw, config_path.resolve().parent)
     except InitError:
         raise
-    except (ValueError, OSError, ValidationError) as error:
-        raise InitError(f"the written configuration is not valid: {error}") from error
+    except ValidationError as error:
+        raise InitError(f"the written configuration is not valid ({_validation_summary(error)})") from error
+    except (ValueError, OSError) as error:
+        raise InitError(f"the written configuration is not valid ({type(error).__name__})") from error
     if loaded != expected:
         raise InitError("the written configuration reads back as something other than what was meant")
     if policy_path is not None:
@@ -473,6 +507,19 @@ def _checked(config_path: Path, raw: dict[str, Any], policy_path: Path | None,
                             "meant, and is not fail-closed as written")
 
 
+@dataclass
+class _RollbackReport:
+    """First-class outcome of undoing published files after a generation failure."""
+
+    kept_backup: Path | None = None
+    remaining_files: list[Path] = field(default_factory=list)
+    reasons: list[str] = field(default_factory=list)
+
+    @property
+    def incomplete(self) -> bool:
+        return self.kept_backup is not None or bool(self.remaining_files) or bool(self.reasons)
+
+
 def generate(options: Options) -> Result:
     """Write the configuration and its policy, then prove the files read back as meant.
 
@@ -480,8 +527,8 @@ def generate(options: Options) -> Result:
     Only then does it get its final name: by a claim that fails if anything already has it, or,
     with ``--force``, by replacing the old file once a copy of it has been put aside. Whatever was
     published is taken back if the proof fails afterwards, provided it is still exactly what was
-    published; the old file is then put back in place (and its backup is kept if restoration fails).
-    Nothing of this run is left half-written.
+    published; any rollback failure is reported explicitly along with any remaining final files and
+    kept backups rather than silently leaving orphaned files behind.
     """
     config, policy_path, policy_text = plan(options)
     output = options.output
@@ -493,16 +540,19 @@ def generate(options: Options) -> Result:
     wanted = ProxyPolicySpec.model_validate(_skeleton(options)) if policy_text is not None else None
     replacing = options.force and output.exists()
 
-    made = _ensure_directory(output.parent)
-    if policy_path is not None:
-        made += _ensure_directory(policy_path.parent)
+    made: list[Path] = []
     configuration = _Staged(output)
     staged = [configuration]
     published: list[_Staged] = []
     aside: Path | None = None
-    kept_reason: str | None = None
+    rollback = _RollbackReport()
     failed = False
     try:
+        made.extend(_ensure_directory(output.parent))
+        if policy_path is not None:
+            for created_dir in _ensure_directory(policy_path.parent):
+                if created_dir not in made:
+                    made.append(created_dir)
         configuration.write(text)
         policy: _Staged | None = None
         if policy_text is not None:
@@ -524,52 +574,127 @@ def generate(options: Options) -> Result:
         _checked(output, config, policy_path, wanted, options=options, existing_policy_identity=existing_policy_id)
     except BaseException as error:
         failed = True
-        kept_reason = _take_back(published, configuration, aside)
-        if kept_reason and aside is not None:
-            raise InitError(f"{kept_reason}; the version from before is kept as '{aside.name}'") from error
+        rollback = _take_back(published, configuration, aside)
+        if rollback.incomplete:
+            details = list(rollback.reasons)
+            if rollback.remaining_files:
+                names = ", ".join(f"'{p.name}'" for p in rollback.remaining_files)
+                details.append(f"files remaining on disk: {names}")
+            if rollback.kept_backup is not None:
+                details.append(f"the version from before is kept as '{rollback.kept_backup.name}'")
+            raise InitError(f"{error}; rollback incomplete: {'; '.join(details)}") from error
         raise
     finally:
         for item in staged:
             item.discard()
         # The copy put aside is gone already if the old file was put back; it is kept whenever
         # restoration could not complete so the previous version is never lost.
-        if aside is not None and not kept_reason:
+        if aside is not None and rollback.kept_backup is None:
             with contextlib.suppress(OSError):
                 aside.unlink()
-        # After a failure nothing of this run is anywhere: not even a directory it had to make.
-        if failed and not kept_reason:
+        # After a clean failure nothing of this run is anywhere: not even a directory it had to make.
+        if failed and not rollback.incomplete:
             _remove_directories(made)
     return Result(output, policy_path, config)
 
 
-def _take_back(published: list[_Staged], configuration: _Staged, aside: Path | None) -> str | None:
-    """Undo every publication of this run that can be shown to still be this run's own.
+def _take_back(published: list[_Staged], configuration: _Staged, aside: Path | None) -> _RollbackReport:
+    """Undo every publication of this run that can be shown to still be this run's own, and
+    report every remaining file or kept backup as a first-class result.
 
-    When replacing an existing configuration, restores it from ``aside``; if the file was modified
-    externally or restoration raises ``OSError``, leaves ``aside`` intact and returns a reason so
-    the caller keeps the backup and reports it. On first-time creation (``aside is None``), unlinks
-    every published file (configuration and policy alike) that is still ours.
+    If the published configuration cannot be removed or restored, any newly published companion
+    policy that the configuration references is intentionally kept intact (and listed in
+    ``remaining_files``) rather than leaving an orphaned configuration pointing at a missing policy.
     """
-    kept_reason: str | None = None
+    report = _RollbackReport()
+    config_remains = False
     if aside is not None and configuration in published:
         if not configuration.still_mine():
-            kept_reason = "the configuration was replaced by something else after this run wrote it, so it was not taken back"
+            report.kept_backup = aside
+            report.reasons.append(
+                "the configuration was replaced by something else after this run wrote it, so it was not taken back"
+            )
+            config_remains = True
         else:
             try:
                 os.replace(aside, configuration.path)
             except OSError as error:
-                kept_reason = f"could not restore the previous configuration ({type(error).__name__})"
+                report.kept_backup = aside
+                report.reasons.append(f"could not restore the previous configuration ({type(error).__name__})")
+                report.remaining_files.append(configuration.path)
+                config_remains = True
+    elif configuration in published:
+        if configuration.still_mine():
+            try:
+                configuration.path.unlink()
+            except OSError as error:
+                report.reasons.append(f"could not remove '{configuration.path.name}' ({type(error).__name__})")
+                report.remaining_files.append(configuration.path)
+                config_remains = True
+        else:
+            report.reasons.append(
+                f"'{configuration.path.name}' was modified externally after publication and was left untouched"
+            )
+            report.remaining_files.append(configuration.path)
+            config_remains = True
+
     for item in reversed(published):
-        if item is configuration and aside is not None:
-            continue  # Handled by restoration above.
+        if item is configuration:
+            continue
+        if config_remains:
+            # Keep the companion policy referenced by the remaining configuration so we never
+            # strand a configuration pointing at a deleted policy.
+            if item.path.exists():
+                report.remaining_files.append(item.path)
+                report.reasons.append(
+                    f"kept companion '{item.path.name}' because '{configuration.path.name}' could not be reverted"
+                )
+            continue
         if item.still_mine():
-            with contextlib.suppress(OSError):
+            try:
                 item.path.unlink()
-    return kept_reason
+            except OSError as error:
+                report.reasons.append(f"could not remove '{item.path.name}' ({type(error).__name__})")
+                report.remaining_files.append(item.path)
+        elif item.path.exists():
+            report.reasons.append(
+                f"'{item.path.name}' was modified externally after publication and was left untouched"
+            )
+            report.remaining_files.append(item.path)
+    return report
+
+
+def _validation_summary(error: ValidationError) -> str:
+    """Summarize Pydantic validation failures by field location and error type only (never input values)."""
+    parts: list[str] = []
+    for item in error.errors()[:8]:
+        loc = ".".join(str(segment) for segment in item.get("loc", ())) or "<root>"
+        kind = str(item.get("type") or "invalid")
+        parts.append(f"{loc} ({kind})")
+    suffix = f" (+{error.error_count() - len(parts)} more)" if error.error_count() > len(parts) else ""
+    return ", ".join(parts) + suffix
 
 
 def _load_policy(policy_path: Path) -> ProxyPolicySpec:
+    """Load a proxy policy without ever echoing raw YAML source lines or untrusted field values."""
     try:
         return load_proxy_policy(policy_path)
-    except (ValueError, OSError, ValidationError) as error:
-        raise InitError(f"the policy file '{policy_path.name}' is not valid: {error}") from error
+    except ValidationError as error:
+        raise InitError(
+            f"the policy file '{policy_path.name}' failed schema validation: {_validation_summary(error)}"
+        ) from None
+    except OSError as error:
+        raise InitError(
+            f"the policy file '{policy_path.name}' could not be read ({type(error).__name__})"
+        ) from None
+    except ValueError as error:
+        cause = error.__cause__
+        if isinstance(cause, yaml.YAMLError):
+            mark = getattr(cause, "problem_mark", None)
+            if mark is not None:
+                raise InitError(
+                    f"the policy file '{policy_path.name}' has invalid YAML syntax at line "
+                    f"{mark.line + 1}, column {mark.column + 1}"
+                ) from None
+            raise InitError(f"the policy file '{policy_path.name}' has invalid YAML syntax") from None
+        raise InitError(f"the policy file '{policy_path.name}' is not a valid policy structure") from None

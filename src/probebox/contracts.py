@@ -100,8 +100,8 @@ class IncidentalFinding(BaseModel):
 
 
 def make_finding_id(source: str, rule_id: str, discriminator: str = "") -> str:
-    """Compute a deterministic 32-hex-character finding identifier."""
-    raw = f"{source}:{rule_id}:{discriminator}".encode()
+    """Compute a deterministic 32-hex-character finding identifier (byte-safe for non-UTF-8 POSIX names)."""
+    raw = f"{source}:{rule_id}:{discriminator}".encode("utf-8", "surrogateescape")
     return hashlib.sha256(raw).hexdigest()[:32]
 
 

@@ -363,6 +363,7 @@ class UpstreamMCPClient:
         self._ready_event: asyncio.Event | None = None
         self._close_event: asyncio.Event | None = None
         self._startup_error: BaseException | None = None
+        self._teardown_error: BaseException | None = None
         self._session: ClientSession | None = None
         self.server_name: str | None = None
         self.server_version: str | None = None
@@ -475,8 +476,9 @@ class UpstreamMCPClient:
             if not self._ready_event.is_set():
                 self._startup_error = exc
                 self._ready_event.set()
-            if not isinstance(exc, asyncio.CancelledError):
-                logger.debug("UpstreamMCPClient owner lifecycle ended with error: %s", exc)
+            elif not isinstance(exc, asyncio.CancelledError):
+                self._teardown_error = exc
+                logger.warning("UpstreamMCPClient teardown failed: %s", exc)
         finally:
             self._session = None
             self._closed = True
@@ -489,17 +491,26 @@ class UpstreamMCPClient:
             return
         self._closed = False
         self._startup_error = None
+        self._teardown_error = None
         self._ready_event = asyncio.Event()
         self._close_event = asyncio.Event()
         self._owner_task = asyncio.create_task(self._run_lifecycle())
         try:
             await asyncio.wait_for(self._ready_event.wait(), timeout=self.spec.startup_timeout + 1.0)
-        except BaseException:
-            await self.close()
+        except BaseException as start_exc:
+            try:
+                await self.close()
+            except BaseException as close_exc:
+                raise RuntimeError(f"{start_exc}; additionally teardown failed: {close_exc}") from start_exc
             raise
         if self._startup_error is not None:
             err = self._startup_error
-            await self.close()
+            try:
+                await self.close()
+            except BaseException as close_exc:
+                while isinstance(err, BaseExceptionGroup) and len(err.exceptions) == 1:
+                    err = err.exceptions[0]
+                raise RuntimeError(f"{err}; additionally teardown failed: {close_exc}") from err
             while isinstance(err, BaseExceptionGroup) and len(err.exceptions) == 1:
                 err = err.exceptions[0]
             raise err
@@ -550,22 +561,39 @@ class UpstreamMCPClient:
             )
 
     async def close(self) -> None:
-        """Signal the owner task to tear down the session and wait for full subprocess tree cleanup."""
+        """Signal the owner task to tear down the session and propagate any teardown failure."""
         self._closed = True
         if self._close_event is not None:
             self._close_event.set()
         task = self._owner_task
         self._owner_task = None
-        if task is not None and not task.done():
-            try:
-                await asyncio.wait_for(asyncio.shield(task), timeout=5.0)
-            except (TimeoutError, asyncio.CancelledError):
-                task.cancel()
-                with contextlib.suppress(BaseException):
-                    await task
-            except BaseException:
-                pass
+        teardown_error: BaseException | None = None
+        if task is not None:
+            if not task.done():
+                try:
+                    await asyncio.wait_for(asyncio.shield(task), timeout=5.0)
+                except (TimeoutError, asyncio.CancelledError):
+                    task.cancel()
+                    try:
+                        await task
+                    except asyncio.CancelledError:
+                        teardown_error = RuntimeError("Upstream MCP client teardown timed out before exiting.")
+                    except BaseException as exc:
+                        teardown_error = exc
+                except BaseException as exc:
+                    teardown_error = exc
+            elif not task.cancelled():
+                task_exc = task.exception()
+                if task_exc is not None:
+                    teardown_error = task_exc
+        if self._teardown_error is not None:
+            teardown_error = self._teardown_error
+            self._teardown_error = None
         self._session = None
+        if teardown_error is not None:
+            while isinstance(teardown_error, BaseExceptionGroup) and len(teardown_error.exceptions) == 1:
+                teardown_error = teardown_error.exceptions[0]
+            raise teardown_error
 
 
 class _UpstreamSessionPool:
@@ -596,12 +624,15 @@ class _UpstreamSessionPool:
             if existing is not None and existing.connected:
                 return existing
             if existing is not None:
-                await existing.close()
                 self._clients.pop(key, None)
+                # Confirm old process tree exited before handing off a replacement session.
+                await existing.close()
                 replaced_stale = True
             if len(self._clients) >= self._max_sessions:
                 evicted_key = next(iter(self._clients))
                 evicted_client = self._clients.pop(evicted_key)
+                # Confirm evicted process tree exited before creating a new upstream session.
+                await evicted_client.close()
 
             async def _notify_cb(k: tuple[str, str] = key) -> None:
                 if self._on_tools_list_changed is not None:
@@ -611,10 +642,8 @@ class _UpstreamSessionPool:
             await client.connect()
             self._clients[key] = client
 
-        if evicted_client is not None:
-            await evicted_client.close()
-            if evicted_key is not None and self._on_session_reset is not None:
-                await self._on_session_reset(evicted_key)
+        if evicted_key is not None and self._on_session_reset is not None:
+            await self._on_session_reset(evicted_key)
         if replaced_stale and self._on_session_reset is not None:
             await self._on_session_reset(key)
         return client
@@ -623,19 +652,34 @@ class _UpstreamSessionPool:
         key = (identity, session_key)
         async with self._lock:
             client = self._clients.pop(key, None)
-        if client is not None:
-            await client.close()
-        if self._on_session_reset is not None:
-            await self._on_session_reset(key)
+        try:
+            if client is not None:
+                await client.close()
+        finally:
+            if self._on_session_reset is not None:
+                await self._on_session_reset(key)
 
     async def close_all(self) -> None:
         async with self._lock:
             items = list(self._clients.items())
             self._clients.clear()
+        errors: list[BaseException] = []
         for key, client in items:
-            await client.close()
-            if self._on_session_reset is not None:
-                await self._on_session_reset(key)
+            try:
+                await client.close()
+            except BaseException as exc:
+                errors.append(exc)
+            finally:
+                if self._on_session_reset is not None:
+                    with contextlib.suppress(Exception):
+                        await self._on_session_reset(key)
+        if len(errors) == 1:
+            raise errors[0]
+        if errors:
+            raise RuntimeError(
+                f"{len(errors)} upstream session(s) failed to confirm teardown: "
+                + "; ".join(str(exc) for exc in errors)
+            ) from errors[0]
 
 
 class _ProxyToolNotifier:

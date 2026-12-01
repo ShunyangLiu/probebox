@@ -548,8 +548,9 @@ def _cmd_discover(args: argparse.Namespace) -> None:
         print("Only the servers approved with --probe-tools are contacted, each at the endpoint its approval "
               "names, to list their tools; nothing is started and no tool is called.", file=sys.stderr)
     try:
+        probe_tools_arg = (args.probe_tools,) if args.probe_tools is not None else ()
         report = audit.run(audit.Options(clients=tuple(args.client), no_home=args.no_home, roots=tuple(args.root),
-                                         directory=args.directory, probe_tools=_csv(args.probe_tools)))
+                                         directory=args.directory, probe_tools=probe_tools_arg))
         if args.output:
             destination = Path(args.output)
             destination.parent.mkdir(parents=True, exist_ok=True)
