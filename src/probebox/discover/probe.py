@@ -35,10 +35,11 @@ from probebox.discover import sanitize
 
 CONNECT_TIMEOUT = 10.0
 TOTAL_TIMEOUT = 30.0  # For everything a probe does, all attempts together.
-# The client library's own wait for an answer is set a little past the probe's deadline, so that
-# a request that waits too long is always ended by that deadline, where it is marked. Left to end
-# at the same moment, the library's timer may end the attempt first, and what it then raises
-# (a broken stream, a cancelled task) does not say that a time limit ran out.
+# Every wait inside the HTTP client and the client library is set a little past the probe's
+# deadline, so that a request that waits too long is always ended by that deadline, where it is
+# marked. Left to end at the same moment, one of those timers ends the attempt a moment first,
+# and what is then raised (a closed connection, a broken stream) does not say that a time limit
+# ran out. Connecting is bounded on its own and is not one of these.
 CLIENT_TIMEOUT_SLACK = 1.0
 MAX_TOOLS = 200
 MAX_PAGES = 10
@@ -353,8 +354,9 @@ async def _tools(read: Any, write: Any, deadline: float, budget: _Budget) -> dic
 
 
 def _timeout(deadline: float) -> httpx2.Timeout:
+    """The HTTP client's own timeouts: those that wait for the server are past the deadline."""
     remaining = max(0.1, deadline - time.monotonic())
-    return httpx2.Timeout(remaining, connect=min(CONNECT_TIMEOUT, remaining))
+    return httpx2.Timeout(remaining + CLIENT_TIMEOUT_SLACK, connect=min(CONNECT_TIMEOUT, remaining))
 
 
 class _Attempt:
