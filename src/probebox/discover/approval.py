@@ -156,24 +156,28 @@ def _bind_query(raw_url: str, parsed: httpx2.URL) -> list[tuple[Any, ...]] | Non
     the value: a template binds its skeleton and variable names, a literal its class. Any other
     parameter is routing and binds its exact text, whether written literally or through a
     template. A routing value that is secret-like cannot be told for routing or for a credential,
-    and refuses the token (``None``).
+    and refuses the token (``None``). For a full URL reference the resolved query provides
+    the structure, and the reference name is bound separately by ``approval_token``.
     """
-    templates = urlsplit(raw_url).query.split("&")
     components = parsed.query.decode("ascii").split("&")
-    if len(templates) != len(components):
+    templates = None if _REFERENCE.fullmatch(raw_url) else urlsplit(raw_url).query.split("&")
+    if templates is not None and len(templates) != len(components):
         return None
     bindings: list[tuple[Any, ...]] = []
-    for template, component in zip(templates, components, strict=True):
-        template_name, template_equals, template_value = template.partition("=")
+    for index, component in enumerate(components):
         raw_name, equals, raw_value = component.partition("=")
         name = unquote_plus(raw_name)
-        if (_REFERENCE.search(template_name) or name != unquote_plus(template_name)
-                or template_equals != equals or bool(template) != bool(component)):
-            return None
+        template_value = ""
+        if templates is not None:
+            template = templates[index]
+            template_name, template_equals, template_value = template.partition("=")
+            if (_REFERENCE.search(template_name) or name != unquote_plus(template_name)
+                    or template_equals != equals or bool(template) != bool(component)):
+                return None
         if not parsed.query:
             continue
         if not equals or not _is_credential_position(name):
-            if sanitize.secret_like(unquote_plus(raw_value)) or sanitize.secret_like(raw_value):
+            if sanitize.secret_like(unquote_plus(raw_value)):
                 return None
             bindings.append(("routing", component))
             continue

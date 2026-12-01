@@ -265,15 +265,15 @@ def resolve_references(value: Any, environment: Mapping[str, str], *,
 
     def replace(match: re.Match[str]) -> str:
         named = _named(match)
-        if named is None or named[0] in _PROMPTED or named[1] not in environment:
-            if named is not None:
-                missing.append(named[1])
+        if named is None:
+            missing.append("<placeholder>")
+            return match.group(0)
+        if named[0] in _PROMPTED or named[1] not in environment:
+            missing.append(named[1])
             return match.group(0)
         return encode(environment[named[1]])
 
     resolved = _REFERENCE.sub(replace, value)
-    if _REFERENCE.search(resolved) and not missing:
-        missing.append("<placeholder>")  # A documentation placeholder: there is no name to report.
     return (None if missing else resolved), sorted(set(missing))
 
 
