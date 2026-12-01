@@ -61,7 +61,8 @@ def compare(probebox: str, env: dict, work: Path, first: Path, attacks: set[str]
     again = work / "results-again"
 
     def run(*arguments: str) -> subprocess.CompletedProcess:
-        return subprocess.run([probebox, *arguments], capture_output=True, text=True, env=env, check=False)
+        return subprocess.run([probebox, *arguments], capture_output=True, text=True,
+                              encoding="utf-8", errors="replace", env=env, check=False)
 
     completed = run("scan", "--no-dotenv", "--config", str(REPO_ROOT / "examples" / "scan.demo-mock.yaml"),
                     "--results-dir", str(again), "--probe-dir", str(work / "probe-again"))
@@ -114,7 +115,8 @@ def main() -> int:
     env = {key: value for key, value in os.environ.items() if not key.startswith(("LLM_", "OPENAI_", "ANTHROPIC_"))}
     command = [args.probebox, "scan", "--no-dotenv", "--config", str(REPO_ROOT / "examples" / "scan.demo-mock.yaml"),
                "--results-dir", str(work / "results"), "--probe-dir", str(work / "probe"), "--sarif", "--html"]
-    completed = subprocess.run(command, capture_output=True, text=True, env=env, check=False)
+    completed = subprocess.run(command, capture_output=True, text=True,
+                               encoding="utf-8", errors="replace", env=env, check=False)
     if completed.returncode:
         sys.stderr.write(completed.stdout[-4000:] + completed.stderr[-4000:])
         print(f"CLI smoke failed: scan exited with code {completed.returncode}.", file=sys.stderr)
