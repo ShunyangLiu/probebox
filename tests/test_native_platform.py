@@ -456,6 +456,36 @@ def test_windows_process_tree_failed_end_keeps_job_for_retry_and_released_unconf
         tree.release()
 
 
+def test_explicit_cli_inputs_accept_a_parent_directory_alias(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    actual = tmp_path / "actual"
+    actual.mkdir()
+    alias = tmp_path / "alias"
+    if os.name == "nt":
+        make_junction(alias, actual)
+    else:
+        alias.symlink_to(actual, target_is_directory=True)
+    skill = actual / "skill"
+    skill.mkdir()
+    (skill / "SKILL.md").write_text("---\nname: sample\n---\n", encoding="utf-8")
+    report = actual / "discovery.json"
+    commands = [
+        ("discover", "--no-home", "--directory", str(actual), "--output", str(report)),
+        ("scan-skill", str(alias / skill.name)),
+        ("init", "--output", str(actual / "scan.yaml"), "--target", "http://127.0.0.1:8000/chat",
+         "--from-discovery", str(alias / report.name)),
+        ("probe-mcp", "--probe-dir", str(alias / "probe")),
+    ]
+    for args in commands:
+        result = subprocess.run([sys.executable, "-m", "probebox.cli", *args], cwd=actual, input="",
+                                capture_output=True, encoding="utf-8", timeout=20, check=False)
+        assert result.returncode == 0, (args, result.stderr)
+    assert (actual / "probe" / ".probebox_probe_dir").is_file()
+
+
 def test_probe_dir_concurrent_startup_allows_peer_files(tmp_path):
     from probebox.probes.probe_state import PROBE_OWNER_MARKER, ensure_probe_dir_owned
 

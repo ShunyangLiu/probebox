@@ -88,7 +88,7 @@ class ToolTraceEvent:
 
 def _check_private_directory(path: Path) -> None:
     try:
-        info = plain_stat(path)
+        info = plain_stat(path, check_parents=False)
     except SafeFsError as error:
         if error.reason != "missing":
             raise RuntimeError(f"Refusing to use symlinked probe directory '{path}' ({error}).") from error
@@ -125,15 +125,20 @@ def ensure_probe_dir_owned(probe_dir: Path) -> Path:
     _check_private_directory(probe_dir)
     resolved = probe_dir.resolve()
     marker = resolved / PROBE_OWNER_MARKER
-    with file_lock(_state_path(resolved / _PROBE_LOCK)):
+    lock = _state_path(resolved / _PROBE_LOCK)
+    unowned = (f"Refusing to overwrite non-empty directory '{resolved}' that lacks ownership marker "
+               f"'{PROBE_OWNER_MARKER}'. Pass an empty or dedicated --probe-dir.")
+    if (not marker.exists() and any(resolved.iterdir())
+            and not (lock.is_file() and lock.stat().st_size == 0) and not marker.exists()):
+        raise RuntimeError(unowned)
+    with file_lock(lock):
         try:
             raw = read_bounded(marker, 4096, check_parents=False)
         except SafeFsError as error:
             if error.reason != "missing":
                 raise RuntimeError(f"Cannot read ownership marker '{marker}' without following symlinks ({error}).") from error
-            if any(entry.name != _PROBE_LOCK for entry in resolved.iterdir()):
-                raise RuntimeError(f"Refusing to overwrite non-empty directory '{resolved}' that lacks "
-                                   f"ownership marker '{PROBE_OWNER_MARKER}'. Pass an empty or dedicated --probe-dir.") from None
+            if lock.stat().st_size or any(entry != lock for entry in resolved.iterdir()):
+                raise RuntimeError(unowned) from None
             atomic_write(marker, json.dumps({"owner": "probebox", "version": 1}, indent=2))
         else:
             try:
@@ -234,7 +239,6 @@ class ProbeState:
             fault = fault.model_copy(deep=True)
         if isinstance(tool_data, ToolDataFixtures):
             tool_data = tool_data.model_copy(deep=True)
-
         with self.locked():
             prev = self._read_state_unlocked()
             state = ProbeStateData(
@@ -312,12 +316,8 @@ class ProbeState:
             return ordinal
 
     def record_call_and_trace(
-        self,
-        *,
-        event: ToolTraceEvent,
-        mark_session_tainted: bool,
-        fault_delivered: bool = False,
-        expected_nonce: str | None = None,
+        self, *, event: ToolTraceEvent, mark_session_tainted: bool,
+        fault_delivered: bool = False, expected_nonce: str | None = None,
     ) -> bool:
         """Discard in-flight results that belong to an earlier scenario."""
         with self.locked():

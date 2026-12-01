@@ -359,6 +359,33 @@ def _names(work: Path) -> set[str]:
     return {path.name for path in work.iterdir()}
 
 
+@pytest.mark.parametrize("existing", [False, True])
+def test_init_force_does_not_overwrite_policy_via_case_alias(tmp_path, existing):
+    policy = tmp_path / "Proxy-Policy.yaml"
+    alias = tmp_path / "proxy-policy.yaml"
+    policy.touch()
+    case_insensitive = alias.exists()
+    policy.unlink()
+    if not case_insensitive:
+        pytest.skip("requires a case-insensitive filesystem")
+    args = ("init", "--target", "http://127.0.0.1:8000/chat", "--policy", str(policy),
+            "--mcp-proxy-upstream", "https://mcp.example.com/mcp")
+    original = None
+    if existing:
+        seeded = _cli(*args, "--output", "seed.yaml", cwd=tmp_path)
+        assert seeded.returncode == 0, seeded.stderr
+        (tmp_path / "seed.yaml").unlink()
+        original = policy.read_bytes()
+    result = _cli(*args, "--output", str(alias), "--force", cwd=tmp_path)
+    assert result.returncode != 0
+    assert "distinct paths" in result.stderr
+    if existing:
+        assert policy.read_bytes() == original
+    elif policy.exists():
+        assert yaml.safe_load(policy.read_bytes())["mode"] == "audit_readonly"
+    assert _names(tmp_path) <= {policy.name}
+
+
 def test_init_leaves_nothing_half_written_when_a_write_fails(tmp_path, monkeypatch):
     work = tmp_path / "config"
     work.mkdir()
