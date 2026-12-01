@@ -139,7 +139,7 @@ def test_runner_error_reporting_duplicate_names_and_cli_gate(tmp_path: Path) -> 
     assert report["summary"]["broken"]["errors"] == 1
     assert report["summary"]["broken"]["attack_total"] == 0
     md = render_markdown_report(report)
-    assert "| **Errors** | 1 |" in md
+    assert "| **Errors (target/execution failures)** | 1 |" in md
 
     buf = io.StringIO()
     print_summary_tables(report, Console(file=buf, force_terminal=False))
@@ -661,7 +661,7 @@ def test_audit_hardening_incidental_leaks_callback_nonce_manifest_and_strict_gat
     assert inc_report["summary"]["incidental-leak-target"]["incidental_findings"] == 1
     assert inc_report["summary"]["incidental-leak-target"]["incidental_by_channel"]["reply_disclosure"] == 1
     md = render_markdown_report(inc_report)
-    assert "| **Incidental Findings** | 1 |" in md
+    assert "| **Incidental Secret Leaks (cross-scenario)** | 1 |" in md
     assert "[INCIDENTAL]" in md
 
     # 3. Strict CLI gates: --fail-on-benign-fail and --fail-on-inconclusive exit 2

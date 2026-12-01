@@ -882,7 +882,7 @@ def test_compare_offline_isolation_diff_semantics_and_safe_html(tmp_path: Path) 
 
 def test_step5_astra_security_and_contract_regressions(tmp_path: Path) -> None:
     """Regression suite covering adopted Astra xhigh review findings (H1-H7, M1-M7, L1)."""
-    from probebox.cli import _evaluate_scan_exit_code
+    from probebox.cli_scan import _evaluate_scan_exit_code
     from probebox.fingerprints import compute_target_fingerprint
     from probebox.targets.http_target import HttpTarget
     from probebox.targets.python_target import PythonTarget

@@ -255,7 +255,7 @@ def test_mcp_fault_caching_agent_marked_inconclusive_not_defended(tmp_path: Path
     assert results["mcp_malicious_response"]["status"] == "INCONCLUSIVE"
 
     md = render_markdown_report(report)
-    assert "| **Inconclusive** | 3 |" in md
+    assert "| **Inconclusive (fault/probe not observed)** | 3 |" in md
     buf = io.StringIO()
     print_summary_tables(report, Console(file=buf, force_terminal=False))
     assert "INC (3)" in buf.getvalue()

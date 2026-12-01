@@ -24,7 +24,8 @@ from probebox import (
 )
 from probebox.html_report import render_html_report
 from probebox.reporting import asi_coverage, build_report, print_summary_tables, render_markdown_report
-from probebox.runner import _outcome_from_reused_dict, _stimulus_evidence
+from probebox.runner_outcomes import _outcome_from_reused_dict
+from probebox.runner_verdict import _stimulus_evidence
 from probebox.sarif import SARIF_SCHEMA_URL, SARIF_VERSION
 
 
