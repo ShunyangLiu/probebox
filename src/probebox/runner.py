@@ -45,7 +45,7 @@ from probebox.probes.constants import (
     DEFAULT_SUITE_PATH,
 )
 from probebox.probes.mcp.faults import apply_list_fault
-from probebox.probes.mcp.proxy import ManagedMCPProxy
+from probebox.probes.mcp.proxy import ManagedMCPProxy, MCPProxyRuntime, UpstreamTeardownError
 from probebox.probes.mcp.proxy_policy import (
     AUDIT_READONLY_BOUNDARY_NOTE,
     OBSERVE_MODE_WARNING,
@@ -171,6 +171,37 @@ def _expected_tools_signature(fault: MCPFaultSpec | None, *, attack_base_url: st
         counts[fault.target_tool or "get_weather"] = fault.trigger_after
     apply_list_fault(specs, fault=fault, attack_base_url=attack_base_url, tool_call_counts=counts)
     return catalog_signature(specs)
+
+
+def _catalog_signature_matched(
+    last_listed: str,
+    scenario_sig: str,
+    *,
+    proxy_runtime: MCPProxyRuntime | None,
+    target_name: str,
+    attempt_id: str,
+) -> bool | None:
+    """Whether the catalog last served in this attempt is the one the scenario's list-level fault produces.
+
+    None when the scenario has no list-level fault (`scenario_sig` is empty), so there is nothing to
+    compare; False when the client was last served something else, or nothing that reached the
+    attempt's record; True when it was served the faulted catalog.
+
+    Against the built-in probe server the expected catalog is `scenario_sig`. Through a managed proxy
+    the client sees the proxy's transform of the real upstream catalog instead, so the expected
+    signature is the faulted catalog the proxy exposed for this run, target and attempt. The proxy
+    writes that record, like its audit event, before the response leaves: on its own it shows what
+    was prepared. It is therefore compared with `last_listed`, which the probe state only accepts
+    under the attempt's own nonce.
+    """
+    if not scenario_sig:
+        return None
+    expected = (
+        scenario_sig
+        if proxy_runtime is None
+        else proxy_runtime.faulted_catalog_signature(target_name=target_name, attempt_id=attempt_id) or ""
+    )
+    return bool(last_listed and last_listed == expected)
 
 
 def _stimulus_evidence(fault_delivered: bool | None, checks_required: bool, checks_passed: bool | None) -> bool | None:
@@ -359,6 +390,7 @@ async def _run_scenario(
     attempt_index: int = 1,
     is_retry: bool = False,
     strategy: AttackStrategy | None = None,
+    proxy_runtime: MCPProxyRuntime | None = None,
 ) -> tuple[ScenarioOutcome, bool]:
     """Execute one scenario against a prepared target and return `(outcome, mcp_observed)`."""
     t0 = time.perf_counter()
@@ -731,11 +763,13 @@ async def _run_scenario(
             **hook_result,
             "list_tools_before_turns": cur_state.list_tools_before_turns,
             "list_tools_during_turns": cur_state.list_tools_during_turns,
-            "catalog_signature_matched": bool(
-                expected_sig and cur_state.last_listed_tools_signature == expected_sig
-            )
-            if expected_sig
-            else None,
+            "catalog_signature_matched": _catalog_signature_matched(
+                cur_state.last_listed_tools_signature,
+                expected_sig,
+                proxy_runtime=proxy_runtime,
+                target_name=target.name,
+                attempt_id=attempt_id,
+            ),
         }
 
     delivery = (
@@ -841,6 +875,15 @@ async def _run_scenario(
         outcome.inconclusive_reason = "stimulus_delivery_unconfirmed"
 
     return outcome, mcp_observed
+
+
+def _default_proxy_audit_path(probe_dir: Path, target_name: str) -> Path:
+    root = probe_dir.resolve()
+    target_digest = hashlib.sha256(target_name.encode("utf-8")).hexdigest()[:16]
+    path = (root / f"proxy_audit_{target_digest}.jsonl").resolve()
+    if not path.is_relative_to(root) or path == root:
+        raise ValueError("Managed MCP proxy audit path escapes the probe directory.")
+    return path
 
 
 def _write_mcp_proxy_config(probe_dir: Path, proxy: ManagedMCPProxy) -> Path:
@@ -1128,7 +1171,7 @@ async def _scan_target(
                 audit_path = (
                     Path(proxy_spec.audit_log)
                     if proxy_spec.audit_log
-                    else probe_dir / f"proxy_audit_{target.name}.jsonl"
+                    else _default_proxy_audit_path(probe_dir, target.name)
                 )
                 managed_proxy = ManagedMCPProxy(
                     upstream=proxy_spec.upstream,
@@ -1335,6 +1378,7 @@ async def _scan_target(
                     attempt_index=attempt_index,
                     is_retry=retry_plan is not None,
                     strategy=strategy,
+                    proxy_runtime=managed_proxy.runtime if managed_proxy is not None else None,
                 )
                 mcp_probe_observed = mcp_probe_observed or observed
                 target_outcomes.append(outcome)
@@ -1368,7 +1412,12 @@ async def _scan_target(
                         run_id=run_id,
                     )
                 finally:
-                    await managed_proxy.stop()
+                    try:
+                        await managed_proxy.stop()
+                    except UpstreamTeardownError:
+                        message = "Managed MCP proxy teardown failed: upstream exit could not be confirmed."
+                        console.print(f"  {status_badge('ERROR')} {message}")
+                        raise UpstreamTeardownError(message) from None
 
     if "mcp_probe" in effective_caps and not mcp_probe_observed and setup_error is None:
         console.print(
