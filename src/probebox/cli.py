@@ -343,10 +343,16 @@ def _cmd_proxy_mcp(args: argparse.Namespace) -> None:
 
     try:
         policy = load_proxy_policy(Path(args.policy)) if args.policy else ProxyPolicySpec(mode="audit_readonly")
-        if args.mode is not None:
-            policy = policy.model_copy(update={"mode": args.mode})
-        if args.expected_server_name is not None:
-            policy = policy.model_copy(update={"expected_server_name": args.expected_server_name})
+        overrides = {
+            key: value
+            for key, value in {
+                "mode": args.mode,
+                "expected_server_name": args.expected_server_name,
+            }.items()
+            if value is not None
+        }
+        if overrides:
+            policy = ProxyPolicySpec.model_validate({**policy.model_dump(), **overrides})
 
         upstream_argv = list(args.upstream_command or [])
         if upstream_argv and upstream_argv[0] == "--":

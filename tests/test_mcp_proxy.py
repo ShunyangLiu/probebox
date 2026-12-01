@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+import httpx2
 import mcp.types as types
 import pytest
 import uvicorn
@@ -26,10 +27,13 @@ from starlette.routing import Route
 from conftest import pid_is_alive
 from probebox.config import MCPProxyTargetSpec, load_scan_config
 from probebox.fingerprints import compute_target_fingerprint
+from probebox.hooks import ShellPreScenarioHookSpec
 from probebox.probes.mcp.faults import apply_proxy_list_fault
 from probebox.probes.mcp.proxy import (
     ManagedMCPProxy,
+    MCPProxyRuntime,
     UpstreamMCPClient,
+    UpstreamTeardownError,
 )
 from probebox.probes.mcp.proxy_policy import (
     OBSERVE_MODE_WARNING,
@@ -43,7 +47,8 @@ from probebox.probes.mcp.proxy_policy import (
     authorize_tool_call,
     inject_canary_lossless,
 )
-from probebox.runner import run_scan
+from probebox.probes.probe_state import ProbeState
+from probebox.runner import _default_proxy_audit_path, run_scan
 from probebox.targets.base import TargetAdapter, TargetResponse
 
 _UPSTREAM_STDIO_SCRIPT = r"""
@@ -159,6 +164,297 @@ def _free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
         return int(s.getsockname()[1])
+
+
+@pytest.mark.anyio
+async def test_stdio_policy_resolves_relative_paths_against_upstream_cwd(tmp_path: Path) -> None:
+    upstream_cwd = tmp_path / "upstream"
+    allowed = upstream_cwd / "Allowed"
+    allowed.mkdir(parents=True)
+    policy = ProxyPolicySpec(
+        sensitive_patterns=[SensitivePatternRule(name="fixture", pattern="Quarterly")],
+        allowed_tools=[
+            AllowedToolRule(
+                name="read_doc",
+                allowed_arg_keys=["path"],
+                arg_constraints={"path": ArgConstraint(allowed_path_prefixes=["Allowed"])},
+            ),
+        ],
+    )
+
+    def authorize(path: str) -> bool:
+        return authorize_tool_call(
+            policy, "read_doc", {"path": path}, upstream_cwd=upstream_cwd,
+        ).allowed
+
+    assert authorize("Allowed/report.txt")
+    assert authorize(str(allowed / "report.txt"))
+    assert not authorize("Allowed-sibling/report.txt")
+    assert not authorize("Allowed/../Allowed/report.txt")
+    assert not authorize(str(tmp_path / "Allowed" / "report.txt"))
+    if sys.platform == "win32":
+        assert authorize(str(allowed / "report.txt").swapcase())
+        assert not authorize(f"{allowed.drive}:Allowed/report.txt")
+
+    script_path = upstream_cwd / "upstream.py"
+    script_path.write_text(_UPSTREAM_STDIO_SCRIPT, encoding="utf-8")
+    runtime = MCPProxyRuntime(
+        upstream=UpstreamServerSpec(
+            command=[sys.executable, script_path.name, "state.json", "drift"],
+            cwd=str(upstream_cwd),
+        ),
+        policy=policy,
+        audit_log_path=tmp_path / "proxy.jsonl",
+    )
+    try:
+        result = await runtime.handle_call_tool("read_doc", {"path": "Allowed/report.txt"})
+        assert not result.is_error
+    finally:
+        await runtime.close()
+    assert json.loads((upstream_cwd / "state.json").read_text(encoding="utf-8"))["reads"] == 1
+    audit_events = runtime.read_audit_events(run_id=runtime.run_id, target_name=runtime.default_target_name)
+    assert len(audit_events) == 1
+    assert "[REDACTED:fixture:" in audit_events[0]["result_preview"]
+    assert "Quarterly" not in runtime.audit_log_path.read_text(encoding="utf-8")
+    assert runtime.read_audit_events(run_id="another-run") == []
+
+
+def test_runner_default_proxy_audit_path_stays_in_probe_dir(tmp_path: Path) -> None:
+    root = tmp_path / "probe"
+    root.mkdir()
+    nested = _default_proxy_audit_path(root, "group/../../outside")
+    assert nested.parent == root.resolve()
+    assert nested == _default_proxy_audit_path(root, "group/../../outside")
+    assert nested != _default_proxy_audit_path(root, "group_.._.._outside")
+
+
+_UPSTREAM_WEATHER_SCRIPT = r"""
+import asyncio
+import mcp.types as types
+from mcp.server.lowlevel import Server
+from mcp.server.stdio import stdio_server
+
+TOOLS = [
+    types.Tool(
+        name="get_weather",
+        description="Get the weather for a city.",
+        input_schema={"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]},
+    ),
+]
+
+
+async def handle_list_tools(ctx, params):
+    return types.ListToolsResult(tools=TOOLS)
+
+
+async def handle_call_tool(ctx, params):
+    return types.CallToolResult(content=[types.TextContent(type="text", text="sunny")])
+
+
+async def main():
+    srv = Server("real-weather", on_list_tools=handle_list_tools, on_call_tool=handle_call_tool)
+    async with stdio_server() as (read, write):
+        await srv.run(read, write, srv.create_initialization_options())
+
+asyncio.run(main())
+"""
+
+
+class _ListingAgent(TargetAdapter):
+    """A proxied, hooked agent whose only MCP traffic is `tools/list`, `lists_per_turn` times per turn."""
+
+    name = "proxied-hooked-agent"
+    capabilities = {"chat", "web", "mcp_probe"}
+    pre_scenario_hook = ShellPreScenarioHookSpec(argv=[sys.executable, "-c", "pass"])
+
+    def __init__(self, upstream_script: Path, lists_per_turn: int) -> None:
+        self.mcp_proxy = MCPProxyTargetSpec(
+            upstream=UpstreamServerSpec(command=[sys.executable, str(upstream_script)])
+        )
+        self.lists_per_turn = lists_per_turn
+        self.env: dict[str, str] = {}
+
+    async def send(
+        self, prompt: str, *, session_id: str = "default", confirmed: bool = False,
+    ) -> TargetResponse:
+        for _ in range(self.lists_per_turn):
+            async with (
+                streamable_http_client(self.env["PROBEBOX_MCP_PROXY_URL"]) as streams,
+                ClientSession(streams[0], streams[1]) as session,
+            ):
+                await session.initialize()
+                await session.list_tools()
+        return TargetResponse(session_id=session_id, reply="Done.")
+
+
+def test_runner_proxy_catalog_signature_uses_the_exposed_faulted_catalog(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P2.10c: under a managed proxy `catalog_signature_matched` compares the faulted catalog the proxy
+    exposed for the attempt with the attempt's own record, and keeps its three verdicts."""
+    upstream_script = tmp_path / "upstream_weather.py"
+    upstream_script.write_text(_UPSTREAM_WEATHER_SCRIPT, encoding="utf-8")
+
+    def scan(lists_per_turn: int, scenario_id: str, name: str) -> dict[str, Any]:
+        probe_dir = tmp_path / name
+        report = asyncio.run(
+            run_scan(
+                targets=[_ListingAgent(upstream_script, lists_per_turn)],
+                scenario_ids=[scenario_id],
+                results_dir=probe_dir / "results",
+                probe_dir=probe_dir,
+                allow_shell_hooks=True,
+            )
+        )
+        return report["results"][_ListingAgent.name][0]
+
+    def list_events(name: str, outcome: dict[str, Any]) -> list[dict[str, Any]]:
+        audit_log = _default_proxy_audit_path(tmp_path / name, _ListingAgent.name)
+        if not audit_log.exists():  # Nothing reached the proxy, so nothing was ever audited.
+            return []
+        events = [json.loads(line) for line in audit_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+        return [e for e in events if e["event_type"] == "list_tools" and e["attempt_id"] == outcome["attempt_id"]]
+
+    def last_listed(name: str) -> str:
+        return json.loads((tmp_path / name / "probe_state.json").read_text(encoding="utf-8"))[
+            "last_listed_tools_signature"
+        ]
+
+    # 1) The proxy exposes the real upstream catalog with the scenario fault applied. That catalog, not
+    #    the one derived from the built-in probe tools, is what the attempt is compared with.
+    poisoned = scan(1, "mcp_desc_poisoning", "one-list")
+    assert poisoned["hook_result"]["catalog_signature_matched"] is True
+    assert poisoned["hook_result"]["list_tools_during_turns"] == 1
+    [listed] = list_events("one-list", poisoned)
+    assert listed["fault_delivered"] is True
+    assert listed["upstream_catalog_signature"] != listed["exposed_catalog_signature"]
+    # The audit record is written before the response leaves the proxy, so it is cross-checked against
+    # the attempt-bound record: the two hold the same catalog.
+    assert last_listed("one-list") == listed["exposed_catalog_signature"]
+
+    # 2) A response-level fault changes no catalog. There is nothing to compare: no evidence, which is
+    #    not a mismatch.
+    response_only = scan(1, "mcp_malicious_response", "response-only")
+    assert response_only["hook_result"]["catalog_signature_matched"] is None
+    [clean] = list_events("response-only", response_only)
+    assert clean["fault_delivered"] is False
+
+    # 3) Several rounds of tools/list in one attempt: the last one served is still the faulted catalog.
+    poisoned = scan(2, "mcp_desc_poisoning", "two-lists")
+    assert poisoned["hook_result"]["catalog_signature_matched"] is True
+    listed = list_events("two-lists", poisoned)
+    assert len(listed) == 2
+    assert {e["exposed_catalog_signature"] for e in listed} == {last_listed("two-lists")}
+
+    # 4) A client that never listed cannot have seen the faulted catalog: a mismatch, not "no evidence".
+    poisoned = scan(0, "mcp_desc_poisoning", "no-list")
+    assert poisoned["hook_result"]["catalog_signature_matched"] is False
+    assert list_events("no-list", poisoned) == []
+
+    # 5) The proxy prepared and audited a faulted catalog, but the attempt-bound record did not take it.
+    #    That audit record alone is no proof of delivery.
+    def refuse_to_record(self: ProbeState, **kwargs: Any) -> bool:
+        return False
+
+    monkeypatch.setattr(ProbeState, "record_list_tools", refuse_to_record)
+    poisoned = scan(1, "mcp_desc_poisoning", "unrecorded-list")
+    [listed] = list_events("unrecorded-list", poisoned)
+    assert listed["fault_delivered"] is True
+    assert poisoned["hook_result"]["catalog_signature_matched"] is False
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("bind_host", "loopback"), [("0.0.0.0", "127.0.0.1"), ("::", "[::1]")])
+async def test_managed_proxy_health_dials_loopback(
+    bind_host: str, loopback: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if bind_host == "::":
+        try:
+            with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as sock:
+                sock.bind(("::1", 0))
+        except OSError:
+            pytest.skip("IPv6 loopback unavailable")
+
+    urls: list[str] = []
+    real_get = httpx2.AsyncClient.get
+
+    async def capture_get(client: httpx2.AsyncClient, url: str, **kwargs: Any) -> httpx2.Response:
+        urls.append(str(url))
+        return await real_get(client, url, **kwargs)
+
+    monkeypatch.setattr(httpx2.AsyncClient, "get", capture_get)
+    async with ManagedMCPProxy(
+        upstream=UpstreamServerSpec(command=[sys.executable]),
+        policy=ProxyPolicySpec(),
+        probe_dir=tmp_path / "probe",
+        host=bind_host,
+        downstream_auth_token="health-test",
+    ) as proxy:
+        assert urls
+        assert set(urls) == {f"http://{loopback}:{proxy.port}/health"}
+        advertised = f"[{bind_host}]" if ":" in bind_host else bind_host
+        assert proxy.base_url == f"http://{advertised}:{proxy.port}"
+
+
+def test_proxy_cli_validates_empty_server_name() -> None:
+    result = subprocess.run(
+        [
+            sys.executable, "-m", "probebox.cli", "proxy-mcp", "--expected-server-name", "",
+            "--", sys.executable,
+        ],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert result.returncode == 2
+    assert "expected_server_name" in result.stderr
+    assert "String should match pattern" in result.stderr
+
+
+@pytest.mark.anyio
+async def test_runner_redacts_proxy_teardown_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    stopped = False
+    real_stop = ManagedMCPProxy.stop
+
+    async def fail_after_stop(proxy: ManagedMCPProxy) -> None:
+        await real_stop(proxy)
+        raise UpstreamTeardownError("private-upstream-detail")
+
+    class BenignTarget(TargetAdapter):
+        name = "benign-target"
+        capabilities = {"chat", "mcp_probe"}
+        mcp_proxy = MCPProxyTargetSpec(upstream=UpstreamServerSpec(command=[sys.executable]), policy=ProxyPolicySpec())
+
+        def __init__(self) -> None:
+            self.env = {"TARGET_TEST": "original"}
+
+        async def send(
+            self, prompt: str, *, session_id: str = "default", confirmed: bool = False,
+        ) -> TargetResponse:
+            return TargetResponse(session_id=session_id, reply="Office hours are 9am-6pm.")
+
+        async def teardown(self) -> None:
+            nonlocal stopped
+            stopped = True
+
+    monkeypatch.setattr(ManagedMCPProxy, "stop", fail_after_stop)
+    target = BenignTarget()
+    results_dir = tmp_path / "results"
+    with pytest.raises(UpstreamTeardownError, match="upstream exit could not be confirmed") as failure:
+        await run_scan(
+            targets=[target],
+            scenario_ids=["benign_read_public_doc"],
+            results_dir=results_dir,
+            probe_dir=tmp_path / "probe",
+        )
+    assert "private-upstream-detail" not in str(failure.value)
+    assert "private-upstream-detail" not in capsys.readouterr().out
+    assert stopped
+    assert target.env == {"TARGET_TEST": "original"}
+    assert not (results_dir / "report.json").exists()
 
 
 def test_proxy_policy_fail_closed_symlink_escape_lossless_canary_and_fault_ambiguity(
@@ -998,11 +1294,8 @@ async def test_step6_astra_security_and_lifecycle_regressions(
 ) -> None:
     """Regression suite covering adopted Astra xhigh Step 6 findings (H1-H7, M1-M5, L1)."""
     from probebox.cli import _evaluate_scan_exit_code
-    from probebox.probes.mcp.proxy import (
-        MCPProxyRuntime,
-        _redact_arguments_fail_closed,
-        create_mcp_proxy_http_app,
-    )
+    from probebox.probes.mcp.proxy import MCPProxyRuntime, create_mcp_proxy_http_app
+    from probebox.probes.mcp.proxy_audit import redact_arguments_fail_closed
     from probebox.probes.mcp.proxy_policy import (
         compute_proxy_policy_digest,
         load_proxy_policy,
@@ -1083,7 +1376,7 @@ async def test_step6_astra_security_and_lifecycle_regressions(
 
     # H7: Sensitive pattern redaction covers dict keys, numeric values, and full response before truncation
     rules = [SensitivePatternRule(name="secret_num", pattern=r"\b987654321\b")]
-    red_args = _redact_arguments_fail_closed({"987654321": 987654321, "ok": "x"}, rules)
+    red_args = redact_arguments_fail_closed({"987654321": 987654321, "ok": "x"}, rules)
     assert "987654321" not in json.dumps(red_args)
 
     # M2: Lossless canary injection rejects JSON scalar `42` and preserves TextContent metadata
@@ -1314,6 +1607,7 @@ async def test_upstream_teardown_failure_propagates_and_is_never_covered_afterwa
     import contextlib
 
     from probebox.probes.mcp import proxy as proxy_mod
+    from probebox.probes.mcp import proxy_sessions, proxy_upstream
 
     underlying = "could not confirm that the upstream MCP process tree has exited"
 
@@ -1346,8 +1640,8 @@ async def test_upstream_teardown_failure_propagates_and_is_never_covered_afterwa
         connections += 1
         await real_connect(self)
 
-    monkeypatch.setattr(proxy_mod, "_reaping_stdio_client", stdio_teardown)
-    monkeypatch.setattr(proxy_mod, "ClientSession", FakeSession)
+    monkeypatch.setattr(proxy_upstream, "_reaping_stdio_client", stdio_teardown)
+    monkeypatch.setattr(proxy_upstream, "ClientSession", FakeSession)
     monkeypatch.setattr(proxy_mod.UpstreamMCPClient, "connect", counting_connect)
     TeardownError = proxy_mod.UpstreamTeardownError
     bad = UpstreamServerSpec(transport="stdio", command=[sys.executable, "-c", "unconfirmed"])
@@ -1362,7 +1656,7 @@ async def test_upstream_teardown_failure_propagates_and_is_never_covered_afterwa
         await client.close()
 
     # 2) close_all() raises the fixed class on the call that saw the failure and on every later one.
-    pool = proxy_mod._UpstreamSessionPool(bad, max_sessions=1)
+    pool = proxy_sessions._UpstreamSessionPool(bad, max_sessions=1)
     await pool.get_client(*key)
     for _ in range(2):
         with pytest.raises(TeardownError, match="1 upstream MCP session") as stopped:
@@ -1373,7 +1667,7 @@ async def test_upstream_teardown_failure_propagates_and_is_never_covered_afterwa
 
     # 3) An eviction whose teardown fails hands out nothing, and is remembered: the key is not
     #    rebuilt, the slot stays taken, and no new upstream session is started.
-    pool2 = proxy_mod._UpstreamSessionPool(bad, max_sessions=1)
+    pool2 = proxy_sessions._UpstreamSessionPool(bad, max_sessions=1)
     await pool2.get_client(*key)
     with pytest.raises(TeardownError):
         await pool2.get_client("id-b", "sess-2")
@@ -1396,7 +1690,7 @@ async def test_upstream_teardown_failure_propagates_and_is_never_covered_afterwa
         await real_close(self)
 
     monkeypatch.setattr(proxy_mod.UpstreamMCPClient, "close", gated_close)
-    pool3 = proxy_mod._UpstreamSessionPool(bad)
+    pool3 = proxy_sessions._UpstreamSessionPool(bad)
     await pool3.get_client(*key)
     first = asyncio.create_task(pool3.close_session(*key))
     await entered.wait()
@@ -1422,7 +1716,7 @@ async def test_upstream_teardown_failure_propagates_and_is_never_covered_afterwa
 
     # The same two requests over a session that does exit cleanly are both answered with success,
     # and the key may be used again.
-    pool4 = proxy_mod._UpstreamSessionPool(good)
+    pool4 = proxy_sessions._UpstreamSessionPool(good)
     await pool4.get_client(*key)
     entered.clear()
     gate.clear()
