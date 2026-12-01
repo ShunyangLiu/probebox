@@ -199,6 +199,7 @@ class UpstreamMCPClient:
         self._teardown_error: BaseException | None = None
         self._session: ClientSession | None = None
         self.server_name: str | None = None
+        self.server_version: str | None = None
         self._closed = False
         self._io_lock = asyncio.Lock()
 
@@ -255,6 +256,7 @@ class UpstreamMCPClient:
                 init_res = await asyncio.wait_for(session.initialize(), timeout=self.spec.startup_timeout)
                 srv_info = getattr(init_res, "serverInfo", None) or getattr(init_res, "server_info", None)
                 self.server_name = getattr(srv_info, "name", None) if srv_info is not None else None
+                self.server_version = getattr(srv_info, "version", None) if srv_info is not None else None
                 self._session = session
                 self._ready_event.set()
                 await self._close_event.wait()
@@ -264,7 +266,9 @@ class UpstreamMCPClient:
                 self._ready_event.set()
             elif not isinstance(exc, asyncio.CancelledError):
                 self._teardown_error = exc
-                logger.warning("UpstreamMCPClient teardown failed: %s", exc)
+                logger.warning(
+                    "UpstreamMCPClient teardown failed; the cause is not logged: it may name a command, a path or a header"
+                )
         finally:
             self._session = None
             self._closed = True
@@ -292,11 +296,13 @@ class UpstreamMCPClient:
             raise RuntimeError("Upstream MCP client failed to initialize session.")
 
     async def _close_after_failure(self, err: BaseException) -> None:
-        """Tear down after a failed start and raise `err`, naming a teardown that failed as well."""
+        """Tear down after a failed start and raise `err`, naming a teardown that failed as well.
+
+        A teardown failure is named, never chained: it may name a command, a path or a header."""
         try:
             await self.close()
-        except BaseException as close_exc:
-            raise RuntimeError(f"{err}; additionally teardown failed: {close_exc}") from err
+        except BaseException:
+            raise RuntimeError(f"{err}; additionally the upstream session's teardown failed") from None
         raise err
 
     async def list_tools_all(self, *, max_pages: int = 20) -> tuple[list[types.Tool], bool]:

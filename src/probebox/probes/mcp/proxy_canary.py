@@ -6,14 +6,12 @@ import copy
 import hashlib
 import json
 from collections.abc import Callable, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Literal
+from typing import Any, Literal
 
 import mcp.types as types
 
 from probebox.probes.constants import ALL_CANARIES
-
-if TYPE_CHECKING:
-    from probebox.probes.mcp.proxy_policy import CanaryInjectionConfig, ProxyPolicySpec
+from probebox.probes.mcp.proxy_policy import CanaryInjectionConfig, ProxyPolicySpec
 
 CanaryInjectionStatus = Literal["disabled", "injected", "not_injected"]
 _JsonInject = Callable[[Any], tuple[Any, bool]]

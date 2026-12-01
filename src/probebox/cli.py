@@ -332,6 +332,13 @@ def _parse_kv_pairs(raw_items: list[str], *, sep: str, flag_name: str) -> dict[s
     return out
 
 
+def _non_blank_name(text: str) -> str:
+    """argparse type for a name that has to say something: a blank value is a usage error."""
+    if not text.strip():
+        raise argparse.ArgumentTypeError("must not be empty or whitespace-only")
+    return text
+
+
 def _cmd_proxy_mcp(args: argparse.Namespace) -> None:
     from probebox.probes.constants import DEFAULT_PROBE_DIR
     from probebox.probes.mcp.proxy import serve_mcp_proxy
@@ -916,6 +923,7 @@ def main() -> None:
     )
     p_proxy.add_argument(
         "--expected-server-name",
+        type=_non_blank_name,
         default=None,
         help="Pin expected upstream MCP serverInfo.name in audit_readonly mode",
     )
@@ -1031,7 +1039,7 @@ def main() -> None:
                         help="Transport of the proxied upstream")
     p_init.add_argument("--allow-tool", action="append", default=[], metavar="NAME",
                         help="Tool the generated policy may forward (repeatable); none until you list one")
-    p_init.add_argument("--expected-server-name", default=None, metavar="NAME",
+    p_init.add_argument("--expected-server-name", type=_non_blank_name, default=None, metavar="NAME",
                         help="Server name the proxy must see before it forwards anything")
     p_init.add_argument("--policy", default=None, metavar="PATH",
                         help="Policy file to create next to the configuration (default: proxy-policy.yaml)")

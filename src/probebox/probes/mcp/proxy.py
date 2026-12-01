@@ -33,7 +33,7 @@ from probebox.probes.mcp.proxy_policy import (
     UpstreamServerSpec,
 )
 from probebox.probes.mcp.proxy_runtime import MCPProxyRuntime
-from probebox.probes.mcp.proxy_sessions import UpstreamTeardownError
+from probebox.probes.mcp.proxy_sessions import UpstreamTeardownError, _ConfirmingWriteStream, current_pool_key
 from probebox.probes.mcp.proxy_upstream import UpstreamMCPClient
 from probebox.probes.mcp.server import MCPTransport
 
@@ -199,8 +199,15 @@ async def serve_mcp_proxy(
         logging.basicConfig(stream=sys.stderr, level=logging.WARNING, force=True)
         server = _create_proxy_server(runtime, enable_notifications=True)
         try:
+            def settled(response_id: Any, sent: bool) -> None:
+                runtime.list_response_sent(current_pool_key(), response_id, delivered=sent)
+
             async with stdio_server() as (read_stream, write_stream):
-                await server.run(read_stream, write_stream, server.create_initialization_options())
+                await server.run(
+                    read_stream,
+                    _ConfirmingWriteStream(write_stream, settled),
+                    server.create_initialization_options(),
+                )
         finally:
             await runtime.close()
         return

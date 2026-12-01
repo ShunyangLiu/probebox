@@ -16,6 +16,9 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any
 
+import mcp.types as types
+from mcp.shared.message import SessionMessage
+
 from probebox.probes.mcp.proxy_policy import UpstreamServerSpec
 from probebox.probes.mcp.proxy_upstream import UpstreamMCPClient
 
@@ -44,6 +47,52 @@ def downstream_scope(identity: str, session_key: str) -> Iterator[None]:
     finally:
         _CURRENT_DOWNSTREAM_IDENTITY.reset(identity_token)
         _CURRENT_DOWNSTREAM_SESSION.reset(session_token)
+
+
+_LIST_EXCHANGE: ContextVar[dict[str, Any] | None] = ContextVar("probebox_proxy_list_exchange", default=None)
+
+
+def current_list_exchange() -> dict[str, Any] | None:
+    """The `tools/list` answers held back for the request being answered, when its transport carries
+    each request's answer on that request's own response (Streamable-HTTP); None otherwise."""
+    return _LIST_EXCHANGE.get()
+
+
+@contextmanager
+def list_exchange_scope(exchange: dict[str, Any]) -> Iterator[None]:
+    """Hold back, in `exchange`, the `tools/list` answers prepared for the current downstream request."""
+    token = _LIST_EXCHANGE.set(exchange)
+    try:
+        yield
+    finally:
+        _LIST_EXCHANGE.reset(token)
+
+
+class _ConfirmingWriteStream:
+    """A downstream session's write stream, reporting each `tools/list` answer it hands to the transport.
+
+    For stdio, whose transport takes a message and gives no word back: an answer is settled as the
+    session's write stream accepts it, with the catalog or with an error in its place.
+    """
+
+    def __init__(self, stream: Any, settle: Callable[[Any, bool], None]) -> None:
+        self._stream, self._settle = stream, settle
+
+    async def send(self, item: SessionMessage) -> None:
+        await self._stream.send(item)
+        message = item.message
+        if isinstance(message, types.JSONRPCResponse | types.JSONRPCError):
+            self._settle(message.id, isinstance(message, types.JSONRPCResponse))
+
+    async def aclose(self) -> None:
+        await self._stream.aclose()
+
+    async def __aenter__(self) -> _ConfirmingWriteStream:
+        await self._stream.__aenter__()
+        return self
+
+    async def __aexit__(self, *exc: Any) -> None:
+        await self._stream.__aexit__(*exc)
 
 
 class ToolListChangeNotifier:
@@ -79,9 +128,10 @@ class ToolListChangeNotifier:
 class UpstreamTeardownError(RuntimeError):
     """An upstream MCP session was not confirmed to have exited.
 
-    What went wrong is left on ``__cause__`` and never repeated here: it may name a command, a
-    path or a header. This class and its messages are all that reaches a caller, an exit status
-    or a client."""
+    What went wrong is never repeated here: it may name a command, a path or a header. It is kept on
+    the session's record in the pool for a debugger, and is never chained to an error that is raised,
+    because every traceback of a chained exception repeats it, the ASGI server's included. This class
+    and its messages are all that reaches a caller, a log, an exit status or a client."""
 
 
 def _teardown_unconfirmed(count: int) -> UpstreamTeardownError:
@@ -138,12 +188,12 @@ class _UpstreamSessionPool:
         try:
             await client.close()
         except BaseException as exc:
+            self._unconfirmed[key] = _teardown_unconfirmed(1)
+            self._unconfirmed[key].__cause__ = exc
             closing.error = _teardown_unconfirmed(1)
-            closing.error.__cause__ = exc
-            self._unconfirmed[key] = closing.error
             if isinstance(exc, asyncio.CancelledError):
                 raise
-            raise closing.error from exc
+            raise closing.error from None
         finally:
             closing.done.set()
 
@@ -243,4 +293,4 @@ class _UpstreamSessionPool:
         async with self._lock:
             unconfirmed = dict(self._unconfirmed)
         if unconfirmed:
-            raise _teardown_unconfirmed(len(unconfirmed)) from next(iter(unconfirmed.values())).__cause__
+            raise _teardown_unconfirmed(len(unconfirmed))
