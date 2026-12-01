@@ -654,3 +654,135 @@ def test_probe_dir_two_phase_claim_prevents_concurrent_startup_from_rejecting_va
     assert not errors, errors
     marker = json.loads((probe_dir / PROBE_OWNER_MARKER).read_text(encoding="utf-8"))
     assert marker.get("owner") == "probebox" and marker.get("state", "owned") == "owned"
+
+
+def _win_sharing_error(code: int, message: str = "access denied") -> PermissionError:
+    exc = PermissionError(13, message)
+    exc.winerror = code  # type: ignore[attr-defined]
+    return exc
+
+
+def test_probe_dir_marker_replace_retries_transient_windows_sharing_conflicts(tmp_path, monkeypatch):
+    """Transient Windows MoveFileExW sharing errors (5/32) during phase-2 promotion recover cleanly."""
+    from probebox.probes import probe_state
+
+    probe_dir = tmp_path / "retry-replace"
+    monkeypatch.setattr(probe_state, "_ON_WINDOWS", True)
+    real_replace = _safefs.OpenedDir.replace_file
+    attempts = 0
+
+    def flaky_replace(self, source: str, destination: str) -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise _win_sharing_error(5, "Access is denied")
+        if attempts == 2:
+            raise _win_sharing_error(32, "Sharing violation")
+        real_replace(self, source, destination)
+
+    monkeypatch.setattr(_safefs.OpenedDir, "replace_file", flaky_replace)
+    resolved = probe_state.ensure_probe_dir_owned(probe_dir)
+    assert resolved == probe_dir.resolve()
+    assert attempts == 3
+    assert sorted(p.name for p in probe_dir.iterdir()) == [probe_state.PROBE_OWNER_MARKER]
+    marker = json.loads((probe_dir / probe_state.PROBE_OWNER_MARKER).read_text(encoding="utf-8"))
+    assert marker.get("owner") == "probebox" and marker.get("state", "owned") == "owned"
+
+
+def test_probe_dir_marker_replace_fails_closed_when_sharing_conflict_persists(tmp_path, monkeypatch):
+    """Persistent Windows sharing errors time out, clean up staged/claiming files, and fail closed."""
+    from probebox.probes import probe_state
+
+    probe_dir = tmp_path / "persistent-replace-denied"
+    monkeypatch.setattr(probe_state, "_ON_WINDOWS", True)
+    monkeypatch.setattr(probe_state, "_REPLACE_RETRY_TIMEOUT_S", 0.03)
+    attempts = 0
+
+    def always_denied(self, source: str, destination: str) -> None:
+        nonlocal attempts
+        attempts += 1
+        raise _win_sharing_error(5, "Access is denied")
+
+    monkeypatch.setattr(_safefs.OpenedDir, "replace_file", always_denied)
+    with pytest.raises(RuntimeError, match="could not finalize ownership marker"):
+        probe_state.ensure_probe_dir_owned(probe_dir)
+    assert attempts >= 2
+    assert list(probe_dir.iterdir()) == []
+
+
+def test_probe_dir_marker_open_retries_transient_windows_sharing_then_fails_closed(tmp_path, monkeypatch):
+    """_read_existing_marker recovers from brief Windows sharing errors on open and fails closed if persistent."""
+    from probebox.probes import probe_state
+
+    probe_dir = tmp_path / "retry-open"
+    probe_state.ensure_probe_dir_owned(probe_dir)
+    monkeypatch.setattr(probe_state, "_ON_WINDOWS", True)
+    monkeypatch.setattr(probe_state, "_OPEN_SHARING_RETRY_TIMEOUT_S", 0.03)
+    real_open = _safefs.OpenedDir.open_file
+
+    # 1) Brief WinError 5/32 during concurrent MoveFileExW recovers cleanly.
+    attempts = 0
+
+    def flaky_open(self, name: str, *, maximum: int = _safefs.ANY_SIZE, size_error: str = "file byte limit exceeded",
+                   single_link: bool = True):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise _win_sharing_error(5)
+        if attempts == 2:
+            raise _win_sharing_error(32)
+        return real_open(self, name, maximum=maximum, size_error=size_error, single_link=single_link)
+
+    monkeypatch.setattr(_safefs.OpenedDir, "open_file", flaky_open)
+    assert probe_state.ensure_probe_dir_owned(probe_dir) == probe_dir.resolve()
+    assert attempts == 3
+
+    # 2) Persistent WinError 5 fails closed once the bounded retry window expires.
+    def always_denied(self, name: str, **kwargs):
+        raise _win_sharing_error(5)
+
+    monkeypatch.setattr(_safefs.OpenedDir, "open_file", always_denied)
+    with pytest.raises(RuntimeError, match="cannot be opened safely"):
+        probe_state.ensure_probe_dir_owned(probe_dir)
+
+    # 3) On non-Windows, plain PermissionError is never retried.
+    monkeypatch.setattr(probe_state, "_ON_WINDOWS", False)
+    non_win_calls = 0
+
+    def plain_denied(self, name: str, **kwargs):
+        nonlocal non_win_calls
+        non_win_calls += 1
+        raise PermissionError(13, "denied")
+
+    monkeypatch.setattr(_safefs.OpenedDir, "open_file", plain_denied)
+    with pytest.raises(RuntimeError, match="cannot be opened safely"):
+        probe_state.ensure_probe_dir_owned(probe_dir)
+    assert non_win_calls == 1
+
+
+def test_probe_dir_marker_read_retries_when_handle_is_withdrawn_mid_replace(tmp_path, monkeypatch):
+    """If a peer atomically replaces the claiming marker between open and fstat/read (st_nlink == 0),
+    _read_existing_marker retries and validates the newly published owned marker instead of failing."""
+    from probebox.probes import probe_state
+
+    probe_dir = tmp_path / "withdrawn-mid-replace"
+    probe_state.ensure_probe_dir_owned(probe_dir)
+    real_open = _safefs.OpenedDir.open_file
+    calls = 0
+
+    def withdrawn_once(self, name: str, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise _safefs.SafeFsError("the file was removed or renamed while it was being opened", "missing", withdrawn=True)
+        return real_open(self, name, **kwargs)
+
+    monkeypatch.setattr(_safefs.OpenedDir, "open_file", withdrawn_once)
+    assert probe_state.ensure_probe_dir_owned(probe_dir) == probe_dir.resolve()
+    assert calls == 2
+
+    # True non-existence (withdrawn=False) must return False immediately without retrying.
+    empty = tmp_path / "empty-dir"
+    empty.mkdir()
+    with _safefs.OpenedDir.open(empty) as opened:
+        assert probe_state._read_existing_marker(opened, empty.resolve()) is False

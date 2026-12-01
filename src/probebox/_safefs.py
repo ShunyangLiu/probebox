@@ -52,9 +52,10 @@ class SafeFsError(ValueError):
     examined), ``unsafe-name``, ``unavailable``. The message is for people.
     """
 
-    def __init__(self, message: str, reason: str = "special"):
+    def __init__(self, message: str, reason: str = "special", *, withdrawn: bool = False):
         super().__init__(message)
         self.reason = reason
+        self.withdrawn = withdrawn
 
 
 class Ownership(NamedTuple):
@@ -81,7 +82,9 @@ def _check_file(size: int, links: int, maximum: int, kind_error: str, size_error
     """A handle is accepted only as a regular file within the byte limit and, by default, with
     one name. ``single_link`` is dropped only for a file that another name cannot make less
     trustworthy, such as one published under a second name for a moment."""
-    if (single_link and links != 1) or links < 1:
+    if links < 1:
+        raise SafeFsError(_WITHDRAWN_FILE, "missing", withdrawn=True)
+    if single_link and links != 1:
         raise SafeFsError(kind_error, "special")
     if size > maximum:
         raise SafeFsError(size_error, "limit")
@@ -292,7 +295,7 @@ else:
                 if info.is_link or not info.is_regular_file:
                     raise SafeFsError(kind_error, "link" if info.is_link else "special")
                 if _withdrawn(expected, final, info):
-                    raise SafeFsError(_WITHDRAWN_FILE, "missing")
+                    raise SafeFsError(_WITHDRAWN_FILE, "missing", withdrawn=True)
                 if final != expected:
                     raise SafeFsError(kind_error, "escape")
                 _check_file(info.size, info.links, maximum, kind_error, size_error, single_link)
@@ -421,7 +424,7 @@ else:
                 if not info.is_directory:
                     raise SafeFsError("not a directory", "not-a-directory")
                 if _withdrawn(expected, final, info, renamed=not spelled):
-                    raise SafeFsError(_WITHDRAWN_DIRECTORY, "missing")
+                    raise SafeFsError(_WITHDRAWN_DIRECTORY, "missing", withdrawn=True)
                 if final != expected and not (spelled and _directly_inside(self.path, final)):
                     raise SafeFsError("links and special files are not accepted", "escape")
                 return OpenedDir(final, info.identity, handle)
