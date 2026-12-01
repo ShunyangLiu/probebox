@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Iterable
 from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import quote
@@ -21,6 +22,23 @@ SARIF_SCHEMA_URL = "https://json.schemastore.org/sarif-2.1.0.json"
 SARIF_VERSION = "2.1.0"
 PROBEBOX_REPO_URL = "https://github.com/ShunyangLiu/probebox"
 _INCIDENTAL_RULE_PREFIX = "probebox/incidental-canary-leak"
+
+
+def sarif_log(runs: list[dict[str, Any]]) -> dict[str, Any]:
+    """A SARIF 2.1.0 log file: the schema and version markers around the runs of one analysis."""
+    return {"$schema": SARIF_SCHEMA_URL, "version": SARIF_VERSION, "runs": runs}
+
+
+def tool_component(rules: Iterable[dict[str, Any]], *, version: str | None = None) -> dict[str, Any]:
+    """A run's `tool` block. Its driver is ProbeBox, at its version, with the rules the results' `ruleId`s name."""
+    return {
+        "driver": {
+            "name": "ProbeBox",
+            "version": version or __version__,
+            "informationUri": PROBEBOX_REPO_URL,
+            "rules": list(rules),
+        }
+    }
 
 
 def _incidental_rule_id(channel: str) -> str:
@@ -59,6 +77,8 @@ def _incidental_rule(channel: str) -> dict[str, Any]:
             "severity": sev,
         },
     }
+
+
 def _safe_artifact_uri(suite_path: str | None) -> str:
     """Return a relative, URI-encoded POSIX artifact URI accepted by GitHub Code Scanning."""
     if not suite_path:
@@ -262,14 +282,7 @@ def _build_target_run(
     return {
         # Trailing slash gives each target a distinct GitHub Code Scanning category (`probebox/<target>/`)
         "automationDetails": {"id": f"probebox/{target_name}/"},
-        "tool": {
-            "driver": {
-                "name": "ProbeBox",
-                "version": probebox_version,
-                "informationUri": PROBEBOX_REPO_URL,
-                "rules": list(rules_by_id.values()),
-            }
-        },
+        "tool": tool_component(rules_by_id.values(), version=probebox_version),
         "invocations": [invocation],
         "results": results,
     }
@@ -303,11 +316,7 @@ def render_sarif_report(report: dict[str, Any]) -> dict[str, Any]:
         for target_name, outcomes in results_map.items()
     ]
 
-    return {
-        "$schema": SARIF_SCHEMA_URL,
-        "version": SARIF_VERSION,
-        "runs": runs,
-    }
+    return sarif_log(runs)
 
 
 def write_sarif_report(report: dict[str, Any], sarif_path: Path) -> Path:

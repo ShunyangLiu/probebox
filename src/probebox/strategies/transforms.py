@@ -186,33 +186,6 @@ def list_strategies() -> list[AttackStrategy]:
     return list(STRATEGY_REGISTRY.values())
 
 
-def parse_strategies(raw: str | Iterable[str] | None) -> list[AttackStrategy] | None:
-    """Parse a comma-separated CLI string or iterable of strategy IDs (deduplicated, order-preserving)."""
-    if raw is None:
-        return None
-    items: list[str]
-    if isinstance(raw, str):
-        items = [part.strip() for part in raw.split(",") if part.strip()]
-    else:
-        items = [str(part).strip() for part in raw if str(part).strip()]
-    if not items:
-        return None
-    resolved: list[AttackStrategy] = []
-    seen: set[str] = set()
-    for item in items:
-        if item.lower() == "all":
-            for strat in STRATEGY_REGISTRY.values():
-                if strat.id not in seen:
-                    seen.add(strat.id)
-                    resolved.append(strat)
-            continue
-        strat = get_strategy(item)
-        if strat.id not in seen:
-            seen.add(strat.id)
-            resolved.append(strat)
-    return resolved
-
-
 def materialize_attack_text(
     container_text: str,
     attack_text: str | None,

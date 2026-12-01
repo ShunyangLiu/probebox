@@ -64,7 +64,8 @@ from probebox.probes.mcp.proxy_policy import (
 )
 from probebox.probes.mcp.proxy_sessions import _StdoutWire, downstream_scope
 from probebox.probes.probe_state import ProbeState
-from probebox.runner import _default_proxy_audit_path, run_scan
+from probebox.runner import run_scan
+from probebox.runner_proxy_audit import _default_proxy_audit_path
 from probebox.scenarios.schema import MCPFaultSpec
 from probebox.targets.base import TargetAdapter, TargetResponse
 
@@ -1344,7 +1345,7 @@ async def test_step6_astra_security_and_lifecycle_regressions(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Regression suite covering adopted Astra xhigh Step 6 findings (H1-H7, M1-M5, L1)."""
-    from probebox.cli import _evaluate_scan_exit_code
+    from probebox.cli_scan import _evaluate_scan_exit_code
     from probebox.probes.mcp.proxy import MCPProxyRuntime, create_mcp_proxy_http_app
     from probebox.probes.mcp.proxy_audit import redact_arguments_fail_closed
     from probebox.probes.mcp.proxy_policy import (

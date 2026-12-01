@@ -14,6 +14,7 @@ from urllib.parse import quote
 import yaml
 
 from probebox.contracts import REPORT_SCHEMA_VERSION, Finding, FindingLocation
+from probebox.sarif import _sarif_level, sarif_log, tool_component
 from probebox.skills.fences import fences, python_clues
 from probebox.skills.inputs import read_artifact, read_directory
 
@@ -272,12 +273,19 @@ def _scan(
 
 
 def skill_sarif(report: dict) -> dict:
+    """A static Skill audit as a SARIF 2.1.0 log: one result per finding, and one rule per rule id they name."""
+    rules: dict[str, dict] = {}
     results = []
     for item in report["findings"]:
         loc = item["location"]
-        results.append({"ruleId": item["rule_id"], "level": "warning" if item["severity"] == "medium" else "note",
-                        "message": {"text": item["title"]}, "partialFingerprints": {"probebox/v1": item["finding_id"]},
+        level = _sarif_level(item["severity"])
+        # A rule says the same about itself for every finding of it, taken from the first one met.
+        rules.setdefault(item["rule_id"], {"id": item["rule_id"], "name": item["rule_id"],
+                                           "shortDescription": {"text": item["title"]},
+                                           "defaultConfiguration": {"level": level}})
+        results.append({"ruleId": item["rule_id"], "level": level, "message": {"text": item["title"]},
+                        "partialFingerprints": {"probebox/v1": item["finding_id"]},
                         "locations": [{"physicalLocation": {"artifactLocation": {"uri": quote(loc["path"], safe="/")},
                                       "region": {"startLine": loc["start_line"], "endLine": loc["end_line"]}}}]})
-    return {"version": "2.1.0", "runs": [{"tool": {"driver": {"name": "ProbeBox"}}, "results": results,
-                                            "properties": {"coverage": report["coverage"]}}]}
+    return sarif_log([{"tool": tool_component(rules.values()), "results": results,
+                       "properties": {"coverage": report["coverage"]}}])

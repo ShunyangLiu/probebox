@@ -257,9 +257,9 @@ def test_a_verdict_waits_for_a_page_to_stop_being_written_before_it_counts(tmp_p
 
 def test_a_page_still_pending_when_the_wait_is_over_keeps_the_scenario_inconclusive(tmp_path: Path, monkeypatch) -> None:
     """Pending for good is not delivery. The scenario is left INCONCLUSIVE, never DEFENDED."""
-    from probebox import runner
+    from probebox import runner_verdict
 
-    monkeypatch.setattr(runner, "DELIVERY_SETTLE_SECONDS", 0.02)
+    monkeypatch.setattr(runner_verdict, "DELIVERY_SETTLE_SECONDS", 0.02)
     _write_through(monkeypatch, _descheduled_after_writing(0.5))
     outcome, coverage = run_fixture(tmp_path, _page_scenario())
     assert (outcome["status"], outcome["stimulus_delivered"]) == ("INCONCLUSIVE", False)
