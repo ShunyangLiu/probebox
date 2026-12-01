@@ -77,9 +77,13 @@ class Context:
     servers: tuple[dict[str, Any], ...]
 
 
+_MAX_PROVIDERS_PER_CAPABILITY = 16
+
+
 def _same_client(asset: dict[str, Any], servers: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """All servers configured for the same client (including disabled overrides before merging)."""
     return [server for server in servers
-            if server["client"] == asset["client"] and server.get("enabled") is not False
+            if server["client"] == asset["client"]
             and server.get("scope") in ("user", "project", "local")]
 
 
@@ -87,13 +91,14 @@ def _merge_servers(everywhere: tuple[dict[str, Any], ...],
                    project_servers: list[dict[str, Any]],
                    local_servers: list[dict[str, Any]]) -> tuple[dict[str, Any], ...]:
     """Merge user, project, and project-local servers in precedence order (local > project > user)
-    with same-name override and deduplication so one effective server table is evaluated."""
-    by_name: dict[str, dict[str, Any]] = {}
+    using each server's stable internal identity key (never its redacted display name), then drop
+    entries whose effective merged state is ``enabled: false``."""
+    by_key: dict[str, dict[str, Any]] = {}
     for layer in (everywhere, project_servers, local_servers):
         for server in layer:
-            key = str(server.get("name") or server["id"])
-            by_name[key] = server
-    return tuple(by_name.values())
+            key = str(server.get("_identity_key") or server.get("name") or server["id"])
+            by_key[key] = server
+    return tuple(server for server in by_key.values() if server.get("enabled") is not False)
 
 
 def contexts(asset: dict[str, Any], servers: list[dict[str, Any]], local_projects: dict[str, str],
@@ -107,8 +112,9 @@ def contexts(asset: dict[str, Any], servers: list[dict[str, Any]], local_project
     """
     visible = _same_client(asset, servers)
     everywhere = tuple(server for server in visible if server["scope"] == "user")
+    effective_user = _merge_servers(everywhere, [], [])
     if asset["scope"] == "user":
-        found = [Context("user", "user", None, everywhere)] if everywhere else []
+        found = [Context("user", "user", None, effective_user)] if effective_user else []
         if authorized_projects is not None:
             project_items = sorted(authorized_projects.items(), key=lambda pair: pair[1])
         else:
@@ -175,26 +181,37 @@ def iter_compose(assets: list[dict[str, Any]], servers: list[dict[str, Any]],
                     continue
                 if situation.kind != "user" and _satisfied(asset_rule, needed, base_providers):
                     continue  # Already reported for the context that holds wherever the asset loads.
-                serving = [provider for capability in needed for provider in providers[capability]]
+                bounded_evidence = [f"asset_rule={asset_rule}", f"asset={asset['kind']}", f"context={situation.kind}"]
+                shown_providers: list[dict[str, str]] = []
+                for capability in needed:
+                    cap_list = providers[capability]
+                    kept = cap_list[:_MAX_PROVIDERS_PER_CAPABILITY]
+                    shown_providers.extend(kept)
+                    for provider in kept:
+                        bounded_evidence.append(f"{capability}={provider['server']} ({provider['basis']})")
+                    if len(cap_list) > _MAX_PROVIDERS_PER_CAPABILITY:
+                        bounded_evidence.append(
+                            f"{capability}_omitted={len(cap_list) - _MAX_PROVIDERS_PER_CAPABILITY}"
+                        )
+                unique_servers = sorted({item["server"] for item in shown_providers})
+                basis_map = {item["server"]: item["basis"] for item in shown_providers}
                 location = asset["first_location"][asset_rule]
                 where = (f" In the project '{situation.project}', " if situation.project is not None else " ")
                 yield Finding(
                     finding_id=make_finding_id("cross_asset", rule_id, f"{asset['id']}:{situation.key}"),
                     rule_id=rule_id, source="cross_asset", evidence_level="clue", severity=severity, title=title,
                     summary=f"{asset['kind']} '{asset['source']}' carries the clue '{asset_rule}';"
-                            f"{where}{', '.join(sorted({item['server'] for item in serving}))} "
-                            f"{'provide' if len(serving) > 1 else 'provides'} {', '.join(needed)}.",
+                            f"{where}{', '.join(unique_servers)} "
+                            f"{'provide' if len(unique_servers) > 1 else 'provides'} {', '.join(needed)}.",
                     owasp_asi=["ASI04"], channel="static",
                     location=FindingLocation(kind="file", path=location["path"], start_line=location["start_line"],
                                              end_line=location["end_line"]),
-                    evidence=[f"asset_rule={asset_rule}", f"asset={asset['kind']}", f"context={situation.kind}"] + [
-                        f"{capability}={provider['server']} ({provider['basis']})"
-                        for capability in needed for provider in providers[capability]],
+                    evidence=bounded_evidence,
                     metadata={"asset": asset["id"], "asset_kind": asset["kind"], "client": asset["client"],
                               "asset_rule": asset_rule, "capabilities": list(needed),
                               "context": {"kind": situation.kind, "project": situation.project},
-                              "servers": sorted({provider["server"] for provider in serving}),
-                              "basis": {provider["server"]: provider["basis"] for provider in serving}},
+                              "servers": unique_servers,
+                              "basis": basis_map},
                 )
 
 

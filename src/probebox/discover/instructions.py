@@ -19,7 +19,7 @@ from typing import Any
 from probebox._safefs import OpenedDir, SafeFsError
 from probebox.contracts import make_finding_id
 from probebox.discover import sanitize
-from probebox.skills.audit import AssetCapability, scan_open_directory, scan_text
+from probebox.skills.audit import AssetCapability, scan_open_directory, scan_text_with_limits
 
 
 def relative_path(name: str) -> str:
@@ -51,9 +51,15 @@ def _record(asset_id: str, kind: str, name: str, source: str, findings: list[dic
 
 def _shown_coverage(coverage: dict[str, Any]) -> dict[str, Any]:
     """Coverage with the names of the files it talks about shown as a report may show them."""
-    return {"scanned": coverage["scanned"],
-            "partial": {relative_path(name): reason for name, reason in coverage["partial"].items()},
-            "skipped": {relative_path(name): reason for name, reason in coverage["skipped"].items()}}
+    shown: dict[str, Any] = {
+        "scanned": coverage["scanned"],
+        "partial": {relative_path(name): reason for name, reason in coverage["partial"].items()},
+        "skipped": {relative_path(name): reason for name, reason in coverage["skipped"].items()},
+        "incomplete": bool(coverage.get("incomplete", False)),
+    }
+    if coverage.get("budget_limits"):
+        shown["budget_limits"] = {relative_path(name): reason for name, reason in coverage["budget_limits"].items()}
+    return shown
 
 
 def _anchored(report: dict[str, Any], label: str, asset_id: str) -> list[dict[str, Any]]:
@@ -74,11 +80,13 @@ def _anchored(report: dict[str, Any], label: str, asset_id: str) -> list[dict[st
 
 
 def scan_skill_directory(directory: OpenedDir, name: str, label: str, asset_id: str, capabilities: frozenset[str],
-                         extra: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+                         extra: dict[str, Any], *,
+                         exclude: tuple[int, int] | None = None) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Scan one Skill from its directory, which is open and verified and stays so until this
     returns. Returns the asset record and its re-anchored findings."""
     report, digest = scan_open_directory(
-        directory, asset_capabilities=frozenset(AssetCapability(item) for item in capabilities), exceed="stop")
+        directory, asset_capabilities=frozenset(AssetCapability(item) for item in capabilities), exceed="stop",
+        exclude=exclude)
     findings = _anchored(report, label, asset_id)
     record = _record(asset_id, "skill", sanitize.component(name), label, findings, digest,
                      _shown_coverage(report["coverage"]), extra)
@@ -89,7 +97,7 @@ def scan_skill_directory(directory: OpenedDir, name: str, label: str, asset_id: 
 def scan_rule_text(name: str, text: str, rules: dict, asset_id: str, label: str,
                    extra: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Scan one rule or memory file as Markdown."""
-    found, partial = scan_text(name, text, rules, ".md", exceed="stop")
+    found, partial, budget_limits = scan_text_with_limits(name, text, rules, ".md", exceed="stop")
     findings = []
     for finding in found:
         finding.location.path = label
@@ -100,8 +108,14 @@ def scan_rule_text(name: str, text: str, rules: dict, asset_id: str, label: str,
         item["metadata"] = {"asset": asset_id}
         findings.append(item)
     scanned = 1 if text else 0
-    coverage = {"scanned": scanned, "partial": {relative_path(key): value for key, value in partial.items()},
-                "skipped": {}}
+    coverage: dict[str, Any] = {
+        "scanned": scanned,
+        "partial": {relative_path(key): value for key, value in partial.items()},
+        "skipped": {},
+        "incomplete": bool(budget_limits),
+    }
+    if budget_limits:
+        coverage["budget_limits"] = {relative_path(key): value for key, value in budget_limits.items()}
     return _record(asset_id, "rule", sanitize.component(name), label, findings, None, coverage, extra), findings
 
 

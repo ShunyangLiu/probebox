@@ -110,6 +110,7 @@ def describe(entry: Entry, *, client: str, scope: str, source: str, home: str | 
         "scope": scope,
         "project": None,  # Set for a server that applies to one project only.
         "name": name,
+        "_identity_key": entry.name,  # Internal unredacted override key for L4 merging; stripped before export.
         "source": source,
         "pointer": entry.pointer,
         "transport": transport,
@@ -155,17 +156,15 @@ def package_of(view: dict[str, Any]) -> dict[str, Any] | None:
     if fetcher is None:
         return None
     for token in launch["argv"]:
+        if token.get("option_value"):
+            continue
         kind = token.get("kind")
         if kind in ("flag", "subcommand"):
             continue
         if fetcher == "image":
             if kind == "image":
                 return token
-            if kind == "path" and token.get("relative"):
-                # ``docker run owner/image`` names an image with neither a registry nor a tag.
-                return {"kind": "image", "repository": str(token["relative"]).lower(), "tag": None,
-                        "digest": None, "pinned": False}
-            continue  # Options of the launcher that are not options of the image go by.
+            return None
         if kind == "package" and token.get("ecosystem") == fetcher:
             return token
         return None

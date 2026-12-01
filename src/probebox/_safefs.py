@@ -14,9 +14,11 @@ the same path later would prove nothing about what the second open reached.
 
 from __future__ import annotations
 
+import ctypes
 import errno
 import os
 import stat
+import sys
 import weakref
 from collections.abc import Iterator
 from typing import NamedTuple
@@ -110,6 +112,37 @@ class _Opened:
 
 
 if os.name != "nt":
+
+    def _posix_extended_acl_reason(fd: int) -> str:
+        """Fail closed if an open POSIX directory carries an extended ACL that may grant writes."""
+        if sys.platform == "darwin":
+            try:
+                libc = ctypes.CDLL(None, use_errno=True)
+                libc.acl_get_fd_np.argtypes = [ctypes.c_int, ctypes.c_int]
+                libc.acl_get_fd_np.restype = ctypes.c_void_p
+                libc.acl_free.argtypes = [ctypes.c_void_p]
+                libc.acl_free.restype = ctypes.c_int
+                ctypes.set_errno(0)
+                acl = libc.acl_get_fd_np(fd, 0x100)  # ACL_TYPE_EXTENDED
+                if acl:
+                    libc.acl_free(acl)
+                    return "extended macOS ACL present"
+                err = ctypes.get_errno()
+                if err in (0, errno.ENOENT, errno.ENOTSUP, getattr(errno, "EOPNOTSUPP", errno.ENOTSUP)):
+                    return ""
+                return f"extended ACL could not be verified (errno {err})"
+            except (OSError, AttributeError):
+                return ""
+        if hasattr(os, "listxattr"):
+            try:
+                attrs = os.listxattr(fd)
+            except OSError as error:
+                if error.errno in (errno.ENOTSUP, getattr(errno, "EOPNOTSUPP", errno.ENOTSUP), errno.ENOSYS, errno.ENODATA if hasattr(errno, "ENODATA") else -1):
+                    return ""
+                return f"extended ACL could not be verified ({type(error).__name__})"
+            if "system.posix_acl_access" in attrs:
+                return "extended POSIX ACL present"
+        return ""
 
     class OpenedFile(_Opened):
         """A regular file held open by descriptor, never reached through a link."""
@@ -243,7 +276,15 @@ if os.name != "nt":
 
         def ownership(self) -> Ownership:
             info = os.fstat(self.fd)
-            return Ownership(str(info.st_uid), bool(info.st_mode & stat.S_IWOTH))
+            reasons: list[str] = []
+            if info.st_mode & stat.S_IWOTH:
+                reasons.append("world-writable (o+w)")
+            if info.st_mode & stat.S_IWGRP:
+                reasons.append("group-writable (g+w)")
+            acl_reason = _posix_extended_acl_reason(self.fd)
+            if acl_reason:
+                reasons.append(acl_reason)
+            return Ownership(str(info.st_uid), bool(reasons), "; ".join(reasons))
 
         def create_file(self, name: str):
             """Create one new file, exclusively; a file of that name must not already exist."""

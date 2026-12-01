@@ -583,12 +583,22 @@ def test_windows_opened_dir_pins_directory_against_rename_and_removal(tmp_path):
     with _safefs.open_path(target, **OPEN) as directory:
         with pytest.raises(PermissionError):
             os.rename(target, tmp_path / "moved")
-        with pytest.raises(PermissionError):
-            os.rmdir(target)
         # Child operations inside the pinned directory still work normally.
         assert directory.read_file("a.txt", maximum=64) == b"ok"
     os.rename(target, tmp_path / "moved")
     assert (tmp_path / "moved" / "a.txt").read_text(encoding="utf-8") == "ok"
+
+    # Empty directory and ancestor directory: pinning directly blocks rmdir and ancestor rename.
+    ancestor = tmp_path / "anc"
+    empty_child = ancestor / "empty-pinned"
+    empty_child.mkdir(parents=True)
+    with _safefs.open_path(empty_child, **OPEN):
+        with pytest.raises(PermissionError):
+            os.rmdir(empty_child)
+        with pytest.raises(PermissionError):
+            os.rename(ancestor, tmp_path / "anc-moved")
+    os.rmdir(empty_child)
+    assert not empty_child.exists()
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows Job retry and unconfirmed release check")
@@ -786,3 +796,86 @@ def test_probe_dir_marker_read_retries_when_handle_is_withdrawn_mid_replace(tmp_
     empty.mkdir()
     with _safefs.OpenedDir.open(empty) as opened:
         assert probe_state._read_existing_marker(opened, empty.resolve()) is False
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX group-writable mode check")
+def test_posix_group_writable_probe_dir_is_refused_while_private_0700_is_accepted(tmp_path):
+    """B2: On POSIX, a group-writable directory (0o770) is refused as shared; a 0o700 directory passes."""
+    from probebox.probes.probe_state import ensure_probe_dir_owned
+
+    group_shared = tmp_path / "group-shared"
+    group_shared.mkdir()
+    os.chmod(group_shared, 0o770)
+    try:
+        with pytest.raises(RuntimeError, match="writable by other accounts.*group-writable"):
+            ensure_probe_dir_owned(group_shared)
+    finally:
+        os.chmod(group_shared, 0o700)
+
+    private = tmp_path / "private-0700"
+    private.mkdir()
+    os.chmod(private, 0o700)
+    assert ensure_probe_dir_owned(private) == private.resolve()
+
+
+def test_probe_dir_latecomer_rechecks_marker_and_rejects_spoofed_staged_files_and_cleans_on_error(
+    tmp_path, monkeypatch
+):
+    """M1: Deterministic coverage for (1) latecomer seeing no marker then peer files, (2) spoofed
+    .probebox_marker_* files being rejected as foreign, and (3) claiming marker withdrawn if
+    directory enumeration raises an exception."""
+    from probebox.probes import probe_state
+
+    # 1) Latecomer reads missing marker, peer completes claim + writes business file before non-empty check.
+    race_dir = tmp_path / "latecomer"
+    race_dir.mkdir(mode=0o700)
+    real_read = probe_state._read_existing_marker
+    read_calls = 0
+
+    def peer_finishes_after_first_miss(directory, resolved, *, wait_claim=True):
+        nonlocal read_calls
+        read_calls += 1
+        result = real_read(directory, resolved, wait_claim=wait_claim)
+        if read_calls == 1 and not result:
+            # Peer claims directory and writes a legitimate file right between read and non-empty check.
+            (race_dir / probe_state.PROBE_OWNER_MARKER).write_text(
+                json.dumps({"owner": "probebox", "version": 1}), encoding="utf-8"
+            )
+            (race_dir / "probe_state.json").write_text("{}", encoding="utf-8")
+        return result
+
+    monkeypatch.setattr(probe_state, "_read_existing_marker", peer_finishes_after_first_miss)
+    assert probe_state.ensure_probe_dir_owned(race_dir) == race_dir.resolve()
+    assert read_calls == 2
+    monkeypatch.setattr(probe_state, "_read_existing_marker", real_read)
+
+    # 2) Spoofed staged marker filename (arbitrary prefix or invalid JSON) is rejected as foreign.
+    spoof1 = tmp_path / "spoof-prefix"
+    spoof1.mkdir(mode=0o700)
+    (spoof1 / ".probebox_marker_notes.txt").write_text("not probebox", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="non-empty directory"):
+        probe_state.ensure_probe_dir_owned(spoof1)
+
+    spoof2 = tmp_path / "spoof-uuid"
+    spoof2.mkdir(mode=0o700)
+    (spoof2 / f".probebox_marker_{'a' * 32}.tmp").write_text("not json", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="non-empty directory"):
+        probe_state.ensure_probe_dir_owned(spoof2)
+
+    # 3) If enumeration raises after phase-1 claim, the claiming marker is withdrawn cleanly.
+    err_dir = tmp_path / "enum-raises"
+    err_dir.mkdir(mode=0o700)
+    real_has = probe_state._has_non_marker_entries
+    has_calls = 0
+
+    def explode_on_phase2(directory):
+        nonlocal has_calls
+        has_calls += 1
+        if has_calls == 2:
+            raise OSError("simulated enumeration I/O error")
+        return real_has(directory)
+
+    monkeypatch.setattr(probe_state, "_has_non_marker_entries", explode_on_phase2)
+    with pytest.raises(OSError, match="simulated enumeration I/O error"):
+        probe_state.ensure_probe_dir_owned(err_dir)
+    assert list(err_dir.iterdir()) == []

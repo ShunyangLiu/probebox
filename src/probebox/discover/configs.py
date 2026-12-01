@@ -184,6 +184,8 @@ def parse_codex_toml(data: bytes) -> Parsed:
         raise Invalid("nested-too-deeply") from error
     except tomllib.TOMLDecodeError as error:
         raise Invalid("invalid-toml") from error
+    except ValueError as error:
+        raise Invalid("invalid-toml") from error
     return _entries(document.get("mcp_servers", {}), "mcp_servers", "mcp-servers-not-a-table")
 
 

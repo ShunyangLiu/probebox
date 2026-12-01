@@ -28,9 +28,13 @@ def _private(name: str) -> bool:
     return any(part.startswith(".") for part in name.split("/"))
 
 
-def _directory(directory: OpenedDir, prefix: str = "") -> Iterator[tuple[str, bytes | None]]:
+def _directory(directory: OpenedDir, prefix: str = "", *,
+               exclude: tuple[int, int] | None = None) -> Iterator[tuple[str, bytes | None]]:
     """Everything below a directory that is open and verified, and stays so throughout: the
-    caller's handle is what every child is opened through."""
+    caller's handle is what every child is opened through. When ``exclude`` is given (e.g. HOME
+    under ``--no-home``), matching directories are refused before enumerating or reading them."""
+    if exclude is not None and directory.identity == exclude:
+        raise SafeFsError("home directory withheld", "home-withheld")
     for entry_name, kind in directory.entries():
         name = prefix + entry_name
         _check_path(name)
@@ -40,11 +44,15 @@ def _directory(directory: OpenedDir, prefix: str = "") -> Iterator[tuple[str, by
             yield name, None
             continue
         if kind == DIR:
-            yield name + "/", None
             try:
                 with directory.open_child_dir(entry_name) as child:
-                    yield from _directory(child, name + "/")
+                    if exclude is not None and child.identity == exclude:
+                        raise SafeFsError("home directory withheld", "home-withheld")
+                    yield name + "/", None
+                    yield from _directory(child, name + "/", exclude=exclude)
             except SafeFsError as error:
+                if error.reason == "home-withheld":
+                    raise
                 # A link, an entry that is not a directory, or one that could not be examined.
                 raise ValueError("links and special files are not accepted") from error
         else:
@@ -112,13 +120,14 @@ def _preflight_zip(data: bytes) -> None:
         raise ValueError("ZIP index count mismatch")
 
 
-def read_directory(directory: OpenedDir) -> Iterator[tuple[str, bytes | None]]:
+def read_directory(directory: OpenedDir, *,
+                   exclude: tuple[int, int] | None = None) -> Iterator[tuple[str, bytes | None]]:
     """Yield ``(relative name, content)`` for a Skill in a directory that is already open.
 
     The directory must stay open, and be the verified object the caller means, until the
     generator is exhausted: every entry is opened through it.
     """
-    yield from _bounded(_directory(directory))
+    yield from _bounded(_directory(directory, exclude=exclude))
 
 
 def read_artifact(path: Path) -> Iterator[tuple[str, bytes | None]]:

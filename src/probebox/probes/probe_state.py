@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import re
 import sys
 import tempfile
 import time
@@ -19,6 +20,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from probebox._filelock import acquire_file_lock, release_file_lock
 from probebox._safefs import (
+    FILE,
     OpenedDir,
     Ownership,
     SafeFsError,
@@ -30,6 +32,7 @@ from probebox.scenarios.schema import MCPFaultSpec, ToolDataFixtures
 
 PROBE_OWNER_MARKER = ".probebox_probe_dir"
 _PROBE_OWNER_VALUE = "probebox"
+_STAGED_MARKER_RE = re.compile(r"^\.probebox_marker_[0-9a-f]{32}\.(?:tmp|final)$")
 # The marker holds one small JSON object and nothing else.
 _MARKER_LIMIT = 4096
 _ON_WINDOWS = os.name == "nt"
@@ -228,11 +231,51 @@ def _read_existing_marker(directory: OpenedDir, resolved: Path, *, wait_claim: b
         poll_delay = min(poll_delay * 1.5, 0.05)
 
 
+def _is_valid_staged_marker(directory: OpenedDir, name: str, kind: str) -> bool:
+    """Verify whether an entry matching our staged marker pattern is genuinely a ProbeBox staged
+    marker owned by the current account (rather than an arbitrary foreign file or directory)."""
+    if kind != FILE or not _STAGED_MARKER_RE.fullmatch(name):
+        return False
+    for attempt in range(5):
+        try:
+            with directory.open_file(name, maximum=_MARKER_LIMIT, single_link=False) as staged:
+                ownership = staged.ownership()
+                raw = staged.read(maximum=_MARKER_LIMIT)
+        except SafeFsError as exc:
+            # Peer deleted or published the staged file between listing and open.
+            return exc.reason == "missing"
+        except OSError as exc:
+            if _is_windows_sharing_conflict(exc) and attempt < 4:
+                time.sleep(0.002 * (attempt + 1))
+                continue
+            return False
+        if not owned_by_current_account(ownership):
+            return False
+        if not raw and attempt < 4:
+            # A peer just created the file and is still flushing its 64-byte JSON payload.
+            time.sleep(0.002 * (attempt + 1))
+            continue
+        try:
+            meta = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return False
+        return (
+            isinstance(meta, dict)
+            and meta.get("owner") == _PROBE_OWNER_VALUE
+            and meta.get("version") == 1
+            and meta.get("state", "owned") in ("owned", "claiming")
+        )
+    return False
+
+
 def _has_non_marker_entries(directory: OpenedDir) -> bool:
-    return any(
-        name != PROBE_OWNER_MARKER and not name.startswith(".probebox_marker_")
-        for name, _ in directory.entries()
-    )
+    for name, kind in directory.entries():
+        if name == PROBE_OWNER_MARKER:
+            continue
+        if _is_valid_staged_marker(directory, name, kind):
+            continue
+        return True
+    return False
 
 
 def _reject_foreign_directory(resolved: Path) -> RuntimeError:
@@ -275,7 +318,14 @@ def _publish_marker(directory: OpenedDir, resolved: Path) -> None:
         with contextlib.suppress(OSError):
             directory.remove(staged)
     # No other ProbeBox process may proceed while state == "claiming", so any other entry is foreign.
-    if _has_non_marker_entries(directory):
+    # Always withdraw the claiming marker if enumeration fails or detects foreign content.
+    try:
+        has_foreign = _has_non_marker_entries(directory)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            directory.remove(PROBE_OWNER_MARKER)
+        raise
+    if has_foreign:
         with contextlib.suppress(OSError):
             directory.remove(PROBE_OWNER_MARKER)
         raise _reject_foreign_directory(resolved)
@@ -296,6 +346,12 @@ def _publish_marker(directory: OpenedDir, resolved: Path) -> None:
             f"Refusing to use '{resolved}': could not finalize ownership marker "
             f"'{PROBE_OWNER_MARKER}' ({exc})."
         ) from exc
+    except BaseException:
+        with contextlib.suppress(OSError):
+            directory.remove(final_staged)
+        with contextlib.suppress(OSError):
+            directory.remove(PROBE_OWNER_MARKER)
+        raise
 
 
 def ensure_probe_dir_owned(probe_dir: Path) -> Path:
@@ -315,7 +371,7 @@ def ensure_probe_dir_owned(probe_dir: Path) -> Path:
         raise RuntimeError(f"Refusing to use symlinked probe directory '{probe_dir}'.")
     created = not probe_dir.exists()
     if created:
-        probe_dir.mkdir(parents=True, exist_ok=True)
+        probe_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     try:
         opened = open_path(probe_dir, file_maximum=0, file_kind_error="not a directory",
                            file_size_error="not a directory")
@@ -344,6 +400,10 @@ def ensure_probe_dir_owned(probe_dir: Path) -> Path:
         if _read_existing_marker(directory, resolved):
             return resolved
         if _has_non_marker_entries(directory):
+            # Re-check once before rejecting: a concurrent ProbeBox process may have completed
+            # two-phase claim and written legitimate probe files between the two observations.
+            if _read_existing_marker(directory, resolved):
+                return resolved
             raise _reject_foreign_directory(resolved)
         _publish_marker(directory, resolved)
         return resolved

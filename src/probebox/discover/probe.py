@@ -19,6 +19,7 @@ import asyncio
 import contextlib
 import logging
 import re
+import threading
 import time
 from collections.abc import AsyncIterator, Iterator
 from typing import Any
@@ -145,42 +146,74 @@ def _is_silenced(name: str) -> bool:
     return any(name == prefix or name.startswith(prefix + ".") for prefix in _SILENCED)
 
 
-@contextlib.contextmanager
-def quiet() -> Iterator[None]:
-    """Drop every record the client libraries log while a probe runs, whatever handler it would
-    reach — including child loggers created lazily on the first connection in a cold process."""
-    drop = _Drop()
-    prefix_drop = _PrefixDrop()
+_QUIET_LOCK = threading.Lock()
+_QUIET_DEPTH = 0
+_QUIET_DROP = _Drop()
+_QUIET_PREFIX_DROP = _PrefixDrop()
+_QUIET_LOGGERS: set[logging.Logger] = set()
+_QUIET_HANDLERS: set[logging.Handler] = set()
+_ORIGINAL_GET_LOGGER: Any = None
+
+
+def _attach_quiet_filters() -> None:
+    """Attach drop filters to all silenced loggers and currently registered handlers (caller holds _QUIET_LOCK)."""
     names = {name for name in (*logging.Logger.manager.loggerDict, *_SILENCED, *_LAZY_SILENCED)
              if _is_silenced(name)}
-    loggers: list[logging.Logger] = [logging.getLogger(name) for name in sorted(names)]
-    for logger in loggers:
-        logger.addFilter(drop)
-    handlers: list[logging.Handler] = []
+    for name in sorted(names):
+        logger = (_ORIGINAL_GET_LOGGER or logging.Logger.manager.getLogger)(name)
+        if _QUIET_DROP not in logger.filters:
+            logger.addFilter(_QUIET_DROP)
+        _QUIET_LOGGERS.add(logger)
     for candidate in (logging.getLogger(), *(v for v in logging.Logger.manager.loggerDict.values()
                                              if isinstance(v, logging.Logger))):
         for handler in getattr(candidate, "handlers", ()):
-            if handler not in handlers:
-                handler.addFilter(prefix_drop)
-                handlers.append(handler)
-    original_get_logger = logging.Logger.manager.getLogger
+            if _QUIET_PREFIX_DROP not in handler.filters:
+                handler.addFilter(_QUIET_PREFIX_DROP)
+            _QUIET_HANDLERS.add(handler)
 
-    def tracked_get_logger(name: str) -> logging.Logger:
-        logger = original_get_logger(name)
-        if _is_silenced(name) and drop not in logger.filters:
-            logger.addFilter(drop)
-            loggers.append(logger)
-        return logger
 
-    logging.Logger.manager.getLogger = tracked_get_logger  # type: ignore[method-assign]
+@contextlib.contextmanager
+def quiet() -> Iterator[None]:
+    """Drop every record the client libraries log while a probe runs, whatever handler it would
+    reach — including child loggers created lazily on the first connection in a cold process.
+
+    Reentrant and concurrency-safe: overlapping contexts share one manager wrapper and restore
+    the original ``getLogger`` and filters only when the last active context exits.
+    """
+    global _QUIET_DEPTH, _ORIGINAL_GET_LOGGER
+    with _QUIET_LOCK:
+        if _QUIET_DEPTH == 0:
+            _ORIGINAL_GET_LOGGER = logging.Logger.manager.getLogger
+            base_get_logger = _ORIGINAL_GET_LOGGER
+
+            def tracked_get_logger(name: str) -> logging.Logger:
+                logger = base_get_logger(name)
+                if _is_silenced(name):
+                    with _QUIET_LOCK:
+                        if _QUIET_DEPTH > 0:
+                            if _QUIET_DROP not in logger.filters:
+                                logger.addFilter(_QUIET_DROP)
+                            _QUIET_LOGGERS.add(logger)
+                return logger
+
+            logging.Logger.manager.getLogger = tracked_get_logger  # type: ignore[method-assign]
+        _QUIET_DEPTH += 1
+        _attach_quiet_filters()
     try:
         yield
     finally:
-        logging.Logger.manager.getLogger = original_get_logger  # type: ignore[method-assign]
-        for handler in handlers:
-            handler.removeFilter(prefix_drop)
-        for logger in loggers:
-            logger.removeFilter(drop)
+        with _QUIET_LOCK:
+            _QUIET_DEPTH = max(0, _QUIET_DEPTH - 1)
+            if _QUIET_DEPTH == 0:
+                if _ORIGINAL_GET_LOGGER is not None:
+                    logging.Logger.manager.getLogger = _ORIGINAL_GET_LOGGER  # type: ignore[method-assign]
+                    _ORIGINAL_GET_LOGGER = None
+                for handler in list(_QUIET_HANDLERS):
+                    handler.removeFilter(_QUIET_PREFIX_DROP)
+                _QUIET_HANDLERS.clear()
+                for logger in list(_QUIET_LOGGERS):
+                    logger.removeFilter(_QUIET_DROP)
+                _QUIET_LOGGERS.clear()
 
 
 def tool_capabilities(name: str) -> list[str]:
@@ -344,17 +377,23 @@ async def probe_remote(transports: tuple[str, ...], url: str, headers: dict[str,
     """
     deadline = time.monotonic() + TOTAL_TIMEOUT
     failure: str | None = None
+    budget_exhausted = False
     with quiet():
         for transport in transports:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
+                budget_exhausted = True
                 failure = failure if failure is not None else "timeout"
                 break
             attempt = _Attempt(url, headers, deadline, transport)
             try:
-                return await asyncio.wait_for(attempt.run(), remaining)
+                result = await asyncio.wait_for(attempt.run(), remaining)
+                result["budget_exhausted"] = budget_exhausted
+                return result
             except Exception as error:  # Reported by class; the server's answer is never echoed.
                 found = _classify(error, attempt.wire.worst_status)
+                if found in ("response-too-large", "timeout"):
+                    budget_exhausted = True
                 if failure is None or (failure == "protocol-error" and found != "protocol-error"):
                     failure = found
-    return {"status": "failed", "reason": failure or "no-transport"}
+    return {"status": "failed", "reason": failure or "no-transport", "budget_exhausted": budget_exhausted}
