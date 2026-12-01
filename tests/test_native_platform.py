@@ -8,10 +8,10 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import http.server
 import io
 import json
 import os
-import socketserver
 import subprocess
 import sys
 import threading
@@ -478,17 +478,26 @@ def test_the_cli_survives_a_hostile_output_encoding(tmp_path):
 
 # --------------------------------------------------------------------------- model worker
 
-class _Answer(socketserver.BaseRequestHandler):
-    def handle(self):
-        self.request.recv(65536)
+class _Answer(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        # Drain the request body before answering so closing the socket never resets a split write.
+        length = int(self.headers.get("Content-Length", "0"))
+        if length:
+            self.rfile.read(length)
         body = json.dumps({"choices": [{"message": {"role": "assistant", "content": "Synthetic summary."},
                                         "finish_reason": "stop"}]}).encode()
-        self.request.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
-                             + str(len(body)).encode() + b"\r\nConnection: close\r\n\r\n" + body)
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, format, *args):
+        pass
 
 
 def test_model_worker_reaches_the_endpoint_with_only_the_environment_it_is_given():
-    server = socketserver.TCPServer(("127.0.0.1", 0), _Answer)
+    server = http.server.HTTPServer(("127.0.0.1", 0), _Answer)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
