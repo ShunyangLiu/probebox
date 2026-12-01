@@ -20,6 +20,9 @@ import httpx2
 from probebox._safefs import is_link
 from probebox.contracts import REPORT_SCHEMA_VERSION, Finding, FindingLocation, make_finding_id
 from probebox.skills.dynamic_container import (
+    _PROXY_VARIABLES as _PROXY_VARIABLES,
+)
+from probebox.skills.dynamic_container import (
     DOCKER_TIMEOUT as DOCKER_TIMEOUT,
 )
 from probebox.skills.dynamic_container import (

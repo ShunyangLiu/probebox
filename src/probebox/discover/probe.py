@@ -54,7 +54,6 @@ _SILENCED = ("mcp", "httpx2", "httpcore2", "anyio", "asyncio")
 # import time; pre-registering them guarantees even a cold process drops their DEBUG records.
 _LAZY_SILENCED = (
     "httpcore2.http11", "httpcore2.http2", "httpcore2.connection", "httpcore2.proxy", "httpcore2.socks5",
-    "httpcore.http11", "httpcore.http2", "httpcore.connection", "httpcore.proxy",
     "mcp.client.streamable_http", "mcp.client.sse", "mcp.client.session", "mcp.shared.session",
 )
 
