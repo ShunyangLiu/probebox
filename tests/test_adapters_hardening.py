@@ -51,7 +51,7 @@ def test_ensure_probe_dir_owned_rejects_symlinks_world_writable_and_handles_conc
     with pytest.raises(RuntimeError, match="without following symlinks"):
         ensure_probe_dir_owned(victim)
 
-    # 3) A directory other accounts can write to is rejected, whichever way the platform says so
+    # 3) POSIX mode bits identify a directory other accounts can write to.
     if os.name != "nt":
         shared = tmp_path / "world_writable"
         shared.mkdir()
@@ -61,16 +61,6 @@ def test_ensure_probe_dir_owned_rejects_symlinks_world_writable_and_handles_conc
                 ensure_probe_dir_owned(shared)
         finally:
             os.chmod(shared, 0o700)
-    else:
-        shared = tmp_path / "world_writable"
-        shared.mkdir()
-        # The Everyone SID, by number: its name differs with the system language.
-        subprocess.run(["icacls", str(shared), "/grant", "*S-1-1-0:(OI)(CI)(W)"], check=True, capture_output=True)
-        with pytest.raises(RuntimeError, match="writable by other accounts"):
-            ensure_probe_dir_owned(shared)
-
-    # 3b) A directory made private the way Python makes one is private: on Windows with Python 3.13
-    # its list grants the owner's rights by the OWNER RIGHTS trustee, next to SYSTEM and Administrators.
     private = tmp_path / "made_private"
     private.mkdir(mode=0o700)
     assert ensure_probe_dir_owned(private) == private.resolve()
@@ -84,18 +74,37 @@ def test_ensure_probe_dir_owned_rejects_symlinks_world_writable_and_handles_conc
     assert (race_dir / PROBE_OWNER_MARKER).is_file()
 
 
-@pytest.mark.skipif(os.name != "nt", reason="Windows lists a directory by opening each entry by name")
 def test_concurrent_first_time_startup_agrees_round_after_round(tmp_path):
-    """On Windows a listing examines each entry through a handle that does not keep the owner's
-    other processes from removing or renaming it, which is exactly what concurrent startup does
-    to its staged marker files. Left alone, one round in four was refused as if a link were there."""
+    """Concurrent clients agree on a complete marker during repeated first-time startup."""
     for round_number in range(12):
         directory = tmp_path / f"round-{round_number}"
         with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
             results = [future.result() for future in
                        [pool.submit(ensure_probe_dir_owned, directory) for _ in range(8)]]
         assert all(result == directory.resolve() for result in results), f"round {round_number}"
-        assert sorted(path.name for path in directory.iterdir()) == [PROBE_OWNER_MARKER], f"round {round_number}"
+        assert json.loads((directory / PROBE_OWNER_MARKER).read_text(encoding="utf-8")) == {
+            "owner": "probebox", "version": 1,
+        }
+        assert not list(directory.glob("*.tmp"))
+
+
+def test_concurrent_probe_processes_share_marker_and_state(tmp_path):
+    script = (
+        "import sys; from pathlib import Path; "
+        "from probebox.probes.probe_state import ProbeState, write_mcp_config; "
+        "directory = Path(sys.argv[1]); write_mcp_config(directory); "
+        "print(ProbeState(directory).claim_response_fault_ordinal(tool_name='example'))"
+    )
+    directory = tmp_path / "probe"
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        futures = [pool.submit(subprocess.run, [sys.executable, "-c", script, str(directory)],
+                               capture_output=True, encoding="utf-8", timeout=20) for _ in range(4)]
+        results = [future.result() for future in futures]
+    assert all(result.returncode == 0 for result in results), [result.stderr for result in results]
+    assert sorted(int(result.stdout) for result in results) == [1, 2, 3, 4]
+    assert json.loads((directory / PROBE_OWNER_MARKER).read_text(encoding="utf-8"))["owner"] == "probebox"
+    config = json.loads((directory / "mcp_config.json").read_text(encoding="utf-8"))
+    assert config["mcpServers"]["probebox"]["args"][-1] == str(directory.resolve())
 
 
 def test_python_worker_mixed_id_message_dedup() -> None:

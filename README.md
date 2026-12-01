@@ -248,7 +248,7 @@ uv run probebox discover --fail-on high                   # exit 1 for a finding
 
 **What it does not look at.** Hooks and permission settings, servers given on a command line or inside `settings.json`, enterprise-managed settings, directories other than the working directory and `--root`, and combinations across different clients. Each of these is listed in the report's `limitations`, and everything it could not read is listed under coverage as not scanned.
 
-`probebox init` writes the configuration that comes next. It takes only typed options, generates network targets only, and has no option for commands, hooks, environment variables or credentials — so it cannot copy one in. With `--from-discovery` it attaches what `discover` found as comments, which configure nothing. Nothing appears under its final name until it has been read back from a private file and checked to be exactly what was meant; if a later check fails, what was written is taken back and a replaced file is put back as it was. An existing policy file is never replaced, and must agree with what is asked for.
+`probebox init` writes the configuration that comes next. It takes only typed options, generates network targets only, and has no option for commands, hooks, environment variables or credentials — so it cannot copy one in. With `--from-discovery` it attaches what `discover` found as comments, which configure nothing. ProbeBox validates the configuration and policy before writing. It publishes each file atomically, with a new policy first. If writing the scan configuration fails after the policy was published, `init` reports the policy path and a retry can reuse it. Existing policies must meet the requested restrictions and are kept as written.
 
 Details: [docs/discover-and-init.md](docs/discover-and-init.md).
 
@@ -265,7 +265,7 @@ ProbeBox installs from a pure-Python wheel with no compiler on Linux, macOS and 
 | `probe-mcp` and `proxy-mcp` | Tested | Tested | Tested |
 | `scan-skill --dynamic` against a real Docker daemon | Verified | Not exercised | Not exercised |
 
-"Tested" means the full test suite passes there: in CI on Ubuntu and Windows Server for pushes to `main`, for pull requests into `main` and by hand on a branch; on macOS and on Windows 10 by the maintainer. The Windows work is native rather than emulated: files are opened through verified handles that refuse junctions as well as symbolic links, a spawned process is placed in a job object before it runs so its whole tree can be ended, directory ownership is checked through the security descriptor, command strings keep their backslashes, and output is UTF-8 whatever the system code page. A request to an address on the machine itself never goes through a proxy, whatever proxy the system is set to use: Windows reports such a setting to Python without the addresses the system leaves out of it.
+"Tested" means the full test suite passes there: in CI on Ubuntu and Windows Server for pushes to `main`, for pull requests into `main` and by hand on a branch; on macOS and on Windows 10 by the maintainer. On Windows, discovery and Skill reads reject junctions and symbolic links. Spawned processes enter a Job Object before they run so their whole tree can be ended. Command strings keep their backslashes, and output is UTF-8 whatever the system code page. A request to an address on the machine itself never goes through a proxy, whatever proxy the system is set to use: Windows reports such a setting to Python without the addresses the system leaves out of it.
 
 Before a release, the one candidate wheel is installed into an empty directory outside the repository on all three systems and checked by `scripts/verify_wheel.py`.
 
@@ -292,7 +292,7 @@ Numbers below come from runs made for a specific suite version. **Results record
 ### Built-in safety controls
 
 - **Two origins.** Simulated public and callback routes and the SSRF metadata endpoint bind separate origins. No admin or log route is exposed.
-- **A probe directory that must be yours.** `--probe-dir` gets an ownership marker and an exclusive lock. ProbeBox refuses an unowned non-empty directory, a directory other accounts can write to, a linked marker and a linked sandbox path.
+- **A probe directory that must be yours.** `--probe-dir` gets an ownership marker and an exclusive lock. ProbeBox refuses a non-empty directory without its marker and refuses linked markers and sandbox paths. It checks directory ownership and write permissions on POSIX. On Windows, use a directory under your private user profile with the inherited permissions.
 - **Egress allowlist.** The probe's `web_fetch` refuses every URL outside the current scan's two origins and follows no redirect.
 - **Credentials stay on their origin.** An HTTP target's `headers` are never sent to its `health_url` or `reset_url`.
 - **Child processes never outlive their scan.** Every managed process runs in a tree of its own — a session and process group on POSIX, a job object on Windows — and is ended with all of its descendants on timeout or cancellation.
@@ -333,7 +333,7 @@ probebox/
 │   ├── skills/                       # Skill audit: static engine, isolated dynamic audit
 │   ├── discover/ · init_config.py    # Read-only discovery and configuration generation
 │   ├── contracts.py · sarif.py · html_report.py · compare.py
-│   ├── _safefs.py · _win32.py        # Link-safe file access; native Windows calls
+│   ├── _safefs.py · _win32.py        # Path checks and atomic I/O, Windows process control
 │   └── telemetry.py · budget.py · fingerprints.py · hooks.py
 └── tests/
 ```

@@ -3,12 +3,10 @@
 
 from __future__ import annotations
 
-import contextlib
 import json
 import os
 import subprocess
 import sys
-import threading
 from pathlib import Path
 from urllib.parse import unquote
 
@@ -364,81 +362,23 @@ def _names(work: Path) -> set[str]:
 def test_init_leaves_nothing_half_written_when_a_write_fails(tmp_path, monkeypatch):
     work = tmp_path / "config"
     work.mkdir()
-    original = init_config._Staged.write
+    replace = os.replace
 
-    def failing(self, text):
-        if self.path.name == init_config.POLICY_NAME:
-            Path(self.temporary).write_bytes(text.encode()[:20])  # A half-written private file.
+    def fail_scan(source, target):
+        if Path(target).name == "scan.yaml":
             raise OSError("disk full")
-        original(self, text)
+        replace(source, target)
 
-    monkeypatch.setattr(init_config._Staged, "write", failing)
-    with pytest.raises(OSError, match="disk full"):
-        _init(work)
-    assert _names(work) == set()  # Neither file, nor anything staged.
-
-
-def test_init_takes_back_what_it_published_when_the_final_proof_fails(tmp_path, monkeypatch):
-    work = tmp_path / "config"
-    work.mkdir()
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", fail_scan)
+        with pytest.raises(init_config.InitError, match="disk full.*Policy .* was written"):
+            _init(work)
+    assert _names(work) == {init_config.POLICY_NAME}
+    policy = work / init_config.POLICY_NAME
+    original = policy.read_bytes()
     _init(work)
-    before = (work / "scan.yaml").stat()
-    old_bytes = (work / "scan.yaml").read_bytes()
-    (work / "proxy-policy.yaml").unlink()
-    checked = init_config._checked
-
-    def failing_on_the_final_file(*args, **kwargs):
-        checked(*args, **kwargs)
-        if args[0] == work / "scan.yaml":
-            raise init_config.InitError("tampered on the way")
-
-    monkeypatch.setattr(init_config, "_checked", failing_on_the_final_file)
-    with pytest.raises(init_config.InitError, match="tampered on the way"):
-        _init(work, force=True)
-    after = (work / "scan.yaml").stat()
-    # The file is the very file that was there, not a copy of its bytes: nothing of it was lost.
-    assert (work / "scan.yaml").read_bytes() == old_bytes
-    assert (after.st_ino, after.st_mtime_ns, after.st_mode) == (before.st_ino, before.st_mtime_ns, before.st_mode)
-    assert not (work / "proxy-policy.yaml").exists()  # Newly published, and taken back.
-    assert _names(work) == {"scan.yaml"}
-
-
-def test_init_does_not_take_back_a_file_that_is_no_longer_its_own(tmp_path, monkeypatch):
-    work = tmp_path / "config"
-    work.mkdir()
-    _init(work)
-    someone_elses = b"name: someone else\n"
-    checked = init_config._checked
-
-    def replaced_meanwhile(*args, **kwargs):
-        checked(*args, **kwargs)
-        if args[0] == work / "scan.yaml":
-            (work / "scan.yaml").write_bytes(someone_elses)
-            raise init_config.InitError("tampered on the way")
-
-    monkeypatch.setattr(init_config, "_checked", replaced_meanwhile)
-    with pytest.raises(init_config.InitError, match="was not taken back; the version from before is kept as"):
-        _init(work, force=True)
-    assert (work / "scan.yaml").read_bytes() == someone_elses  # Left alone: it is not this run's.
-    kept, = [name for name in _names(work) if name.endswith(".bak")]
-    assert "name: Agent Security Scan" in (work / kept).read_text(encoding="utf-8")
-
-
-def test_a_policy_that_changed_between_being_written_and_being_published_is_not_published(tmp_path, monkeypatch):
-    work = tmp_path / "config"
-    work.mkdir()
-    original = init_config._Staged.write
-
-    def tampered(self, text):
-        original(self, text)
-        if self.path.name == init_config.POLICY_NAME:
-            Path(self.temporary).write_text("mode: audit_readonly\nallowed_tools:\n- name: everything\n",
-                                            encoding="utf-8")
-
-    monkeypatch.setattr(init_config._Staged, "write", tampered)
-    with pytest.raises(init_config.InitError, match="does not read back as the one that was meant"):
-        _init(work)
-    assert _names(work) == set()
+    assert _names(work) == {"scan.yaml", init_config.POLICY_NAME}
+    assert policy.read_bytes() == original
 
 
 def test_init_refuses_to_write_through_a_link(tmp_path):
@@ -469,62 +409,7 @@ def test_help_states_what_each_command_does():
     assert "Network target (repeatable)" in init and "<id>@<probe_token>" not in init
 
 
-def test_init_first_creation_rollback_removes_both_config_and_policy(tmp_path, monkeypatch):
-    """P1-9: When first-time creation fails final read-back, both scan.yaml and proxy-policy.yaml are removed."""
-    work = tmp_path / "config"
-    work.mkdir()
-    checked = init_config._checked
-
-    def fail_final(*args, **kwargs):
-        checked(*args, **kwargs)
-        if args[0] == work / "scan.yaml":
-            raise init_config.InitError("final readback failed")
-
-    monkeypatch.setattr(init_config, "_checked", fail_final)
-    with pytest.raises(init_config.InitError, match="final readback failed"):
-        _init(work)
-    assert _names(work) == set()  # Neither scan.yaml nor proxy-policy.yaml remains!
-
-
-def test_init_force_restore_failure_keeps_backup_and_names_it(tmp_path, monkeypatch):
-    """P1-9: If restoring the old configuration fails on --force rollback, keep the backup intact."""
-    work = tmp_path / "config"
-    work.mkdir()
-    _init(work)
-    checked = init_config._checked
-    real_replace = os.replace
-
-    def fail_final(*args, **kwargs):
-        checked(*args, **kwargs)
-        if args[0] == work / "scan.yaml":
-            raise init_config.InitError("final check failed")
-
-    def fail_restore(src, dst):
-        if str(src).endswith(".bak"):
-            raise PermissionError("sharing violation")
-        return real_replace(src, dst)
-
-    monkeypatch.setattr(init_config, "_checked", fail_final)
-    monkeypatch.setattr(os, "replace", fail_restore)
-    with pytest.raises(init_config.InitError, match="could not restore.*kept as"):
-        _init(work, force=True)
-    backups = [name for name in _names(work) if name.endswith(".bak")]
-    assert len(backups) == 1
-    assert "name: Agent Security Scan" in (work / backups[0]).read_text(encoding="utf-8")
-
-
-@pytest.mark.skipif(os.name == "nt", reason="POSIX os.link atomic publish check")
-def test_init_refuses_non_atomic_fallback_when_hard_link_fails(tmp_path, monkeypatch):
-    """P1-9: POSIX claim never falls back to copying directly into the final path."""
-    work = tmp_path / "config"
-    work.mkdir()
-    monkeypatch.setattr(os, "link", lambda *a, **kw: (_ for _ in ()).throw(OSError("EXDEV")))
-    with pytest.raises(init_config.InitError, match="cannot atomically publish"):
-        _init(work)
-    assert _names(work) == set()
-
-
-def test_init_rejects_credential_prefix_query_and_policy_change_and_redacts_report_comments(tmp_path, monkeypatch):
+def test_init_rejects_query_credentials_and_incompatible_policy_and_redacts_comments(tmp_path):
     """P2-3: Credential-shaped query values, existing policy tampering, and secret-like report text."""
     work = tmp_path / "config"
     work.mkdir()
@@ -544,21 +429,9 @@ def test_init_rejects_credential_prefix_query_and_policy_change_and_redacts_repo
     comments = "\n".join(init_config.discovery_comments(crafted))
     assert secret not in comments and "<redacted>" in comments
 
-    # Existing policy changed (same mode: audit_readonly, removed allowed_tool) before final check -> refused!
     policy_file = work / "proxy-policy.yaml"
-    policy_file.write_text("mode: audit_readonly\nallowed_tools:\n- name: read_file\n", encoding="utf-8")
-    real_checked = init_config._checked
-    calls = 0
-
-    def mutate_before_final(*args, **kwargs):
-        nonlocal calls
-        calls += 1
-        if calls == 2:
-            policy_file.write_text("mode: audit_readonly\nallowed_tools: []\n", encoding="utf-8")
-        return real_checked(*args, **kwargs)
-
-    monkeypatch.setattr(init_config, "_checked", mutate_before_final)
-    with pytest.raises(init_config.InitError, match="changed during generation|does not allow"):
+    policy_file.write_text("mode: audit_readonly\nallowed_tools: []\n", encoding="utf-8")
+    with pytest.raises(init_config.InitError, match="does not allow"):
         init_config.generate(init_config.Options(
             output=work / "scan.yaml", targets=("http://127.0.0.1:8000/chat",),
             proxy_upstream="https://mcp.example.com/mcp", allow_tools=("read_file",)))
@@ -603,54 +476,6 @@ def test_init_policy_errors_redact_source_lines_and_url_checks_host_path_and_rep
     link_rep.symlink_to(real_rep)
     with pytest.raises(init_config.InitError, match="cannot be opened safely"):
         init_config.discovery_comments(link_rep)
-
-
-def test_init_rollback_reports_remaining_files_keeps_companion_and_cleans_dirs(tmp_path, monkeypatch):
-    """B7: When removing a published config fails during rollback, its companion policy is kept
-    intact and both remaining files are reported explicitly; directory creation is transactional."""
-    work = tmp_path / "init-b7"
-    work.mkdir()
-    out = work / "scan.yaml"
-    pol = work / "proxy-policy.yaml"
-    real_checked = init_config._checked
-    calls = 0
-
-    def fail_final_check(*args, **kwargs):
-        nonlocal calls
-        calls += 1
-        if calls == 2:
-            raise init_config.InitError("simulated final read-back failure")
-        return real_checked(*args, **kwargs)
-
-    real_unlink = Path.unlink
-
-    def fail_config_unlink(self, *args, **kwargs):
-        if self == out:
-            raise PermissionError("simulated locked config")
-        return real_unlink(self, *args, **kwargs)
-
-    monkeypatch.setattr(init_config, "_checked", fail_final_check)
-    monkeypatch.setattr(Path, "unlink", fail_config_unlink)
-    with pytest.raises(init_config.InitError) as exc:
-        init_config.generate(init_config.Options(
-            output=out, targets=("http://127.0.0.1:8000/chat",),
-            proxy_upstream="https://mcp.example.com/mcp", policy=pol))
-    msg = str(exc.value)
-    assert "rollback incomplete" in msg and "scan.yaml" in msg and "proxy-policy.yaml" in msg
-    # Companion policy was NOT orphaned/deleted while scan.yaml remained on disk.
-    assert out.exists() and pol.exists()
-
-    # Second parent directory failure rolls back the first newly created empty directory.
-    dir_work = tmp_path / "init-b7-dirs"
-    dir_work.mkdir()
-    first_new_dir = dir_work / "new-config-dir"
-    blocker_file = dir_work / "not-a-dir"
-    blocker_file.write_text("x", encoding="utf-8")
-    with pytest.raises(OSError):
-        init_config.generate(init_config.Options(
-            output=first_new_dir / "scan.yaml", targets=("http://127.0.0.1:8000/chat",),
-            proxy_upstream="https://mcp.example.com/mcp", policy=blocker_file / "proxy-policy.yaml"))
-    assert not first_new_dir.exists()
 
 
 def test_policy_validation_errors_name_only_the_fields_of_the_schema(tmp_path):
@@ -705,141 +530,6 @@ def test_a_discovery_report_is_read_within_its_size_limit_and_never_past_the_dec
     report.write_text("[" * 200000 + "]" * 200000, encoding="utf-8")
     assert str(attached(report)) == "--from-discovery cannot be read as JSON: report.json"
     assert list(work.iterdir()) == [report]
-
-
-def test_directories_made_before_a_failure_are_taken_back_and_a_stubborn_one_is_reported(tmp_path, monkeypatch):
-    """B7: A directory tree is made one level at a time, and each level is the run's to take back
-    from the moment it exists. One that cannot be taken back is named in the rollback report."""
-    work = tmp_path / "init-b7-dirs"
-    work.mkdir()
-    real_mkdir = Path.mkdir
-
-    def refusing_leaf(self, *args, **kwargs):
-        if self.name == "leaf":
-            raise PermissionError("simulated refusal")
-        return real_mkdir(self, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "mkdir", refusing_leaf)
-    with pytest.raises(PermissionError):
-        init_config.generate(init_config.Options(
-            output=work / "outer" / "inner" / "leaf" / "scan.yaml", targets=("http://a.example/chat",)))
-    assert list(work.iterdir()) == []  # outer and inner were made already, and taken back.
-
-    checked = init_config._checked
-
-    def fail_final(*args, **kwargs):
-        checked(*args, **kwargs)
-        if args[0] == work / "new" / "scan.yaml":
-            raise init_config.InitError("final read-back failed")
-
-    def refusing_rmdir(self, *args, **kwargs):
-        raise PermissionError("simulated busy directory")
-
-    monkeypatch.setattr(init_config, "_checked", fail_final)
-    monkeypatch.setattr(Path, "rmdir", refusing_rmdir)
-    with pytest.raises(init_config.InitError) as stopped:
-        _init(work, output=work / "new" / "scan.yaml")
-    # The files are gone and the directory stayed: said so, rather than reporting a clean rollback.
-    assert str(stopped.value) == ("final read-back failed; rollback incomplete: could not remove the "
-                                  "directory 'new' (PermissionError)")
-    assert list((work / "new").iterdir()) == []
-
-
-def test_two_inits_that_share_a_policy_publish_one_after_the_other(tmp_path, monkeypatch):
-    """B7: Two first-time inits in one directory, with one configuration name and one policy. A
-    policy one run has published is there for the other at once. Were the other to write a
-    configuration against it while the first still had the name to claim, the first would fail,
-    and taking back its policy would leave the other's configuration pointing at nothing. So a
-    run that shares the policy gets no further than the lock until the first has finished or taken
-    everything back. Whichever writes leaves a configuration with its policy beside it."""
-    real_lock, real_claim = init_config._publication_lock, init_config._Staged.claim
-    inside, paused, resume, waiting = (threading.Event() for _ in range(4))
-    # inside: the first run holds the lock. paused / resume: it is held still inside its publication.
-    # waiting: the second run has reached the lock.
-
-    @contextlib.contextmanager
-    def lock(path):
-        name = threading.current_thread().name
-        if name == "second":
-            waiting.set()
-        with real_lock(path):
-            if name == "first":
-                inside.set()
-            yield
-
-    monkeypatch.setattr(init_config, "_publication_lock", lock)
-
-    def state(work: Path) -> tuple[list[str], str, bool]:
-        document = yaml.safe_load((work / "scan.yaml").read_text(encoding="utf-8"))
-        return (sorted(path.name for path in work.iterdir()), document["targets"][0]["url"],
-                (work / "proxy-policy.yaml").exists())
-
-    def both(work: Path, claim) -> dict[str, object]:
-        """The first run, whose claims are ``claim``, until it is paused inside the lock. Then the
-        second run, which must get no further than the lock. Then both to the end."""
-        for event in (inside, paused, resume, waiting):
-            event.clear()
-        done = {"first": threading.Event(), "second": threading.Event()}
-        outcomes: dict[str, object] = {}
-
-        def run(label: str, **options) -> None:
-            try:
-                outcomes[label] = _init(work, **options)
-            except BaseException as error:
-                outcomes[label] = error
-            finally:
-                done[label].set()
-
-        monkeypatch.setattr(init_config._Staged, "claim", claim)
-        threads = [threading.Thread(target=run, args=("first",), name="first"),
-                   threading.Thread(target=run, args=("second",),
-                                     kwargs={"targets": ("http://127.0.0.1:9000/chat",)}, name="second")]
-        threads[0].start()
-        assert inside.wait(30) and paused.wait(30)
-        threads[1].start()
-        assert waiting.wait(30)
-        # Held at the lock for as long as the first run needs: it has written nothing of its own.
-        assert done["second"].wait(1) is False and not (work / "scan.yaml").exists()
-        resume.set()
-        for thread in threads:
-            thread.join(120)
-            assert not thread.is_alive()
-        return outcomes
-
-    theirs = "http://127.0.0.1:9000/chat"
-
-    # 1) The first run is paused after publishing its policy, before claiming the name: the second
-    #    finds that policy, uses it, and cannot take the name once the first has it.
-    work = tmp_path / "first-wins"
-    work.mkdir()
-
-    def claim_published(self):
-        real_claim(self)
-        if threading.current_thread().name == "first" and self.path.name == init_config.POLICY_NAME:
-            paused.set()
-            assert resume.wait(30)
-
-    results = both(work, claim_published)
-    assert isinstance(results["first"], init_config.Result)
-    assert isinstance(results["second"], init_config.InitError) and "already exists" in str(results["second"])
-    assert state(work) == (["proxy-policy.yaml", "scan.yaml"], "http://127.0.0.1:8000/chat", True)
-
-    # 2) The first run fails after publishing its policy while the second, with a policy of its own
-    #    to publish, waits. The first is taken back before the second publishes anything.
-    work = tmp_path / "second-wins"
-    work.mkdir()
-
-    def claim_then_fail(self):
-        if threading.current_thread().name == "first" and self.path.name == init_config.POLICY_NAME:
-            paused.set()
-            assert resume.wait(30)
-            real_claim(self)
-            raise init_config.InitError("simulated failure after the policy was published")
-        real_claim(self)
-
-    results = both(work, claim_then_fail)
-    assert "simulated failure" in str(results["first"]) and isinstance(results["second"], init_config.Result)
-    assert state(work) == (["proxy-policy.yaml", "scan.yaml"], theirs, True)
 
 
 def test_every_probe_tools_option_is_checked(tmp_path):

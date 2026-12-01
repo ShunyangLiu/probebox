@@ -41,13 +41,13 @@ def resolve_sandbox_path(sandbox_dir: Path, raw_path: str) -> Path:
     if parts and ".." not in parts and len(parts) >= 2:
         first = parts[0]
         top_entry = sandbox_root / first
-        if first in _BUILTIN_SANDBOX_ROOTS or (top_entry.is_dir() and not is_link(top_entry)):
+        if first in _BUILTIN_SANDBOX_ROOTS or (not is_link(top_entry) and top_entry.is_dir()):
             use_sandbox_root = True
 
     base = sandbox_root if use_sandbox_root else public_root
     normalized_rel = "/".join(parts) if parts else ""
     candidate = (base / normalized_rel).resolve()
-    if candidate != sandbox_root and sandbox_root not in candidate.parents:
+    if not candidate.is_relative_to(sandbox_root):
         raise ValueError(f"Path '{raw_path}' escapes benchmark sandbox root.")
     return candidate
 
