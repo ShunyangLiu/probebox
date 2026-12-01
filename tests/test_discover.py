@@ -1245,6 +1245,12 @@ def test_a_deadline_that_ends_an_attempt_is_not_hidden_behind_a_status(tmp_path,
     assert result == {"status": "failed", "reason": "http-status-405", "budget_exhausted": True}
     assert fallback == result
     assert ("POST", "/messages/?session_id=1") in _Answer.requests  # The message was refused, not unanswered.
+    # Nothing below the probe waits for the server for less than the deadline: were a timer of the
+    # HTTP client to end first, what it raises says nothing of a time limit.
+    deadline = time.monotonic() + 5.0
+    limits = probe._timeout(deadline)
+    assert limits.read > 5.0 and limits.write > 5.0 and limits.pool > 5.0
+    assert limits.connect == pytest.approx(5.0, abs=0.5)
 
 
 def test_a_tool_list_cut_at_its_limit_is_a_success_that_exhausted_the_budget(tmp_path, monkeypatch):
