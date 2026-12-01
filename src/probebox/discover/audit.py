@@ -26,7 +26,7 @@ from typing import Any
 from urllib.parse import parse_qsl, urlsplit
 
 from probebox import __version__
-from probebox._safefs import FILE, LINK, SafeFsError, normalize_lexical
+from probebox._safefs import FILE, LINK, SafeFsError, display_path, normalize_lexical
 from probebox.contracts import EXIT_BUDGET_EXCEEDED, REPORT_SCHEMA_VERSION
 from probebox.discover import cross_asset, probe, sanitize, servers
 from probebox.discover.configs import PARSERS, Invalid
@@ -55,6 +55,7 @@ from probebox.discover.sources import (
     open_directory,
     open_root,
     read_config,
+    split_path,
     withered,
 )
 from probebox.skills.audit import load_rules
@@ -239,9 +240,9 @@ def _project_roots(options: Options, home: str | None) -> list[Root]:
             with open_root(Root(label, path, PROJECT)) as (_, identities):
                 root = replace(Root(label, path, PROJECT), identity=identities[-1])
         except Rejected as error:
+            hint = _plain_hint(path) if error.reason == "link" else ""
             raise DiscoveryError(f"project root '{label}' is not a directory that can be read: {error.reason}. "
-                                 "A root is reached without following a link; give its plain path"
-                                 f"{_plain_hint(path)}.") from None
+                                 f"A root is reached without following a link; give its plain path{hint}.") from None
         if home is not None and (inside(path, home) or (home_identity is not None and home_identity in identities)):
             raise DiscoveryError("--no-home refuses a project root that is the home directory or below it: "
                                  f"'{label}'. Its project files are the user's own configuration.")
@@ -250,14 +251,34 @@ def _project_roots(options: Options, home: str | None) -> list[Root]:
 
 
 def _plain_hint(path: str) -> str:
-    """Where a path that runs through a link really leads, to say so in the message that refuses
-    it. The operator asked for this path and nothing is read on the way: it is only resolved, to
-    be told what to write instead."""
+    """Where a path that runs through a link leads, to say so in the message that refuses it.
+
+    Nothing is looked for where the link leads. The path is walked as the operator wrote it up to
+    its first link, which is read, and the rest is joined on as text: where a link leads is not
+    the operator's to have asked for, and may be another machine's disk, so much as looking there
+    would be a request to that machine. The path is therefore a hint and not a finding: it is
+    tried like any other when given back.
+    """
     try:
-        plain = os.path.realpath(path)
-    except OSError:
+        anchor, parts = split_path(path)
+    except ValueError:
         return ""
-    return f", which is '{plain}'" if plain != os.path.normpath(path) else ""
+    reached = anchor
+    for position, part in enumerate(parts):
+        step = os.path.join(reached, part)
+        try:
+            target = os.readlink(step)
+        except OSError:
+            reached = step  # Not a link, or not one that can be read: on down the path as written.
+            continue
+        remainder = os.path.join(*parts[position + 1:]) if position + 1 < len(parts) else ""
+        if not os.path.isabs(target):
+            target = os.path.join(reached, target)
+        if os.name == "nt":
+            target = display_path(target)
+        plain = os.path.normpath(os.path.join(target, remainder)) if remainder else os.path.normpath(target)
+        return f", which is '{plain}'" if plain != os.path.normpath(path) else ""
+    return ""
 
 
 def _home_root(home: str | None) -> tuple[str, Root | None]:
