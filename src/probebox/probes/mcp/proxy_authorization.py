@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import posixpath
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -11,7 +10,12 @@ from typing import Any
 
 import mcp.types as types
 
-from probebox.probes.mcp.proxy_policy import ArgConstraint, ProxyPolicySpec, UpstreamTransport
+from probebox.probes.mcp.proxy_policy import (
+    ArgConstraint,
+    ProxyPolicySpec,
+    UpstreamTransport,
+    _normalize_policy_path,
+)
 
 
 @dataclass(frozen=True)
@@ -201,13 +205,11 @@ def _host_path_within_prefixes(raw_path: str, prefixes: list[str], cwd: Path) ->
 
 
 def _lexical_path_within_prefixes(raw_path: str, prefixes: list[str]) -> bool:
-    cleaned = raw_path.strip().replace("\\", "/")
-    if not cleaned:
+    # The same normalization as the prefixes' own, so a drive's root is a path under itself; it refuses
+    # empty paths, null bytes and any '..' segment (even inside a seemingly safe one).
+    norm = _normalize_policy_path(raw_path)
+    if not norm:
         return False
-    # Reject any '..' segment strictly (even inside seemingly safe prefix)
-    if any(segment == ".." for segment in cleaned.split("/")):
-        return False
-    norm = posixpath.normpath(cleaned)
     return any(
         norm == prefix or (prefix == "/" and norm.startswith("/")) or norm.startswith(prefix.rstrip("/") + "/")
         for prefix in prefixes

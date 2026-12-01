@@ -41,6 +41,25 @@ _MOVED = {
     "authorize_tool_call": "proxy_authorization",
     "inject_canary_lossless": "proxy_canary",
 }
+__all__ = [
+    "ProxyMode",
+    "UpstreamTransport",
+    "OBSERVE_MODE_WARNING",
+    "AUDIT_READONLY_BOUNDARY_NOTE",
+    "referenced_upstream_env_vars",
+    "ArgConstraint",
+    "AllowedToolRule",
+    "CanaryInjectionConfig",
+    "SensitivePatternRule",
+    "ProxyFaultRule",
+    "UpstreamServerSpec",
+    "ProxyPolicySpec",
+    "load_proxy_policy",
+    "compute_proxy_policy_digest",
+    "scan_sensitive_patterns",
+    "regex_flags",
+    *(_MOVED),
+]
 
 
 def __getattr__(name: str) -> Any:
@@ -351,8 +370,9 @@ def _normalize_policy_path(raw: str) -> str:
     if cleaned.startswith("/"):
         return posixpath.normpath(cleaned)
     drive, rest = ntpath.splitdrive(cleaned)
-    if rest and not rest.strip("/"):
-        return f"{drive}/"  # A drive's root (`C:/`) is absolute; bare `C:` is relative to a directory on it.
+    if parts == [drive] and "/" in rest:
+        # A drive's root (`C:/`, also spelled `C:\.\`) is absolute; bare `C:` is relative to a directory on it.
+        return f"{drive}/"
     return posixpath.normpath("/".join(parts))
 
 

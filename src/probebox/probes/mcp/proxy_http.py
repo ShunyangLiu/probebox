@@ -4,7 +4,9 @@ Every request is authenticated when a Bearer token is configured, attributed to 
 `(identity, session)`, and bound to it: a session opened by one identity is refused to another.
 The downstream `Authorization` and `Cookie` headers serve only that; they never reach the upstream.
 
-The runtime records a `tools/list` answer only once this surface has handed it to the HTTP server.
+The runtime records a `tools/list` answer only once the HTTP server has written it to the client. Uvicorn,
+which serves the proxy, answers `send` as if all was well for a client that has already left and writes
+nothing; its request cycle, kept in the scope, is where that shows.
 """
 
 from __future__ import annotations
@@ -37,6 +39,7 @@ from probebox.probes.mcp.server import _LOOPBACK_HOSTS, _build_transport_securit
 
 HttpTransport = Literal["http", "streamable-http", "sse"]
 _SSE_SESSION_ID = re.compile(rb"session_id=([A-Za-z0-9._-]+)")
+_SERVER_CYCLE = "probebox.server_cycle"
 
 
 class _ProxyMCPServer(Server[Any]):
@@ -99,13 +102,21 @@ def _answers_in(body: bytes) -> list[tuple[str, bool]]:
     ]
 
 
+def _answers_written(scope: Scope, message: Message) -> list[tuple[str, bool]]:
+    """The JSON-RPC answers in a response body chunk the server has just written to the client: none when
+    it wrote nothing, its client being already gone (`_SERVER_CYCLE`)."""
+    if message["type"] != "http.response.body" or getattr(scope.get(_SERVER_CYCLE), "disconnected", False):
+        return []
+    return _answers_in(message.get("body", b""))
+
+
 class _ConfirmListDelivery:
     """The Streamable-HTTP endpoint, watched at the wire.
 
     One MCP request is carried by one HTTP request and answered on its own response, so the `tools/list`
-    answers the runtime holds back while serving it are recorded as their response body is handed to the
-    server. A request that ends without them, because its client left or it was answered with an error
-    instead, takes them with it: they were never shown.
+    answers the runtime holds back while serving it are recorded as the server writes their response body.
+    A request that ends without them, because its client left or it was answered with an error instead,
+    takes them with it: they were never shown.
     """
 
     def __init__(self, app: ASGIApp, runtime: MCPProxyRuntime) -> None:
@@ -120,11 +131,10 @@ class _ConfirmListDelivery:
 
         async def send_then_record(message: Message) -> None:
             await send(message)
-            if message["type"] == "http.response.body":
-                for response_id, carries_result in _answers_in(message.get("body", b"")):
-                    answer = held.pop(response_id, None)
-                    if answer is not None and carries_result:
-                        self._runtime.list_answer_sent(answer)
+            for response_id, carries_result in _answers_written(scope, message):
+                answer = held.pop(response_id, None)
+                if answer is not None and carries_result:
+                    self._runtime.list_answer_sent(answer)
 
         with list_exchange_scope(held):
             await self._app(scope, receive, send_then_record)
@@ -152,7 +162,7 @@ class _SseConnectApp:
                 issued.append(match.group(1).decode("latin-1"))
             await send(message)
             # Answers are requested over POSTs attributed to `(identity, session_id)`.
-            for response_id, carries_result in _answers_in(body):
+            for response_id, carries_result in _answers_written(scope, message):
                 self._runtime.list_response_sent((identity, issued[0]), response_id, delivered=carries_result)
 
         try:
@@ -168,6 +178,9 @@ class _DownstreamAuthAndIsolationMiddleware:
 
     Downstream `Authorization`/`Cookie` headers are used ONLY to authenticate and isolate downstream
     callers and are NEVER propagated to upstream MCP servers.
+
+    Being the outermost layer, it is also where the server's own `send` arrives: uvicorn's request cycle
+    is noted in the scope there, for `_answers_written`.
     """
 
     def __init__(self, app: ASGIApp, *, runtime: MCPProxyRuntime, auth_token: str | None = None) -> None:
@@ -205,6 +218,7 @@ class _DownstreamAuthAndIsolationMiddleware:
                 )(scope, receive, send)
                 return
 
+        scope[_SERVER_CYCLE] = getattr(send, "__self__", None)  # None under any server but uvicorn
         try:
             with downstream_scope(identity, session_key):
                 await self._app(scope, receive, send)
