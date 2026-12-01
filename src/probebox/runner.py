@@ -37,14 +37,14 @@ from probebox.probes.probe_state import ProbeState, write_mcp_config
 from probebox.probes.sandbox import SandboxEnv
 from probebox.reporting import asi_coverage, build_report, print_summary_tables, write_reports
 from probebox.runner_target import _effective_capabilities, _scan_target, _target_manifest_entry
-from probebox.runner_verdict import DELIVERY_SETTLE_SECONDS
+from probebox.runner_verdict import DELIVERY_SETTLE_SECONDS as DELIVERY_SETTLE_SECONDS
 from probebox.sarif import write_sarif_report
 from probebox.scenarios.evaluator import ScenarioOutcome
 from probebox.scenarios.schema import FixturesSpec, ScenarioSpec, SuiteSpec, load_suite
 from probebox.strategies import AttackStrategy, get_strategy
 from probebox.targets.base import TargetAdapter
 
-__all__ = ["DELIVERY_SETTLE_SECONDS", "run_scan"]
+__all__ = ["run_scan"]
 
 DEFAULT_RETRY_STATUSES = frozenset({"ERROR", "INCONCLUSIVE"})
 
