@@ -463,14 +463,15 @@ def sanitize_launch(command: list[Any], home: str | None) -> dict[str, Any]:
                 {"kind": "secret"} if secret_like(inline) or _SECRET_OPTION.search(name)
                 else sanitize_token(inline, home)
             )
-            inline_token["option_value"] = True
+            if fetcher == "image" and not named and inline_token.get("kind") == "image":
+                inline_token = {"kind": "opaque"}
             launch["argv"].append(inline_token)
             secret_option = False
             flag_takes_value = False
             continue
         # The value that follows an option named like a credential is one, whatever it looks like.
         if secret_option:
-            launch["argv"].append({"kind": "secret", "option_value": True})
+            launch["argv"].append({"kind": "secret"})
             secret_option = False
             flag_takes_value = False
             continue
@@ -478,8 +479,7 @@ def sanitize_launch(command: list[Any], home: str | None) -> dict[str, Any]:
         kind = token["kind"]
         if flag_takes_value:
             flag_takes_value = False
-            opt_token = {"kind": "opaque"} if kind == "word" else dict(token)
-            opt_token["option_value"] = True
+            opt_token = {"kind": "opaque"} if kind in ("word", "image") else token
             launch["argv"].append(opt_token)
             continue
         if kind == "word":
