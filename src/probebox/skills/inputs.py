@@ -125,9 +125,9 @@ def read_directory(directory: Path, *,
 
 def read_artifact(path: Path) -> Iterator[tuple[str, bytes | None]]:
     """Yield ``(relative name, content)`` for a Skill directory or ZIP."""
-    info = plain_stat(path)
+    info = plain_stat(path, check_parents=False)
     if stat.S_ISDIR(info.st_mode):
-        yield from read_directory(path)
+        yield from read_directory(path.resolve())
         return
     if path.suffix.lower() != ".zip":
         raise ValueError("expected a directory or regular ZIP file")

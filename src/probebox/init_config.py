@@ -105,7 +105,7 @@ def _safe_comment(value: Any) -> str:
 def discovery_comments(path: Path) -> list[str]:
     """Render a bounded, untrusted discovery report as redacted YAML comments."""
     try:
-        report = json.loads(read_bounded(path, MAX_DISCOVERY_REPORT_BYTES).decode("utf-8"))
+        report = json.loads(read_bounded(path, MAX_DISCOVERY_REPORT_BYTES, check_parents=False).decode("utf-8"))
     except SafeFsError as error:
         if error.reason == "limit":
             raise InitError(f"--from-discovery exceeds the {MAX_DISCOVERY_REPORT_BYTES // (1024 * 1024)} MiB size limit: {path.name}") from None
@@ -243,7 +243,6 @@ def _plan(options: Options) -> tuple[dict[str, Any], Path | None]:
         raise InitError("--allow-tool and --expected-server-name describe a proxy policy; give --mcp-proxy-upstream.")
     if any(not tool.strip() for tool in options.allow_tools):
         raise InitError("--allow-tool needs a tool name.")
-
     targets = [_target(raw, index, capabilities, options.model) for index, raw in enumerate(options.targets, 1)]
     policy_path: Path | None = None
     if options.proxy_upstream:
@@ -297,8 +296,9 @@ def generate(options: Options) -> Result:
     if policy is not None:
         if is_link(policy):
             raise InitError(f"'{policy}' is a symbolic link; init does not write through links.")
-        if policy.resolve() == output.parent.resolve() / output.name:
-            raise InitError("Scan config and proxy policy need distinct paths.")
+        if (policy.resolve() == output.parent.resolve() / output.name
+                or (policy.exists() and output.exists() and policy.samefile(output))):
+            raise InitError("Scan config and proxy policy need distinct paths; choose another --output name.")
         if policy.exists():
             if not policy.is_file():
                 raise InitError(f"'{policy}' is not a regular policy file.")
@@ -315,6 +315,8 @@ def generate(options: Options) -> Result:
     if policy is not None and policy_text is not None:
         policy.parent.mkdir(parents=True, exist_ok=True)
         atomic_write(policy, policy_text)
+        if output.exists() and policy.samefile(output):
+            raise InitError("Scan config and proxy policy need distinct paths; choose another --output name.")
     try:
         atomic_write(output, text)
     except OSError as error:

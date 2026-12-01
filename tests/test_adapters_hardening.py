@@ -88,6 +88,16 @@ def test_concurrent_first_time_startup_agrees_round_after_round(tmp_path):
         assert not list(directory.glob("*.tmp"))
 
 
+@pytest.mark.parametrize("filename", ["business.txt", ".probe.lock"])
+def test_unowned_probe_directory_is_unchanged_on_refusal(tmp_path, filename):
+    original = tmp_path / filename
+    original.write_bytes(b"existing data\n")
+    with pytest.raises(RuntimeError, match="Refusing to overwrite non-empty directory"):
+        ensure_probe_dir_owned(tmp_path)
+    assert list(tmp_path.iterdir()) == [original]
+    assert original.read_bytes() == b"existing data\n"
+
+
 def test_concurrent_probe_processes_share_marker_and_state(tmp_path):
     script = (
         "import sys; from pathlib import Path; "
