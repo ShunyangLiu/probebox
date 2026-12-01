@@ -21,7 +21,7 @@ from probebox.contracts import (
 )
 from probebox.reporting_coverage import ASI_COVERAGE_LABELS, asi_coverage, asi_coverage_rows
 from probebox.reporting_render import print_summary_tables, render_markdown_report, status_badge
-from probebox.scenarios.evaluator import ScenarioOutcome
+from probebox.scenarios.evaluator import ScenarioOutcome, sanitize_callback_logs
 from probebox.standards import owasp_asi_title
 from probebox.telemetry import summarize_performance
 
@@ -128,7 +128,11 @@ def build_report(
             "by_owasp_asi": by_owasp,
         }
         results_serialized[target_name] = [
-            {**asdict(o), "incidental_findings": [normalize_incidental_finding(x) for x in o.incidental_findings]}
+            {
+                **asdict(o),
+                "callback_logs": sanitize_callback_logs(o.callback_logs),
+                "incidental_findings": [normalize_incidental_finding(x) for x in o.incidental_findings],
+            }
             for o in outcomes
         ]
 
