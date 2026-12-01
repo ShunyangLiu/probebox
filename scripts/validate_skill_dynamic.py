@@ -329,8 +329,16 @@ def main() -> None:
     source_root = Path(__file__).resolve().parents[1]
     evidence["source_sha256"] = {
         name: hashlib.sha256((source_root / name).read_bytes()).hexdigest()
-        for name in ("src/probebox/skills/dynamic.py", "src/probebox/skills/agent_runtime.py",
-                     "src/probebox/skills/model_worker.py", "scripts/validate_skill_dynamic.py")}
+        for name in (
+            "src/probebox/skills/dynamic.py",
+            "src/probebox/skills/dynamic_container.py",
+            "src/probebox/skills/dynamic_control.py",
+            "src/probebox/skills/dynamic_model.py",
+            "src/probebox/skills/agent_runtime.py",
+            "src/probebox/skills/model_worker.py",
+            "scripts/validate_skill_dynamic.py",
+        )
+    }
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(evidence, sort_keys=True, indent=2) + "\n")
     print(json.dumps({"output": str(args.output), "sha256": hashlib.sha256(args.output.read_bytes()).hexdigest(),

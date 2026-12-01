@@ -33,8 +33,8 @@ from probebox.probes.constants import DEFAULT_PROBE_DIR
 from probebox.probes.mcp.runtime import MCPProbeRuntime
 from probebox.probes.probe_state import ensure_probe_dir_owned
 
-logging.getLogger("httpx").setLevel(logging.WARNING)
-logging.getLogger("httpcore").setLevel(logging.WARNING)
+logging.getLogger("httpx2").setLevel(logging.WARNING)
+logging.getLogger("httpcore2").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
 MCPTransport = Literal["stdio", "http", "streamable-http", "sse"]
