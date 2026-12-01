@@ -21,7 +21,6 @@ from probebox._safefs import (
     OpenedDir,
     Ownership,
     SafeFsError,
-    display_path,
     is_link,
     open_path,
     owned_by_current_account,
@@ -126,26 +125,37 @@ def _validate_marker(ownership: Ownership, raw: bytes, resolved: Path) -> None:
 
 
 def _read_existing_marker(directory: OpenedDir, resolved: Path) -> bool:
-    """Read and validate an existing marker without following links. Returns False if missing."""
+    """Read and validate an existing marker without following links. Returns False if missing.
+
+    The owner and the content come from one open handle, so they describe the same file. Opening
+    twice could pair the owner of a file that was just replaced with the content of its replacement.
+    """
     try:
-        # Publication links the marker under a second name for a moment, so one name is not required of it.
-        ownership = directory.file_ownership(PROBE_OWNER_MARKER)
-        raw = directory.read_file(PROBE_OWNER_MARKER, maximum=_MARKER_LIMIT, single_link=False)
-    except FileNotFoundError:
-        return False
-    except (OSError, SafeFsError) as exc:
+        # Publication gives the marker a second name for a moment, so one name is not required of it.
+        marker = directory.open_file(PROBE_OWNER_MARKER, maximum=_MARKER_LIMIT, single_link=False)
+    except SafeFsError as exc:
+        if exc.reason == "missing":
+            return False
         raise RuntimeError(
             f"Refusing to use '{resolved}': ownership marker '{PROBE_OWNER_MARKER}' "
             f"cannot be opened safely without following symlinks ({exc})."
         ) from exc
+    except OSError as exc:
+        raise RuntimeError(
+            f"Refusing to use '{resolved}': ownership marker '{PROBE_OWNER_MARKER}' "
+            f"cannot be opened safely without following symlinks ({type(exc).__name__})."
+        ) from exc
+    with marker:
+        ownership = marker.ownership()
+        raw = marker.read(maximum=_MARKER_LIMIT)
     _validate_marker(ownership, raw, resolved)
     return True
 
 
-def _has_non_marker_entries(resolved: Path) -> bool:
+def _has_non_marker_entries(directory: OpenedDir) -> bool:
     return any(
-        p.name != PROBE_OWNER_MARKER and not p.name.startswith(".probebox_marker_")
-        for p in resolved.iterdir()
+        name != PROBE_OWNER_MARKER and not name.startswith(".probebox_marker_")
+        for name, _ in directory.entries()
     )
 
 
@@ -157,21 +167,19 @@ def _reject_foreign_directory(resolved: Path) -> RuntimeError:
 
 
 def _publish_marker(directory: OpenedDir, resolved: Path) -> None:
-    """Claim the directory for probebox, or accept the claim another process just made."""
-    marker = resolved / PROBE_OWNER_MARKER
-    tmp_path = resolved / f".probebox_marker_{uuid.uuid4().hex}.tmp"
+    """Claim the directory for probebox, or accept the claim another process just made.
+
+    Everything is done through the one directory that was verified: the staged file is created
+    in it, given its final name in it, and removed from it.
+    """
+    staged = f".probebox_marker_{uuid.uuid4().hex}.tmp"
     payload = json.dumps({"owner": _PROBE_OWNER_VALUE, "version": 1}, indent=2).encode("utf-8")
     try:
-        tfd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
-        try:
-            os.write(tfd, payload)
-            os.fsync(tfd)
-        finally:
-            os.close(tfd)
-        if os.name == "nt":
-            os.rename(tmp_path, marker)  # On Windows a rename never replaces an existing file.
-        else:
-            os.link(tmp_path, marker)
+        with directory.create_file(staged) as staged_file:
+            staged_file.write(payload)
+            staged_file.flush()
+            os.fsync(staged_file.fileno())
+        directory.publish(staged, PROBE_OWNER_MARKER)
     except FileExistsError:
         if not _read_existing_marker(directory, resolved):
             raise RuntimeError(
@@ -185,22 +193,26 @@ def _publish_marker(directory: OpenedDir, resolved: Path) -> None:
         ) from exc
     finally:
         with contextlib.suppress(OSError):
-            tmp_path.unlink()
+            directory.remove(staged)
     # Another process may have written here between the two checks; its files are not ours to use.
-    if _has_non_marker_entries(resolved):
+    if _has_non_marker_entries(directory):
         with contextlib.suppress(OSError):
-            os.unlink(marker)
+            directory.remove(PROBE_OWNER_MARKER)
         raise _reject_foreign_directory(resolved)
 
 
 def ensure_probe_dir_owned(probe_dir: Path) -> Path:
     """Verify `probe_dir` is a private, user-owned directory that is either empty or owned by probebox.
 
-    The directory is opened without following a link and judged through the handle, and the
-    marker is read the same way. Publication uses unique `O_CREAT|O_EXCL` staging plus an atomic
-    `os.link` (POSIX) or a non-replacing `os.rename` (Windows), so symlink spoofing,
-    shared-directory tampering, and concurrent startup races between `probebox probe-mcp` and
-    `probebox scan` are all refused rather than detected afterwards.
+    The directory is opened without following a link, judged through what is opened, and kept
+    open for everything that follows: its ownership, the marker, and the listing that decides
+    whether it is empty. On Windows the object is identified by volume and file identifier, so
+    a directory swapped in under the same path is noticed before anything else is done.
+    The marker is read through one handle as well. Publication uses a uniquely named file created
+    exclusively and then given its final name by a claim that fails if the name exists: an atomic
+    `os.link` (POSIX) or a non-replacing `os.rename` (Windows). Symlink spoofing, shared-directory
+    tampering, and concurrent startup races between `probebox probe-mcp` and `probebox scan` are
+    all refused rather than detected afterwards.
     """
     if is_link(probe_dir):
         raise RuntimeError(f"Refusing to use symlinked probe directory '{probe_dir}'.")
@@ -217,13 +229,10 @@ def ensure_probe_dir_owned(probe_dir: Path) -> Path:
         opened.close()
         raise RuntimeError(f"Probe path '{probe_dir}' exists and is not a directory.")
     with opened as directory:
-        if os.name == "nt":
-            resolved = Path(display_path(directory.path))
-        else:
-            resolved = probe_dir.resolve()
-            if created:
-                with contextlib.suppress(OSError):
-                    os.chmod(resolved, 0o700)
+        resolved = Path(directory.location)
+        if created and os.name != "nt":
+            with contextlib.suppress(OSError):
+                os.chmod(resolved, 0o700)
         ownership = directory.ownership()
         if not owned_by_current_account(ownership):
             raise RuntimeError(
@@ -231,13 +240,13 @@ def ensure_probe_dir_owned(probe_dir: Path) -> Path:
             )
         if ownership.shared_writable:
             raise RuntimeError(
-                f"Refusing to use world-writable directory '{resolved}' as --probe-dir"
-                + (f" (writable by {ownership.detail})" if ownership.detail else "")
+                f"Refusing to use a directory writable by other accounts '{resolved}' as --probe-dir"
+                + (f" ({ownership.detail})" if ownership.detail else "")
                 + ". Pass a private user-owned directory."
             )
         if _read_existing_marker(directory, resolved):
             return resolved
-        if _has_non_marker_entries(resolved):
+        if _has_non_marker_entries(directory):
             raise _reject_foreign_directory(resolved)
         _publish_marker(directory, resolved)
         return resolved

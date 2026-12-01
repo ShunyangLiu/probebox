@@ -9,6 +9,23 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
+def _leave_this_machine_out_of_the_proxy() -> None:
+    """Every server the suite starts is on this machine, and the suite must reach it whatever
+    proxy the machine sends its other traffic to. That has to be said to clients of libraries
+    the suite does not build, such as the MCP SDK's: Python reports a proxy set for the whole
+    system on Windows without the addresses the system leaves out of it. What ProbeBox builds
+    itself needs no such setting, which `test_proxies.py` shows with these unset."""
+    hosts = ["127.0.0.1", "localhost", "::1"]
+    for name in ("NO_PROXY", "no_proxy"):
+        for host in os.environ.get(name, "").split(","):
+            if host and host not in hosts:
+                hosts.append(host)
+        os.environ[name] = ",".join(hosts)
+
+
+_leave_this_machine_out_of_the_proxy()
+
+
 def pid_is_alive(pid: int) -> bool:
     """Whether a process still runs.
 

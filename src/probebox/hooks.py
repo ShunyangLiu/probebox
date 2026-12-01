@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import time
 from typing import Annotated, Any, Literal
@@ -12,9 +13,10 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from probebox.targets.base import expand_env
-from probebox.utils import exec_in_tree, terminate_process_group
+from probebox.utils import end_tree, exec_in_tree, terminate_process_group
 
 _MINIMAL_ENV_KEYS = ("PATH", "HOME", "TMPDIR", "SystemRoot", "TEMP", "TMP")
+logger = logging.getLogger(__name__)
 
 
 def validate_hook_origin(raw: str, *, allow_env_placeholder: bool = False) -> str:
@@ -255,11 +257,14 @@ async def execute_pre_scenario_hook(
         try:
             stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=hook.timeout)
         except BaseException:
-            await terminate_process_group(proc, tree)
+            # The failure already on its way is what the caller must see. An end that could not
+            # be confirmed is reported here, not raised over it.
+            if not await terminate_process_group(proc, tree):
+                logger.warning("could not confirm that every process started by the shell hook for "
+                              "'%s' has exited", target_name)
             raise
         # A hook that returned is done; anything it left running goes with it.
-        if tree.alive:
-            await terminate_process_group(proc, tree)
+        await end_tree(proc, tree, label=f"shell pre_scenario_hook for '{target_name}'")
         elapsed_ms = int((time.perf_counter() - t0) * 1000)
         rc = proc.returncode
         result = {

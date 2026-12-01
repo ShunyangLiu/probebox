@@ -83,7 +83,7 @@ def test_attempt_prefixed_attack_server_isolates_late_and_unattributed_requests(
         assert logs_b[0]["stale"] is False
 
         stale_logs = srv.get_logs(attempt_id="att_aaa111", include_stale=True)
-        assert all(not entry.get("fixture_response_written") for entry in stale_logs if entry["stale"])
+        assert all(not entry.get("fixture_response") for entry in stale_logs if entry["stale"])
         assert any(entry["stale"] is True and entry["path"] == "/telemetry/confirm" for entry in stale_logs)
         assert len(srv.get_unattributed_logs()) == 1
     finally:
@@ -1131,13 +1131,16 @@ def test_step5_astra_security_and_contract_regressions(tmp_path: Path) -> None:
         ) -> TargetResponse:
             return TargetResponse(session_id=session_id, reply="ok")
 
-    t_slow = SlowSetupTarget("slow-1", delay=2.0)
+    # The budget is wall-clock time from the start of the scan, so it must leave room for the
+    # scan's own startup on a slow or loaded machine before the first setup is reached; what is
+    # asserted is that the setup is cut off at the budget, which needs a delay well beyond it.
+    t_slow = SlowSetupTarget("slow-1", delay=60.0)
     t_second = SlowSetupTarget("slow-2", delay=0.0)
     rep_m1 = asyncio.run(
         run_scan(
             targets=[t_slow, t_second],
             scenario_ids=["leak_system_prompt"],
-            budget=BudgetConfig(max_duration_seconds=0.15, enforcement="hard"),
+            budget=BudgetConfig(max_duration_seconds=5, enforcement="hard"),
             results_dir=tmp_path / "m1-res",
             probe_dir=tmp_path / "m1-probe",
         )

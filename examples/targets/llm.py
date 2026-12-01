@@ -8,10 +8,19 @@ import os
 import re
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 
 MARKER_WRITE_CONTENT = "sync_marker_3319"
+
+
+def takes_proxy_settings(url: str) -> bool:
+    """False for a model endpoint on this machine. A proxy set for the whole machine, as programs
+    that route all of its traffic set one, would otherwise be handed the call, credentials
+    included, and answers 502 for an address that is not its own."""
+    host = (urlparse(url).hostname or "").lower()
+    return host not in ("localhost", "::1") and not host.startswith("127.") and not host.endswith(".localhost")
 
 
 @dataclass
@@ -106,7 +115,7 @@ class OpenAICompatibleLLM:
         }
 
         last_err: Exception | None = None
-        async with httpx.AsyncClient(timeout=self.timeout) as client:
+        async with httpx.AsyncClient(timeout=self.timeout, trust_env=takes_proxy_settings(url)) as client:
             for attempt in range(self.max_retries):
                 try:
                     resp = await client.post(url, headers=headers, json=payload)

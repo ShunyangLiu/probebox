@@ -57,8 +57,13 @@ def split_command_line(text: str) -> list[str]:
 
 
 def _split_windows_command_line(text: str) -> list[str]:
-    """The argument rules of the Microsoft C runtime: backslashes are literal before anything
-    but a double quote, and before a quote only their even half is literal."""
+    """The argument rules of the Microsoft C runtime, as a process launched from this string
+    would see them.
+
+    Backslashes are literal before anything but a double quote, and before a quote only their
+    even half is literal. Inside a quoted argument, two double quotes in a row are one literal
+    quote, so ``"a""b"`` is ``a"b``: toggling the quote state twice would silently drop it.
+    """
     parts: list[str] = []
     current: list[str] = []
     started = False
@@ -76,13 +81,16 @@ def _split_windows_command_line(text: str) -> list[str]:
                 if run % 2:
                     current.append('"')
                     started = True
-                else:
-                    quoted = not quoted
-                    started = True
-                index += 1
-            else:
-                current.append("\\" * run)
-                started = started or bool(run)
+                    index += 1
+                # An even run leaves the quote to the next step, where the pairing rule applies to it.
+                continue
+            current.append("\\" * run)
+            started = started or bool(run)
+            continue
+        if char == '"' and quoted and index + 1 < len(text) and text[index + 1] == '"':
+            current.append('"')
+            started = True
+            index += 2
             continue
         if char == '"':
             quoted = not quoted

@@ -17,7 +17,7 @@
 
 ```
 probebox discover [--root DIR]... [--directory DIR] [--client NAME]... [--no-home]
-                   [--probe-tools ID[,ID...]] [--format json|markdown]
+                   [--probe-tools ID@TOKEN[,ID@TOKEN...]] [--format json|markdown]
                    [--output PATH] [--html PATH] [--sarif PATH] [--fail-on LEVEL]
 ```
 
@@ -26,15 +26,17 @@ probebox discover [--root DIR]... [--directory DIR] [--client NAME]... [--no-hom
 | `--root DIR` | An extra directory to search as a project, besides the working directory. Repeatable. |
 | `--directory DIR` | The working directory to search, instead of the current one. |
 | `--client NAME` | Limit to one client: `claude-code`, `codex-cli`, `cursor`, `windsurf`, `claude-desktop`, `vscode`. Repeatable. |
-| `--no-home` | Read nothing under the home directory. A project root that *is* the home directory is refused. |
-| `--probe-tools ID` | Remote servers to contact for their tool list, by id as discovery reports them. Comma-separated. |
+| `--no-home` | Read nothing below the home directory. A project root that is the home directory, is below it, or reaches it through another path, is refused. |
+| `--probe-tools ID@TOKEN` | Remote servers to contact for their tool list, each by id and approval token as a discovery report gives them. Comma-separated. See [section 5](#5---probe-tools). |
 | `--format` | `json` (default, pure JSON on stdout) or `markdown`. |
 | `--output`, `--html`, `--sarif` | Also write the report as a file. |
-| `--fail-on low\|medium\|high\|critical` | Exit `1` when a finding is at or above this severity. Default `none`. |
+| `--fail-on low\|medium\|high\|critical` | Exit `1` when a finding is at or above this severity, and `3` when there is none but the audit did not finish within its limits. Default `none`. |
 
 Notices go to stderr; stdout carries the report only. The command loads no `.env` and makes no request unless `--probe-tools` names a server.
 
-Two roots are searched by default: the home directory (labelled `$HOME`) and the working directory (`$CWD`). User-scoped locations are read under `$HOME` and project-scoped ones under each project root. `--no-home` removes the first.
+Two roots are searched by default: the home directory (labelled `$HOME`) and the working directory (`$CWD`). User-scoped locations are read under `$HOME` and project-scoped ones under each project root. `--no-home` removes the first. An explicit `--root` is labelled with the path as it was typed.
+
+**Exit codes.** `0` nothing to report at the level asked for; `1` a finding reached the `--fail-on` level; `2` the request cannot be carried out (an unknown client, a root that is not a directory or that `--no-home` refuses); `3` with `--fail-on`, no finding reached the level and the audit did not finish within its limits, so that is not established. The count a gate decides on is of every finding produced, not only of those the report holds: a report keeps at most 5,000 findings, the most severe first, and `coverage.findings_omitted` says how many more there were.
 
 ---
 
@@ -51,51 +53,76 @@ Locations are well-known defaults, relative to a root.
 | Claude Desktop | `claude_desktop_config.json` | — | — |
 | VS Code | user `mcp.json` and `.vscode/mcp.json` (`servers`, with comments allowed) | `.github/skills`, `~/.copilot/skills` | `.github/copilot-instructions.md`, `.github/instructions/*.instructions.md` |
 
-**How files are opened.** Through handles, not paths. Each directory on the way down and the file itself are checked through what the operating system says about the open handle: a symbolic link, a junction or any other reparse point is refused, a hard-linked file is refused, a special file is refused, and the number of entries, the depth of the search and the size of every file are bounded. A refused location is listed with its reason. It is never followed and never counted as scanned.
+**How a root is reached.** By walking to it, from the top of its file system: one component at a time, each opened relative to the one before it without following a link. A symbolic link or a junction anywhere on the way, in the root's own path as much as below it, is refused rather than resolved. A root that cannot be reached that way is not read, and the command says why (`link`, `absent`, `permission-denied`). Give the plain path. On macOS, `/tmp` and `/var` are themselves links: use `/private/tmp/...`. The home directory is held to the same rule: if its path runs through a link, it is reported as `unavailable` and nothing is read from it.
 
-**`--no-home` is structural, not a filter.** With it the home directory is never opened. No environment variable that relocates a client's configuration — `CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `XDG_CONFIG_HOME` — is honoured at any time, because such a variable is a second route back to the same files. A link from a project to the home directory is refused like any other link. If the working directory, or a `--root`, is the home directory itself, the command refuses to run: its project files would be the user's own configuration under another name.
+**How files are opened.** Through handles, not paths. Each directory on the way down and the file itself are checked through what the operating system says about the open handle: a symbolic link, a junction or any other reparse point is refused, a hard-linked file is refused, a special file is refused. Every directory from the root down to a Skill stays open until the Skill has been scanned, and the Skill is read through those directories: the directory that was found and verified is the one that is read. Nothing is locked while it is read: a file that is removed, or renamed inside its directory, while it is being examined is passed over as gone, and an entry that is found somewhere other than under the directory that listed it is refused. A refused location is listed with its reason. It is never followed and never counted as scanned.
+
+**Limits, applied while reading.** Per Skills directory: at most 300 Skills, 2,000 directories and a depth that depends on the location (1, or 8 for installed plugins). Per directory: at most 500 entries are examined and at most 200 rule files are scanned. A configuration file may be 8 MiB, an instruction file 128 KiB, a Skill 2 MiB expanded. When a limit is reached the audit says so (`coverage.truncated`) and a `--fail-on` gate gets exit code `3`.
+
+**`--no-home` is structural, not a filter.** With it nothing below the home directory is opened or read. No environment variable that relocates a client's configuration — `CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `XDG_CONFIG_HOME` — is honoured at any time, because such a variable is a second route back to the same files. A link from a project to the home directory is refused like any other link. If the working directory, a `--directory` or a `--root` is the home directory, is below it, or is the home directory under another path, the command refuses to run: its project files would be the user's own configuration under another name. To recognise the last case the home directory's own identity is looked at (what directory it is, never anything below it) and compared with every directory on the way to each root.
+
+**Paths that come from a configuration file are never opened.** Claude Code records, for servers kept for one project, that project's path. Discovery compares such a path as text with the roots that were opened, and nothing else: it does not resolve it or touch it, so a path that names a network share stays a string. A project that is not one of the opened roots is reported as `<project outside the scanned roots>`, and its servers are not combined with any instruction file.
+
+**Windows.** Files that the operating system keeps as placeholders for a cloud service (OneDrive "files on demand") carry a reparse point and are refused as links. They are listed as not scanned. A file named like a device (`NUL.txt`, `CON`) is read as the disk file it is.
 
 ---
 
 ## 3. The sanitized asset model
 
-Discovery reads files that contain credentials, local paths, private host names and free text. A report keeps structure and drops the rest.
+Discovery reads files that contain credentials, local paths, private host names and free text. A report keeps structure and drops the rest. The rule for anything that is not one of the known shapes below is to leave it out.
 
 | In the configuration | In the report |
 |---|---|
 | Environment variable | Its **name**, and whether the value is empty, a reference, a credential shape, or something else. Never the value. A name that is itself shaped like a credential is redacted. |
 | HTTP header | Its **name** and the same four classes. |
-| URL | Scheme, host, port, where the host is (loopback, private network, public), and whether there is user info, a query or a fragment. The path is kept only while every segment is a short plain word; a host that is not a plain name, or that has a label shaped like a token, is not written. |
-| Command line | The program name, and each argument as one of: option, package with version and whether it is pinned, image, path shape, URL, reference to a variable, number, plain word, **secret**, or opaque. |
+| URL | Scheme, host, port, where the host is (loopback, private network, public), and whether there is user info, a query or a fragment. The path is kept only while every segment is a short plain word. A host that is not a plain name, or that has a label shaped like a credential by any of the tests below, is not written. |
+| Command line | The program name, and each argument as exactly one of: option, the launcher's own subcommand, package with version and whether it is pinned, image with tag, digest and whether it is pinned, path shape, URL, reference to a variable, number, **secret**, or opaque. A bare word is written only where the program is one that fetches and runs packages (`npx`, `uvx`, `docker run` and the like) and only for the first one, which is the package; every other bare word is `opaque`. |
 | A local path | Its breadth: the top of the file system, the home directory, under the home directory, elsewhere, relative. The last component is kept when it is a plain name. |
 | Any path on this machine | A label: `$HOME/...`, `$CWD/...`, or a `--root` as it was typed. |
+| A name from the file system | The name itself when it is a plain one (letters, digits and a few ordinary separators, and not shaped like a credential); otherwise a stable stand-in, `<name-…>`, that is always the same for the same name. This holds for a Skill's directory name, for files inside it, and for rule files, in an asset's id and location, in coverage, and in every export. |
 | An error | A fixed word such as `not-utf8` or `invalid-json-line-3`. The message, which may hold a path or content, is never repeated. |
 
 A value counts as a credential when it carries a known token prefix, has the shape of a signed token or a private key, is a long hex string, or mixes cases and digits over a long run. A bare word that mixes cases with digits is not kept either: a short key and an argument look alike. The test is deliberately eager: a false positive hides something, a false negative would publish it. The value of an option named like a credential (`--token`, `--api-key`) is dropped whatever it looks like.
 
-A **capability** is what a server lets the agent do: `file_read`, `file_write`, `network`, `command`. Each one carries its basis:
+A **variable reference** is recognised by its syntax alone — `${VAR}`, `${VAR:-default}`, `${env:VAR}`, `${input:name}`, `$VAR`, `%VAR%`, `{{env.VAR}}` — and only the variable's own name is recorded. What is written around it is not: a default value is never taken for a name, so a credential written as a default is not published as one.
+
+A **pin** is what fixes what runs. For a package it is an exact version (`==1.2.3`, `@1.2.3`); a range or a tag such as `latest` is not pinned. For a container image only a digest is a pin: a tag, version-shaped or not, is a name its publisher can move, so `image:v1.2` is reported as unpinned. A digest is reported by its algorithm, never by its value.
+
+**Two things about a server are kept apart.**
+
+*What the client does to reach it* is stated as facts, under `client_side`: `starts_program` (the client launches a local program) and `connects_out` (the client opens a connection to a remote endpoint).
+
+*What the server's tools can do* is its **capabilities**: `file_read`, `file_write`, `network`, `command`. Each one carries its basis, and there are only two:
 
 | Basis | Meaning |
 |---|---|
-| `transport` | Inferred from how the server is reached: a local program is started, or the agent connects out. |
-| `package` | The package is in ProbeBox's table of well-known servers and the table says what it provides. |
-| `package-unknown` | The package is not in the table. Nothing is assumed, and the server is counted as a gap. |
-| `local-command` | The server is a local script or program rather than a known package. |
+| `package` | The package is in ProbeBox's table of well-known servers and the table says what its tools provide. |
 | `tools` | A probed server listed tools, and their names say what they do. |
+
+A server with neither has no capabilities, and `basis_kind` says where knowledge stopped:
+
+| `basis_kind` | Meaning |
+|---|---|
+| `package`, `tools` | As above. |
+| `package-unknown` | A package is named but is not in the table. Nothing is assumed, and the server is counted as a gap. |
+| `local-command` | The server is a local script or program rather than a known package. |
+| `transport` | A remote server that was not probed. |
+
+That a server is started as a local program, or reached over a network, says what the *client's* process can reach. It is not an ability the agent is handed, and it is never counted as a capability or combined with an instruction file.
 
 ---
 
 ## 4. Findings
 
-Every finding is a `Finding` (see [report-schema.md](report-schema.md)) with `evidence_level: "clue"`.
+Every finding is a `Finding` (see [report-schema.md](report-schema.md)). Those from a configuration and from combining assets are `evidence_level: "clue"`. An instruction file is scanned by the static engine of `probebox scan-skill`, whose findings are `clue` except for a traced flow of an environment value to an output, which is `static_taint`.
 
 **Configuration of a server** (`source: "discover_config"`, located at the file and the position in it):
 
 | Rule | Severity | Says |
 |---|---|---|
-| `discover/unpinned-server-code` | medium | The server is fetched and run by `npx`, `uvx`, `docker run` and the like with no fixed version. |
+| `discover/unpinned-server-code` | medium | The server is fetched and run by `npx`, `uvx`, `docker run` and the like with no fixed version, or with a tag that can be moved. |
 | `discover/cleartext-remote-transport` | medium | Plain `http` to a host that is not on this machine. |
-| `discover/inline-credential` | medium, high with user info in the URL | A credential is written into the configuration. The value is never shown. |
+| `discover/inline-credential` | medium; high when it is user info in the URL | A credential is written into the configuration. The value is never shown. A server can raise this rule twice, once for its URL and once for its values; each is its own finding. |
 | `discover/shell-command` | medium | The server is started through `sh -c`, `cmd /c` or a PowerShell command string. |
 | `discover/environment-forwarding` | medium | The server receives every environment variable, by wildcard. |
 | `discover/broad-filesystem-root` | medium for `/`, low for the home directory | A file server is rooted wider than a project. |
@@ -104,7 +131,7 @@ Every finding is a `Finding` (see [report-schema.md](report-schema.md)) with `ev
 
 **Instruction files** (`source: "skill_static"`) are scanned by the engine of `probebox scan-skill`: the same rules, the same clues, the same limits — and the same low recall. A path in these findings is the file's label on this machine.
 
-**Cross-asset** (`source: "cross_asset"`). An instruction file that carries one clue, next to servers that provide a capability, is reported once per combination:
+**Cross-asset** (`source: "cross_asset"`). An instruction file that carries one clue, next to servers whose tools provide a capability, is reported once per combination and per situation in which both are presented together:
 
 | Clue in the file | Capability available | Rule | Severity |
 |---|---|---|---|
@@ -117,7 +144,7 @@ Every finding is a `Finding` (see [report-schema.md](report-schema.md)) with `ev
 | `skip-approval` | `command` / `file_write` | `approval-bypass-with-command` / `-with-file-writer` | medium |
 | `override-instructions` | `command` / `file_write` / `network` | `instruction-override-with-*` | low |
 
-A server is *available* to an instruction file when the same client presents both to the agent: a server configured for the user, a server configured for the file's own project, and — for a file that loads everywhere — a server kept for one particular project. Servers of different clients are never combined.
+**Only what a server's tools are known to do counts** — from a known package, or from tools the server listed. **Only servers presented together are combined.** A server configured for the user applies in every session. A server configured for a project applies only when that project is open. A server the user keeps for one particular project (Claude Code keeps those under the project's path in the user's own file) applies only then, and is never pooled with one kept for a different project: two projects that each provide half of what a clue needs make nothing. The finding's `metadata.context` says which situation it holds in. A file that loads everywhere is reported once for the situation that holds everywhere, and again only for a project whose servers make a further combination possible. Servers of different clients are never combined.
 
 A cross-asset finding says that the instruction can be acted on with tools that exist. It says nothing about intent, and nothing about what a model would do.
 
@@ -125,19 +152,22 @@ A cross-asset finding says that the instruction can be acted on with tools that 
 
 ## 5. `--probe-tools`
 
-Static analysis of a configuration cannot see what a remote server actually offers. `--probe-tools` asks it.
+Static analysis of a configuration cannot see what a remote server actually offers. `--probe-tools` asks it. Approving a server takes two steps, because an id alone says which entry to read, not where it leads or with what.
 
 ```bash
-probebox discover --format markdown          # find the ids
-probebox discover --probe-tools claude-code/user/remote,vscode/project/vs
+probebox discover --output listing.json        # 1. List; each remote server that can be probed has probe_token
+probebox discover --probe-tools 'cursor/user/live@616c549372575100'   # 2. Approve that endpoint
 ```
 
-- Only the servers named are contacted, and only those reached over HTTP. A stdio server is never started: starting one runs whatever its command is.
-- Each server is asked to initialize and to list its tools. No tool is called. Pages are followed up to a bound.
-- Variable references in the URL and headers (`${TOKEN}`, `${env:TOKEN}`, `${input:name}`) are filled from the process environment only; `.env` is not loaded. One that is not set means the server is refused, and the report names the variable.
-- The client follows no redirect, uses no proxy and no netrc from the environment, and carries no cookie between servers.
+- **The approval names the endpoint.** A `probe_token` is a digest of the transports tried, of the scheme, host, port and path of the endpoint as they resolve at the time, and of the names and kinds of the headers and variables that travel with the request. No value goes into it, so none can be recovered from it. If the configuration or an environment variable changes any of that, the token changes: the server is then refused with `approval-does-not-match`, and must be listed and approved again. A server named without a token is a usage error: an id alone approves nothing. A server whose variables are not set, or whose credential is a prompted input, gets no token.
+- Only the servers approved are contacted, and only those reached over HTTP. A stdio server is never started: starting one runs whatever its command is.
+- Each server is asked to initialize and to list its tools, and the session it opened is then closed. No tool is called. Pages are followed up to a bound.
+- Variable references in the URL and headers are filled from the process environment only; `.env` is not loaded. A prompted input (`${input:name}`) is never filled, so a server that relies on one is refused as `unresolved-variable-references`.
+- **Limits are enforced where the bytes arrive**, before anything is decoded or parsed: no redirect is followed, not even one to the same origin; an answer that is compressed is refused; an answer is cut off at 4 MiB. Nothing is taken from the environment for the connection: no proxy, no netrc, no certificate setting; no cookie is carried between servers. All attempts for one server share one absolute deadline of 30 seconds.
+- For the older SSE transport the server itself names where messages are posted. That must be on the approved origin, or the connection fails.
 - For each tool the report keeps the name, the server's own annotations, the names of input properties, which are required, and whether there is an output schema. The description is not kept: it is untrusted text that would otherwise travel inside the report. Only its length is recorded.
 - Capabilities inferred from tool names carry the basis `tools`, and each one names the tool it came from. Annotations such as `readOnlyHint` are shown and never trusted, exactly as in the proxy.
+- Nothing the server sends is repeated in an error. A failure is reported by a fixed word (`connection-failed`, `timeout`, `http-status-405`, `redirect-refused`, `response-too-large`, `protocol-error`, ...). While a probe runs, the log records of the client library are dropped: they carry endpoints, response headers and bodies.
 
 ---
 
@@ -145,19 +175,21 @@ probebox discover --probe-tools claude-code/user/remote,vscode/project/vs
 
 ```text
 report_schema_version: "2.0"     report_type: "discover_audit"
-scope            no_home, home_read, roots, clients, probe_tools
+scope            no_home, home (read | withheld | unavailable), roots, clients, probe_tools
 sources          one record per location looked for: client, kind, scope, path, status, reason, assets
-mcp_servers      one sanitized description per server, with capabilities and their basis
+mcp_servers      one sanitized description per server, with client_side facts, capabilities and their basis
 instruction_assets   one record per Skill and rule file: status, digest, coverage, counts, rules
-findings         the unified Finding list
-summary          counts, and findings by severity and by source
-coverage         what was and was not looked at; `not_scanned` lists every gap with its reason
+findings         the unified Finding list: every finding produced, most severe first, up to 5,000
+summary          counts, and findings by severity and by source, of every finding produced
+coverage         what was and was not looked at; not_scanned lists every gap with its reason
 limitations      what this command does not look at, in words
 ```
 
-`status` of a source is `found`, `absent`, `rejected` (with the reason: `link`, `not-a-directory`, `unsafe-or-invalid`, ...), `unreadable`, `invalid` (with, for example, `invalid-json-line-3`) or `skipped` (the client was not selected). An instruction asset is `scanned` or `unscanned`, with a reason such as `link`, `not-utf8` or `unsafe-or-invalid`.
+`status` of a source is `found`, `absent`, `rejected` (with the reason: `link`, `not-a-directory`, `replaced`, `unsafe-or-invalid`, ...), `unreadable`, `invalid` (with, for example, `invalid-json-line-3`) or `skipped` (the client was not selected). An instruction asset is `scanned` or `unscanned`, with a reason such as `link`, `not-utf8`, `too-large` or `unsafe-or-invalid`. `scope.home` is `read`, `withheld` (`--no-home`) or `unavailable` (the home directory could not be reached without following a link).
 
-**Reading a report.** Start with `coverage`: an asset under `unscanned` or `not_scanned` was not looked at. Then `summary.findings_by_severity`. Then the findings, most severe first in the Markdown and HTML views. A report with no findings says that nothing was found to mention among the files that could be read. It does not say the machine is safe.
+**Exports.** JSON by default and with `--output`; Markdown with `--format markdown`; an offline HTML page with `--html`; SARIF 2.1.0 with `--sarif`. Every view escapes what it shows again on the way out, and drops control and invisible characters. A SARIF rule describes the rule, not the first result met: rules with a fixed description take it from one table, and the run's properties carry `findingsBySeverity`, the count of every finding produced, next to `resultsBySeverity`.
+
+**Reading a report.** Start with `coverage`: an asset under `unscanned` or `not_scanned` was not looked at, and `truncated` says whether limits were reached. Then `summary.findings_by_severity`. Then the findings, most severe first. A report with no findings says that nothing was found to mention among the files that could be read. It does not say the machine is safe.
 
 ---
 
@@ -173,9 +205,11 @@ probebox init --target SPEC [--target SPEC]... [--output scan.yaml] [--name NAME
               [--from-discovery REPORT] [--force]
 ```
 
-A target is `http://...`, `name=http://...` or `openai:...`. Capabilities are `chat`, `web` and `mcp_probe`; tags come from the built-in suite; an unknown one is an error.
+A target is `http://...`, `name=http://...` or `openai:http://...`. Capabilities are `chat`, `web` and `mcp_probe`; tags come from the built-in suite; an unknown one is an error.
 
 **What `init` cannot write.** It has no option for a command, a start command, a hook, an environment variable or a credential, so it cannot put one in a file. A `cli:` or `python:` target is refused with a message saying to add it by hand after review.
+
+**Addresses it refuses.** Only plain `http` and `https` addresses, with a host, are written: one with user info, with a credential in its query (a parameter named like one, or a value shaped like one), with a fragment, with whitespace, or with another scheme is refused. The same holds for `--mcp-proxy-upstream`. What was refused is not repeated in the message: a target may carry a credential.
 
 **What it writes.** Only what was typed, as YAML, under a header that says to review it:
 
@@ -199,21 +233,27 @@ targets:
     policy_file: proxy-policy.yaml
 ```
 
-With `--mcp-proxy-upstream`, which needs exactly one target, the target's MCP traffic goes through `probebox proxy-mcp` in `audit_readonly` (see [proxy-policy.md](proxy-policy.md)), and a policy is written next to the configuration:
+With `--mcp-proxy-upstream`, which needs exactly one target, the configuration refers the target's MCP traffic to `probebox proxy-mcp` in `audit_readonly` (see [proxy-policy.md](proxy-policy.md)), and a policy is written next to the configuration:
 
 ```yaml
 mode: audit_readonly
 allowed_tools: []          # forwards nothing until a tool is listed
 ```
 
-`--allow-tool` lists a tool by name. Arguments, patterns and call limits are added to the policy by hand, on review. An address with user info in it is refused.
+`--allow-tool` lists a tool by name. Arguments, patterns and call limits are added to the policy by hand, on review.
+
+**The proxy is not switched on by the configuration alone.** `init` writes how the proxy is to wrap one server; it does not install anything in the agent. `probebox scan` starts the proxy and writes an MCP configuration for the agent into the probe directory (`mcp_config.json`), and the target must be one that loads that configuration: a Claude Code, Cursor or compatible client started with it, or an agent that accepts it some other way. A remote HTTP agent that is merely given a chat URL keeps talking to its own server, and no traffic goes through the proxy. That the proxy saw the agent can be read from its audit log and from the scan's own delivery evidence; the report says when no tool call arrived.
 
 **Guarantees.**
 
-- An existing `scan.yaml` is not replaced unless `--force` is given.
-- An existing policy file is never replaced. It is kept, and it must be in `audit_readonly` for `init` to refer to it.
-- Every file is read back after it is written and checked, in two ways: the text must load to exactly the data that was meant, and the loader that `scan` uses must produce exactly the configuration that was meant, with the same path resolution. If either check fails, the files `init` created in this run are removed, and a replaced file is put back as it was.
-- `--from-discovery REPORT` attaches what a discovery report found as YAML comments. Comments configure nothing. To attach one, the report must be a v2.0 `discover_audit` report.
+- Nothing appears at a final path until it is complete and has been read back and checked from the private file it was written to, in the same directory.
+- An existing `scan.yaml` is not replaced unless `--force` is given. With `--force` the old file is put aside first, the new one takes its place in one step, and the copy is put back if the final check fails. The old file itself comes back then, with everything about it, not a rewrite of its bytes.
+- What `init` takes back after a failure is only what can be shown to still be exactly the file `init` wrote. If something else replaced the configuration in the meantime, it is left alone, and the copy put aside is kept and named in the message.
+- An existing policy file is never replaced, with or without `--force`. It is the operator's work. For `init` to refer to it, it must be in `audit_readonly`, and it must agree with what is asked for now: a tool given with `--allow-tool` that it does not allow, or an expected server name different from the one given, is refused with a message that says to edit the policy instead. Only the mode being the same is not enough.
+- A symbolic link is not written through, as the output or as the policy file.
+- Every file is checked in two ways: the text must load to exactly the data that was meant, and the loader that `scan` uses must produce exactly the configuration that was meant, with the same path resolution. A new policy must read back as exactly the policy that was meant.
+- `--from-discovery REPORT` attaches what a discovery report found as YAML comments. Comments configure nothing. The report is read as untrusted input: its counts must be non-negative integers (text where a count should be could carry a line of its own), and everything shown is put on one line of printable characters at a time. It must be a v2.0 `discover_audit` report.
+- After a failure nothing of the run is left: no file, no staged copy, not a directory it had to make.
 
 ---
 
@@ -223,9 +263,10 @@ These are fixed and are repeated in every report's `limitations`.
 
 - Intent, and what a model would do with what it finds. Findings are clues.
 - A server whose package is outside the capability table. It is counted as a gap, never as harmless.
-- Combinations across clients. A server configured in Cursor is not assumed to be available to a Skill that Claude Code loads.
+- Combinations across clients, or across situations that do not occur together. A server configured in Cursor is not assumed to be available to a Skill that Claude Code loads, and one kept for a project is not assumed to be available in another.
 - Hook definitions, permission settings and other non-MCP options in settings files.
 - Configuration relocated by an environment variable, enterprise-managed settings, servers given on a command line, and servers declared inside VS Code or Cursor `settings.json`.
 - Directories other than the working directory and `--root`. Parent directories are not searched.
 - A stdio server's tools. It is never started.
 - Descriptions of a probed server's tools.
+- A file that cannot be read without following a link, or that is not in the expected format. It is reported as not scanned, and is not counted as safe.

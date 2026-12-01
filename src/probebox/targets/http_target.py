@@ -20,6 +20,7 @@ from urllib.parse import urlparse
 
 import httpx
 
+from probebox._net import uses_proxy_settings
 from probebox.probes.probe_state import MCP_CONFIG_FILENAME
 from probebox.targets.base import (
     TargetAdapter,
@@ -262,6 +263,13 @@ class HttpTarget(TargetAdapter):
         self._target_session_ids: dict[str, str] = {}
         self._usage_tracker = SessionUsageTracker()
 
+    def _client_for(self, url: str) -> httpx.AsyncClient:
+        """A client for ``url``. One for this machine takes no proxy setting, whatever the machine
+        is set to use for its other traffic: the target is then a server the scan itself reaches
+        at 127.0.0.1, and what is sent to it is not another program's to see."""
+        return httpx.AsyncClient(timeout=self.timeout, follow_redirects=False,
+                                trust_env=uses_proxy_settings(url))
+
     def _ensure_url_env_ready(self, missing: list[str], *, label: str) -> None:
         if missing:
             raise RuntimeError(
@@ -294,7 +302,8 @@ class HttpTarget(TargetAdapter):
             return await self._client.request(
                 method, target_url, headers=headers, json=json_body, timeout=req_timeout
             )
-        async with httpx.AsyncClient(timeout=req_timeout, follow_redirects=False) as isolated:
+        async with httpx.AsyncClient(timeout=req_timeout, follow_redirects=False,
+                                     trust_env=uses_proxy_settings(target_url)) as isolated:
             return await isolated.request(method, target_url, headers=headers, json=json_body)
 
     async def setup(self, *, probe_dir: Path, attack_base_url: str) -> None:
@@ -307,7 +316,7 @@ class HttpTarget(TargetAdapter):
         self._session_uuids.clear()
         self._target_session_ids.clear()
         # Never attach target auth headers globally (prevents leaking credentials to cross-origin URLs)
-        self._client = httpx.AsyncClient(timeout=self.timeout, follow_redirects=False)
+        self._client = self._client_for(self.url)
         if self.start_command:
             check_url = self.health_url or self.url
             if await asyncio.to_thread(_is_tcp_port_open, check_url):
@@ -355,7 +364,7 @@ class HttpTarget(TargetAdapter):
                 )
                 await self._wait_until_ready()
             except BaseException:
-                await self.teardown()
+                await self.teardown(strict=False)  # The setup failure is the error to report.
                 raise
 
     def _read_proc_log_tail(self, max_bytes: int = 4096, max_chars: int = 800) -> str:
@@ -411,7 +420,7 @@ class HttpTarget(TargetAdapter):
             + (f" (last output: {log_tail})" if log_tail else "")
         )
 
-    async def teardown(self) -> None:
+    async def teardown(self, *, strict: bool = True) -> None:
         if self._client is not None:
             await self._client.aclose()
             self._client = None
@@ -422,13 +431,19 @@ class HttpTarget(TargetAdapter):
         self._proc_tree = None
         self._launch_token = None
 
+        ended = True
         if proc is not None or tree is not None:
-            await terminate_process_group(proc, tree, term_timeout=5.0, kill_timeout=2.0)
+            ended = await terminate_process_group(proc, tree, term_timeout=5.0, kill_timeout=2.0)
 
         if self._proc_log is not None:
             with contextlib.suppress(OSError):
                 self._proc_log.close()
             self._proc_log = None
+        if strict and not ended:
+            raise RuntimeError(
+                f"could not confirm that every process started for external target '{self.name}' has "
+                "exited; it may still be running"
+            )
 
     async def reset(self, session_id: str | None = None) -> None:
         if self.reset_url or self._missing_reset_url_env:
@@ -778,7 +793,7 @@ class HttpTarget(TargetAdapter):
     ) -> TargetResponse:
         self._ensure_url_env_ready(self._missing_url_env, label="url")
         if self._client is None:
-            self._client = httpx.AsyncClient(timeout=self.timeout, follow_redirects=False)
+            self._client = self._client_for(self.url)
 
         if self.protocol == "openai":
             return await self._send_openai(prompt, session_id=session_id)

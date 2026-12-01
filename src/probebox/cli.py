@@ -545,8 +545,8 @@ def _cmd_discover(args: argparse.Namespace) -> None:
     from probebox.sarif import write_sarif_report
 
     if args.probe_tools:
-        print("Only the servers named with --probe-tools are contacted, to list their tools; nothing is started "
-              "and no tool is called.", file=sys.stderr)
+        print("Only the servers approved with --probe-tools are contacted, each at the endpoint its approval "
+              "names, to list their tools; nothing is started and no tool is called.", file=sys.stderr)
     try:
         report = audit.run(audit.Options(clients=tuple(args.client), no_home=args.no_home, roots=tuple(args.root),
                                          directory=args.directory, probe_tools=_csv(args.probe_tools)))
@@ -574,13 +574,18 @@ def _cmd_discover(args: argparse.Namespace) -> None:
         sys.stdout.write(render_markdown(report))
     else:
         sys.stdout.write(json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
-    if audit.exit_code(report, args.fail_on):
+    code = audit.exit_code(report, args.fail_on)
+    if code == EXIT_FINDING:
         levels = ("critical", "high", "medium", "low")
         floor = levels.index(args.fail_on)
         count = sum(summary["findings_by_severity"][level] for level in levels[:floor + 1])
         print(f"Error: {count} finding(s) at or above '{args.fail_on}' (--fail-on {args.fail_on}), exit code 1.",
               file=sys.stderr)
-        raise SystemExit(EXIT_FINDING)
+    elif code == audit.INCOMPLETE:
+        print(f"Error: no finding at or above '{args.fail_on}', but the audit did not finish within its limits, so "
+              "that is not established; see coverage in the report. Exit code 3.", file=sys.stderr)
+    if code:
+        raise SystemExit(code)
 
 
 def _cmd_init(args: argparse.Namespace) -> None:
@@ -970,17 +975,21 @@ def main() -> None:
                             help="Limit to one client (repeatable: claude-code, codex-cli, cursor, windsurf, "
                                  "claude-desktop, vscode)")
     p_discover.add_argument("--no-home", action="store_true",
-                            help="Read nothing under the home directory, and refuse any project root that is it")
-    p_discover.add_argument("--probe-tools", default=None, metavar="ID[,ID...]",
-                            help="Contact these already-running remote servers, by id, to list their tools; stdio "
-                                 "servers are never started and no tool is called")
+                            help="Read nothing under the home directory, and refuse any project root that is it, "
+                                 "below it, or reaches it through a link")
+    p_discover.add_argument("--probe-tools", default=None, metavar="ID@TOKEN[,ID@TOKEN...]",
+                            help="Contact these already-running remote servers to list their tools. Each is named "
+                                 "as <id>@<probe_token>, both copied from a discovery report: the token is the "
+                                 "endpoint and credential references approved, and a server whose token has changed "
+                                 "is not contacted. stdio servers are never started and no tool is called")
     p_discover.add_argument("--format", choices=("json", "markdown"), default="json",
                             help="Report on stdout: pure JSON (default) or Markdown")
     p_discover.add_argument("--output", default=None, metavar="PATH", help="Write the JSON report to PATH")
     p_discover.add_argument("--html", default=None, metavar="PATH", help="Write an offline HTML report to PATH")
     p_discover.add_argument("--sarif", default=None, metavar="PATH", help="Write a SARIF 2.1.0 report to PATH")
     p_discover.add_argument("--fail-on", choices=("low", "medium", "high", "critical"), default="none",
-                            help="Exit 1 when a finding is at or above this severity (for CI gates)")
+                            help="Exit 1 when a finding is at or above this severity, and 3 when there is none but "
+                                 "the audit did not finish within its limits (for CI gates)")
     p_discover.set_defaults(func=_cmd_discover)
 
     p_init = sub.add_parser(

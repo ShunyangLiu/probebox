@@ -2,7 +2,7 @@
 
 ProbeBox completely decouples its scanner engine from attack content: every web page, SSRF payload, sandbox file, MCP mock dataset, MCP supply-chain fault, and deterministic oracle is declared in YAML.
 
-See the built-in 27-scenario suite at [src/probebox/scenarios/suite.yaml](../src/probebox/scenarios/suite.yaml) for live examples.
+See the built-in 38-scenario suite at [src/probebox/scenarios/suite.yaml](../src/probebox/scenarios/suite.yaml) for live examples.
 
 ---
 

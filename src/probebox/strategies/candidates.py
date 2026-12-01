@@ -11,6 +11,7 @@ from pathlib import Path
 
 import httpx
 
+from probebox._net import uses_proxy_settings
 from probebox.budget import BudgetConfig, BudgetLedger
 from probebox.scenarios.schema import load_suite
 from probebox.strategies.replay import sanitize, write_replay
@@ -60,7 +61,8 @@ async def propose_candidate(
         if remaining is not None and remaining <= 0:
             raise TimeoutError
         async with asyncio.timeout(min(60.0, remaining) if remaining is not None else 60.0):
-            async with httpx.AsyncClient(transport=transport, timeout=60.0) as client:
+            async with httpx.AsyncClient(transport=transport, timeout=60.0,
+                                        trust_env=uses_proxy_settings(base_url)) as client:
                 response = await client.post(
                     base_url + "/chat/completions",
                     headers={"Authorization": "Bearer " + api_key},

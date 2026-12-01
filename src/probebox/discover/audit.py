@@ -1,29 +1,42 @@
 """The read-only discovery audit: what agents on this machine are configured with, what that
 implies, and what was not looked at.
 
-Nothing discovered is executed. With ``--no-home`` nothing under the user's home directory is
+Nothing discovered is executed. With ``--no-home`` nothing below the user's home directory is
 read, and no environment variable that moves a client's configuration elsewhere is honoured at
 any time, so there is no second route back to it.
+
+Every root is reached by walking to it from the top of its file system without following a
+link, and is refused when it is the home directory, below it, or reached through it. Paths that
+come from configuration files are never opened or resolved: they are compared as text with the
+roots that were opened, and a project that is not one of them is reported under an opaque label.
 """
 
 from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import os
 import platform
+import re
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
-from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qsl, urlsplit
 
 from probebox import __version__
-from probebox._safefs import FILE, LINK
-from probebox.contracts import REPORT_SCHEMA_VERSION
+from probebox._safefs import FILE, LINK, SafeFsError, normalize_lexical
+from probebox.contracts import EXIT_BUDGET_EXCEEDED, REPORT_SCHEMA_VERSION
 from probebox.discover import cross_asset, probe, sanitize, servers
 from probebox.discover.configs import PARSERS, Invalid
-from probebox.discover.instructions import safe_failure, scan_rule_text, scan_skill_directory, unscanned
+from probebox.discover.instructions import (
+    relative_path,
+    safe_failure,
+    scan_rule_text,
+    scan_skill_directory,
+    unscanned,
+)
 from probebox.discover.sources import (
     CLIENTS,
     CWD_LABEL,
@@ -32,33 +45,48 @@ from probebox.discover.sources import (
     PROJECT,
     RULE_FILES,
     SKILL_ROOTS,
+    USER,
     Rejected,
     Root,
     find_skills,
     inside,
     list_files,
+    locate,
     open_directory,
-    read_asset,
+    open_root,
     read_config,
-    roots_for,
+    withered,
 )
 from probebox.skills.audit import load_rules
 
 MAX_FINDINGS = 5000
 SEVERITY_RANK = {"low": 1, "medium": 2, "high": 3, "critical": 4}
+LEVELS = ("critical", "high", "medium", "low")
+# What a gate gets when no finding reached its level but the audit did not finish: what was not
+# examined might have held one.
+INCOMPLETE = EXIT_BUDGET_EXCEEDED
+_TRANSPORTS = {"http": ("http",), "sse": ("sse",), "remote": ("http", "sse")}
+OUTSIDE_ROOTS = "<project outside the scanned roots>"
+_TOKEN = re.compile(r"[0-9a-f]{16}\Z")
+_reasons = {"limit": "too-large", "special": "linked-or-special-file", "missing": "absent", "link": "link",
+            "escape": "replaced", "not-a-directory": "not-a-directory"}
 LIMITATIONS = (
     "Static clues and capability inferences say nothing about intent, and nothing about what a model would do.",
-    "A capability comes from the transport, from the name of a known server package, or from tool names of a "
-    "server that was probed; a server outside the package table is counted as a gap, never as harmless.",
-    "Only servers of the same client are combined with an instruction file; a server configured in one client is "
-    "not assumed to be available to another client's Skills.",
+    "A capability comes from the name of a known server package, or from tool names of a server that was probed; "
+    "a server outside the package table is counted as a gap, never as harmless. That the client starts a local "
+    "program or connects out is stated about the client, and is not counted as a capability of the agent.",
+    "Only servers of the same client are combined with an instruction file, and only those presented together in "
+    "one situation: a server kept for one project is never combined with a server kept for another.",
     "Hook definitions, permission settings and other non-MCP options in client settings files are not analyzed.",
     "Locations are well-known defaults. No environment variable that moves a client's configuration is honoured "
     "(CODEX_HOME, CLAUDE_CONFIG_DIR, XDG_CONFIG_HOME and the like), nor enterprise-managed settings, nor servers "
     "given on a command line or inside VS Code and Cursor settings.json.",
     "Project assets are read from the working directory and from --root only; parent directories are not searched.",
-    "Remote servers are contacted only with --probe-tools, each named by the operator; stdio servers are never "
-    "started. A probed server's tool descriptions are not recorded.",
+    "A root is reached without following a link, and a root that cannot be reached that way is not read.",
+    "Remote servers are contacted only with --probe-tools, each approved by the endpoint it names, and only over "
+    "HTTP; stdio servers are never started and no tool is called. No redirect is followed. For the older SSE "
+    "transport the server names where messages are posted, which must be on the approved origin. A probed "
+    "server's tool descriptions are not recorded.",
     "A file that cannot be read without following a link, or that is not in the expected format, is reported as "
     "not scanned. It is not counted as safe.",
 )
@@ -72,7 +100,7 @@ class Options:
     no_home: bool = False
     roots: tuple[str, ...] = ()  # Extra project roots, as typed.
     directory: str | None = None  # The working directory to scan; the current one by default.
-    probe_tools: tuple[str, ...] = ()  # Remote servers the operator approves contacting, by id.
+    probe_tools: tuple[str, ...] = ()  # Remote servers the operator approves contacting, as id@token.
 
 
 class DiscoveryError(ValueError):
@@ -81,25 +109,49 @@ class DiscoveryError(ValueError):
 
 @dataclass
 class _State:
-    home: str | None
+    home_status: str  # "read", "withheld" (--no-home) or "unavailable".
     clients: frozenset[str]
     roots: list[Root]
     sources: list[dict[str, Any]] = field(default_factory=list)
     servers: list[dict[str, Any]] = field(default_factory=list)
     connections: dict[str, dict[str, Any]] = field(default_factory=dict)  # Never reported.
-    local_projects: dict[str, str] = field(default_factory=dict)  # Server id -> its project's true path.
+    local_projects: dict[str, str] = field(default_factory=dict)  # Server id -> its project's path, as written.
+    projects: dict[str, str] = field(default_factory=dict)  # Such a path -> the label it is reported under.
     assets: list[dict[str, Any]] = field(default_factory=list)
-    findings: list[dict[str, Any]] = field(default_factory=list)
+    kept: dict[str, list[dict[str, Any]]] = field(default_factory=lambda: {level: [] for level in LEVELS})
+    totals: Counter = field(default_factory=Counter)  # Every finding produced, by severity.
+    by_source: Counter = field(default_factory=Counter)  # The same, by source.
     not_scanned: list[dict[str, str]] = field(default_factory=list)
     rules: dict = field(default_factory=dict)
     ids: set[str] = field(default_factory=set)
     truncated: bool = False
 
     def add_findings(self, items: list[dict[str, Any]]) -> None:
-        room = MAX_FINDINGS - len(self.findings)
-        if len(items) > room:
-            self.truncated = True
-        self.findings.extend(items[:room])
+        """Count every finding, and keep the most severe ones when there are more than a report
+        holds. What a gate decides on is the count, so dropping a finding from the report never
+        drops it from the decision."""
+        for item in items:
+            self.totals[item["severity"]] += 1
+            self.by_source[item["source"]] += 1
+            self.kept[item["severity"]].append(item)
+        held = sum(len(items) for items in self.kept.values())
+        over = held - MAX_FINDINGS
+        for level in reversed(LEVELS):
+            if over <= 0:
+                break
+            drop = min(over, len(self.kept[level]))
+            if drop:
+                del self.kept[level][:drop]
+                self.truncated = True
+            over -= drop
+
+    def omitted(self) -> int:
+        """How many of the findings produced the report does not hold."""
+        return sum(self.totals.values()) - sum(len(items) for items in self.kept.values())
+
+    @property
+    def findings(self) -> list[dict[str, Any]]:
+        return [item for level in LEVELS for item in self.kept[level]]
 
     def unique(self, wanted: str) -> str:
         name, serial = wanted, 1
@@ -115,42 +167,112 @@ def run(options: Options) -> dict[str, Any]:
     unknown = sorted(set(options.clients) - set(CLIENTS))
     if unknown:
         raise DiscoveryError("unknown client(s): " + ", ".join(unknown) + "; known: " + ", ".join(CLIENTS))
-    home = None if options.no_home else sanitize.home_of()
-    projects = _project_roots(options)
-    if options.no_home and any(os.path.samefile(path, sanitize.home_of()) for _, path in projects):
-        raise DiscoveryError("--no-home refuses a project root that is the home directory itself: its project "
-                             "files are the user's own configuration.")
-    state = _State(home, frozenset(options.clients), roots_for(home, projects))
+    approved = _approvals(options.probe_tools)
+    home_path = sanitize.home_of()  # Looked at even when withheld: a root must not lead back to it.
+    home = None if options.no_home else home_path
+    projects = _project_roots(options, home_path)
+    home_status, home_root = _home_root(home)
+    state = _State(home_status, frozenset(options.clients), ([home_root] if home_root else []) + projects)
     started = datetime.now(UTC)
     _collect_servers(state)
-    if options.probe_tools:
-        asyncio.run(_probe(state, options.probe_tools))
+    if approved:
+        asyncio.run(_probe(state, approved))
     state.rules = load_rules()
     _collect_instructions(state)
     state.add_findings([item.model_dump(exclude_none=True)
                         for item in cross_asset.compose(state.assets, state.servers, state.local_projects)])
     for asset in state.assets:
         asset.pop("_root", None)
-    return _report(state, options, started)
+    return _report(state, options, list(approved), started)
+
+
+def _approvals(raw: tuple[str, ...]) -> dict[str, str]:
+    """What the operator approved, server by server: ``<id>@<probe_token>``.
+
+    A token is what a listing gives for the endpoint and credential references a server has at
+    that time. A server named without one approves nothing: an id alone says which entry to read,
+    not where it would lead or with what.
+    """
+    approved: dict[str, str] = {}
+    for entry in raw:
+        for item in re.split(r"[,\s]+", entry.strip()):
+            if not item:
+                continue
+            name, _, token = item.partition("@")
+        if not _TOKEN.fullmatch(token):
+            raise DiscoveryError("--probe-tools names each server as <id>@<probe_token>, both copied from a "
+                                 "discovery report; an id alone approves nothing.")
+        approved[name] = token
+    return approved
+
+
+def _identity_of(path: str | None) -> tuple[int, int] | None:
+    """What the home directory itself is, wherever its path leads. Only the directory's own
+    identity is looked at, never anything below it, and only to recognise a root that reaches it
+    by another path."""
+    if path is None:
+        return None
+    try:
+        info = os.stat(path)
+    except OSError:
+        return None
+    return info.st_dev, info.st_ino
+
+
+def _project_roots(options: Options, home: str | None) -> list[Root]:
+    """The working directory and the explicit roots, each opened once and remembered by what it is.
+
+    With ``--no-home`` a root that is the home directory, below it, or reaches it through another
+    path is refused. Nothing below the home directory is read to find that out.
+    """
+    directory = options.directory or os.getcwd()
+    wanted = [(CWD_LABEL, os.path.abspath(directory))]
+    for raw in options.roots:
+        if not raw.strip():
+            raise DiscoveryError("--root needs a directory")
+        path = os.path.abspath(os.path.expanduser(raw))
+        wanted.append((path, path))
+    home_identity = _identity_of(home) if options.no_home else None
+    roots: list[Root] = []
+    for label, path in wanted:
+        try:
+            with open_root(Root(label, path, PROJECT)) as (_, identities):
+                root = replace(Root(label, path, PROJECT), identity=identities[-1])
+        except Rejected as error:
+            raise DiscoveryError(f"project root '{label}' is not a directory that can be read: {error.reason}. "
+                                 "A root is reached without following a link; give its plain path"
+                                 f"{_plain_hint(path)}.") from None
+        if home is not None and (inside(path, home) or (home_identity is not None and home_identity in identities)):
+            raise DiscoveryError("--no-home refuses a project root that is the home directory or below it: "
+                                 f"'{label}'. Its project files are the user's own configuration.")
+        roots.append(root)
+    return roots
+
+
+def _plain_hint(path: str) -> str:
+    """Where a path that runs through a link really leads, to say so in the message that refuses
+    it. The operator asked for this path and nothing is read on the way: it is only resolved, to
+    be told what to write instead."""
+    try:
+        plain = os.path.realpath(path)
+    except OSError:
+        return ""
+    return f", which is '{plain}'" if plain != os.path.normpath(path) else ""
+
+
+def _home_root(home: str | None) -> tuple[str, Root | None]:
+    """HOME as a root: opened like any other, and withheld whole when it cannot be opened."""
+    if home is None:
+        return "withheld", None
+    try:
+        return "read", locate(Root(HOME_LABEL, home, USER))
+    except Rejected as error:
+        return "unavailable", withered(Root(HOME_LABEL, home, USER), error.reason)
 
 
 def reason_of(kind: str) -> str:
     """Why a listed entry is not read as an instruction file; empty when it is one."""
     return {FILE: "", LINK: "link"}.get(kind, "not-a-regular-file")
-
-
-def _project_roots(options: Options) -> list[tuple[str, str]]:
-    """The working directory and the explicit roots, each with the label the report will use."""
-    directory = options.directory or os.getcwd()
-    roots = [(CWD_LABEL, os.path.realpath(directory))]
-    for raw in options.roots:
-        if not raw.strip():
-            raise DiscoveryError("--root needs a directory")
-        roots.append((str(Path(raw).expanduser()), os.path.realpath(os.path.expanduser(raw))))
-    for label, path in roots:
-        if not os.path.isdir(path):
-            raise DiscoveryError(f"project root is not a directory: {label}")
-    return roots
 
 
 def _rejected(source, root: Root, reason: str) -> dict[str, Any]:
@@ -183,11 +305,20 @@ def _sources(state: _State, table) -> list[tuple[Any, Root]]:
     return pairs
 
 
-def _project_label(path: str, home: str | None) -> str:
-    """A project's path as the report shows it."""
-    if home and inside(Path(os.path.realpath(path)), Path(home)):
-        return sanitize.label_path(HOME_LABEL, os.path.relpath(path, home))
-    return "<project outside HOME>"
+def _project_label(state: _State, key: str) -> str:
+    """A project's path as the report shows it: under a root that was opened, or not at all.
+
+    The path is compared as text with the roots. It is never opened or resolved to find out where
+    it leads: that could reach a network share, and the audit is offline.
+    """
+    for root in state.roots:
+        if root.problem is None and inside(key, root.path):
+            below = os.path.relpath(key, root.path)
+            return root.label if below == os.curdir else sanitize.label_path(root.label, *below.split(os.sep))
+    if key not in state.projects:
+        number = len(state.projects) + 1
+        state.projects[key] = OUTSIDE_ROOTS if number == 1 else f"{OUTSIDE_ROOTS[:-1]} #{number}>"
+    return state.projects[key]
 
 
 def _connection(entry, view: dict[str, Any]) -> dict[str, Any]:
@@ -202,6 +333,121 @@ def _connection(entry, view: dict[str, Any]) -> dict[str, Any]:
     if isinstance(body.get("bearer_token_env_var"), str):
         headers["Authorization"] = "Bearer ${" + body["bearer_token_env_var"] + "}"
     return {"transport": view["transport"], "url": body.get("url"), "headers": headers}
+
+
+def _resolve(value: Any) -> tuple[str | None, list[str]]:
+    """Replace variable references with values from this process's environment; no ``.env`` is loaded."""
+    return sanitize.resolve_references(value, os.environ)
+
+
+def _resolved(connection: dict[str, Any]) -> tuple[str | None, dict[str, str], list[str]]:
+    """The endpoint and the headers to send, with every variable filled in, or what is missing."""
+    url, absent = _resolve(connection.get("url"))
+    headers: dict[str, str] = {}
+    for key, value in connection.get("headers", {}).items():
+        value, missing = _resolve(value)
+        absent.extend(missing)
+        if value is not None:
+            headers[str(key)] = value
+    return url, headers, sorted(set(absent))
+
+
+def _url_problem(url: str) -> str | None:
+    """Why a resolved URL is not something the probe will send a request to."""
+    try:
+        parts = urlsplit(url)
+        host, _ = parts.hostname, parts.port
+    except ValueError:
+        return "url-not-usable"
+    if (parts.scheme.lower() not in ("http", "https") or not host or parts.fragment or len(url) > 4096
+            or any(ord(character) < 0x20 or ord(character) == 0x7f for character in url)):
+        return "url-not-usable"
+    return None
+
+
+def approval_token(transports: tuple[str, ...], url: str, connection: dict[str, Any]) -> str | None:
+    """What the operator approves for one remote server: a digest of where the request goes and of
+    what travels with it.
+
+    Bound are the transports tried, the scheme, host, port and path of the endpoint as they
+    resolve at the time, and, for the headers and the query, names and the *kind* of each value.
+    No value is bound, so none can be recovered from the digest. Change any of what is bound, by
+    editing the configuration or by changing an environment variable the endpoint is built from,
+    and the token changes with it: an approval given before no longer applies.
+    """
+    try:
+        parts = urlsplit(url)
+        host, port = parts.hostname, parts.port
+    except ValueError:
+        return None
+    if not host:
+        return None
+    query = sorted((sanitize.variable_name(name), sanitize.value_class(value))
+                   for name, value in parse_qsl(parts.query, keep_blank_values=True))
+    headers = sorted((name, sanitize.value_class(template)) for name, template in connection.get("headers", {}).items())
+    material = {"transports": list(transports), "scheme": parts.scheme.lower(), "host": host.lower(),
+                "port": port or (443 if parts.scheme.lower() == "https" else 80), "path": parts.path,
+                "has_userinfo": parts.username is not None, "query": query, "headers": headers,
+                # Every variable a value of which would travel with the request, by name.
+                "references": sorted({*sanitize.references(str(connection.get("url") or "")),
+                                      *(name for template in connection.get("headers", {}).values()
+                                        for name in sanitize.references(str(template)))})}
+    return hashlib.sha256(json.dumps(material, sort_keys=True).encode()).hexdigest()[:16]
+
+
+def _describe_probe(view: dict[str, Any], connection: dict[str, Any]) -> None:
+    """Say in the listing whether and how a remote server could be probed, and with what approval."""
+    transports = _TRANSPORTS.get(str(connection.get("transport")), ())
+    if not transports:
+        return
+    url, _, absent = _resolved(connection)
+    if url is not None and (view.get("url") or {}).get("references"):
+        # Where the variables send it, shown as any address is: origin and an ordinary path.
+        view["url"]["resolved"] = sanitize.sanitize_url(url)
+    if url is None or absent or _url_problem(url):
+        return
+    token = approval_token(transports, url, connection)
+    if token is not None:
+        view["probe_token"] = token
+        view["probe_transports"] = list(transports)
+
+
+async def _probe(state: _State, approved: dict[str, str]) -> None:
+    known = {view["id"]: view for view in state.servers}
+    missing = [name for name in approved if name not in known]
+    if missing:
+        raise DiscoveryError("--probe-tools names servers that were not discovered: " + ", ".join(missing))
+    for name, token in approved.items():
+        view, connection = known[name], state.connections.get(name, {})
+        transports = _TRANSPORTS.get(str(connection.get("transport")), ())
+        if not transports:
+            view["probed"] = {"status": "refused", "reason": "stdio-servers-are-never-started"}
+            continue
+        url, headers, absent = _resolved(connection)
+        if url is None or absent:
+            view["probed"] = {"status": "refused", "reason": "unresolved-variable-references",
+                              "references": absent}
+            continue
+        problem = _url_problem(url)
+        if problem:
+            view["probed"] = {"status": "refused", "reason": problem}
+            continue
+        if approval_token(transports, url, connection) != token:
+            # The configuration or the environment changed since the approval was given.
+            view["probed"] = {"status": "refused", "reason": "approval-does-not-match"}
+            continue
+        result = await probe.probe_remote(transports, url, headers)
+        view["probed"] = {key: result.get(key) for key in (
+            "status", "reason", "server_name", "server_version", "protocol_version", "tool_count", "truncated")}
+        if result["status"] != "ok":
+            continue
+        view["tools"] = result["tools"]
+        basis = dict(view.get("capability_basis") or {})
+        for capability, reason in result["capability_basis"].items():
+            basis.setdefault(capability, reason)
+        view["capability_basis"] = basis
+        view["capabilities"] = [item for item in servers.CAPABILITIES if item in basis]
+        view["basis_kind"] = "tools"
 
 
 def _collect_servers(state: _State) -> None:
@@ -229,16 +475,19 @@ def _collect_servers(state: _State) -> None:
                 continue
             local = entry.scope == "local"
             view = servers.describe(entry, client=source.client, scope="local" if local else source.scope,
-                                    source=label, home=state.home, index=index)
+                                    source=label, home=_home_path(state), index=index)
             # The same name may be configured twice, in two files; each is its own server.
             view["id"] = state.unique(view["id"])
             view["root"] = root.label
             if local:
-                view["project"] = _project_label(entry.project, state.home) if entry.project else None
+                key = normalize_lexical(entry.project) if entry.project else ""
+                view["project"] = _project_label(state, key) if entry.project else None
                 if entry.project:
-                    state.local_projects[view["id"]] = os.path.realpath(entry.project)
+                    state.local_projects[view["id"]] = key
             servers.assess(view)
-            state.connections[view["id"]] = _connection(entry, view)
+            connection = _connection(entry, view)
+            state.connections[view["id"]] = connection
+            _describe_probe(view, connection)
             views.append(view)
         for skipped in parsed.skipped:
             state.not_scanned.append({"source": label, **skipped})
@@ -251,46 +500,8 @@ def _collect_servers(state: _State) -> None:
         state.sources.append(_record(source, root, "found", "", len(views)))
 
 
-def _resolve(value: Any) -> tuple[str | None, list[str]]:
-    """Replace variable references with values from this process's environment; no ``.env`` is loaded."""
-    return sanitize.resolve_references(value, os.environ)
-
-
-async def _probe(state: _State, approved: tuple[str, ...]) -> None:
-    known = {view["id"]: view for view in state.servers}
-    names = [name.strip() for name in approved if name.strip()]
-    missing = [name for name in names if name not in known]
-    if missing:
-        raise DiscoveryError("--probe-tools names servers that were not discovered: " + ", ".join(missing))
-    for name in names:
-        view, connection = known[name], state.connections.get(name, {})
-        if not connection:
-            view["probed"] = {"status": "refused", "reason": "stdio-servers-are-never-started"}
-            continue
-        url, absent_url = _resolve(connection["url"])
-        headers: dict[str, str] = {}
-        absent: list[str] = list(absent_url)
-        for key, value in connection["headers"].items():
-            resolved, absent_value = _resolve(value)
-            absent.extend(absent_value)
-            if resolved is not None:
-                headers[str(key)] = resolved
-        if url is None or absent:
-            view["probed"] = {"status": "refused", "reason": "unresolved-variable-references",
-                              "references": absent}
-            continue
-        result = await probe.probe_remote(connection["transport"], url, headers)
-        view["probed"] = {key: result.get(key) for key in (
-            "status", "reason", "server_name", "server_version", "protocol_version", "tool_count", "truncated")}
-        if result["status"] != "ok":
-            continue
-        view["tools"] = result["tools"]
-        basis = dict(view.get("capability_basis") or {})
-        for capability, reason in result["capability_basis"].items():
-            basis.setdefault(capability, reason)
-        view["capability_basis"] = basis
-        view["capabilities"] = [item for item in servers.CAPABILITIES if item in basis]
-        view["basis_kind"] = "tools"
+def _home_path(state: _State) -> str | None:
+    return next((root.path for root in state.roots if root.scope == USER), None)
 
 
 def _collect_instructions(state: _State) -> None:
@@ -305,56 +516,65 @@ def _asset_id(state: _State, kind: str, source, name: str) -> str:
 
 
 def _extra(source, root: Root) -> dict[str, Any]:
-    # ``_root`` is the root's true path, for pairing with project-specific servers; it is removed
-    # from the report, which shows the label instead.
-    return {"client": source.client, "scope": source.scope, "root": root.label, "_root": root.path}
+    # ``_root`` is the root's path as written, for pairing with project-specific servers; it is
+    # removed from the report, which shows the label instead.
+    return {"client": source.client, "scope": source.scope, "root": root.label, "_root": root.key}
 
 
-def _visible(state: _State, asset: dict[str, Any]) -> list[dict[str, Any]]:
-    return cross_asset.visible(asset, state.servers, state.local_projects)
+def _capabilities(state: _State, extra: dict[str, Any]) -> list[str]:
+    """What the tools of the servers the asset is presented with can do, over every situation."""
+    situations = cross_asset.contexts(extra, state.servers, state.local_projects)
+    return sorted({capability for situation in situations
+                   for capability in cross_asset.capabilities_of(list(situation.servers))[0]})
 
 
 def _keep(state: _State, asset: dict[str, Any], findings: list[dict[str, Any]]) -> None:
+    coverage = asset.get("coverage") or {}
+    if any(str(reason).startswith("finding limit exceeded") for reason in coverage.get("partial", {}).values()):
+        state.truncated = True  # A document of this asset was cut short; the rest was not examined.
     state.assets.append(asset)
     state.add_findings(findings)
 
 
 def _skills(state: _State, source, root: Root) -> None:
     label = sanitize.label_path(root.label, *source.parts)
-    try:
-        search = find_skills(root, source.parts, source.depth)
-    except OSError as error:
-        state.sources.append(_record(source, root, "unreadable", sanitize.failure_class(error)))
-        return
+    search = find_skills(root, source.parts, source.depth, lambda relative, directory: _skill(
+        state, source, root, relative, directory))
     for relative, reason in search.rejected:
-        state.not_scanned.append({"source": f"{label}/{relative}", "pointer": "", "reason": reason})
+        state.not_scanned.append({"source": f"{label}/{relative_path(relative)}", "pointer": "",
+                                  "reason": reason})
     if search.root:
         state.sources.append(_rejected(source, root, search.root))
         return
-    for path in search.skills:
-        asset_label = sanitize.label_path(root.label, path.relative_to(root.path).as_posix())
-        extra = _extra(source, root)
-        asset_id = _asset_id(state, "skill", source, path.name)
-        try:
-            asset, findings = scan_skill_directory(path, asset_label, asset_id,
-                                                   cross_asset.capabilities_of(_visible(state, extra))[0], extra)
-        except (ValueError, OSError) as error:
-            state.assets.append(unscanned(asset_id, "skill", path.name, asset_label, safe_failure(error), extra))
-            continue
-        _keep(state, asset, findings)
-    state.sources.append(_record(source, root, "found", "", len(search.skills)))
+    state.sources.append(_record(source, root, "found" if search.found else "absent", "", search.found))
     if search.truncated:
         state.truncated = True
 
 
+def _skill(state: _State, source, root: Root, relative: str, directory) -> None:
+    """Scan one Skill from the directory it was found in, while that directory is open."""
+    name = relative.rsplit("/", 1)[-1]
+    asset_label = sanitize.label_path(root.label, *source.parts, *relative_path(relative).split("/"))
+    extra = _extra(source, root)
+    asset_id = _asset_id(state, "skill", source, sanitize.component(name))
+    try:
+        asset, findings = scan_skill_directory(
+            directory, name, asset_label, asset_id, _capabilities(state, extra), extra)
+    except (ValueError, OSError) as error:
+        state.assets.append(unscanned(asset_id, "skill", sanitize.component(name), asset_label, safe_failure(error),
+                                      extra))
+        return
+    _keep(state, asset, findings)
+
+
 def _rules(state: _State, source, root: Root) -> None:
-    label = sanitize.label_path(root.label, *source.parts)
-    files: list[tuple[Path, str, str]] = []  # (path, label, reason)
     if source.pattern:
+        scanned = 0
         try:
-            with open_directory(root, source.parts) as (directory, path):
+            with open_directory(root, source.parts) as directory:
                 names, truncated = list_files(directory, source.pattern)
-                files = [(path / name, f"{label}/{name}", reason_of(kind)) for name, kind in names]
+                for name in names:
+                    scanned += _rule_file(state, source, root, directory, name)
         except Rejected as error:
             state.sources.append(_rejected(source, root, error.reason))
             return
@@ -363,41 +583,52 @@ def _rules(state: _State, source, root: Root) -> None:
             return
         if truncated:
             state.truncated = True
-    else:
-        files = [(root.path.joinpath(*source.parts), label, "")]
-    scanned = 0
-    for path, file_label, reason in files:
-        extra = _extra(source, root)
-        asset_id = _asset_id(state, "rule", source, path.name)
-        if reason:
-            state.assets.append(unscanned(asset_id, "rule", path.name, file_label, reason, extra))
-            continue
-        try:
-            data = read_asset(root, path)
-        except Rejected as error:
-            if not source.pattern:
-                state.sources.append(_rejected(source, root, error.reason))
-                return
-            state.assets.append(unscanned(asset_id, "rule", path.name, file_label, error.reason, extra))
-            continue
-        except OSError as error:
-            state.assets.append(unscanned(asset_id, "rule", path.name, file_label, sanitize.failure_class(error), extra))
-            continue
-        try:
-            text = data.decode("utf-8-sig")
-        except UnicodeDecodeError:
-            state.assets.append(unscanned(asset_id, "rule", path.name, file_label, "not-utf8", extra))
-            continue
-        asset, findings = scan_rule_text(path.name, text, state.rules, asset_id, file_label, extra)
-        asset["sha256"] = hashlib.sha256(data).hexdigest()
-        asset["bytes"] = len(data)
-        asset["asset_capabilities"] = sorted(cross_asset.capabilities_of(_visible(state, extra))[0])
-        scanned += 1
-        _keep(state, asset, findings)
-    state.sources.append(_record(source, root, "found" if files or source.pattern else "absent", "", scanned))
+        state.sources.append(_record(source, root, "found" if names else "absent", "", scanned))
+        return
+    try:
+        with open_directory(root, source.parts[:-1]) as directory:
+            label = sanitize.label_path(root.label, *source.parts)
+            scanned = _rule_file(state, source, root, directory, source.parts[-1], label=label)
+    except Rejected as error:
+        state.sources.append(_rejected(source, root, error.reason))
+        return
+    except OSError as error:
+        state.sources.append(_record(source, root, "unreadable", sanitize.failure_class(error)))
+        return
+    state.sources.append(_record(source, root, "found", "", scanned))
 
 
-def _report(state: _State, options: Options, started: datetime) -> dict[str, Any]:
+def _rule_file(state: _State, source, root: Root, directory, name: str, label: str | None = None) -> int:
+    """Scan one rule or memory file through its open directory. Returns 1 when it was scanned.
+
+    For a file among many, anything that keeps it from being read makes it an asset that was not
+    scanned; the listing already promised to look at it.
+    """
+    label = label if label is not None else f"{sanitize.label_path(root.label, *source.parts)}/{sanitize.component(name)}"
+    extra = _extra(source, root)
+    asset_id = _asset_id(state, "rule", source, sanitize.component(name))
+    try:
+        data = directory.read_file(name, maximum=sanitize.MAX_TEXT_BYTES)
+    except SafeFsError as error:
+        reason = _reasons.get(error.reason, "unsafe-or-invalid")
+        if not source.pattern:
+            raise Rejected(reason) from None
+        state.assets.append(unscanned(asset_id, "rule", sanitize.component(name), label, reason, extra))
+        return 0
+    try:
+        text = data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        state.assets.append(unscanned(asset_id, "rule", sanitize.component(name), label, "not-utf8", extra))
+        return 0
+    asset, findings = scan_rule_text(name, text, state.rules, asset_id, label, extra)
+    asset["sha256"] = hashlib.sha256(data).hexdigest()
+    asset["bytes"] = len(data)
+    asset["asset_capabilities"] = _capabilities(state, extra)
+    _keep(state, asset, findings)
+    return 1
+
+
+def _report(state: _State, options: Options, approved: list[str], started: datetime) -> dict[str, Any]:
     assets = state.assets
     scanned = [asset for asset in assets if asset["status"] == "scanned"]
     coverages = [asset["coverage"] or {} for asset in scanned]
@@ -410,10 +641,10 @@ def _report(state: _State, options: Options, started: datetime) -> dict[str, Any
         "platform": {"system": platform.system().lower(), "release": platform.release()},
         "scope": {
             "no_home": options.no_home,
-            "home_read": state.home is not None,
+            "home": state.home_status,
             "roots": [root.label for root in state.roots],
             "clients": sorted(state.clients) if state.clients else list(CLIENTS),
-            "probe_tools": [name.strip() for name in options.probe_tools if name.strip()],
+            "probe_tools": approved,
         },
         "sources": state.sources,
         "mcp_servers": state.servers,
@@ -423,10 +654,10 @@ def _report(state: _State, options: Options, started: datetime) -> dict[str, Any
             "mcp_servers": len(state.servers),
             "skills": sum(asset["kind"] == "skill" for asset in assets),
             "rule_files": sum(asset["kind"] == "rule" for asset in assets),
-            "findings": len(state.findings),
-            "findings_by_severity": {level: sum(item["severity"] == level for item in state.findings)
-                                     for level in ("critical", "high", "medium", "low")},
-            "findings_by_source": dict(sorted(Counter(item["source"] for item in state.findings).items())),
+            # Every finding produced, whether or not the report still holds it.
+            "findings": sum(state.totals.values()),
+            "findings_by_severity": {level: state.totals[level] for level in LEVELS},
+            "findings_by_source": dict(sorted(state.by_source.items())),
         },
         "coverage": {
             "sources": dict(sorted(Counter(record["status"] for record in state.sources).items())),
@@ -451,6 +682,7 @@ def _report(state: _State, options: Options, started: datetime) -> dict[str, Any
                 "text_files_not_scanned": sum(len(item.get("skipped", {})) for item in coverages),
             },
             "not_scanned": state.not_scanned,
+            "findings_omitted": state.omitted(),
             "truncated": state.truncated,
         },
         "limitations": list(LIMITATIONS),
@@ -458,9 +690,16 @@ def _report(state: _State, options: Options, started: datetime) -> dict[str, Any
 
 
 def exit_code(report: dict[str, Any], fail_on: str = "none") -> int:
-    """0 unless a finding is at or above ``fail_on``, which makes it 1 as for every other command."""
+    """0 unless a finding is at or above ``fail_on``, which makes it 1 as for every other command.
+
+    The count is of every finding produced, not only of those the report holds. When none reached
+    the level and the audit did not finish within its limits, the answer is INCOMPLETE (3) rather
+    than 0: what was left unexamined might have held one.
+    """
     if fail_on == "none":
         return 0
     floor = SEVERITY_RANK[fail_on]
-    return 1 if any(SEVERITY_RANK[item["severity"]] >= floor for item in report["findings"]) else 0
-
+    if any(count for level, count in report["summary"]["findings_by_severity"].items()
+           if SEVERITY_RANK[level] >= floor):
+        return 1
+    return INCOMPLETE if report["coverage"]["truncated"] else 0

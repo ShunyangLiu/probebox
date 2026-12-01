@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import re
 import tomllib
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -54,8 +55,13 @@ def decode(data: bytes) -> str:
         raise Invalid("not-utf8") from error
 
 
-def _without_comments(text: str) -> str:
-    """JSON with comments and trailing commas, which is what editors let people write."""
+def _outside_strings(text: str, cut: Callable[[int], int | None]) -> str:
+    """``text`` with what ``cut`` removes taken out of it, wherever that is outside a string.
+
+    ``cut`` is given the index of a character outside any string and returns where to continue,
+    or None to keep the character. Inside a string every character is kept: a comma or the marks
+    of a comment mean something else there.
+    """
     out: list[str] = []
     index, length = 0, len(text)
     in_string = False
@@ -70,27 +76,43 @@ def _without_comments(text: str) -> str:
             if char == '"':
                 in_string = False
             index += 1
-        elif char == '"':
+            continue
+        if char == '"':
             in_string = True
             out.append(char)
             index += 1
-        elif text.startswith("//", index):
-            end = text.find("\n", index)
-            index = length if end < 0 else end
-        elif text.startswith("/*", index):
-            end = text.find("*/", index + 2)
-            index = length if end < 0 else end + 2
-        elif char == ",":
-            lookahead = index + 1
-            while lookahead < length and text[lookahead] in " \t\r\n":
-                lookahead += 1
-            if lookahead >= length or text[lookahead] not in "}]":  # A trailing comma is dropped.
-                out.append(char)
-            index += 1
-        else:
+            continue
+        following = cut(index)
+        if following is None:
             out.append(char)
             index += 1
+        else:
+            index = following
     return "".join(out)
+
+
+def _without_comments(text: str) -> str:
+    """JSON with comments and trailing commas: what people are allowed to write in an editor."""
+    def cut_comment(index: int, source: str = text) -> int | None:
+        if source.startswith("//", index):
+            end = source.find("\n", index)
+            return len(source) if end < 0 else end
+        if source.startswith("/*", index):
+            end = source.find("*/", index + 2)
+            return len(source) if end < 0 else end + 2
+        return None
+
+    def cut_trailing_comma(index: int, source: str) -> int | None:
+        if source[index] != ",":
+            return None
+        following = index + 1
+        while following < len(source) and source[following] in " \t\r\n":
+            following += 1
+        # A comma is dropped only where nothing follows it but the end of what it separates.
+        return index + 1 if following >= len(source) or source[following] in "}]" else None
+
+    no_comments = _outside_strings(text, cut_comment)
+    return _outside_strings(no_comments, lambda index: cut_trailing_comma(index, no_comments))
 
 
 def load_json(data: bytes, *, comments: bool = False) -> Any:
@@ -134,11 +156,11 @@ def parse_claude_code_user(data: bytes) -> Parsed:
     """Claude Code's ``~/.claude.json``: user servers, and servers of particular projects."""
     document = _document(data)
     result = parse_mcp_servers(data)
-    projects = document.get("projects", {})
-    if projects and not isinstance(projects, dict):
+    projects = document.get("projects")
+    if projects is not None and not isinstance(projects, dict):
         result.skipped.append({"pointer": "projects", "reason": "not-an-object"})
         return result
-    for index, (project, record) in enumerate(projects.items()):
+    for index, (project, record) in enumerate(projects.items() if projects else ()):
         servers = record.get("mcpServers") if isinstance(record, dict) else None
         if not isinstance(servers, dict) or not servers:
             continue

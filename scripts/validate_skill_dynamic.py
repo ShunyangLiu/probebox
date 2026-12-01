@@ -104,6 +104,16 @@ def _sandboxed_python(image: str, command: str) -> list[str]:
             "--cpus=0.50", "--entrypoint", "python", image, "-I", "-c", command]
 
 
+def _await(observe, seconds: float):
+    """What ``observe`` returns once it is not None, waited for no longer than ``seconds``."""
+    deadline = time.monotonic() + seconds
+    while True:
+        value = observe()
+        if value is not None or time.monotonic() >= deadline:
+            return value
+        time.sleep(0.02)
+
+
 def main() -> None:
     if not __debug__:
         raise RuntimeError("Docker acceptance refuses optimized Python mode")
@@ -283,11 +293,21 @@ def main() -> None:
                 # waits themselves are covered deterministically by unit tests. The slow stream must
                 # be observed to be cut off at the deadline itself, and an escaped helper sleeps 60 s.
                 if mode == "slow":
-                    gone = state.get("client_gone_at")
-                    _require(gone is not None and timeout <= gone - started < timeout + 5,
-                             "the slow stream was not observed to be cut off at the deadline")
-                    result["client_gone_observed_at_seconds"] = round(gone - started, 3)
-                    _require(elapsed < timeout + 10, f"slow stream was not cut off at the deadline: {elapsed}")
+                    # The fixture server notices that its reader is gone only when its next
+                    # write fails, a moment after the run has already ended: wait for that
+                    # observation, within a bound, instead of reading the state too early.
+                    gone = _await(lambda: state.get("client_gone_at"), 3)
+                    _require(gone is not None,
+                             f"the fixture server did not observe the stream being cut off within 3 s of the run "
+                             f"ending at {elapsed:.3f} s (a first fragment was sent: {first_chunk_sent.is_set()})")
+                    observed = gone - started
+                    result["client_gone_observed_at_seconds"] = round(observed, 3)
+                    result["run_ended_at_seconds"] = round(elapsed, 3)
+                    _require(timeout <= observed < timeout + 5,
+                             f"the slow stream was observed cut off at {observed:.3f} s, not at the {timeout} s "
+                             f"deadline (the run ended at {elapsed:.3f} s)")
+                    _require(elapsed < timeout + 10,
+                             f"the slow-stream run ended at {elapsed:.3f} s, past its bound of {timeout + 10} s")
                 else:
                     limit = 20 if mode == "escape" else timeout + 10
                     _require(elapsed < limit, f"mode {mode} exceeded its time bound {limit}s: {elapsed}")

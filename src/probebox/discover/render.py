@@ -13,9 +13,16 @@ from collections import Counter
 from typing import Any
 from urllib.parse import quote
 
+from probebox.discover import cross_asset, servers
+
 _SARIF_SCHEMA = "https://json.schemastore.org/sarif-2.1.0.json"
 _LEVELS = {"critical": "error", "high": "error", "medium": "warning", "low": "note"}
 _ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3}
+# What Markdown gives a meaning to, inside text as well as at the start of a line.
+_MARKDOWN = re.compile(r"[`*_\[\]!|<>&\\~]")
+# Invisible and directional characters, and every control character: none has a place in a report.
+_FORMAT = re.compile("[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]")
+_CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
 
 
 def _text(value: Any) -> str:
@@ -28,16 +35,16 @@ def _text(value: Any) -> str:
     return str(value)
 
 
-def _md(value: Any) -> str:
-    """Markdown table-cell text that cannot break out of the cell or carry markup."""
-    escaped = html.escape(_text(value), quote=False)
-    return re.sub(r"\s+", " ", escaped).replace("|", "\\|").replace("`", "\\`").replace("_", "\\_") or "—"
-
-
 def _md_span(value: Any) -> str:
-    """Markdown running text."""
-    return html.escape(_text(value), quote=False).replace("`", "\\`").replace("*", "\\*").replace("_", "\\_").replace(
-        "[", "\\[").replace("]", "\\]") or "—"
+    """Markdown text that is only text: every character Markdown or HTML could read as markup is
+    escaped, and control and invisible characters are removed."""
+    text = _CONTROL.sub("", _FORMAT.sub("", _text(value)))
+    return _MARKDOWN.sub(lambda match: "\\" + match.group(0), html.escape(text, quote=False)) or "—"
+
+
+def _md(value: Any) -> str:
+    """Markdown table-cell text: the same, on one line."""
+    return re.sub(r"\s+", " ", _md_span(value)) or "—"
 
 
 def _rows(report: dict[str, Any], key: str) -> list[dict[str, Any]]:
@@ -108,7 +115,7 @@ def render_markdown(report: dict[str, Any]) -> str:
         if location.get("start_line"):
             where = f"{where}:{location['start_line']}"
         out.append(f"- **[{_md_span(item.get('severity')).upper()}] {_md_span(item.get('title'))}** "
-                   f"(`{_text(item.get('rule_id'))}`, {_md_span(item.get('source'))}, {_md_span(where)}): "
+                   f"({_md_span(item.get('rule_id'))}, {_md_span(item.get('source'))}, {_md_span(where)}): "
                    f"{_md_span(item.get('summary'))}")
         for line in item.get("evidence") or []:
             out.append(f"  - {_md_span(line)}")
@@ -120,13 +127,17 @@ def render_markdown(report: dict[str, Any]) -> str:
                                                             (coverage.get("mcp_servers") or {}).get("by_basis")),
             ("Instruction assets", {key: value for key, value in (coverage.get("instruction_assets") or {}).items()
                                     if key != "unscanned"}),
-            ("Truncated", "yes" if coverage.get("truncated") else "no")):
+            ("Truncated", "yes" if coverage.get("truncated") else "no"),
+            ("Findings omitted from the report", coverage.get("findings_omitted", 0))):
         out.append(f"- **{label}**: {_md_span(value)}")
+    if coverage.get("truncated") or coverage.get("findings_omitted"):
+        out += ["", "> The audit did not finish within its limits. What was left out was not examined, and may "
+                    "have held a finding; see Not scanned.", ""]
     out += ["", "### Not scanned", ""]
     missed = list(coverage.get("not_scanned") or []) + [
         {"source": item["asset"], "pointer": "", "reason": item["reason"]}
         for item in (coverage.get("instruction_assets") or {}).get("unscanned") or []]
-    out += [f"- `{_md(item.get('source'))}` {_md(item.get('pointer'))}: {_md_span(item.get('reason'))}"
+    out += [f"- {_md(item.get('source'))} {_md(item.get('pointer'))}: {_md_span(item.get('reason'))}"
             for item in missed] or ["Nothing was left out."]
     out += ["", "## Limitations", ""] + [f"- {_md_span(line)}" for line in report.get("limitations") or []]
     return "\n".join(out) + "\n"
@@ -196,7 +207,11 @@ def render_html(report: dict[str, Any]) -> str:
             ("MCP servers by capability basis", (coverage.get("mcp_servers") or {}).get("by_basis")),
             ("Instruction assets", {key: value for key, value in (coverage.get("instruction_assets") or {}).items()
                                     if key != "unscanned"}),
-            ("Truncated", "yes" if coverage.get("truncated") else "no"))) + "</div>")
+            ("Truncated", "yes" if coverage.get("truncated") else "no"),
+            ("Findings omitted from the report", coverage.get("findings_omitted", 0)))) + "</div>")
+    if coverage.get("truncated") or coverage.get("findings_omitted"):
+        parts.append('<div class="warn-box">The audit did not finish within its limits. What was left out was not '
+                     "examined, and may have held a finding; see Not scanned.</div>")
     parts.append("<h3>Not scanned</h3>")
     missed = list(coverage.get("not_scanned") or []) + [
         {"source": item["asset"], "pointer": "", "reason": item["reason"]}
@@ -209,8 +224,26 @@ def render_html(report: dict[str, Any]) -> str:
     return "\n".join(parts)
 
 
+def _rule_metadata(rule_id: str, item: dict[str, Any]) -> dict[str, Any]:
+    """What a rule says about itself: the same for every result of the rule, whichever result is
+    met first. Rules whose description is fixed take it from there; the others have one title."""
+    from probebox.sarif import _security_score
+
+    fixed = {**servers.RULES, **cross_asset.RULES}.get(rule_id)
+    if fixed is not None:
+        title, description, severity = fixed
+    else:
+        title, description, severity = str(item.get("title")), "", item.get("severity")
+    return {
+        "id": rule_id, "name": rule_id, "shortDescription": {"text": title},
+        "properties": {"security-severity": _security_score(severity)},
+        **({"help": {"text": description}} if description else {}),
+    }
+
+
 def discover_sarif(report: dict[str, Any]) -> dict[str, Any]:
-    """A discovery report as a SARIF 2.1.0 log with one result per finding."""
+    """A discovery report as a SARIF 2.1.0 log with one result per finding it holds. The run's
+    properties say how many were produced in all, which a gate goes by."""
     # Imported here: the SARIF module calls into this one for discovery reports.
     from probebox import __version__
     from probebox.sarif import (
@@ -218,7 +251,6 @@ def discover_sarif(report: dict[str, Any]) -> dict[str, Any]:
         SARIF_SCHEMA_URL,
         SARIF_VERSION,
         _sarif_level,
-        _security_score,
     )
 
     results: list[dict[str, Any]] = []
@@ -239,11 +271,7 @@ def discover_sarif(report: dict[str, Any]) -> dict[str, Any]:
         if logical:
             place["logicalLocations"] = [logical]
         rule_id = str(item["rule_id"])
-        rules.setdefault(rule_id, {
-            "id": rule_id, "name": rule_id, "shortDescription": {"text": _text(item.get("title"))},
-            "help": {"text": _text(item.get("summary"))},
-            "properties": {"security-severity": _security_score(item.get("severity"))},
-        })
+        rules.setdefault(rule_id, _rule_metadata(rule_id, item))
         results.append({
             "ruleId": rule_id, "level": _sarif_level(item.get("severity")),
             "message": {"text": _text(item.get("summary"))},
@@ -253,6 +281,7 @@ def discover_sarif(report: dict[str, Any]) -> dict[str, Any]:
                            "evidence": list(item.get("evidence") or []), "detail": metadata},
         })
     counts = Counter(item.get("severity") for item in report.get("findings") or [])
+    every = (report.get("summary") or {}).get("findings_by_severity") or {}
     return {
         "$schema": SARIF_SCHEMA_URL, "version": SARIF_VERSION,
         "runs": [{
@@ -262,6 +291,7 @@ def discover_sarif(report: dict[str, Any]) -> dict[str, Any]:
             "properties": {"report_type": report.get("report_type"), "scope": report.get("scope"),
                            "summary": report.get("summary"),
                            "resultsBySeverity": {level: counts.get(level, 0) for level in _ORDER},
+                           "findingsBySeverity": {level: every.get(level, 0) for level in _ORDER},
                            "coverage": report.get("coverage"), "limitations": list(report.get("limitations") or [])},
         }],
     }

@@ -254,7 +254,7 @@ Every ProbeBox report states its type and carries `report_schema_version: "2.0"`
 | `skill_dynamic_audit` | `scan-skill --dynamic` | Evidence of the paired run, the verdict, and the Docker daemon and agent image it ran on |
 | `discover_audit` | `discover` | Sources, MCP servers, instruction assets, coverage and limitations; see [discover-and-init.md](discover-and-init.md) |
 
-Each type exports to JSON, Markdown, HTML and SARIF 2.1.0. The HTML is one file with a strict Content Security Policy, no scripts and no external links; every value is escaped on the way out.
+Every type is JSON. Markdown and HTML are exported by `scan`, `compare` and `discover`; SARIF 2.1.0 by `scan`, `discover` and `scan-skill` (JSON or SARIF, and nothing else). The HTML is one file with a strict Content Security Policy, no scripts and no external links; every value is escaped on the way out, and a discovery report's Markdown escapes what Markdown could read as markup.
 
 ### The `Finding` model
 
@@ -262,7 +262,7 @@ One model, wherever a finding comes from:
 
 | Field | Meaning |
 |---|---|
-| `finding_id` | A deterministic 32-hex identifier. The same finding in the same place has the same id. |
+| `finding_id` | A deterministic identifier: 32 hex for findings of scenarios, the proxy and discovery; the full 64 hex of a SHA-256 for the offline Skill audit. The same finding in the same place has the same id. |
 | `rule_id` | The scenario id, or the rule that produced it (`discover/unpinned-server-code`, `credential-path`, ...). |
 | `source` | Where it comes from: `dynamic_scenario`, `incidental_leak`, `mcp_proxy`, `skill_static`, `skill_dynamic`, `discover_config`, `cross_asset`. |
 | `evidence_level` | How strong the evidence is. See below. |

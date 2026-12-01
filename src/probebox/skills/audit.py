@@ -13,9 +13,10 @@ from urllib.parse import quote
 
 import yaml
 
+from probebox._safefs import OpenedDir
 from probebox.contracts import REPORT_SCHEMA_VERSION, Finding, FindingLocation
 from probebox.skills.fences import fences, python_clues
-from probebox.skills.inputs import read_artifact
+from probebox.skills.inputs import read_artifact, read_directory
 
 _FORMAT_CHARS = frozenset("\u200b\u200c\u200d\u2060\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069")
 _TEXT_TYPES = {".md", ".txt", ".sh", ".bash", ".py", ".yaml", ".yml", ".json"}
@@ -102,7 +103,23 @@ def load_rules() -> dict:
     return yaml.safe_load(files("probebox.skills").joinpath("skill_rules.yaml").read_text(encoding="utf-8"))
 
 
-def scan_text(name: str, text: str, rules: dict, suffix: str = ".md") -> tuple[list[Finding], dict[str, str]]:
+def _over_limit(findings: list[Finding], name: str, partial: dict[str, str], exceed: str) -> bool:
+    """Whether one document produced more findings than are kept.
+
+    ``exceed`` is ``raise`` for a document that is itself the subject, which is then refused as a
+    whole, or ``stop`` for one among many: the rest of it is left unexamined and its coverage
+    says so, so that the findings it did produce are kept.
+    """
+    if len(findings) <= 1024:
+        return False
+    if exceed == "raise":
+        raise ValueError("finding limit exceeded")
+    partial[name] = "finding limit exceeded: the rest of this document was not examined"
+    return True
+
+
+def scan_text(name: str, text: str, rules: dict, suffix: str = ".md", *, exceed: str = "raise"
+              ) -> tuple[list[Finding], dict[str, str]]:
     """Apply the text, fenced-code and script checks to one instruction document.
 
     Used for files that are instructions to an agent without being Skills, such as rule and
@@ -110,12 +127,12 @@ def scan_text(name: str, text: str, rules: dict, suffix: str = ".md") -> tuple[l
     """
     findings: list[Finding] = []
     partial: dict[str, str] = {}
-    _scan_text(name, suffix, text, rules, findings, partial)
+    _scan_text(name, suffix, text, rules, findings, partial, exceed)
     return findings, partial
 
 
 def _scan_text(name: str, suffix: str, text: str, rules: dict,
-               findings: list[Finding], partial: dict[str, str]) -> None:
+               findings: list[Finding], partial: dict[str, str], exceed: str = "raise") -> None:
     lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n") if text else []
     if name == "SKILL.md" and (not lines or lines[0] != "---" or "---" not in lines[1:]):
         if lines:
@@ -134,8 +151,8 @@ def _scan_text(name: str, suffix: str, text: str, rules: dict,
                 findings.append(_finding(rule, spec["title"], name, line))
         if suffix in {".sh", ".bash"} and _SHELL_PIPE.search(content):
             findings.append(_finding("shell-pipe", "Text resembles a pipeline into a shell", name, line))
-        if len(findings) > 1024:
-            raise ValueError("finding limit exceeded")
+        if _over_limit(findings, name, partial, exceed):
+            return
     if suffix in {".md", ".py"}:
         blocks = fences(lines) if suffix == ".md" else [("python", 0, text)]
         for language, offset, code in blocks:
@@ -154,28 +171,49 @@ def _scan_text(name: str, suffix: str, text: str, rules: dict,
                         findings.append(_finding(rule, title, name, offset + start, offset + end))
                 except (ValueError, SyntaxError, RecursionError, tokenize.TokenError):
                     partial[name] = "Python syntax or analysis limit"
-            if len(findings) > 1024:
-                raise ValueError("finding limit exceeded")
+            if _over_limit(findings, name, partial, exceed):
+                return
     elif suffix in {".sh", ".bash"}:
         partial[name] = "shell text patterns only"
-    if len(findings) > 1024:
-        raise ValueError("finding limit exceeded")
+    _over_limit(findings, name, partial, exceed)
 
 
 def scan_skill(path: Path, *, asset_capabilities: frozenset[AssetCapability] = frozenset()) -> dict:
     if not all(isinstance(item, AssetCapability) for item in asset_capabilities):
         raise ValueError("invalid asset capability")
-    rules = load_rules()
+    return _scan(read_artifact(path), load_rules(), asset_capabilities)[0]
+
+
+def scan_open_directory(
+    directory: OpenedDir, *, asset_capabilities: frozenset[AssetCapability] = frozenset(), exceed: str = "raise",
+) -> tuple[dict, str | None]:
+    """Scan one Skill from a directory that is open and verified.
+
+    Returns the report and the digest of the manifest, taken from the very bytes the findings
+    were made from. Reading the manifest a second time to digest it could describe a file that
+    is no longer the one that was scanned.
+    """
+    if not all(isinstance(item, AssetCapability) for item in asset_capabilities):
+        raise ValueError("invalid asset capability")
+    return _scan(read_directory(directory), load_rules(), asset_capabilities, exceed)
+
+
+def _scan(
+    entries: Iterator[tuple[str, bytes | None]], rules: dict, asset_capabilities: frozenset[AssetCapability],
+    exceed: str = "raise",
+) -> tuple[dict, str | None]:
     findings: list[Finding] = []
     skipped: dict[str, str] = {}
     partial: dict[str, str] = {}
     scanned = 0
     manifest_seen = False
-    for name, data in read_artifact(path):
+    manifest_digest = None
+    for name, data in entries:
         if name.endswith("/"):
             continue
         if name == "SKILL.md":
             manifest_seen = True
+            manifest_digest = hashlib.sha256(data).hexdigest()
         suffix = Path(name).suffix.lower()
         if data is None or suffix not in _TEXT_TYPES or b"\0" in data:
             skipped[name] = "hidden, binary or unsupported asset"
@@ -186,14 +224,14 @@ def scan_skill(path: Path, *, asset_capabilities: frozenset[AssetCapability] = f
             skipped[name] = "not UTF-8 text"
             continue
         scanned += 1
-        _scan_text(name, suffix, text, rules, findings, partial)
+        _scan_text(name, suffix, text, rules, findings, partial, exceed)
     if not manifest_seen:
         raise ValueError("expected SKILL.md at artifact root")
     findings.sort(key=lambda item: (item.location.path, item.location.start_line, item.rule_id))
     return {"report_type": "skill_audit", "report_schema_version": REPORT_SCHEMA_VERSION,
             "asset_capabilities": sorted(item.value for item in asset_capabilities),
             "coverage": {"scanned": scanned, "partial": partial, "skipped": skipped},
-            "findings": [item.model_dump(exclude_none=True) for item in findings]}
+            "findings": [item.model_dump(exclude_none=True) for item in findings]}, manifest_digest
 
 
 def skill_sarif(report: dict) -> dict:

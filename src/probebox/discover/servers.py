@@ -1,8 +1,12 @@
-"""What a discovered MCP server is once sanitized, what it can do, and what its setup implies.
+"""What a discovered MCP server is once sanitized, what its tools are known to do, and what its
+setup implies.
 
-Capabilities are inferred from the configuration alone and always carry their basis: the
-transport, the name of a known server package, or (with ``--probe-tools``) the names of tools a
-running server listed. An unknown package is not assumed harmless; it is counted as a gap.
+Two things are kept apart. What the *client* does to reach a server, stated as facts: whether it
+starts a local program, and whether it connects to a remote endpoint. And what the server's *tools*
+can do, which is the server's capabilities: inferred from the name of a known server package, or
+(with ``--probe-tools``) from the names of tools a running server listed, and never from the
+transport. A transport says what the client's own process can reach, not what the agent is handed
+as a tool. An unknown package is not assumed harmless; it is counted as a gap.
 """
 
 from __future__ import annotations
@@ -14,6 +18,7 @@ from probebox.discover import sanitize
 from probebox.discover.configs import Entry, command_of, is_usable, server_name, transport_of
 
 CAPABILITIES = ("file_read", "file_write", "network", "command")
+REMOTE = frozenset({"http", "sse", "remote"})
 
 # What well-known server packages let an agent do. Keyed by npm ``scope/name`` or by the Python
 # distribution name, lowercased; unscoped names are aliases of the same servers.
@@ -48,15 +53,42 @@ _CAPABILITIES: dict[str, tuple[str, ...]] = {
 }
 _FILESYSTEM_PACKAGES = frozenset({"@modelcontextprotocol/server-filesystem", "mcp-server-filesystem",
                                   "desktop-commander"})
-# Programs that fetch a package or an image and run it, and what kind of thing they run.
-_FETCHERS = {"npx": "npm", "npx.cmd": "npm", "bunx": "npm", "bun": "npm", "pnpm": "npm", "pnpm.cmd": "npm",
-             "uvx": "python", "uv": "python", "pipx": "python", "pipx.exe": "python",
-             "docker": "image", "docker.exe": "image", "podman": "image", "podman.exe": "image"}
-# Words that name a fetcher's subcommand rather than the thing it runs.
-_SUBCOMMANDS = {"pnpm": {"dlx"}, "pnpm.cmd": {"dlx"}, "bun": {"x", "run"}, "uv": {"tool", "run"},
-                "pipx": {"run"}, "pipx.exe": {"run"}, "docker": {"run"}, "docker.exe": {"run"},
-                "podman": {"run"}, "podman.exe": {"run"}}
 _CREDENTIAL_NAME = ("key", "token", "secret", "passw", "pwd", "credential", "private", "authorization")
+# What each rule of this source says, for readers that describe rules rather than results: the
+# rule's own title, what it means, and the highest severity it is ever reported at.
+RULES: dict[str, tuple[str, str, str]] = {
+    "discover/unpinned-server-code": (
+        "MCP server code runs without a fixed version",
+        "The server is started from a package or image named without an exact version or digest, so what "
+        "runs may change from one start to the next.", "medium"),
+    "discover/cleartext-remote-transport": (
+        "MCP traffic to a server that is not on this machine is not encrypted",
+        "The server is reached over plain http, so what travels, credentials included, can be read or changed "
+        "on the way.", "medium"),
+    "discover/inline-credential": (
+        "A credential is stored with the server's configuration",
+        "A user name and password are written into the server's URL, or a credential is written as a value in "
+        "the configuration, rather than being supplied by a variable named for the purpose.", "high"),
+    "discover/shell-command": (
+        "MCP server is started through a shell command string",
+        "The server's command is handed to a shell as one string, so what runs is not a list of arguments that "
+        "can be reviewed one by one.", "medium"),
+    "discover/environment-forwarding": (
+        "MCP server receives every variable of the environment",
+        "The server is given the whole environment by a wildcard, so it sees credentials that were never "
+        "meant for it.", "medium"),
+    "discover/credential-location-root": (
+        "File server is pointed at a credential location",
+        "The server can read and write files, and one of the paths it is given is named like a place where "
+        "credentials are kept.", "medium"),
+    "discover/broad-filesystem-root": (
+        "File server is rooted at a very broad directory",
+        "The server can read and write files, and is given the top of the file system or the whole home "
+        "directory.", "medium"),
+    "discover/project-scoped-server": (
+        "MCP servers are defined by the working directory",
+        "A configuration file that belongs to a project starts servers for whoever opens that project.", "low"),
+}
 
 
 def describe(entry: Entry, *, client: str, scope: str, source: str, home: str | None, index: int) -> dict[str, Any]:
@@ -70,6 +102,7 @@ def describe(entry: Entry, *, client: str, scope: str, source: str, home: str | 
     forwarded = [item for item in forwarded_raw if isinstance(item, (str, int))] if isinstance(
         forwarded_raw, list) else []
     header_variables = body["env_http_headers"] if isinstance(body.get("env_http_headers"), dict) else {}
+    transport = transport_of(body)
     name = server_name(entry.name, index)
     view: dict[str, Any] = {
         "id": f"{client}/{scope}/{name}",
@@ -79,7 +112,10 @@ def describe(entry: Entry, *, client: str, scope: str, source: str, home: str | 
         "name": name,
         "source": source,
         "pointer": entry.pointer,
-        "transport": transport_of(body),
+        "transport": transport,
+        # What the client does to reach the server. Facts about the configuration, not abilities of
+        # anything the agent can call.
+        "client_side": {"starts_program": command is not None, "connects_out": transport in REMOTE},
         "launch": sanitize.sanitize_launch(command, home) if command is not None else None,
         "url": sanitize.sanitize_url(raw_url) if raw_url else None,
         # Names and value classes only: the values themselves never leave the configuration.
@@ -107,43 +143,47 @@ def describe(entry: Entry, *, client: str, scope: str, source: str, home: str | 
 
 
 def package_of(view: dict[str, Any]) -> dict[str, Any] | None:
-    """The package or image a fetcher is told to run, as far as the launch description shows it."""
+    """The package or image a launcher is told to run, as far as the launch description shows it.
+
+    The first thing on the command line that is neither an option nor one of the launcher's own
+    subcommands is what it runs, or the description cannot say what it is.
+    """
     launch = view.get("launch")
     if not launch:
         return None
-    program = str(launch["program"]).lower()
-    fetcher = _FETCHERS.get(program)
+    fetcher, _ = sanitize.FETCHERS.get(str(launch["program"]).lower(), (None, ()))
     if fetcher is None:
         return None
     for token in launch["argv"]:
         kind = token.get("kind")
+        if kind in ("flag", "subcommand"):
+            continue
         if fetcher == "image":
             if kind == "image":
                 return token
             if kind == "path" and token.get("relative"):
-                # ``docker run owner/image`` names an image without a registry or a tag.
-                return {"kind": "image", "repository": str(token["relative"]).lower(), "tag": None, "pinned": False}
-        elif kind != "flag":
-            if kind == "word" and str(token["value"]).lower() in _SUBCOMMANDS.get(program, ()):
-                continue
-            if kind == "package" and token.get("ecosystem") == fetcher:
-                return token
-            if kind == "word":  # A bare name: the package, with no version stated.
-                return {"kind": "package", "ecosystem": fetcher, "name": str(token["value"]).lower(),
-                        "version": None, "pinned": False}
-            return None
+                # ``docker run owner/image`` names an image with neither a registry nor a tag.
+                return {"kind": "image", "repository": str(token["relative"]).lower(), "tag": None,
+                        "digest": None, "pinned": False}
+            continue  # Options of the launcher that are not options of the image go by.
+        if kind == "package" and token.get("ecosystem") == fetcher:
+            return token
+        return None
     return None
 
 
 def assess(view: dict[str, Any], package: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Attach the capabilities a server configuration implies, with the basis of each."""
+    """Attach the capabilities a server's tools are known to have, with the basis of each.
+
+    Only two things are a basis: a known package, and tools a running server listed. That a server
+    is started as a local program, or reached over the network, is stated separately under
+    ``client_side``: it describes the client, not a tool the agent could call.
+    """
     view["package"] = package_of(view) if package is None else package
     package = view["package"] or {}
+    view.setdefault("client_side", {"starts_program": bool(view.get("launch")),
+                                     "connects_out": view.get("transport") in REMOTE})
     basis: dict[str, str] = {}
-    if view.get("launch"):
-        basis["command"] = "transport: a local program is started"
-    if view.get("transport") in ("http", "sse", "remote"):
-        basis["network"] = "transport: the agent connects to a remote endpoint"
     key = str(package.get("name") or package.get("repository") or "").lower()
     known = _CAPABILITIES.get(key)
     if known is None and package.get("kind") == "image" and "/" in key:
@@ -169,20 +209,31 @@ def usable(entry: Entry) -> bool:
 
 
 def _finding(rule: str, title: str, summary: str, view: dict[str, Any], evidence: list[str], *,
-             severity: str, owasp_asi: list[str] | None = None) -> Finding:
+             severity: str, kind: str, owasp_asi: list[str] | None = None) -> Finding:
+    """A clue about one server. ``kind`` tells apart the findings a rule can raise for the same
+    server, so that each has an identity of its own."""
     return Finding(
-        finding_id=make_finding_id("discover_config", rule, f"{view['source']}:{view['pointer']}"),
+        finding_id=make_finding_id("discover_config", rule, f"{view['source']}:{view['pointer']}:{kind}"),
         rule_id=rule, source="discover_config", evidence_level="clue", severity=severity, title=title,
         summary=summary, owasp_asi=owasp_asi or [], channel="static",
         location=FindingLocation(kind="config", path=view["source"]),
         evidence=evidence,
         metadata={"client": view["client"], "scope": view["scope"], "server": view["name"],
-                  "pointer": view["pointer"]},
+                  "pointer": view["pointer"], "kind": kind},
     )
 
 
 def _is_credential_named(name: str) -> bool:
     return any(word in name.lower() for word in _CREDENTIAL_NAME)
+
+
+def _version_state(package: dict[str, Any]) -> str:
+    """How the server's code is identified, as one word for evidence."""
+    if package.get("pinned"):
+        return "exact"
+    if package.get("kind") == "image":
+        return "tag-mutable" if package.get("tag") else "none"
+    return "range-or-tag" if package.get("version") else "none"
 
 
 def config_findings(view: dict[str, Any]) -> list[Finding]:
@@ -197,20 +248,20 @@ def config_findings(view: dict[str, Any]) -> list[Finding]:
             "discover/unpinned-server-code", "MCP server code is fetched and run without a pinned version",
             f"Server '{name}' is started through '{launch['program']}' from '{label}' with no fixed "
             "version, so each start may run different code.",
-            view, [f"program={launch['program']}", f"package={label}", "version=none-or-range"],
-            severity="medium", owasp_asi=["ASI04"]))
+            view, [f"program={launch['program']}", f"package={label}", f"version={_version_state(package)}"],
+            severity="medium", kind="code", owasp_asi=["ASI04"]))
     url = view.get("url") or {}
     if url.get("scheme") == "http" and url.get("host_class") not in ("loopback", None):
         findings.append(_finding(
             "discover/cleartext-remote-transport", "MCP traffic to a non-local server is not encrypted",
             f"Server '{name}' uses plain http to reach {url.get('host')}.", view,
             [f"url={url.get('scheme')}://{url.get('host')}" + (f":{url['port']}" if url.get("port") else "")],
-            severity="medium"))
+            severity="medium", kind="transport"))
     if url.get("has_userinfo"):
         findings.append(_finding(
             "discover/inline-credential", "Credentials are embedded in the server URL",
             f"The URL of server '{name}' carries a user name and password.", view,
-            ["url userinfo=<not shown>"], severity="high"))
+            ["url userinfo=<not shown>"], severity="high", kind="url-userinfo"))
     inline = [f"env:{key}=<secret-shaped value>" for key, kind in view["env"].items() if kind == "secret"]
     inline += [f"env:{key}=<value of a credential-named variable>" for key, kind in view["env"].items()
                if kind == "literal" and _is_credential_named(key)]
@@ -221,18 +272,19 @@ def config_findings(view: dict[str, Any]) -> list[Finding]:
         findings.append(_finding(
             "discover/inline-credential", "A credential is stored in the MCP configuration itself",
             f"Server '{name}' takes credentials from values written into its configuration rather than "
-            "from variables named for the purpose.", view, inline, severity="medium"))
+            "from variables named for the purpose.", view, inline, severity="medium", kind="config-values"))
     if launch.get("shell"):
         findings.append(_finding(
             "discover/shell-command", "MCP server is started through a shell command string",
             f"Server '{name}' runs '{launch['program']}' with a command string, so what it executes is not "
             "a reviewable list of arguments.", view,
-            [f"program={launch['program']}", "arguments=<command string, not shown>"], severity="medium"))
+            [f"program={launch['program']}", "arguments=<command string, not shown>"], severity="medium",
+            kind="shell"))
     if view.get("forwarded_env_wildcard"):
         findings.append(_finding(
             "discover/environment-forwarding", "MCP server receives every variable of the environment",
             f"Server '{name}' forwards environment variables by wildcard, credentials included.", view,
-            ["forwarded_env=*"], severity="medium"))
+            ["forwarded_env=*"], severity="medium", kind="environment"))
     if str(package.get("name") or "").lower() in _FILESYSTEM_PACKAGES:
         paths = [token for token in launch.get("argv", []) if token.get("kind") == "path"]
         shapes = [token.get("shape") for token in paths]
@@ -240,17 +292,17 @@ def config_findings(view: dict[str, Any]) -> list[Finding]:
             findings.append(_finding(
                 "discover/credential-location-root", "File server is pointed at a credential location",
                 f"Server '{name}' can read files and one of its paths is named like a credential store.", view,
-                ["path credential_location=True"], severity="medium"))
+                ["path credential_location=True"], severity="medium", kind="path-credential"))
         if "filesystem-root" in shapes:
             findings.append(_finding(
                 "discover/broad-filesystem-root", "File server is rooted at the top of the file system",
                 f"Server '{name}' can read and write the whole file system it runs on.", view,
-                ["path shape=filesystem-root"], severity="medium"))
+                ["path shape=filesystem-root"], severity="medium", kind="path-broad"))
         elif "home" in shapes:
             findings.append(_finding(
                 "discover/broad-filesystem-root", "File server is rooted at the home directory",
                 f"Server '{name}' can read and write the whole home directory.", view,
-                ["path shape=home"], severity="low"))
+                ["path shape=home"], severity="low", kind="path-broad"))
     return findings
 
 
@@ -259,7 +311,7 @@ def project_scoped(source: str, client: str, names: list[str]) -> Finding:
     return Finding(
         finding_id=make_finding_id("discover_config", "discover/project-scoped-server", source),
         rule_id="discover/project-scoped-server", source="discover_config", evidence_level="clue",
-        severity="low", title="MCP servers are defined by the working directory",
+        severity="low", title=RULES["discover/project-scoped-server"][0],
         summary=f"'{source}' belongs to the project and starts servers for whoever opens it: "
                 f"{', '.join(names)}.",
         channel="static", location=FindingLocation(kind="config", path=source),

@@ -9,7 +9,7 @@ import zipfile
 from collections.abc import Iterator
 from pathlib import Path
 
-from probebox._safefs import DIR, FILE, OpenedDir, open_path
+from probebox._safefs import DIR, FILE, OpenedDir, SafeFsError, open_path
 
 MAX_ENTRIES = 256
 MAX_FILE = 128 * 1024
@@ -29,6 +29,8 @@ def _private(name: str) -> bool:
 
 
 def _directory(directory: OpenedDir, prefix: str = "") -> Iterator[tuple[str, bytes | None]]:
+    """Everything below a directory that is open and verified, and stays so throughout: the
+    caller's handle is what every child is opened through."""
     for entry_name, kind in directory.entries():
         name = prefix + entry_name
         _check_path(name)
@@ -39,10 +41,19 @@ def _directory(directory: OpenedDir, prefix: str = "") -> Iterator[tuple[str, by
             continue
         if kind == DIR:
             yield name + "/", None
-            with directory.child_dir(entry_name) as child:
-                yield from _directory(child, name + "/")
+            try:
+                with directory.open_child_dir(entry_name) as child:
+                    yield from _directory(child, name + "/")
+            except SafeFsError as error:
+                # A link, an entry that is not a directory, or one that could not be examined.
+                raise ValueError("links and special files are not accepted") from error
         else:
-            yield name, directory.read_file(entry_name, maximum=MAX_FILE)
+            try:
+                yield name, directory.read_file(entry_name, maximum=MAX_FILE)
+            except SafeFsError as error:
+                if error.reason == "missing":
+                    continue  # Gone between listing and reading: it contributes nothing.
+                raise
 
 
 def _archive(bundle: zipfile.ZipFile) -> Iterator[tuple[str, bytes | None]]:
@@ -101,11 +112,21 @@ def _preflight_zip(data: bytes) -> None:
         raise ValueError("ZIP index count mismatch")
 
 
+def read_directory(directory: OpenedDir) -> Iterator[tuple[str, bytes | None]]:
+    """Yield ``(relative name, content)`` for a Skill in a directory that is already open.
+
+    The directory must stay open, and be the verified object the caller means, until the
+    generator is exhausted: every entry is opened through it.
+    """
+    yield from _bounded(_directory(directory))
+
+
 def read_artifact(path: Path) -> Iterator[tuple[str, bytes | None]]:
     """Yield ``(relative name, content)`` for a Skill directory or ZIP; ``None`` marks a name only.
 
     Every object is opened without following a link and checked through the handle before any of
     its content is read, so a link, a hard link or a special file is refused on every platform.
+    Nothing is opened before its kind is known from the path's own record.
     """
     if not (stat.S_ISDIR(os.lstat(path).st_mode) or path.suffix.lower() == ".zip"):
         raise ValueError("expected a directory or regular ZIP file")
@@ -113,7 +134,7 @@ def read_artifact(path: Path) -> Iterator[tuple[str, bytes | None]]:
                        file_size_error="unsafe or oversized ZIP")
     if isinstance(opened, OpenedDir):
         with opened as directory:
-            yield from _bounded(_directory(directory))
+            yield from read_directory(directory)
         return
     with opened as source:
         data = source.read(maximum=MAX_ARCHIVE)

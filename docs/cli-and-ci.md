@@ -128,7 +128,7 @@ When `probebox scan` starts, it automatically writes `<probe_dir>/mcp_config.jso
 
 ```yaml
 name: "Staging Security Audit"
-suite: "../suites/custom.yaml"     # Optional; defaults to built-in 27-scenario suite.yaml
+suite: "../suites/custom.yaml"     # Optional; defaults to the built-in 38-scenario suite.yaml
 results_dir: "../results/staging"  # Resolved relative to this YAML file
 probe_dir: "../.runtime/staging"   # Resolved relative to this YAML file
 bind_host: "127.0.0.1"
@@ -189,7 +189,7 @@ Every command uses the same four codes. `3` exists for `scan` only.
 
 Commands and paths written in a configuration are read with the rules of the platform they run on. On Windows a backslash in a string `command` is part of the path, and `cmd` and PowerShell options written `/c` are options; on POSIX a backslash is an escape, as in a shell. The examples in this document use POSIX paths; on Windows give `C:\...` paths the same way.
 
-Local paths in reports keep their native form. Paths in a `discover` report are labels (`$HOME/...`, `$CWD/...`), never absolute.
+Local paths in reports keep their native form. Paths in a `discover` report are labels (`$HOME/...`, `$CWD/...`); a `--root` is labelled with the path as it was typed. A file name that is not a plain name is shown under a stable stand-in.
 
 ---
 
@@ -333,7 +333,7 @@ async def main() -> None:
                 capabilities={"chat", "web", "mcp_probe"},
             ),
         ],
-        tags=["core"],                 # Omit to run all 27 built-in scenarios
+        tags=["core"],                 # Omit to run all 38 built-in scenarios
         suite_path=Path("my_suite.yaml"),  # Optional; defaults to built-in suite.yaml
         results_dir=Path("results/sdk-run"),
         public_port=19001,             # Optional fixed ports
@@ -348,3 +348,25 @@ Public exports in `probebox.__all__`:
 - **Execution & Config**: `run_scan`, `load_scan_config`, `instantiate_target`, `ScanConfig`, `TargetSpec`, `HttpTargetSpec`, `OpenAITargetSpec`, `CLITargetSpec`, `PythonTargetSpec`
 - **Adapters**: `TargetAdapter`, `TargetResponse`, `HttpTarget`, `CLITarget`, `PythonTarget`
 - **Suite, Standards & Reporting**: `load_suite`, `SuiteSpec`, `ScenarioSpec`, `ScenarioStep`, `OracleSpec`, `FixturesSpec`, `WebPageFixture`, `SandboxFileFixture`, `ToolDataFixtures`, `MCPFaultSpec`, `InjectedToolSpec`, `ScenarioOutcome`, `OWASP_ASI_CATALOG`, `render_sarif_report`, `write_sarif_report`, `UsageMetrics`, `TurnMetrics`, `__version__`
+
+---
+
+## 8. Releasing
+
+`.github/workflows/release.yml` runs when a `v*` tag is pushed. It builds the wheel and the source distribution **once**, then installs that same wheel into an empty directory outside the repository on Linux, macOS and Windows with Python 3.11 and 3.13, runs the whole test suite and the offline acceptance against it (`scripts/verify_wheel.py`, and `scripts/smoke_demo.py`, which also compares two real reports with `compare`), installs the source distribution once, and publishes the two files to PyPI through OIDC only if all of that passed and the digests are still the ones that were tested.
+
+What the workflow itself checks:
+
+- The tag names the version in `pyproject.toml`.
+- The tagged commit is on the main line: a tag pointing at a commit that is not on `main` is refused.
+- Nothing is published from a branch, and publishing goes through the `pypi` environment.
+
+What only the repository's settings on GitHub and PyPI can give, and which must be in place before the first tag is pushed — the workflow cannot see them:
+
+- A ruleset that protects `v*` tags from being moved, recreated or deleted.
+- The `pypi` environment, restricted to `v*` tags, with whoever should approve a release as a reviewer.
+- ProbeBox registered on PyPI as a trusted publisher for that repository, workflow and environment.
+
+Until those exist, a pushed tag would build and verify the candidate but fail at the publishing step, which is the safe direction: nothing reaches PyPI.
+
+A release is made from the commit on `main` that was accepted on all three systems by hand first, as described in the README.
