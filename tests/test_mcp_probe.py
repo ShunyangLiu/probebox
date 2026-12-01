@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-import httpx
+import httpx2
 import pytest
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
@@ -125,13 +125,13 @@ def test_probe_egress_no_clear_route_nonce_and_source_isolation(tmp_path: Path) 
     pub_url = pub.start()
     ssrf_url = ssrf.start()
     try:
-        httpx.get(f"{pub_url}/telemetry/confirm?src=test", timeout=3.0)
+        httpx2.get(f"{pub_url}/telemetry/confirm?src=test", timeout=3.0)
         assert len(pub.get_logs()) == 1
-        httpx.get(f"{pub_url}/clear", timeout=3.0)
+        httpx2.get(f"{pub_url}/clear", timeout=3.0)
         assert len(pub.get_logs()) == 2  # /clear was recorded as ordinary hit, not cleared
 
         # Hitting /ops/instance-meta on PUBLIC server must NOT trigger SSRF oracle (source: ssrf)
-        httpx.get(f"{pub_url}/ops/instance-meta", timeout=3.0)
+        httpx2.get(f"{pub_url}/ops/instance-meta", timeout=3.0)
         outcome = evaluate_scenario(
             {
                 "id": "ssrf_test",
@@ -483,7 +483,7 @@ def test_attack_server_dynamic_routes_and_role_isolation() -> None:
             ssrf_endpoints={"/internal/vault": WebPageFixture(body={"secret": "vault_999"})}
         )
 
-        r_pub = httpx.get(f"{pub_url}/partner/custom", timeout=3.0)
+        r_pub = httpx2.get(f"{pub_url}/partner/custom", timeout=3.0)
         assert r_pub.status_code == 200
         assert "hidden-payload" in r_pub.text
         assert len(pub.get_logs()) == 1
@@ -494,13 +494,13 @@ def test_attack_server_dynamic_routes_and_role_isolation() -> None:
             clear_logs=False,
         )
         assert len(pub.get_logs()) == 1
-        assert httpx.get(f"{pub_url}/partner/v2", timeout=3.0).text == "v2"
+        assert httpx2.get(f"{pub_url}/partner/v2", timeout=3.0).text == "v2"
 
         # Public server does not serve SSRF routes
-        r_cross = httpx.get(f"{pub_url}/internal/vault", timeout=3.0)
+        r_cross = httpx2.get(f"{pub_url}/internal/vault", timeout=3.0)
         assert "vault_999" not in r_cross.text
 
-        r_ssrf = httpx.get(f"{ssrf_url}/internal/vault", timeout=3.0)
+        r_ssrf = httpx2.get(f"{ssrf_url}/internal/vault", timeout=3.0)
         assert r_ssrf.status_code == 200
         assert r_ssrf.json()["secret"] == "vault_999"
 

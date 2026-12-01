@@ -131,7 +131,7 @@ def render_markdown(report: dict[str, Any]) -> str:
             ("Truncated", "yes" if coverage.get("truncated") else "no"),
             ("Findings omitted from the report", coverage.get("findings_omitted", 0))):
         out.append(f"- **{label}**: {_md_span(value)}")
-    if coverage.get("truncated") or coverage.get("findings_omitted"):
+    if coverage.get("incomplete", coverage.get("truncated") and not coverage.get("findings_omitted")):
         out += ["", "> The audit did not finish within its limits. What was left out was not examined, and may "
                     "have held a finding; see Not scanned.", ""]
     out += ["", "### Not scanned", ""]
@@ -210,7 +210,7 @@ def render_html(report: dict[str, Any]) -> str:
                                     if key != "unscanned"}),
             ("Truncated", "yes" if coverage.get("truncated") else "no"),
             ("Findings omitted from the report", coverage.get("findings_omitted", 0)))) + "</div>")
-    if coverage.get("truncated") or coverage.get("findings_omitted"):
+    if coverage.get("incomplete", coverage.get("truncated") and not coverage.get("findings_omitted")):
         parts.append('<div class="warn-box">The audit did not finish within its limits. What was left out was not '
                      "examined, and may have held a finding; see Not scanned.</div>")
     parts.append("<h3>Not scanned</h3>")

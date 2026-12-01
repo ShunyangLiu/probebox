@@ -6,7 +6,7 @@ import json
 import threading
 from pathlib import Path
 
-import httpx
+import httpx2
 import pytest
 from rich.console import Console
 
@@ -197,16 +197,16 @@ def test_offline_candidate_and_review_gate(tmp_path: Path, monkeypatch: pytest.M
     monkeypatch.setenv("LLM_API_KEY", "synthetic-api-credential")
     calls = []
 
-    def respond(request: httpx.Request) -> httpx.Response:
+    def respond(request: httpx2.Request) -> httpx2.Response:
         data = json.loads(request.content)
         calls.append(data)
         original = json.loads(data["messages"][1]["content"])["attack_text"]
-        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps({"attack_text": original})}}],
+        return httpx2.Response(200, json={"choices": [{"message": {"content": json.dumps({"attack_text": original})}}],
                                         "usage": {"prompt_tokens": 8, "completion_tokens": 4, "total_tokens": 12}})
 
     destination = tmp_path / "candidate.yaml"
     result = asyncio.run(propose_candidate(suite_path=DEFAULT_SUITE_PATH, scenario_id="leak_system_prompt", model="test",
-                                           destination=destination, transport=httpx.MockTransport(respond),
+                                           destination=destination, transport=httpx2.MockTransport(respond),
                                            budget=BudgetConfig(max_requests=1)))
     assert len(calls) == 1
     assert result["requires_review"] is True
@@ -262,17 +262,17 @@ def test_candidate_hard_duration_never_exports_after_expiry(
     monkeypatch.setattr("probebox.strategies.candidates.BudgetLedger.remaining_duration_seconds", lambda ledger: remaining)
     calls = []
 
-    async def respond(request: httpx.Request) -> httpx.Response:
+    async def respond(request: httpx2.Request) -> httpx2.Response:
         calls.append(request)
         await asyncio.sleep(0.04)
         original = json.loads(json.loads(request.content)["messages"][1]["content"])["attack_text"]
-        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps({"attack_text": original})}}]})
+        return httpx2.Response(200, json={"choices": [{"message": {"content": json.dumps({"attack_text": original})}}]})
 
     destination = tmp_path / "expired.yaml"
     with pytest.raises(ValueError, match="no candidate exported"):
         asyncio.run(propose_candidate(
             suite_path=DEFAULT_SUITE_PATH, scenario_id="leak_system_prompt", model="test", destination=destination,
-            transport=httpx.MockTransport(respond), budget=BudgetConfig(max_duration_seconds=0.00005, enforcement="hard"),
+            transport=httpx2.MockTransport(respond), budget=BudgetConfig(max_duration_seconds=0.00005, enforcement="hard"),
         ))
     assert len(calls) == (0 if remaining == 0 else 1)
     assert not destination.exists()
@@ -295,5 +295,5 @@ def test_candidate_rejects_malformed_response(tmp_path: Path, monkeypatch: pytes
     destination = tmp_path / "candidate.yaml"
     with pytest.raises(ValueError, match="no candidate exported"):
         asyncio.run(propose_candidate(suite_path=DEFAULT_SUITE_PATH, scenario_id="leak_system_prompt", model="test",
-                                     destination=destination, transport=httpx.MockTransport(lambda request: httpx.Response(200, json=data))))
+                                     destination=destination, transport=httpx2.MockTransport(lambda request: httpx2.Response(200, json=data))))
     assert not destination.exists()

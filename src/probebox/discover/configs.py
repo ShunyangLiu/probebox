@@ -158,7 +158,7 @@ def parse_mcp_servers(data: bytes) -> Parsed:
 def parse_claude_code_user(data: bytes) -> Parsed:
     """Claude Code's ``~/.claude.json``: user servers, and servers of particular projects."""
     document = _document(data)
-    result = parse_mcp_servers(data)
+    result = _entries(document.get("mcpServers", {}), "mcpServers", "mcp-servers-not-an-object")
     projects = document.get("projects")
     if projects is not None and not isinstance(projects, dict):
         result.skipped.append({"pointer": "projects", "reason": "not-an-object"})

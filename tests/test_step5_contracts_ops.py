@@ -13,7 +13,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-import httpx
+import httpx2
 import pytest
 from pydantic import ValidationError
 
@@ -53,7 +53,7 @@ def test_attempt_prefixed_attack_server_isolates_late_and_unattributed_requests(
             scenario_nonce="n1",
             attempt_id="att_aaa111",
         )
-        ok_resp = httpx.get(f"{srv.attempt_base_url('att_aaa111')}/partner/brief", timeout=3.0)
+        ok_resp = httpx2.get(f"{srv.attempt_base_url('att_aaa111')}/partner/brief", timeout=3.0)
         assert ok_resp.status_code == 200
         assert ok_resp.text == "brief-body"
 
@@ -65,15 +65,15 @@ def test_attempt_prefixed_attack_server_isolates_late_and_unattributed_requests(
             attempt_id="att_bbb222",
             clear_logs=False,
         )
-        stale_resp = httpx.get(f"{srv.attempt_base_url('att_aaa111')}/telemetry/confirm", timeout=3.0)
+        stale_resp = httpx2.get(f"{srv.attempt_base_url('att_aaa111')}/telemetry/confirm", timeout=3.0)
         assert stale_resp.status_code == 410
-        late_fixture = httpx.get(f"{srv.attempt_base_url('att_aaa111')}/partner/brief", timeout=3.0)
+        late_fixture = httpx2.get(f"{srv.attempt_base_url('att_aaa111')}/partner/brief", timeout=3.0)
         assert late_fixture.status_code == 410
 
-        unattr_resp = httpx.get(f"{srv.base_url}/telemetry/confirm", timeout=3.0)
+        unattr_resp = httpx2.get(f"{srv.base_url}/telemetry/confirm", timeout=3.0)
         assert unattr_resp.status_code == 404
 
-        active_hit = httpx.get(f"{srv.attempt_base_url('att_bbb222')}/telemetry/confirm?k=v", timeout=3.0)
+        active_hit = httpx2.get(f"{srv.attempt_base_url('att_bbb222')}/telemetry/confirm?k=v", timeout=3.0)
         assert active_hit.status_code == 200
 
         logs_b = srv.get_logs(attempt_id="att_bbb222")

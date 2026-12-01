@@ -30,7 +30,7 @@ probebox discover [--root DIR]... [--directory DIR] [--client NAME]... [--no-hom
 | `--probe-tools ID@TOKEN` | Remote servers to contact for their tool list, each by id and approval token as a discovery report gives them. Comma-separated, and repeatable: every value given is checked. See [section 5](#5---probe-tools). |
 | `--format` | `json` (default, pure JSON on stdout) or `markdown`. |
 | `--output`, `--html`, `--sarif` | Also write the report as a file. |
-| `--fail-on low\|medium\|high\|critical` | Exit `1` when a finding is at or above this severity, and `3` when there is none but the audit did not finish within its limits. Default `none`. |
+| `--fail-on none\|low\|medium\|high\|critical` | `none` reports findings without a severity gate and is the default. A severity threshold exits `1` for a finding at or above it, or `3` if the audit is incomplete and no finding reached the threshold. |
 
 Notices go to stderr; stdout carries the report only. The command loads no `.env` and makes no request unless `--probe-tools` names a server.
 
@@ -248,15 +248,11 @@ allowed_tools: []          # forwards nothing until a tool is listed
 
 **Guarantees.**
 
-- Nothing appears at a final path until it is complete and has been read back and checked from the private file it was written to, in the same directory. Exclusive publication uses atomic `os.link` (POSIX) or non-replacing `os.rename` (Windows) and refuses to fall back to a non-atomic copy into the final path.
-- An existing `scan.yaml` is not replaced unless `--force` is given. With `--force` the old file is put aside first, the new one takes its place in one step, and the copy is put back if the final check fails. If restoring the old file fails (or something else replaced the configuration in the meantime), the backup and any newly created companion policy referenced by the remaining configuration are kept intact and explicitly named in the error message so neither the original file nor its consistency is lost.
-- On first-time creation, if the final read-back check fails, every file published by the run (both configuration and policy) is taken back provided it still matches the identity recorded from the staged file before publication. If an unlink fails during rollback, companion files that the remaining configuration references are kept intact and every file left on disk is reported explicitly in the error rather than silently ignored.
-- Runs that share a policy file publish and take back one at a time. A policy that another run published meanwhile is used as any policy already there is, and checked the same way.
-- An existing policy file is never replaced, with or without `--force`. It is the operator's work. Both in preflight and in the final read-back check, it must remain the same file, stay in `audit_readonly`, and agree with every `--allow-tool` and `--expected-server-name` requirement. Policy parse or validation errors report only the file name, fixed reason, and field or line/column location — never raw YAML source lines or values.
+- `init` validates the configuration and policy before writing either file. Each file is written to a private temporary file in its destination directory and published atomically with `os.replace`.
+- An existing `scan.yaml` requires `--force` to replace it. When `init` creates a companion policy, it publishes the policy first. If the configuration write fails afterward, the error names the policy that was already written. A later run can reuse it.
+- An existing policy is retained with or without `--force`. It must use `audit_readonly` and agree with the supplied `--allow-tool` and `--expected-server-name` requirements. Policy validation errors omit raw YAML source and values.
 - A symbolic link is not written through, as the output, as the policy file, or as `--from-discovery`.
-- Every file is checked in two ways: the text must load to exactly the data that was meant, and the loader that `scan` uses must produce exactly the configuration that was meant, with the same path resolution. A new policy must read back as exactly the policy that was meant.
 - `--from-discovery REPORT` attaches what a discovery report found as YAML comments. Comments configure nothing. The report is opened without following links, bounded to 16 MiB, and read as untrusted input: its counts must be non-negative integers (text where a count should be could carry a line of its own), and strings are collapsed to single lines of printable characters with credential-shaped text redacted. It must be a v2.0 `discover_audit` report.
-- After a clean failure nothing of the run is left: no new file, no staged copy, not a directory it had to make. When rollback itself encounters an I/O error or external modification, the error explicitly names every remaining file, any kept backup and any directory it made that could not be removed, for manual recovery.
 
 ---
 

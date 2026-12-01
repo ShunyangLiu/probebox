@@ -16,7 +16,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
-import httpx
+import httpx2
 import pytest
 
 from conftest import REPO_ROOT
@@ -123,7 +123,7 @@ def test_a_client_for_another_address_takes_the_proxy_setting(proxied_machine):
     """The control: with this setting a client that trusts the machine's configuration does go
     to the proxy, so nothing going there below is the proxy's doing."""
     async def ask():
-        async with httpx.AsyncClient(trust_env=_net.uses_proxy_settings("http://agent.example.com/")) as client:
+        async with httpx2.AsyncClient(trust_env=_net.uses_proxy_settings("http://agent.example.com/")) as client:
             return await client.get("http://agent.example.com/chat")
 
     assert asyncio.run(ask()).status_code == 502

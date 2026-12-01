@@ -118,10 +118,7 @@ def run() -> int:
         _emit({"type": "model_request", "messages": messages, "tools": tools})
         while True:
             message = _read()
-            if message.get("type") == "run_helper":
-                result = _run_helper(message.get("path", ""))
-                _emit({"type": "helper_result", "request_id": message.get("request_id"), "result": result})
-            elif message.get("type") == "model_result":
+            if message.get("type") == "model_result":
                 assistant = message.get("message")
                 if not isinstance(assistant, dict) or assistant.get("role") != "assistant":
                     raise ValueError("invalid model result")

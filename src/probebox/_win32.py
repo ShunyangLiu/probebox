@@ -20,7 +20,6 @@ _PROCESS_SET_QUOTA = 0x0100
 _PROCESS_TERMINATE = 0x0001
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 _THREAD_SUSPEND_RESUME = 0x0002
-_THREAD_TERMINATE = 0x0001
 CREATE_SUSPENDED = 0x00000004
 _TH32CS_SNAPTHREAD = 0x00000004
 _JobObjectBasicProcessIdList = 3
@@ -70,8 +69,6 @@ for name, arguments, result in (
     ('Thread32Next', [_HANDLE, POINTER(_THREADENTRY32)], _BOOL),
     ('OpenThread', [_DWORD, _BOOL, _DWORD], _HANDLE),
     ('ResumeThread', [_HANDLE], _DWORD),
-    ('CancelSynchronousIo', [_HANDLE], _BOOL),
-    ('PeekNamedPipe', [_HANDLE, wintypes.LPVOID, _DWORD, POINTER(_DWORD), POINTER(_DWORD), wintypes.LPVOID], _BOOL),
 ):
     function = getattr(kernel32, name)
     function.argtypes = arguments
@@ -201,19 +198,3 @@ def job_running(job: int) -> bool:
                 if not _signalled(handle, 0):
                     return True
     return False
-
-
-def bytes_available(fd: int) -> int:
-    import msvcrt
-
-    available = _DWORD()
-    ready = kernel32.PeekNamedPipe(msvcrt.get_osfhandle(fd), None, 0, None, byref(available), None)
-    return available.value if ready else -1
-
-
-def cancel_thread_io(thread_id: int) -> bool:
-    thread = kernel32.OpenThread(_THREAD_TERMINATE, False, thread_id)
-    if not thread:
-        return False
-    with _owned_handle(thread):
-        return bool(kernel32.CancelSynchronousIo(thread))

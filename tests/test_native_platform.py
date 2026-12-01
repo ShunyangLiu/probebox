@@ -22,7 +22,7 @@ import pytest
 
 from conftest import REPO_ROOT, make_junction, pid_is_alive
 from probebox import utils
-from probebox.skills import dynamic
+from probebox.skills import dynamic, dynamic_model
 from probebox.skills.inputs import read_artifact
 from probebox.targets.base import _split_windows_command_line, split_command_line
 
@@ -369,13 +369,36 @@ def test_model_worker_reaches_the_endpoint_with_only_the_environment_it_is_given
         thread.join(timeout=5)
 
 
+@pytest.mark.parametrize("source", ["pythonpath", "user-site"])
+def test_model_worker_imports_from_explicit_install_paths(tmp_path, monkeypatch, source):
+    installed = tmp_path / "installed"
+    installed.mkdir()
+    (installed / "worker_fixture_dependency.py").write_text("VALUE = 'fixture'\n", encoding="utf-8")
+    (tmp_path / "model_worker.py").write_text(
+        "import os\nfrom worker_fixture_dependency import VALUE\n"
+        "assert 'WORKER_AMBIENT_SENTINEL' not in os.environ\nprint(VALUE)\n", encoding="utf-8",
+    )
+    monkeypatch.setattr(dynamic_model, "__file__", str(tmp_path / "dynamic_model.py"))
+    monkeypatch.syspath_prepend(str(installed))
+    monkeypatch.setenv("WORKER_AMBIENT_SENTINEL", "present")
+    if source == "pythonpath":
+        monkeypatch.setenv("PYTHONPATH", str(installed))
+    else:
+        monkeypatch.delenv("PYTHONPATH", raising=False)
+        monkeypatch.setattr(dynamic_model.site, "ENABLE_USER_SITE", True)
+        monkeypatch.setattr(dynamic_model.site, "getusersitepackages", lambda: str(installed))
+    result = subprocess.run(dynamic_model._worker_command(), env=dynamic_model._worker_environment("fixture"),
+                            cwd=tmp_path, capture_output=True, check=True, timeout=10)
+    assert result.stdout.strip() == b"fixture"
+
+
 @pytest.mark.skipif(os.name != "nt", reason="describes the Windows worker environment")
 def test_windows_worker_gets_system_directories_and_nothing_else(monkeypatch):
     monkeypatch.setenv("SystemRoot", r"C:\Windows")
     monkeypatch.setenv("SystemDrive", "D:")
     monkeypatch.setenv("USERPROFILE", r"C:\Users\someone")
     monkeypatch.setenv("PATH", r"C:\tools;C:\Windows\System32")
-    assert dynamic._worker_environment("synthetic-key") == {
+    assert dynamic_model._worker_environment("synthetic-key") == {
         "PATH": r"C:\Windows\System32", "SystemRoot": r"C:\Windows", "SystemDrive": "D:",
         "LLM_API_KEY": "synthetic-key"}
 
@@ -384,7 +407,7 @@ def test_control_channel_reports_eof_and_keeps_events_in_one_read_together():
     script = ("import sys; sys.stdin.readline(); "
               "sys.stdout.write('{\"type\":\"a\"}\\n{\"type\":\"b\"}\\n'); sys.stdout.flush()")
     process = subprocess.Popen([sys.executable, "-I", "-c", script], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                               stderr=subprocess.DEVNULL, text=True, encoding="utf-8", bufsize=1)
+                               stderr=subprocess.DEVNULL)
     channel = dynamic._ControlChannel(process, time.monotonic() + 30)
     try:
         channel.send({"type": "start"})

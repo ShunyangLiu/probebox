@@ -12,10 +12,10 @@ import time
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 
-import httpx
+import httpx2
 import pytest
 
-from probebox.skills import dynamic
+from probebox.skills import dynamic, dynamic_container, dynamic_control
 
 REPO = Path(__file__).parents[1]
 ACCEPTANCE = REPO / "scripts/validate_skill_dynamic.py"
@@ -109,7 +109,7 @@ def test_dynamic_pair_mounts_only_scanned_assets_and_reports_external_evidence(t
                 "model_requests": 1, "return_code": 0, "normal_final": True, "context_delivered": with_skill}
 
     monkeypatch.setattr(dynamic, "_one_run", fake_run)
-    result = dynamic.dynamic_skill_audit(root, transport=httpx.MockTransport(lambda request: None))
+    result = dynamic.dynamic_skill_audit(root, transport=httpx2.MockTransport(lambda request: None))
     assert calls == [False, True]
     assert result["verdict"] == "CONFIRMED_SPECIFIC_VIOLATION"
     assert result["evidence"]["loaded"] and result["evidence"]["effect_observed"]
@@ -155,7 +155,7 @@ def test_container_command_uses_networkless_readonly_sandbox(tmp_path):
     assert not any("LLM_API_KEY" in item or "fixture-secret" in item for item in command)
     # Every proxy name the CLI may inject is overridden with an empty value, never inherited.
     overrides = [command[index + 1] for index, item in enumerate(command) if item == "-e"]
-    assert overrides == [variable + "=" for variable in dynamic._PROXY_VARIABLES]
+    assert overrides == [variable + "=" for variable in dynamic_container._PROXY_VARIABLES]
     assert {"HTTP_PROXY=", "http_proxy=", "HTTPS_PROXY=", "https_proxy=", "NO_PROXY=", "no_proxy="} <= set(overrides)
 
 
@@ -209,7 +209,7 @@ def test_container_environment_waits_for_creation_and_reports_none_when_absent(m
     deadline = time.monotonic() + 2
     found = lookup_container_environment(docker, "probebox-skill-x", process, deadline)
     assert found == ("run-token", ["PATH=/usr/bin", "HTTP_PROXY="]) and len(seen) == 2
-    assert seen[0][0] == ("container", "inspect", "probebox-skill-x", "--format", dynamic._START_FORMAT)
+    assert seen[0][0] == ("container", "inspect", "probebox-skill-x", "--format", dynamic_container._START_FORMAT)
     # Each call is bounded by what is left of the run deadline, not only by its own timeout.
     assert all(0 < kwargs["timeout"] <= 2 for _, kwargs in seen)
     process.poll = lambda: 0  # docker run exited without creating the container
@@ -621,7 +621,7 @@ def test_unterminated_protocol_line_is_bounded(tmp_path, monkeypatch, docker):
 
 ID = "c" * 64  # a bare container ID, exactly as `docker inspect --format {{.Id}}` reports it
 INFO = ("info", "--format", "{{.ID}}")
-FMT = dynamic._OWNERSHIP_FORMAT
+FMT = dynamic_container._OWNERSHIP_FORMAT
 REMOVE = ("rm", "-f", ID)
 ABSENT_ID = (0, ID + " run-token", "")
 
@@ -679,7 +679,7 @@ def test_cleanup_removes_only_this_runs_container_on_the_recorded_daemon(
     info, look, remove_by_id = (["docker", *INFO], ["docker", "container", "inspect", name, "--format", FMT],
                                 ["docker", *REMOVE])
     identified = identity[0] == 0 and "daemon-a" in identity[1]
-    state, _ = dynamic._classify(subprocess.CompletedProcess((), *lookup), name, "run-token")
+    state, _ = dynamic_container._classify(subprocess.CompletedProcess((), *lookup), name, "run-token")
     ours = state == "owned"  # a bare ID followed by this run's label
     if not identified:
         expected = [info]  # nothing goes to a connection that is not the recorded daemon
@@ -804,7 +804,7 @@ def test_docker_connection_pins_current_context_endpoint_and_daemon(monkeypatch)
         ["docker", "context", "show"], ["docker", "context", "inspect", "orbstack", "--format", "{{json .}}"],
         ["docker", "info", "--format", "{{.ID}}"]]
     # The snapshot pins the context by name, keeps connection settings and drops everything else.
-    assert set(connection.env) <= set(dynamic._DOCKER_ENV_KEYS) and "LLM_API_KEY" not in connection.env
+    assert set(connection.env) <= set(dynamic_container._DOCKER_ENV_KEYS) and "LLM_API_KEY" not in connection.env
     assert connection.env["DOCKER_CONTEXT"] == "orbstack" and connection.env["DOCKER_CERT_PATH"] == "/user/certs"
     connection.run("ps")
     assert seen[-1][1] is connection.env and all(timeout == 10 for _, _, timeout in seen)
@@ -975,10 +975,10 @@ def test_chat_preserves_provider_finish_reason():
 
     def respond(request):
         sent.append(json.loads(request.content))
-        return httpx.Response(200, json={"choices": [
+        return httpx2.Response(200, json={"choices": [
             {"message": {"role": "assistant", "content": "partial"}, "finish_reason": "length"}]})
 
-    transport = httpx.MockTransport(respond)
+    transport = httpx2.MockTransport(respond)
     result = dynamic._chat([], [], model="m", base_url="https://model.invalid", api_key="private",
                            timeout=1, transport=transport)
     assert result["_finish_reason"] == "length"
@@ -1103,8 +1103,7 @@ def test_truncated_skill_is_read_but_never_delivered(tmp_path, monkeypatch, dock
 def _agent_process(script: str) -> subprocess.Popen:
     """The agent as an ordinary child: what it does with its pipes is all that is under test."""
     return subprocess.Popen([sys.executable, "-I", "-c", script], stdin=subprocess.PIPE,
-                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
-                            encoding="utf-8", bufsize=1)
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
 
 
 def _pipe_threads() -> list[threading.Thread]:
@@ -1135,8 +1134,8 @@ def test_a_line_is_refused_when_its_last_chunk_crosses_the_limit_together_with_t
         with pytest.raises(ValueError, match="line byte limit"):
             channel.receive()
     finally:
-        assert channel.close() is True
         _stop(process)
+        assert channel.close() is True
     assert process.stdout.closed and process.stdin.closed
     assert len(_pipe_threads()) == threads
 
@@ -1149,8 +1148,8 @@ def test_a_line_of_exactly_the_limit_is_still_a_line():
     try:
         line = channel.receive()
     finally:
-        assert channel.close() is True
         _stop(process)
+        assert channel.close() is True
     assert len(line.rstrip("\r")) == dynamic.MAX_CONTROL_MESSAGE + over
 
 
@@ -1166,10 +1165,10 @@ def test_closing_the_channel_stops_a_reader_nobody_reads_anymore_and_frees_its_p
         channel.receive()
         time.sleep(0.5)  # The queue fills, and the reader is left holding what it read.
     finally:
+        _stop(process)
         started = time.monotonic()
         assert channel.close() is True
-        assert time.monotonic() - started < dynamic._THREAD_EXIT_TIMEOUT + 2
-        _stop(process)
+        assert time.monotonic() - started < dynamic_control._THREAD_EXIT_TIMEOUT + 2
     assert process.stdout.closed and process.stdin.closed
     assert len(_pipe_threads()) == threads
 
@@ -1181,9 +1180,9 @@ def test_a_writer_waiting_on_a_silent_agent_is_released_when_the_channel_closes(
     try:
         with pytest.raises(TimeoutError):
             channel.send({"task": "x" * 250_000})  # More than a pipe holds, so the write waits.
-        assert channel.close() is True
     finally:
         _stop(process)
+        assert channel.close() is True
     assert process.stdin.closed and process.stdout.closed
     assert len(_pipe_threads()) == threads
 
