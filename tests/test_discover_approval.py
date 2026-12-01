@@ -110,3 +110,18 @@ def test_discovery_reports_invalid_initialize_through_mcp_sdk(monkeypatch, caplo
     assert result == {"status": "failed", "reason": "protocol-error", "budget_exhausted": False}
     output = capsys.readouterr()
     assert all(secret not in text for text in (caplog.text, output.out, output.err))
+
+
+@pytest.mark.parametrize(
+    "resolved_url",
+    [
+        "https://mcp.example/sse?sk-ant-api03-abcdefghijklmnopqrst=1",
+        "https://mcp.example/sse?sk-ant-api03-abcdefghijklmnopqrst",
+    ],
+)
+def test_full_url_reference_refuses_secret_like_query_name_or_bare_component(resolved_url: str) -> None:
+    """A full-URL reference must refuse approval tokens when a decoded query name or bare item looks secret-like."""
+    from probebox.discover.approval import approval_token
+
+    token = approval_token(("http",), "${MCP_URL}", {"url": resolved_url, "headers": {}, "raw_headers": {}})
+    assert token is None

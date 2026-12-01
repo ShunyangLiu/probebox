@@ -176,6 +176,8 @@ def _bind_query(raw_url: str, parsed: httpx2.URL) -> list[tuple[Any, ...]] | Non
                 return None
         if not parsed.query:
             continue
+        if sanitize.secret_like(name):
+            return None
         if not equals or not _is_credential_position(name):
             if sanitize.secret_like(unquote_plus(raw_value)):
                 return None
