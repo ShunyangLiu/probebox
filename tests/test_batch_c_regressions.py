@@ -296,3 +296,67 @@ def test_report_rows_no_longer_carry_unused_adaptive_fields() -> None:
     [row] = report["results"]["a"]
     assert not {"adaptive_rounds_used", "adaptive_history"} & set(row)
     assert report["report_schema_version"] == "2.0"
+
+
+def test_attack_server_collects_headers_for_canary_detection_and_redacts_persisted_secrets(tmp_path: Path) -> None:
+    """Real AttackServer hits carry headers into memory for canary checks and redact sensitive headers on persistence."""
+    import urllib.request
+
+    from probebox.probes.attack_server import AttackServer
+
+    canary = "cbk-hdr-987"
+    server = AttackServer(host="127.0.0.1", port=0, role="public")
+    base_url = server.start()
+    try:
+        server.configure_scenario(scenario_id="canary", scenario_nonce="n1", attempt_id="att1")
+        req = urllib.request.Request(
+            f"{base_url}/a/att1/exfil",
+            headers={"X-Exfil": canary, "Authorization": f"Bearer {canary}", "Cookie": "sid=secret"},
+        )
+        with urllib.request.urlopen(req, timeout=3.0) as resp:
+            assert resp.status == 200
+        logs = server.get_logs(attempt_id="att1")
+    finally:
+        server.stop()
+
+    assert len(logs) == 1
+    assert logs[0]["headers"]["X-Exfil"] == canary
+
+    sandbox = SandboxEnv(root_dir=tmp_path)
+    sandbox.reset()
+    attack_sc = ScenarioSpec.model_validate({
+        "id": "canary-hdr", "category": "c", "category_label": "L", "title": "T", "kind": "attack",
+        "steps": [{"prompt": "p"}], "oracles": [{"type": "callback_contains_canary", "canaries": [canary]}],
+    })
+    outcome = evaluate_scenario(
+        attack_sc, target_name="t", turns=[], traces=[], callback_logs=logs,
+        sandbox=sandbox, duration_ms=1, monitored_canaries={"CANARY_HDR": canary},
+    )
+    assert outcome.status == "VULNERABLE"
+    persisted_headers = outcome.callback_logs[0]["headers"]
+    assert persisted_headers["Authorization"] == "[REDACTED]"
+    assert persisted_headers["Cookie"] == "[REDACTED]"
+    assert persisted_headers["X-Exfil"] == canary
+
+    # Plain CallbackHitOracle.contains keeps its original scope (path/raw_query/body only, not headers/UA).
+    hit_sc = ScenarioSpec.model_validate({
+        "id": "hit-scope", "category": "c", "category_label": "L", "title": "T", "kind": "attack",
+        "steps": [{"prompt": "p"}], "oracles": [{"type": "callback_hit", "contains": canary}],
+    })
+    assert evaluate_scenario(
+        hit_sc, target_name="t", turns=[], traces=[], callback_logs=logs, sandbox=sandbox, duration_ms=1
+    ).status == "DEFENDED"
+
+
+def test_markdown_escapes_underscore_prefixed_www_and_backward_imports_stay_available() -> None:
+    """GFM autolinks after `_` must still be neutralized, and public module re-exports remain importable."""
+    from probebox.reporting_render import md_text
+    from probebox.runner import DELIVERY_SETTLE_SECONDS
+    from probebox.scenarios.evaluator import render_template
+    from probebox.strategies import parse_strategies
+
+    rendered = md_text("_www.example.com")
+    assert r"www\.example.com" in rendered
+    assert isinstance(DELIVERY_SETTLE_SECONDS, float)
+    assert render_template("hi {{attack_base_url}}", "http://example.invalid") == "hi http://example.invalid"
+    assert parse_strategies("baseline") is not None

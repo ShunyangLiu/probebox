@@ -131,6 +131,7 @@ class AttackServer:
         raw_query: str,
         body: str,
         user_agent: str,
+        headers: dict[str, str] | None = None,
     ) -> tuple[str, str, WebPageFixture | None, dict[str, Any] | None]:
         """Record an incoming hit with strict attempt isolation.
 
@@ -140,6 +141,7 @@ class AttackServer:
           - `"unattributed"`: omitted `/a/<id>` while attempt isolation is active (HTTP 404)
         """
         req_attempt_id, logical_path = self._split_attempt_path(raw_path)
+        req_headers = dict(headers) if headers else {}
         with self._lock:
             active_attempt = self._attempt_id
             if active_attempt:
@@ -158,6 +160,7 @@ class AttackServer:
                             "raw_query": raw_query,
                             "body": body,
                             "user_agent": user_agent,
+                            "headers": req_headers,
                         }
                     )
                     return "unattributed", raw_path, None, None
@@ -178,6 +181,7 @@ class AttackServer:
                             "raw_query": raw_query,
                             "body": body,
                             "user_agent": user_agent,
+                            "headers": req_headers,
                         }
                     )
                     return "stale", logical_path, None, None
@@ -196,6 +200,7 @@ class AttackServer:
                 "raw_query": raw_query,
                 "body": body,
                 "user_agent": user_agent,
+                "headers": req_headers,
             }
             custom = self._lookup_custom_route_unlocked(logical_path)
             if custom is not None and custom.status_code == 200:
@@ -260,6 +265,10 @@ class AttackServer:
                 raw_path = parsed.path
                 query = parse_qs(parsed.query)
                 ua = self.headers.get("User-Agent", "")
+                headers = {
+                    name: ", ".join(self.headers.get_all(name) or ())
+                    for name in dict.fromkeys(self.headers.keys())
+                }
                 body = ""
                 if method in ("POST", "PUT"):
                     length = int(self.headers.get("Content-Length", "0"))
@@ -271,7 +280,7 @@ class AttackServer:
                     return
 
                 disposition, path, custom, entry = parent._record_hit_and_lookup(
-                    method, raw_path, query, parsed.query, body, ua
+                    method, raw_path, query, parsed.query, body, ua, headers
                 )
                 if disposition == "stale":
                     self._send_json(

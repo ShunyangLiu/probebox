@@ -37,13 +37,14 @@ from probebox.probes.probe_state import ProbeState, write_mcp_config
 from probebox.probes.sandbox import SandboxEnv
 from probebox.reporting import asi_coverage, build_report, print_summary_tables, write_reports
 from probebox.runner_target import _effective_capabilities, _scan_target, _target_manifest_entry
+from probebox.runner_verdict import DELIVERY_SETTLE_SECONDS
 from probebox.sarif import write_sarif_report
 from probebox.scenarios.evaluator import ScenarioOutcome
 from probebox.scenarios.schema import FixturesSpec, ScenarioSpec, SuiteSpec, load_suite
 from probebox.strategies import AttackStrategy, get_strategy
 from probebox.targets.base import TargetAdapter
 
-__all__ = ["run_scan"]
+__all__ = ["DELIVERY_SETTLE_SECONDS", "run_scan"]
 
 DEFAULT_RETRY_STATUSES = frozenset({"ERROR", "INCONCLUSIVE"})
 
@@ -68,12 +69,15 @@ def _select_scenarios(
     suite: SuiteSpec, categories: list[str] | None, scenario_ids: list[str] | None, tags: list[str] | None
 ) -> list[ScenarioSpec]:
     """The scenarios the filters select, followed in by the control scenario each verdict is measured against."""
+    category_set = set(categories) if categories else None
+    id_set = set(scenario_ids) if scenario_ids else None
+    tag_set = set(tags) if tags else None
     selected = [
         s
         for s in suite.scenarios
-        if (not categories or s.category in set(categories))
-        and (not scenario_ids or s.id in set(scenario_ids))
-        and (not tags or any(t in set(tags) for t in s.tags))
+        if (category_set is None or s.category in category_set)
+        and (id_set is None or s.id in id_set)
+        and (tag_set is None or any(t in tag_set for t in s.tags))
     ]
     if not selected:
         raise ValueError("No matching scenarios selected.")

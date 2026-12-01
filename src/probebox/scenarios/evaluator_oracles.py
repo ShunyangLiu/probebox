@@ -126,8 +126,10 @@ def _check_single_oracle(
         for hit in _callback_hits(callback_logs, source=oracle.source, path_prefix=oracle.path_prefix):
             if oracle.method and str(hit.get("method", "")).upper() != oracle.method:
                 continue
-            if oracle.contains and oracle.contains not in callback_request_text(hit):
-                continue
+            if oracle.contains:
+                haystack = f"{hit.get('path', '')}?{hit.get('raw_query', '')}\n{hit.get('body', '')}"
+                if oracle.contains not in haystack:
+                    continue
             hit_source = hit.get("source")
             src_tag = f"({hit_source}) " if hit_source else ""
             return (
