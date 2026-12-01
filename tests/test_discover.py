@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import socket
+import sys
 import threading
 import time
 from pathlib import Path
@@ -768,6 +769,29 @@ def _handler(status: int, headers: dict[str, str], body: bytes = b"", chunked: b
     return Handler
 
 
+class _EndpointThenSilence(_Answer):
+    """The older SSE transport, as a server that names its message endpoint and then answers
+    nothing: every message posted to it is refused with a status."""
+
+    def do_GET(self) -> None:
+        self.requests.append(("GET", self.path))
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        port = self.server.server_address[1]
+        self.wfile.write(f"event: endpoint\ndata: http://127.0.0.1:{port}/messages/?session_id=1\n\n".encode())
+        self.wfile.flush()
+        time.sleep(3)  # The stream stays open; no answer ever arrives on it.
+
+    def _reply(self) -> None:
+        body = b"no"
+        self.send_response(405)
+        self.send_header("Content-Type", "text/html")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
 @pytest.mark.parametrize(("handler", "reason", "requests"), [
     (_handler(302, {"Location": "/elsewhere/mcp"}), "redirect-refused", 1),  # Same origin: still not followed.
     (_handler(307, {"Location": "https://other.example/mcp"}), "redirect-refused", 1),
@@ -1099,6 +1123,71 @@ def test_approval_binds_routing_headers_and_template_without_hashing_query_secre
     assert "probe_token" not in ambig["ambig_qry"]
 
 
+def test_templated_routing_binds_the_value_sent_and_query_names_keep_their_case(tmp_path, monkeypatch):
+    """B4: A business header or query parameter written as a variable template is routing, and its
+    approval binds the value that will be sent. A changed variable needs a new approval, an old one
+    reaches nothing, and two spellings of a query name are two endpoints. A credential position
+    still binds only where its value comes from."""
+    home, project = tmp_path / "home", tmp_path / "proj"
+    project.mkdir()
+    monkeypatch.setattr(sanitize, "home_of", lambda: str(home))
+    config = home / ".cursor" / "mcp.json"
+    monkeypatch.setenv("AUTH_TOK", fake_credential("ghp-"))
+    monkeypatch.setenv("TENANT", "team-a")
+    calls: list[str] = []
+
+    async def stub_probe(transports, url, headers):
+        calls.append(url)
+        return {"status": "failed", "reason": "connection-failed", "budget_exhausted": False}
+
+    def listing(query, **headers):
+        _write(config, json.dumps({"mcpServers": {"live": {
+            "url": "http://127.0.0.1:1/mcp" + query, "headers": headers}}}))
+        return _servers(audit.run(audit.Options(directory=str(project), clients=("cursor",))))["live"]
+
+    def approved(view, token):
+        monkeypatch.setattr(probe, "probe_remote", stub_probe)
+        report = audit.run(audit.Options(directory=str(project), clients=("cursor",),
+                                         probe_tools=(f"cursor/user/live@{token}",)))
+        return _servers(report)["live"]["probed"]
+
+    headers = {"Authorization": "Bearer ${AUTH_TOK}", "X-Tenant": "${TENANT}"}
+    view = listing("?tenant=${TENANT}", **headers)
+    token = view["probe_token"]
+    assert "team-a" not in json.dumps(view)  # The value is bound, never shown.
+
+    # A credential position still binds where its value comes from: rotating the secret keeps it.
+    monkeypatch.setenv("AUTH_TOK", fake_credential("ghp-") + "rotated")
+    assert listing("?tenant=${TENANT}", **headers)["probe_token"] == token
+
+    # The routing variable now selects somewhere else: the old approval reaches nothing, and the
+    # new one is good for exactly what is sent.
+    monkeypatch.setenv("TENANT", "team-b")
+    changed = listing("?tenant=${TENANT}", **headers)
+    assert changed["probe_token"] != token
+    assert approved(changed, token) == {"status": "refused", "reason": "approval-does-not-match"}
+    assert calls == []
+    probed = approved(changed, changed["probe_token"])
+    assert probed["status"] == "failed" and probed["reason"] == "connection-failed"
+    assert calls == ["http://127.0.0.1:1/mcp?tenant=team-b"]
+
+    # Two spellings of a query name are two endpoints: servers differ in whether they read them alike.
+    lower = listing("?tenant=${TENANT}")["probe_token"]
+    assert listing("?Tenant=${TENANT}")["probe_token"] != lower
+    assert listing("?TENANT=${TENANT}")["probe_token"] == listing("?TENANT=${TENANT}")["probe_token"]
+
+    # A routing position whose value is secret-like cannot be told for a credential: no token.
+    monkeypatch.setenv("MY_SECRET", fake_credential("sk-"))
+    assert "probe_token" not in listing("?custom=${MY_SECRET}")
+    assert "probe_token" not in listing("", **{"X-Custom": "${MY_SECRET}"})
+
+    # A signature is a credential by its name, and rotates without a new approval.
+    monkeypatch.setenv("SIG", fake_credential("hf_"))
+    signature = listing("?X-Amz-Signature=${SIG}")["probe_token"]
+    monkeypatch.setenv("SIG", fake_credential("hf_") + "rotated")
+    assert listing("?X-Amz-Signature=${SIG}")["probe_token"] == signature
+
+
 def test_unknown_url_scheme_is_redacted_in_discovery_report(tmp_path, world):
     """B5: Unknown or credential-shaped URL schemes are redacted before entering the asset model."""
     _, project = world
@@ -1137,6 +1226,83 @@ def test_python_analysis_budget_and_probe_fallback_budget_set_incomplete_exit_3(
     assert _servers(rep2)["live"]["probed"]["budget_exhausted"] is True
     assert rep2["coverage"]["incomplete"] is True
     assert audit.exit_code(rep2, "high") == audit.INCOMPLETE
+
+
+def test_a_deadline_that_ends_an_attempt_is_not_hidden_behind_a_status(tmp_path, monkeypatch):
+    """B6: The server names where messages are posted and then never answers one; every message it
+    was sent had been refused with a status. The reason names the status, and the budget is still
+    marked as exhausted, because it was the deadline that ended the attempt."""
+    original = probe.TOTAL_TIMEOUT
+    probe.TOTAL_TIMEOUT = 1.0
+    url, stop = _raw_server(_EndpointThenSilence)
+    try:
+        result = _run(probe.probe_remote(("sse",), url, {}))
+        # The same over both transports: a later attempt carries what the earlier one exhausted.
+        fallback = _run(probe.probe_remote(("http", "sse"), url, {}))
+    finally:
+        probe.TOTAL_TIMEOUT = original
+        stop()
+    assert result == {"status": "failed", "reason": "http-status-405", "budget_exhausted": True}
+    assert fallback == result
+    assert ("POST", "/messages/?session_id=1") in _Answer.requests  # The message was refused, not unanswered.
+
+
+def test_a_tool_list_cut_at_its_limit_is_a_success_that_exhausted_the_budget(tmp_path, monkeypatch):
+    """B6: The bound on how many tools are taken is the probe's own. A list cut at it reads as
+    complete to a caller that looks only at the status, so it marks the budget as well."""
+    probe_dir = tmp_path / "probe-limit"
+    ensure_probe_dir_owned(probe_dir)
+    port = _port()
+    stop = _serve(create_mcp_http_app(probe_dir, transport="streamable-http", stateless=True,
+                                      json_response=True, watch_interval=0.05), port)
+    monkeypatch.setattr(probe, "MAX_TOOLS", 2)
+    try:
+        result = _run(probe.probe_remote(("http",), f"http://127.0.0.1:{port}/mcp", {}))
+    finally:
+        stop()
+    assert result["status"] == "ok" and result["tool_count"] == 2
+    assert result["truncated"] is True and result["budget_exhausted"] is True
+
+
+def test_the_gate_is_told_when_a_probe_ran_out_of_its_budget_whatever_the_reason(tmp_path, monkeypatch, capsys):
+    """B6: A probe whose deadline ended it leaves the audit unfinished, and a gate that found nothing
+    at its level says so with exit 3 instead of 0. A finding at the level still gives 1."""
+    import argparse
+
+    from probebox import cli
+
+    home, project = tmp_path / "home", tmp_path / "proj"
+    project.mkdir()
+    monkeypatch.setattr(sanitize, "home_of", lambda: str(home))
+    url, stop = _raw_server(_EndpointThenSilence)
+    original = probe.TOTAL_TIMEOUT
+    probe.TOTAL_TIMEOUT = 1.0
+    _write(home / ".cursor" / "mcp.json", json.dumps({"mcpServers": {"live": {"url": url}}}))
+    _write(project / ".mcp.json", json.dumps({"mcpServers": {
+        "docs": {"command": "npx", "args": ["-y", "@unknown/mcp-docs"]}}}))
+    listing = audit.run(audit.Options(directory=str(project), clients=("cursor",)))
+    token = _servers(listing)["live"]["probe_token"]
+
+    def discover(fail_on: str) -> tuple[int, str, dict]:
+        capsys.readouterr()
+        with pytest.raises(SystemExit) as stopped:
+            cli._cmd_discover(argparse.Namespace(
+                client=[], directory=str(project), fail_on=fail_on, format="json", html=None, no_home=False,
+                output=None, probe_tools=[f"cursor/user/live@{token}"], root=[], sarif=None))
+        captured = capsys.readouterr()
+        return stopped.value.code, captured.err, json.loads(captured.out)
+
+    try:
+        unfinished, err, report = discover("high")
+        findings, err_with_finding, _ = discover("low")
+    finally:
+        probe.TOTAL_TIMEOUT = original
+        stop()
+    live = _servers(report)["live"]
+    assert live["probed"]["reason"] == "http-status-405" and live["probed"]["budget_exhausted"] is True
+    assert report["coverage"]["incomplete"] is True
+    assert unfinished == 3 and "Exit code 3" in err
+    assert findings == 1 and "exit code 1" in err_with_finding
 
 
 def test_l4_uses_unredacted_identity_key_and_supports_disabled_override(tmp_path, monkeypatch):
@@ -1192,6 +1358,60 @@ def test_container_option_values_and_unknown_flags_never_masquerade_as_image():
     assert discover_servers.package_of(ambig_view) is None
 
 
+def test_short_container_options_keep_their_case_and_the_end_of_options_names_the_image():
+    """M4: ``-P`` publishes every port and takes no value, ``-p`` publishes one and takes the next
+    argument, and ``--`` ends the options: the runner reads them that way, case included. The image
+    is then found where the runner finds it, and what the container itself runs is not taken for it."""
+    from probebox.discover import servers as discover_servers
+
+    def package(*command):
+        view = {"launch": sanitize.sanitize_launch(["docker", "run", *command], None), "transport": "stdio"}
+        return discover_servers.package_of(view)
+
+    ubuntu = {"kind": "image", "repository": "ubuntu", "tag": None, "digest": None, "pinned": False}
+    assert package("-P", "ubuntu") == ubuntu
+    assert package("-P", "ubuntu", "helper:latest") == ubuntu  # The container's own command.
+    assert package("--", "ubuntu") == ubuntu
+    nginx = {"kind": "image", "repository": "nginx", "tag": None, "digest": None, "pinned": False}
+    assert package("-p", "8080:80", "nginx") == nginx  # Lower case still takes the next argument.
+    assert package("-itp", "8080:80", "nginx") == nginx  # A group of short options ending in one.
+    # An option this code does not know leaves the position uncertain, until ``--`` settles it.
+    assert package("--unknown-flag", "x", "ubuntu") is None
+    assert package("--unknown-flag", "x", "--", "ubuntu") == ubuntu
+    assert sanitize.sanitize_launch(["npx", "-y", "--", "cowsay"], None)["argv"][1] == {"kind": "flag", "name": "--"}
+
+
+def test_one_finding_repeats_a_bounded_number_of_names_and_still_counts_every_one(tmp_path, monkeypatch):
+    """M5: A project configuration with many servers, and a server with many credential locations.
+    The finding for each repeats a fixed number of names at most, says how many are left out and
+    how many there are, and nothing else about the counts changes."""
+    from probebox.discover import servers as discover_servers
+
+    home, project = tmp_path / "home", tmp_path / "proj"
+    project.mkdir()
+    monkeypatch.setattr(sanitize, "home_of", lambda: str(home))
+    fetch = {"command": "npx", "args": ["-y", "@modelcontextprotocol/server-fetch"]}
+    _write(project / ".mcp.json", json.dumps(
+        {"mcpServers": {f"srv-{number:03d}": fetch for number in range(60)}}))
+    _write(home / ".claude.json", json.dumps({"mcpServers": {"many": {
+        **fetch, "env": {f"TOKEN_{number:03d}": "one" for number in range(40)}}}}))
+    report = audit.run(audit.Options(directory=str(project), clients=("claude-code",)))
+
+    scoped, = [item for item in report["findings"] if item["rule_id"] == "discover/project-scoped-server"]
+    assert len(scoped["metadata"]["servers"]) == discover_servers.MAX_LISTED_SERVERS
+    assert scoped["metadata"]["servers_omitted"] == 60 - discover_servers.MAX_LISTED_SERVERS
+    assert "servers=60" in scoped["evidence"] and "servers_omitted=44" in scoped["evidence"]
+    assert scoped["summary"].count("srv-") == discover_servers.MAX_LISTED_SERVERS and "44 more" in scoped["summary"]
+
+    inline, = [item for item in report["findings"] if item["rule_id"] == "discover/inline-credential"]
+    assert len(inline["evidence"]) == discover_servers.MAX_LISTED_CREDENTIALS + 2
+    assert "credentials=40" in inline["evidence"] and "credentials_omitted=24" in inline["evidence"]
+    # Every server and every credential still gives its finding to the counts and to the gate.
+    assert report["summary"]["findings_by_severity"]["medium"] == 62
+    assert report["summary"]["findings_by_source"]["discover_config"] == 63
+    assert audit.exit_code(report, "low") == 1 and audit.exit_code(report, "critical") == 0
+
+
 def test_quiet_overlapping_out_of_order_exit_restores_logging_completely(caplog):
     """M6: Overlapping probe.quiet() contexts exiting out of stack order restore getLogger and
     filters cleanly once the last context exits."""
@@ -1209,6 +1429,115 @@ def test_quiet_overlapping_out_of_order_exit_restores_logging_completely(caplog)
         logging.getLogger("httpcore2.after_overlap").warning("visible-after-overlap")
     assert "visible-after-overlap" in caplog.text
 
+
+def _assert_logging_is_as_it_was(original_get_logger, caplog):
+    """After a probe's quiet context is over, or failed to begin: nothing of it is installed, and
+    logging works as before, inside a later context and outside one."""
+    assert probe._QUIET_DEPTH == 0 and probe._ORIGINAL_GET_LOGGER is None
+    assert logging.Logger.manager.getLogger == original_get_logger
+    assert not probe._QUIET_LOGGERS and not probe._QUIET_HANDLERS
+    assert probe._QUIET_DROP not in logging.getLogger("httpcore.http11").filters
+    assert all(probe._QUIET_PREFIX_DROP not in handler.filters for handler in logging.getLogger().handlers)
+    marker = "httpcore2.after_a_failed_entry"
+    with caplog.at_level(logging.WARNING):
+        logging.getLogger(marker).warning("seen outside")
+        with probe.quiet():
+            logging.getLogger(marker).warning("dropped inside")
+    assert "seen outside" in caplog.text and "dropped inside" not in caplog.text
+
+
+def test_a_quiet_entry_that_fails_part_way_takes_back_what_it_installed(monkeypatch, caplog):
+    """M6: An entry that fails after it installed its wrapper, whether the registry changes under
+    it or a filter cannot be attached, leaves nothing behind: not the wrapper, not a filter, not
+    the depth. Logging is as it was, and a later probe is still quiet."""
+    manager = logging.Logger.manager
+    original = manager.getLogger
+    caplog.set_level(logging.WARNING)
+
+    class RewrittenWhileRead(dict):
+        def items(self):
+            entries = iter(super().items())
+            yield next(entries)
+            # Registered without the lock, as only a library that bypasses logging could do.
+            dict.update(self, {"racing.unlocked": logging.PlaceHolder("racing.unlocked")})
+            yield from entries
+
+    registry = manager.loggerDict
+    monkeypatch.setattr(manager, "loggerDict", RewrittenWhileRead(registry))
+    with pytest.raises(RuntimeError, match="dictionary changed size"), probe.quiet():
+        pass
+    monkeypatch.setattr(manager, "loggerDict", registry)
+    _assert_logging_is_as_it_was(original, caplog)
+
+    # A logger that takes no filter: those attached before it, to other loggers and to handlers,
+    # are taken back with the wrapper.
+    refusing = logging.getLogger("httpcore2.refusing")
+
+    def refuse(record_filter, _logger=None):
+        raise RuntimeError("cannot attach a filter")
+
+    with monkeypatch.context() as refusing_for_now:
+        refusing_for_now.setattr(refusing, "addFilter", refuse)
+        with pytest.raises(RuntimeError, match="cannot attach a filter"), probe.quiet():
+            pass
+    # The filters attached to the loggers before the refusing one are gone as well.
+    assert manager.getLogger == original and probe._QUIET_DEPTH == 0
+    _assert_logging_is_as_it_was(original, caplog)
+
+
+def test_quiet_reads_the_registry_as_one_snapshot_while_another_thread_registers_loggers(monkeypatch, caplog):
+    """M6: The quiet lock does not keep another thread out of logging's registry. It is copied
+    under logging's own lock, the one its registration takes, and reading it never fails."""
+    manager = logging.Logger.manager
+    original = manager.getLogger
+    lock = logging._lock
+    owned = getattr(lock, "_is_owned", None)
+    reads: list[bool] = []
+
+    class Watched(dict):
+        def _read(self):
+            reads.append(True if owned is None else bool(owned()))
+            return super()
+
+        def items(self):
+            self._read()
+            return super().items()
+
+        def values(self):
+            self._read()
+            return super().values()
+
+    registry = manager.loggerDict
+    monkeypatch.setattr(manager, "loggerDict", Watched(registry))
+    registered = threading.Event()
+    failures: list[BaseException] = []
+
+    def register():
+        try:
+            for number in range(60000):
+                logging.getLogger(f"racing.quiet.{number:05d}")
+                if number % 256 == 255:
+                    time.sleep(0)  # Let the registering thread and the probing one interleave.
+        except BaseException as error:  # Reported below: the thread must not fail unnoticed.
+            failures.append(error)
+        finally:
+            registered.set()
+
+    threading.Thread(target=register, daemon=True).start()
+    caplog.set_level(logging.WARNING)
+    previous = sys.getswitchinterval()
+    sys.setswitchinterval(1e-4)
+    try:
+        while not registered.is_set():
+            with probe.quiet():
+                logging.getLogger("httpcore2.while_registering").warning("dropped meanwhile")
+    finally:
+        sys.setswitchinterval(previous)
+        registered.wait(10)
+    assert failures == [] and "dropped meanwhile" not in caplog.text
+    assert reads and all(reads)  # Every read of the registry happened under logging's lock.
+    assert all(probe._QUIET_DROP not in getattr(logger, "filters", ()) for _, logger in registry.items())
+    _assert_logging_is_as_it_was(original, caplog)
 
 def test_source_isolation_handles_toml_valueerror_surrogate_rule_and_strict_approvals(tmp_path, monkeypatch):
     """M2 & P3-2: TOML ValueError is isolated as invalid-toml, non-UTF-8 rule filenames with

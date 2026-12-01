@@ -13,16 +13,23 @@ private file it was written to. A file is published by a claim that fails if any
 its name or, with ``--force``, by an atomic replacement made after the old file has been put
 aside. If anything goes wrong after a publication, what was published is taken back, and only if
 it is still exactly the file this run wrote; the old file is then put back in place.
+
+Runs that share a policy file publish and take back one at a time, so that a policy one run
+published is never taken back under a configuration another run has already written against it.
 """
 
 from __future__ import annotations
 
 import contextlib
+import functools
+import hashlib
 import json
 import os
 import re
 import shutil
+import tempfile
 import uuid
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -31,6 +38,7 @@ from urllib.parse import parse_qsl, unquote, urlsplit
 import yaml
 from pydantic import ValidationError
 
+from probebox._filelock import file_lock
 from probebox._safefs import OpenedFile, SafeFsError, is_link, open_path
 from probebox.config import (
     HttpTargetSpec,
@@ -458,22 +466,41 @@ def _preflight(options: Options, output: Path, policy_path: Path | None) -> None
             raise InitError(f"'{policy_path}' is a symbolic link; init does not write a policy through a link.")
         if policy_path.exists():
             _check_existing(options, policy_path)
-def _ensure_directory(path: Path) -> list[Path]:
-    """The directories that did not exist and were made for a file, outermost first."""
+def _ensure_directory(path: Path, made: list[Path]) -> None:
+    """Make the directory a file is to live in, and note in ``made`` every directory that did not
+    exist and was made, outermost first.
+
+    Each one is noted as soon as it exists, so that a failure part-way through still takes back the
+    ones made before it. A directory someone else made meanwhile is not this run's to take back.
+    """
     missing: list[Path] = []
     for member in (path, *path.parents):
         if member.exists():
             break
         missing.append(member)
-    path.mkdir(parents=True, exist_ok=True)
-    return list(reversed(missing))
+    for member in reversed(missing):
+        try:
+            member.mkdir()
+        except FileExistsError:
+            continue
+        if member not in made:
+            made.append(member)
+    path.mkdir(exist_ok=True)  # Refuses what is there when it is not a directory.
 
 
-def _remove_directories(made: list[Path]) -> None:
-    """Take back directories this run made, once nothing of this run is in them."""
+def _remove_directories(made: list[Path]) -> list[str]:
+    """Take back directories this run made, once nothing of this run is in them, innermost first.
+
+    Only an empty directory goes. Each one that could not be removed is named in what is
+    returned, so that it is reported with the rest of a rollback.
+    """
+    remaining: list[str] = []
     for path in reversed(made):
-        with contextlib.suppress(OSError):
-            path.rmdir()  # Only an empty directory goes.
+        try:
+            path.rmdir()
+        except OSError as error:
+            remaining.append(f"could not remove the directory '{path.name}' ({type(error).__name__})")
+    return remaining
 
 
 def _checked(config_path: Path, raw: dict[str, Any], policy_path: Path | None,
@@ -529,6 +556,10 @@ def generate(options: Options) -> Result:
     published is taken back if the proof fails afterwards, provided it is still exactly what was
     published; any rollback failure is reported explicitly along with any remaining final files and
     kept backups rather than silently leaving orphaned files behind.
+
+    A run that refers to a policy holds that policy's publication lock until it has either finished
+    or taken back what it published. A policy published by another run meanwhile is used as any
+    policy already there is.
     """
     config, policy_path, policy_text = plan(options)
     output = options.output
@@ -547,55 +578,83 @@ def generate(options: Options) -> Result:
     aside: Path | None = None
     rollback = _RollbackReport()
     failed = False
-    try:
-        made.extend(_ensure_directory(output.parent))
-        if policy_path is not None:
-            for created_dir in _ensure_directory(policy_path.parent):
-                if created_dir not in made:
-                    made.append(created_dir)
-        configuration.write(text)
-        policy: _Staged | None = None
-        if policy_text is not None:
-            policy = _Staged(policy_path)
-            staged.append(policy)
-            policy.write(policy_text)
-        _checked(configuration.temporary, config, policy.temporary if policy else policy_path, wanted,
-                 options=options, existing_policy_identity=existing_policy_id)
-        if replacing:
-            aside = _put_aside(output)
-        if policy is not None:
-            policy.claim()
-            published.append(policy)
-        if aside is not None:
-            configuration.replace()
-        else:
-            configuration.claim()
-        published.append(configuration)
-        _checked(output, config, policy_path, wanted, options=options, existing_policy_identity=existing_policy_id)
-    except BaseException as error:
-        failed = True
-        rollback = _take_back(published, configuration, aside)
-        if rollback.incomplete:
-            details = list(rollback.reasons)
-            if rollback.remaining_files:
-                names = ", ".join(f"'{p.name}'" for p in rollback.remaining_files)
-                details.append(f"files remaining on disk: {names}")
-            if rollback.kept_backup is not None:
-                details.append(f"the version from before is kept as '{rollback.kept_backup.name}'")
-            raise InitError(f"{error}; rollback incomplete: {'; '.join(details)}") from error
-        raise
-    finally:
-        for item in staged:
-            item.discard()
-        # The copy put aside is gone already if the old file was put back; it is kept whenever
-        # restoration could not complete so the previous version is never lost.
-        if aside is not None and rollback.kept_backup is None:
-            with contextlib.suppress(OSError):
-                aside.unlink()
-        # After a clean failure nothing of this run is anywhere: not even a directory it had to make.
-        if failed and not rollback.incomplete:
-            _remove_directories(made)
+    with contextlib.nullcontext() if policy_path is None else _publication_lock(policy_path):
+        try:
+            _ensure_directory(output.parent, made)
+            if policy_path is not None:
+                _ensure_directory(policy_path.parent, made)
+            configuration.write(text)
+            policy: _Staged | None = None
+            if policy_text is not None:
+                policy = _Staged(policy_path)
+                staged.append(policy)
+                policy.write(policy_text)
+                if policy_path.exists():
+                    # Published by another run while this one was preparing its own. Used as any
+                    # policy that was already there is, and checked the same way.
+                    policy, wanted, existing_policy_id = None, None, _identity(policy_path)
+            _checked(configuration.temporary, config, policy.temporary if policy else policy_path, wanted,
+                     options=options, existing_policy_identity=existing_policy_id)
+            if replacing:
+                aside = _put_aside(output)
+            if policy is not None:
+                policy.claim()
+                published.append(policy)
+            if aside is not None:
+                configuration.replace()
+            else:
+                try:
+                    configuration.claim()
+                except FileExistsError:
+                    raise InitError(f"'{output.name}' already exists. Review it, or pass --force to "
+                                    "replace it.") from None
+            published.append(configuration)
+            _checked(output, config, policy_path, wanted, options=options,
+                     existing_policy_identity=existing_policy_id)
+        except BaseException as error:
+            failed = True
+            for item in staged:
+                item.discard()  # First, so that a directory made for them can be taken back.
+            rollback = _take_back(published, configuration, aside)
+            if not rollback.incomplete:
+                rollback.reasons.extend(_remove_directories(made))
+            if rollback.incomplete:
+                details = list(rollback.reasons)
+                if rollback.remaining_files:
+                    names = ", ".join(f"'{p.name}'" for p in rollback.remaining_files)
+                    details.append(f"files remaining on disk: {names}")
+                if rollback.kept_backup is not None:
+                    details.append(f"the version from before is kept as '{rollback.kept_backup.name}'")
+                raise InitError(f"{error}; rollback incomplete: {'; '.join(details)}") from error
+            raise
+        finally:
+            for item in staged:
+                item.discard()
+            # The copy put aside is gone already if the old file was put back; it is kept whenever
+            # restoration could not complete so the previous version is never lost.
+            if aside is not None and rollback.kept_backup is None:
+                with contextlib.suppress(OSError):
+                    aside.unlink()
+            # After a clean failure nothing of this run is anywhere: not even a directory it had to make.
+            if failed and not rollback.incomplete:
+                _remove_directories(made)
     return Result(output, policy_path, config)
+
+
+@contextlib.contextmanager
+def _publication_lock(policy_path: Path) -> Iterator[None]:
+    """One run at a time publishes, or takes back, a configuration that refers to this policy.
+
+    Every run in the same directory with the same policy file takes it, from before anything is
+    published until after anything has been taken back. It is kept under the system's temporary
+    directory and named after the policy's directory, so that a run leaves nothing of its own next
+    to what it writes.
+    """
+    directory = os.path.normcase(os.path.realpath(policy_path.parent))
+    key = hashlib.sha256(directory.encode("utf-8", "surrogateescape")).hexdigest()[:32]
+    lock_path = Path(tempfile.gettempdir()) / f"probebox-init-{getattr(os, 'getuid', lambda: 0)()}-{key}.lock"
+    with file_lock(lock_path):
+        yield
 
 
 def _take_back(published: list[_Staged], configuration: _Staged, aside: Path | None) -> _RollbackReport:
@@ -664,11 +723,41 @@ def _take_back(published: list[_Staged], configuration: _Staged, aside: Path | N
     return report
 
 
+_UNKNOWN_KEY = "<unknown key>"
+
+
+@functools.cache
+def _known_fields() -> frozenset[str]:
+    """The name of every field of the configuration and of the policy, at every depth: the parts
+    of an error location that are the schema's own."""
+    try:
+        pending: list[Any] = [ScanConfig.model_json_schema(), ProxyPolicySpec.model_json_schema()]
+    except Exception:
+        return frozenset()  # Not one name is known: every part of a location is then left out.
+    names: set[str] = set()
+    while pending:
+        node = pending.pop()
+        if isinstance(node, dict):
+            names.update(node.get("properties") or {})
+            pending.extend(node.values())
+        elif isinstance(node, list):
+            pending.extend(node)
+    return frozenset(names)
+
+
 def _validation_summary(error: ValidationError) -> str:
-    """Summarize Pydantic validation failures by field location and error type only (never input values)."""
+    """Summarize Pydantic validation failures by field location and error type only (never input values).
+
+    A location is written with the names of fields that are in the schema and with positions in a
+    list. Any other part of it is a key read out of the file, which may be anything a file can
+    hold, and is written as one fixed placeholder.
+    """
+    known = _known_fields()
     parts: list[str] = []
     for item in error.errors()[:8]:
-        loc = ".".join(str(segment) for segment in item.get("loc", ())) or "<root>"
+        written = [str(segment) if type(segment) is int or str(segment) in known else _UNKNOWN_KEY
+                   for segment in item.get("loc", ())]
+        loc = ".".join(written) or "<root>"
         kind = str(item.get("type") or "invalid")
         parts.append(f"{loc} ({kind})")
     suffix = f" (+{error.error_count() - len(parts)} more)" if error.error_count() > len(parts) else ""

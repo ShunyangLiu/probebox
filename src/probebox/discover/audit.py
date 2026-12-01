@@ -25,7 +25,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any
-from urllib.parse import parse_qsl, urlsplit
+from urllib.parse import unquote_plus, urlsplit
 
 import httpx2
 
@@ -461,71 +461,80 @@ def _template_skeleton(template: str) -> tuple[str, list[str]] | None:
     return skeleton, refs
 
 
-def _bind_header(name: str, template: Any) -> tuple[Any, ...] | None:
+# Names that say the value is a signature, which is a credential although none of the words the
+# sanitized model knows as credential names is in them.
+_SIGNATURE_POSITION = re.compile(r"signature|^sig$", re.I)
+
+
+def _is_credential_position(name: str) -> bool:
+    """Whether a header or query parameter carries a credential, judged by its name alone."""
+    return bool(sanitize._SECRET_OPTION.search(name) or servers._is_credential_named(name)
+                or _SIGNATURE_POSITION.search(name))
+
+
+def _bind_header(name: str, template: Any, value: Any) -> tuple[Any, ...] | None:
     """Bind one header into approval material without hashing plain secrets.
 
-    - Non-secret literal headers (e.g. ``X-Tenant: prod``) bind their exact literal value so
-      changing routing headers invalidates the approval.
-    - Templated headers (e.g. ``Authorization: Bearer ${API_TOKEN}``) bind template skeleton +
-      exact variable references so rotating env secrets stays valid while altering the template
-      or swapping variables invalidates the approval.
-    - Credential-named literal headers bind only their class (``inline-secret``) so secrets are
-      never hashed into a public deterministic token.
-    - Non-credential headers carrying ambiguous secret-like literal values (or non-string values)
-      are refused (returns ``None``) rather than guessing whether they are routing or secrets.
+    - A credential position (judged by its name) binds where its value comes from. A template
+      (e.g. ``Authorization: Bearer ${API_TOKEN}``) binds its skeleton and exact variable
+      references, so rotating a secret keeps the approval valid while altering the template or
+      swapping variables invalidates it. A literal binds only its class (``inline-secret``).
+    - Any other header is routing, and binds the value that will be sent, whether it is written
+      literally (``X-Tenant: prod``) or through a template (``X-Tenant: ${TENANT}``).
+    - A routing value that is secret-like cannot be told for routing or for a credential. It is
+      refused (``None``) rather than hashed into a public token or ignored.
     """
     if not isinstance(template, str):
         return None
     low_name = name.lower()
-    if sanitize._REFERENCE.search(template):
-        bound = _template_skeleton(template)
-        if bound is None:
-            return None
-        skeleton, refs = bound
-        return (low_name, "reference", skeleton, refs)
-    is_cred_name = bool(sanitize._SECRET_OPTION.search(name) or servers._is_credential_named(name))
-    if is_cred_name:
+    if _is_credential_position(name):
+        if sanitize._REFERENCE.search(template):
+            bound = _template_skeleton(template)
+            return None if bound is None else (low_name, "reference", *bound)
         return (low_name, "inline-secret")
-    if sanitize.secret_like(template):
+    if not isinstance(value, str) or sanitize.secret_like(value):
         return None
-    return (low_name, "literal", template)
+    return (low_name, "literal", value)
 
 
 def _bind_query(raw_url: str, parsed: httpx2.URL) -> list[tuple[Any, ...]] | None:
-    """Bind URL query parameters separately from the URL path.
+    """Bind URL query parameters separately from the URL path, each as the client will send it.
 
-    Secret query parameters (whether credential-named or templated via env references) never enter
-    the approval digest as plain values so secret rotation keeps approvals valid and low-entropy
-    secrets cannot be guessed offline; non-secret routing query parameters bind their exact value.
+    A query name keeps its case, because servers differ in whether they read two spellings of one
+    name alike. A credential position (judged by its name) binds where its value comes from, never
+    the value: a template binds its skeleton and variable names, a literal its class. Any other
+    parameter is routing and binds its exact text, whether written literally or through a
+    template. A routing value that is secret-like cannot be told for routing or for a credential,
+    and refuses the token (``None``).
     """
-    query_str = parsed.query.decode("ascii", "replace")
-    resolved_pairs = parse_qsl(query_str, keep_blank_values=True)
+    templates: dict[str, list[str]] = {}
     raw_query = urlsplit(raw_url).query if isinstance(raw_url, str) else ""
-    template_pairs = parse_qsl(raw_query, keep_blank_values=True) if raw_query else []
-    by_name_templates: dict[str, list[str]] = {}
-    for tname, tvalue in template_pairs:
-        by_name_templates.setdefault(tname.lower(), []).append(tvalue)
-
-    bindings: list[tuple[Any, ...]] = []
+    for component in raw_query.split("&"):
+        name, _, value = component.partition("=")
+        templates.setdefault(name, []).append(value)
     consumed: dict[str, int] = {}
-    for qname, qvalue in resolved_pairs:
-        low_name = qname.lower()
-        idx = consumed.get(low_name, 0)
-        consumed[low_name] = idx + 1
-        tmpl_list = by_name_templates.get(low_name, [])
-        raw_val = tmpl_list[idx] if idx < len(tmpl_list) else None
-        if raw_val is not None and sanitize._REFERENCE.search(raw_val):
-            bound = _template_skeleton(raw_val)
+    bindings: list[tuple[Any, ...]] = []
+    for component in parsed.query.decode("ascii", "replace").split("&"):
+        if not component:
+            continue
+        raw_name, _, raw_value = component.partition("=")
+        name = unquote_plus(raw_name)
+        if not _is_credential_position(name):
+            if sanitize.secret_like(unquote_plus(raw_value)) or sanitize.secret_like(raw_value):
+                return None
+            bindings.append(("routing", component))
+            continue
+        index = consumed.get(raw_name, 0)
+        consumed[raw_name] = index + 1
+        offered = templates.get(raw_name, [])
+        template = offered[index] if index < len(offered) else None
+        if template is not None and sanitize._REFERENCE.search(template):
+            bound = _template_skeleton(template)
             if bound is None:
                 return None
-            skeleton, refs = bound
-            bindings.append((low_name, "reference", skeleton, refs))
-        elif sanitize._SECRET_OPTION.search(qname) or servers._is_credential_named(qname):
-            bindings.append((low_name, "inline-secret"))
-        elif sanitize.secret_like(qvalue):
-            return None
+            bindings.append((name, "reference", *bound))
         else:
-            bindings.append((low_name, "literal", qvalue))
+            bindings.append((name, "inline-secret"))
     return bindings
 
 
@@ -534,11 +543,11 @@ def approval_token(transports: tuple[str, ...], url: str, connection: dict[str, 
     what travels with it, canonicalized with the actual HTTP client (``httpx2.URL``).
 
     Bound are the transports tried, the canonical scheme, host, port, raw path (strictly excluding
-    the query string), query parameters (literal value for non-secret routing params; template
-    skeleton + variable names or class-only for secret params), and per-header bindings (literal
-    value for non-secret headers; template skeleton + variable names for templated headers;
-    class-only for credential-named literals; ambiguous secret-like non-credential headers/params
-    are refused).
+    the query string), the query parameters and the headers. A credential position binds where its
+    value comes from (template skeleton + variable names, or class-only for a literal); everything
+    else is routing and binds the value that will be sent, written literally or through a
+    template. A routing value that is secret-like is refused, since it cannot be told for a
+    credential.
     """
     try:
         parsed = httpx2.URL(url)
@@ -558,7 +567,7 @@ def approval_token(transports: tuple[str, ...], url: str, connection: dict[str, 
         return None
     headers_binding: list[tuple[Any, ...]] = []
     for name, template in sorted((connection.get("headers") or {}).items(), key=lambda item: str(item[0]).lower()):
-        bound = _bind_header(str(name), template)
+        bound = _bind_header(str(name), template, _resolve(template)[0])
         if bound is None:
             return None
         headers_binding.append(bound)

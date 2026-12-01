@@ -35,6 +35,11 @@ from probebox.discover import sanitize
 
 CONNECT_TIMEOUT = 10.0
 TOTAL_TIMEOUT = 30.0  # For everything a probe does, all attempts together.
+# The client library's own wait for an answer is set a little past the probe's deadline, so that
+# a request that waits too long is always ended by that deadline, where it is marked. Left to end
+# at the same moment, the library's timer may end the attempt first, and what it then raises
+# (a broken stream, a cancelled task) does not say that a time limit ran out.
+CLIENT_TIMEOUT_SLACK = 1.0
 MAX_TOOLS = 200
 MAX_PAGES = 10
 MAX_PROPERTY_NAMES = 40
@@ -76,18 +81,33 @@ class Refused(Exception):
         self.reason = reason
 
 
+class _Budget:
+    """Whether a limit of the probe itself was reached: its deadline, the bytes of one answer, or
+    the pages it follows.
+
+    Each one is marked here where it happens, and none is derived afterwards from why an attempt
+    failed. Of several things that went wrong the status a server answered with is reported first,
+    and a deadline that ended the attempt would otherwise be lost behind it.
+    """
+
+    def __init__(self) -> None:
+        self.exhausted = False
+
+
 class _LimitedStream(httpx2.AsyncByteStream):
     """The bytes of one answer, counted as they arrive; past the limit the answer is cut off."""
 
-    def __init__(self, stream: httpx2.AsyncByteStream, limit: int):
+    def __init__(self, stream: httpx2.AsyncByteStream, limit: int, budget: _Budget):
         self._stream = stream
         self._limit = limit
+        self._budget = budget
 
     async def __aiter__(self) -> AsyncIterator[bytes]:
         received = 0
         async for chunk in self._stream:
             received += len(chunk)
             if received > self._limit:
+                self._budget.exhausted = True
                 raise Refused("response-too-large")
             yield chunk
 
@@ -103,9 +123,10 @@ class _Transport(httpx2.AsyncBaseTransport):
     error of its own that no longer says which status it was; this is where it is still known.
     """
 
-    def __init__(self, limit: int = MAX_RESPONSE_BYTES):
+    def __init__(self, limit: int = MAX_RESPONSE_BYTES, budget: _Budget | None = None):
         self._inner = httpx2.AsyncHTTPTransport(trust_env=False, retries=0)
         self._limit = limit
+        self._budget = budget if budget is not None else _Budget()
         self.statuses: list[int] = []
 
     @property
@@ -125,7 +146,7 @@ class _Transport(httpx2.AsyncBaseTransport):
         except BaseException:
             await response.aclose()
             raise
-        response.stream = _LimitedStream(response.stream, self._limit)
+        response.stream = _LimitedStream(response.stream, self._limit, self._budget)
         return response
 
     async def aclose(self) -> None:
@@ -155,21 +176,55 @@ _QUIET_HANDLERS: set[logging.Handler] = set()
 _ORIGINAL_GET_LOGGER: Any = None
 
 
+def _registered_loggers() -> list[Any]:
+    """Every entry of logging's registry of loggers, as ``(name, logger)`` pairs read at one instant.
+
+    ``Manager.getLogger`` adds a logger under the logging module's own lock. The same lock is held
+    while the registry is copied, so a logger registered from another thread waits instead of
+    changing the registry while it is being read.
+    """
+    manager = logging.Logger.manager
+    lock = getattr(logging, "_lock", None) or getattr(manager, "mutex", None)
+    if lock is None:
+        return list(manager.loggerDict.items())
+    with lock:
+        return list(manager.loggerDict.items())
+
+
 def _attach_quiet_filters() -> None:
     """Attach drop filters to all silenced loggers and currently registered handlers (caller holds _QUIET_LOCK)."""
-    names = {name for name in (*logging.Logger.manager.loggerDict, *_SILENCED, *_LAZY_SILENCED)
-             if _is_silenced(name)}
+    registered = _registered_loggers()
+    names = {name for name, _ in registered} | set(_SILENCED) | set(_LAZY_SILENCED)
     for name in sorted(names):
+        if not _is_silenced(name):
+            continue
         logger = (_ORIGINAL_GET_LOGGER or logging.Logger.manager.getLogger)(name)
         if _QUIET_DROP not in logger.filters:
             logger.addFilter(_QUIET_DROP)
         _QUIET_LOGGERS.add(logger)
-    for candidate in (logging.getLogger(), *(v for v in logging.Logger.manager.loggerDict.values()
-                                             if isinstance(v, logging.Logger))):
+    for candidate in (logging.getLogger(),
+                      *(logger for _, logger in registered if isinstance(logger, logging.Logger))):
         for handler in getattr(candidate, "handlers", ()):
             if _QUIET_PREFIX_DROP not in handler.filters:
                 handler.addFilter(_QUIET_PREFIX_DROP)
             _QUIET_HANDLERS.add(handler)
+
+
+def _leave_quiet() -> None:
+    """One context leaving. The last one out puts logging back as it was (caller holds _QUIET_LOCK)."""
+    global _QUIET_DEPTH, _ORIGINAL_GET_LOGGER
+    _QUIET_DEPTH = max(0, _QUIET_DEPTH - 1)
+    if _QUIET_DEPTH > 0:
+        return
+    if _ORIGINAL_GET_LOGGER is not None:
+        logging.Logger.manager.getLogger = _ORIGINAL_GET_LOGGER  # type: ignore[method-assign]
+        _ORIGINAL_GET_LOGGER = None
+    for handler in list(_QUIET_HANDLERS):
+        handler.removeFilter(_QUIET_PREFIX_DROP)
+    _QUIET_HANDLERS.clear()
+    for logger in list(_QUIET_LOGGERS):
+        logger.removeFilter(_QUIET_DROP)
+    _QUIET_LOGGERS.clear()
 
 
 @contextlib.contextmanager
@@ -178,11 +233,13 @@ def quiet() -> Iterator[None]:
     reach — including child loggers created lazily on the first connection in a cold process.
 
     Reentrant and concurrency-safe: overlapping contexts share one manager wrapper and restore
-    the original ``getLogger`` and filters only when the last active context exits.
+    the original ``getLogger`` and filters only when the last active context exits. An entry
+    that fails part-way takes back what it installed, so nothing is left behind by it.
     """
     global _QUIET_DEPTH, _ORIGINAL_GET_LOGGER
     with _QUIET_LOCK:
-        if _QUIET_DEPTH == 0:
+        _QUIET_DEPTH += 1
+        if _QUIET_DEPTH == 1:
             _ORIGINAL_GET_LOGGER = logging.Logger.manager.getLogger
             base_get_logger = _ORIGINAL_GET_LOGGER
 
@@ -197,23 +254,16 @@ def quiet() -> Iterator[None]:
                 return logger
 
             logging.Logger.manager.getLogger = tracked_get_logger  # type: ignore[method-assign]
-        _QUIET_DEPTH += 1
-        _attach_quiet_filters()
+        try:
+            _attach_quiet_filters()
+        except BaseException:
+            _leave_quiet()
+            raise
     try:
         yield
     finally:
         with _QUIET_LOCK:
-            _QUIET_DEPTH = max(0, _QUIET_DEPTH - 1)
-            if _QUIET_DEPTH == 0:
-                if _ORIGINAL_GET_LOGGER is not None:
-                    logging.Logger.manager.getLogger = _ORIGINAL_GET_LOGGER  # type: ignore[method-assign]
-                    _ORIGINAL_GET_LOGGER = None
-                for handler in list(_QUIET_HANDLERS):
-                    handler.removeFilter(_QUIET_PREFIX_DROP)
-                _QUIET_HANDLERS.clear()
-                for logger in list(_QUIET_LOGGERS):
-                    logger.removeFilter(_QUIET_DROP)
-                _QUIET_LOGGERS.clear()
+            _leave_quiet()
 
 
 def tool_capabilities(name: str) -> list[str]:
@@ -265,9 +315,10 @@ def _plain(value: Any) -> bool:
             and not sanitize.secret_like(value))
 
 
-async def _tools(read: Any, write: Any, deadline: float) -> dict[str, Any]:
+async def _tools(read: Any, write: Any, deadline: float, budget: _Budget) -> dict[str, Any]:
     """List the tools of one connected session. Only this request and ``initialize`` are sent."""
-    async with ClientSession(read, write, read_timeout_seconds=max(0.1, deadline - time.monotonic())) as session:
+    wait = max(0.1, deadline - time.monotonic()) + CLIENT_TIMEOUT_SLACK
+    async with ClientSession(read, write, read_timeout_seconds=wait) as session:
         initialized = await session.initialize()
         tools: list[dict[str, Any]] = []
         basis: dict[str, str] = {}
@@ -276,7 +327,7 @@ async def _tools(read: Any, write: Any, deadline: float) -> dict[str, Any]:
             page = await session.list_tools(params=types.PaginatedRequestParams(cursor=cursor) if cursor else None)
             for tool in page.tools:
                 if len(tools) >= MAX_TOOLS:
-                    truncated = True
+                    truncated = budget.exhausted = True
                     break
                 tools.append(_describe_tool(tool))
                 for capability in tool_capabilities(tool.name):
@@ -286,7 +337,7 @@ async def _tools(read: Any, write: Any, deadline: float) -> dict[str, Any]:
             if not cursor:
                 break
             if pages >= MAX_PAGES:
-                truncated = True
+                truncated = budget.exhausted = True
                 break
         information = _field(initialized, "server_info", "serverInfo")
         return {
@@ -307,12 +358,15 @@ def _timeout(deadline: float) -> httpx2.Timeout:
 
 
 class _Attempt:
-    """One try at one server over one transport: the client, and what the server answered."""
+    """One try at one server over one transport: the client, what the server answered, and the
+    budget every attempt of that server shares."""
 
-    def __init__(self, url: str, headers: dict[str, str], deadline: float, transport: str):
+    def __init__(self, url: str, headers: dict[str, str], deadline: float, transport: str,
+                 budget: _Budget):
         self._url, self._deadline, self._transport_name = url, deadline, transport
         self._headers = headers
-        self.wire = _Transport()
+        self._budget = budget
+        self.wire = _Transport(budget=budget)
 
     def _client(self, headers: dict[str, str]) -> httpx2.AsyncClient:
         """A client with the approved headers and nothing from the environment: no proxy, no
@@ -324,7 +378,7 @@ class _Attempt:
         if self._transport_name == "http":
             async with (self._client(self._headers) as client,
                         streamable_http_client(self._url, http_client=client) as (read, write)):
-                return await _tools(read, write, self._deadline)
+                return await _tools(read, write, self._deadline, self._budget)
 
         def factory(headers: dict[str, str] | None = None, timeout: httpx2.Timeout | None = None,
                     auth: httpx2.Auth | None = None) -> httpx2.AsyncClient:
@@ -333,15 +387,22 @@ class _Attempt:
             return self._client({**self._headers, **(headers or {})})
 
         async with sse_client(self._url, timeout=CONNECT_TIMEOUT,
-                              sse_read_timeout=max(0.1, self._deadline - time.monotonic()),
+                              sse_read_timeout=max(0.1, self._deadline - time.monotonic()) + CLIENT_TIMEOUT_SLACK,
                               httpx_client_factory=factory) as (read, write):
-            return await _tools(read, write, self._deadline)
+            return await _tools(read, write, self._deadline, self._budget)
 
 
 def _leaves(error: BaseException) -> list[BaseException]:
     if isinstance(error, BaseExceptionGroup):
         return [leaf for part in error.exceptions for leaf in _leaves(part)]
     return [error]
+
+
+def _is_timeout(leaf: BaseException) -> bool:
+    """A time limit that ended something: the probe's own deadline, or the client library's wait
+    for an answer, which is that deadline again in its words."""
+    return isinstance(leaf, httpx2.TimeoutException | TimeoutError) or (
+        isinstance(leaf, MCPError) and leaf.error.code == getattr(MCPError, "REQUEST_TIMEOUT", -32001))
 
 
 def _classify(error: BaseException, status: int = 0) -> str:
@@ -356,10 +417,7 @@ def _classify(error: BaseException, status: int = 0) -> str:
     for leaf in _leaves(error):
         if isinstance(leaf, httpx2.HTTPStatusError):
             return f"http-status-{leaf.response.status_code}"
-        if isinstance(leaf, httpx2.TimeoutException | TimeoutError):
-            return "timeout"
-        if isinstance(leaf, MCPError) and leaf.error.code == getattr(MCPError, "REQUEST_TIMEOUT", -32001):
-            # The client library's own wait for an answer ended first: the same timeout, in its words.
+        if _is_timeout(leaf):
             return "timeout"
         if isinstance(leaf, httpx2.TransportError | OSError):
             return "connection-failed"
@@ -377,23 +435,28 @@ async def probe_remote(transports: tuple[str, ...], url: str, headers: dict[str,
     """
     deadline = time.monotonic() + TOTAL_TIMEOUT
     failure: str | None = None
-    budget_exhausted = False
+    budget = _Budget()
     with quiet():
         for transport in transports:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                budget_exhausted = True
+                budget.exhausted = True
                 failure = failure if failure is not None else "timeout"
                 break
-            attempt = _Attempt(url, headers, deadline, transport)
+            attempt = _Attempt(url, headers, deadline, transport, budget)
+            limit = asyncio.timeout(remaining)
             try:
-                result = await asyncio.wait_for(attempt.run(), remaining)
-                result["budget_exhausted"] = budget_exhausted
+                async with limit:
+                    result = await attempt.run()
+                result["budget_exhausted"] = budget.exhausted
                 return result
             except Exception as error:  # Reported by class; the server's answer is never echoed.
+                # Marked here, where the deadline is: the reason reported may be a status the
+                # server answered with before it, and what the client library passes up says
+                # nothing about a time limit.
+                if limit.expired() or any(_is_timeout(leaf) for leaf in _leaves(error)):
+                    budget.exhausted = True
                 found = _classify(error, attempt.wire.worst_status)
-                if found in ("response-too-large", "timeout"):
-                    budget_exhausted = True
                 if failure is None or (failure == "protocol-error" and found != "protocol-error"):
                     failure = found
-    return {"status": "failed", "reason": failure or "no-transport", "budget_exhausted": budget_exhausted}
+    return {"status": "failed", "reason": failure or "no-transport", "budget_exhausted": budget.exhausted}

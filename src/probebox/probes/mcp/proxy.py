@@ -596,8 +596,46 @@ class UpstreamMCPClient:
             raise teardown_error
 
 
+class UpstreamTeardownError(RuntimeError):
+    """An upstream MCP session was not confirmed to have exited.
+
+    What went wrong is left on ``__cause__`` and never repeated here: it may name a command, a
+    path or a header. This class and its messages are all that reaches a caller, an exit status
+    or a client."""
+
+
+def _teardown_unconfirmed(count: int) -> UpstreamTeardownError:
+    return UpstreamTeardownError(
+        f"{count} upstream MCP session(s) could not be confirmed to have exited; none of them is "
+        "replaced or reused"
+    )
+
+
+def _teardown_refused() -> UpstreamTeardownError:
+    return UpstreamTeardownError(
+        "the upstream MCP session is closing or was not confirmed to have exited; no replacement "
+        "is made for it"
+    )
+
+
+class _Closing:
+    """A teardown in flight. A second request to close the same session waits for ``done`` and
+    takes ``error`` as its own result, rather than reporting a success it cannot know."""
+
+    def __init__(self) -> None:
+        self.done = asyncio.Event()
+        self.error: UpstreamTeardownError | None = None
+
+
 class _UpstreamSessionPool:
-    """Isolates upstream MCP connections/subprocesses per `(downstream_identity, downstream_session)`."""
+    """Isolates upstream MCP connections/subprocesses per `(downstream_identity, downstream_session)`.
+
+    A session that is being closed, or whose exit could not be confirmed, is remembered under its
+    key for the life of the pool. Its key is never handed a new client, and while it is not known
+    to have exited it keeps its place in ``max_sessions``. ``close_all()`` raises again on every
+    call while any such session exists, so a later close never reports a clean shutdown over a
+    failure an earlier one saw.
+    """
 
     def __init__(
         self,
@@ -612,27 +650,58 @@ class _UpstreamSessionPool:
         self._on_session_reset = on_session_reset
         self._max_sessions = max_sessions
         self._clients: dict[tuple[str, str], UpstreamMCPClient] = {}
+        self._closing: dict[tuple[str, str], _Closing] = {}
+        self._unconfirmed: dict[tuple[str, str], UpstreamTeardownError] = {}
         self._lock = asyncio.Lock()
+
+    async def _close(self, key: tuple[str, str], client: UpstreamMCPClient, closing: _Closing) -> None:
+        """Tear one client down and settle its record: a failure is kept under the key and raised
+        as the fixed class. A close that is cancelled leaves the session unconfirmed as well."""
+        try:
+            await client.close()
+        except BaseException as exc:
+            closing.error = _teardown_unconfirmed(1)
+            closing.error.__cause__ = exc
+            self._unconfirmed[key] = closing.error
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+            raise closing.error from exc
+        finally:
+            closing.done.set()
+
+    async def _retire(self, key: tuple[str, str], client: UpstreamMCPClient) -> None:
+        """Take one live client out of the pool and confirm that it has exited. The caller holds
+        the lock, so nothing is handed out in between."""
+        self._clients.pop(key, None)
+        closing = self._closing[key] = _Closing()
+        try:
+            await self._close(key, client, closing)
+        finally:
+            self._closing.pop(key, None)
 
     async def get_client(self, identity: str, session_key: str) -> UpstreamMCPClient:
         key = (identity, session_key)
         evicted_key: tuple[str, str] | None = None
-        evicted_client: UpstreamMCPClient | None = None
         replaced_stale = False
         async with self._lock:
+            if key in self._closing or key in self._unconfirmed:
+                raise _teardown_refused()
             existing = self._clients.get(key)
             if existing is not None and existing.connected:
                 return existing
             if existing is not None:
-                self._clients.pop(key, None)
                 # Confirm old process tree exited before handing off a replacement session.
-                await existing.close()
+                await self._retire(key, existing)
                 replaced_stale = True
-            if len(self._clients) >= self._max_sessions:
+            if len(self._clients) + len(self._closing) + len(self._unconfirmed) >= self._max_sessions:
+                if not self._clients:
+                    raise UpstreamTeardownError(
+                        "every upstream MCP session slot is held by a session that is still closing "
+                        "or was not confirmed to have exited; no new upstream session is started"
+                    )
                 evicted_key = next(iter(self._clients))
-                evicted_client = self._clients.pop(evicted_key)
                 # Confirm evicted process tree exited before creating a new upstream session.
-                await evicted_client.close()
+                await self._retire(evicted_key, self._clients[evicted_key])
 
             async def _notify_cb(k: tuple[str, str] = key) -> None:
                 if self._on_tools_list_changed is not None:
@@ -652,34 +721,51 @@ class _UpstreamSessionPool:
         key = (identity, session_key)
         async with self._lock:
             client = self._clients.pop(key, None)
+            closing = self._closing.get(key)
+            if client is not None:
+                closing = self._closing[key] = _Closing()
         try:
             if client is not None:
-                await client.close()
+                try:
+                    await self._close(key, client, closing)
+                finally:
+                    async with self._lock:
+                        self._closing.pop(key, None)
+            elif closing is not None:
+                await closing.done.wait()
+                if closing.error is not None:
+                    raise closing.error
+            elif key in self._unconfirmed:
+                raise _teardown_unconfirmed(1)  # A later close never confirms what an earlier one could not.
         finally:
             if self._on_session_reset is not None:
                 await self._on_session_reset(key)
 
     async def close_all(self) -> None:
         async with self._lock:
-            items = list(self._clients.items())
+            items = [(key, client, _Closing()) for key, client in self._clients.items()]
             self._clients.clear()
-        errors: list[BaseException] = []
-        for key, client in items:
+            self._closing.update({key: closing for key, _, closing in items})
+        for key, client, closing in items:
             try:
-                await client.close()
-            except BaseException as exc:
-                errors.append(exc)
+                await self._close(key, client, closing)
+            except UpstreamTeardownError:
+                pass  # Kept under its key, and raised below with every other such session.
             finally:
+                async with self._lock:
+                    self._closing.pop(key, None)
                 if self._on_session_reset is not None:
                     with contextlib.suppress(Exception):
                         await self._on_session_reset(key)
-        if len(errors) == 1:
-            raise errors[0]
-        if errors:
-            raise RuntimeError(
-                f"{len(errors)} upstream session(s) failed to confirm teardown: "
-                + "; ".join(str(exc) for exc in errors)
-            ) from errors[0]
+        # A close that ``close_session()`` or ``get_client()`` began elsewhere may still be running.
+        async with self._lock:
+            pending = list(self._closing.values())
+        for closing in pending:
+            await closing.done.wait()
+        async with self._lock:
+            unconfirmed = dict(self._unconfirmed)
+        if unconfirmed:
+            raise _teardown_unconfirmed(len(unconfirmed)) from next(iter(unconfirmed.values())).__cause__
 
 
 class _ProxyToolNotifier:

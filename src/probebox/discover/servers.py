@@ -19,6 +19,11 @@ from probebox.discover.configs import Entry, command_of, is_usable, server_name,
 
 CAPABILITIES = ("file_read", "file_write", "network", "command")
 REMOTE = frozenset({"http", "sse", "remote"})
+# One finding repeats at most this many server names, and at most this many of one server's
+# credential locations. Past that it says how many are left out, and still counts them all, so
+# what a report holds of one finding does not grow with the configuration it describes.
+MAX_LISTED_SERVERS = 16
+MAX_LISTED_CREDENTIALS = 16
 
 # What well-known server packages let an agent do. Keyed by npm ``scope/name`` or by the Python
 # distribution name, lowercased; unscoped names are aliases of the same servers.
@@ -266,10 +271,13 @@ def config_findings(view: dict[str, Any]) -> list[Finding]:
     inline += [f"header:{key}=<value of a credential-named header>" for key, kind in view["headers"].items()
                if kind == "literal" and _is_credential_named(key)]
     if inline:
+        shown, omitted = inline[:MAX_LISTED_CREDENTIALS], inline[MAX_LISTED_CREDENTIALS:]
         findings.append(_finding(
             "discover/inline-credential", "A credential is stored in the MCP configuration itself",
             f"Server '{name}' takes credentials from values written into its configuration rather than "
-            "from variables named for the purpose.", view, inline, severity="medium", kind="config-values"))
+            "from variables named for the purpose.", view,
+            shown if not omitted else [f"credentials={len(inline)}", *shown, f"credentials_omitted={len(omitted)}"],
+            severity="medium", kind="config-values"))
     if launch.get("shell"):
         findings.append(_finding(
             "discover/shell-command", "MCP server is started through a shell command string",
@@ -304,14 +312,23 @@ def config_findings(view: dict[str, Any]) -> list[Finding]:
 
 
 def project_scoped(source: str, client: str, names: list[str]) -> Finding:
-    """One finding for a project-scoped configuration file, naming what it would start."""
+    """One finding for a project-scoped configuration file, naming what it would start.
+
+    At most ``MAX_LISTED_SERVERS`` of the names are written into the finding. Its evidence still
+    says how many servers there are and how many names were left out.
+    """
+    shown = names[:MAX_LISTED_SERVERS]
+    omitted = len(names) - len(shown)
+    evidence = [f"client={client}", f"servers={len(names)}"]
+    if omitted:
+        evidence.append(f"servers_omitted={omitted}")
     return Finding(
         finding_id=make_finding_id("discover_config", "discover/project-scoped-server", source),
         rule_id="discover/project-scoped-server", source="discover_config", evidence_level="clue",
         severity="low", title=RULES["discover/project-scoped-server"][0],
         summary=f"'{source}' belongs to the project and starts servers for whoever opens it: "
-                f"{', '.join(names)}.",
+                f"{', '.join(shown)}" + (f", and {omitted} more" if omitted else "") + ".",
         channel="static", location=FindingLocation(kind="config", path=source),
-        evidence=[f"client={client}", f"servers={len(names)}"],
-        metadata={"client": client, "scope": "project", "servers": names},
+        evidence=evidence,
+        metadata={"client": client, "scope": "project", "servers": shown, "servers_omitted": omitted},
     )
