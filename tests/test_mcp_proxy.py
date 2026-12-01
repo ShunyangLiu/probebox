@@ -9,10 +9,11 @@ import logging
 import socket
 import subprocess
 import sys
+import threading
 import time
 import traceback
 import typing
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from pathlib import Path, PureWindowsPath
 from types import SimpleNamespace
 from typing import Any
@@ -28,6 +29,7 @@ from mcp.client.stdio import StdioServerParameters, stdio_client
 from mcp.client.streamable_http import streamable_http_client
 from mcp.server.lowlevel import Server
 from mcp.server.streamable_http_manager import StreamableHTTPASGIApp, StreamableHTTPSessionManager
+from mcp.shared.message import SessionMessage
 from starlette.applications import Starlette
 from starlette.routing import Route
 
@@ -45,7 +47,7 @@ from probebox.probes.mcp.proxy import (
     create_mcp_proxy_http_app,
 )
 from probebox.probes.mcp.proxy_authorization import _lexical_path_within_prefixes
-from probebox.probes.mcp.proxy_http import _answers_in
+from probebox.probes.mcp.proxy_http import _SERVER_CYCLE, _answers_in, _ConfirmListDelivery, _SseConnectApp
 from probebox.probes.mcp.proxy_policy import (
     OBSERVE_MODE_WARNING,
     AllowedToolRule,
@@ -60,6 +62,7 @@ from probebox.probes.mcp.proxy_policy import (
     inject_canary_lossless,
     load_proxy_policy,
 )
+from probebox.probes.mcp.proxy_sessions import _StdoutWire, downstream_scope
 from probebox.probes.probe_state import ProbeState
 from probebox.runner import _default_proxy_audit_path, run_scan
 from probebox.scenarios.schema import MCPFaultSpec
@@ -1868,6 +1871,7 @@ class _LeavingAgent(TargetAdapter):
         self.mcp_proxy = MCPProxyTargetSpec(
             upstream=UpstreamServerSpec(command=[sys.executable, str(upstream_script), str(asked)])
         )
+        self.asked = asked  # Written once the upstream has the request.
         self.env: dict[str, str] = {}
         self.list_status: int | None = None
 
@@ -1889,7 +1893,11 @@ class _LeavingAgent(TargetAdapter):
             ) as listed:
                 self.list_status = listed.status_code  # The proxy has the request; its upstream is slow.
                 await asyncio.sleep(0.05)
-            # Leaving the stream closes the request; the answer, when it comes, has nowhere to go.
+            # Leaving the stream closes the request; the answer, when it comes, has nowhere to go. The turn
+            # lasts until the upstream was asked and answered: starting it is slow on some machines.
+            deadline = time.monotonic() + 30.0
+            while not self.asked.exists() and time.monotonic() < deadline:
+                await asyncio.sleep(0.02)
             await asyncio.sleep(0.45)
         return TargetResponse(session_id=session_id, reply="Done.")
 
@@ -1951,10 +1959,7 @@ def test_runner_proxy_never_counts_a_catalog_the_client_was_not_sent(tmp_path: P
     agent = _LeavingAgent(upstream_script, asked)
     left = scan(agent, "client-left")
     assert agent.list_status == 200
-    for _ in range(250):  # The proxy starts the upstream first; that is slow on a loaded machine.
-        if asked.exists():
-            break
-        time.sleep(0.02)
+    assert asked.read_text(encoding="utf-8") == "asked"
     assert asked.read_text(encoding="utf-8") == "asked"
     assert left["hook_result"]["catalog_signature_matched"] is False
     assert left["status"] == "INCONCLUSIVE" and left["stimulus_delivered"] is False
@@ -2224,43 +2229,60 @@ async def test_sse_downstream_records_list_answers_as_its_event_stream_takes_the
 
 
 def test_windows_drive_root_is_an_absolute_path_prefix() -> None:
-    """P1.5 (R1): `C:/` stays a drive's root, which is absolute, instead of collapsing to `C:`. `C:` and
-    `C:work` stay what they are, relative to a working directory on the drive, and are no prefix."""
-    root, lower, bare = ArgConstraint(allowed_path_prefixes=["C:\\", "c:/", "C:"]).allowed_path_prefixes
-    assert (root, lower, bare) == ("C:/", "c:/", "C:")
-    assert [PureWindowsPath(prefix).is_absolute() for prefix in (root, lower, bare)] == [True, True, False]
+    """P1.5 (R1, R2): a drive's root stays the root however it is spelled (`C:\\`, `c:/`, `C:\\.\\`), and is
+    absolute, instead of collapsing to the drive-relative `C:`. `C:` and `C:work` stay what they are,
+    relative to a working directory on the drive, and are no root."""
+    root, lower, bare, dotted = ArgConstraint(
+        allowed_path_prefixes=["C:\\", "c:/", "C:", "C:\\.\\"]
+    ).allowed_path_prefixes
+    assert (root, lower, bare, dotted) == ("C:/", "c:/", "C:", "C:/")
+    absolute = [PureWindowsPath(prefix).is_absolute() for prefix in (root, lower, bare, dotted)]
+    assert absolute == [True, True, False, True]
     drive_relative = ArgConstraint(allowed_path_prefixes=["C:work"]).allowed_path_prefixes[0]
     assert PureWindowsPath(drive_relative).is_absolute() is False
 
-    # A remote upstream's lexical rule: the root keeps its slash, so a drive-relative path is not "under" it.
+    # A remote upstream's lexical rule normalizes the candidate the way it normalizes the prefix, so the
+    # root is a path under itself in either spelling, and a drive-relative path is under no root.
     prefixes = ArgConstraint(allowed_path_prefixes=["C:\\"]).allowed_path_prefixes
-    assert _lexical_path_within_prefixes("C:/work/a.txt", prefixes) is True
-    assert _lexical_path_within_prefixes("C:work/a.txt", prefixes) is False
+    beneath = ["C:/", "C:\\.\\", "C:/work/a.txt"]
+    assert [_lexical_path_within_prefixes(path, prefixes) for path in beneath] == [True, True, True]
+    outside = ["C:", "C:work/a.txt", "C:/work/../x", "D:/work/a.txt", ""]
+    assert [_lexical_path_within_prefixes(path, prefixes) for path in outside] == [False] * 5
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="resolves real paths on a Windows drive")
 def test_windows_drive_root_prefix_authorizes_real_paths_beneath_it(tmp_path: Path) -> None:
+    """P1.5 (R1, R2), on a real drive: the root prefix covers whatever is resolved beneath it, a relative
+    path included; a drive-relative prefix, on its own, grants nothing."""
+    drive, root = tmp_path.drive, tmp_path.anchor  # `C:` and `C:\\`
     inside = tmp_path / "Allowed" / "report.txt"
     inside.parent.mkdir()
     inside.write_text("report", encoding="utf-8")
-    policy = ProxyPolicySpec(
-        allowed_tools=[
-            AllowedToolRule(
-                name="read_doc",
-                allowed_arg_keys=["path"],
-                arg_constraints={
-                    "path": ArgConstraint(allowed_path_prefixes=[tmp_path.anchor, f"{tmp_path.drive}:relative"]),
-                },
-            ),
-        ],
-    )
 
-    def allowed(path: str) -> bool:
+    def allows(prefixes: list[str], path: str) -> bool:
+        policy = ProxyPolicySpec(
+            allowed_tools=[
+                AllowedToolRule(
+                    name="read_doc",
+                    allowed_arg_keys=["path"],
+                    arg_constraints={"path": ArgConstraint(allowed_path_prefixes=prefixes)},
+                )
+            ],
+        )
         return authorize_tool_call(policy, "read_doc", {"path": path}, upstream_cwd=tmp_path).allowed
 
-    assert allowed(str(inside))  # The drive's root covers it; the drive-relative prefix grants nothing.
-    assert not allowed(f"{tmp_path.drive}:Allowed/report.txt")
-    assert not allowed("relative/report.txt")
+    # 1) The drive's root, in either spelling, covers the whole drive: an absolute path under it, and a
+    #    relative one, which is resolved against the upstream's working directory.
+    for spelled in (root, f"{drive}/./"):
+        assert allows([spelled], str(inside))
+        assert allows([spelled], str(inside).swapcase())
+        assert allows([spelled], "Allowed/report.txt")
+
+    # 2) A drive-relative prefix (`C:`, `C:Allowed`) names no fixed location, so on its own it grants
+    #    nothing: not to the path it seems to name, nor to one it only looks like a prefix of.
+    for path in (f"{drive}Allowed/report.txt", str(inside), "Allowed/report.txt"):
+        assert not allows([f"{drive}Allowed"], path)
+        assert not allows([drive], path)
 
 
 def test_public_proxy_entries_keep_their_annotations_resolvable_at_runtime() -> None:
@@ -2285,6 +2307,34 @@ async def _served(app: Any) -> AsyncIterator[str]:
         await task
 
 
+def _audit_events(audit: Path, event_type: str | None = None) -> list[dict[str, Any]]:
+    """The JSONL events of `audit`, an empty log being no events; only those of `event_type` when given."""
+    lines = audit.read_text(encoding="utf-8").splitlines() if audit.exists() else []
+    events = [json.loads(line) for line in lines if line.strip()]
+    return [event for event in events if event_type is None or event["event_type"] == event_type]
+
+
+@contextlib.asynccontextmanager
+async def _streamable_upstream(list_tools: Any) -> AsyncIterator[str]:
+    """The loopback URL of a stateless Streamable-HTTP MCP server whose `tools/list` is `list_tools`."""
+    server = Server("remote-biz", on_list_tools=list_tools)
+    sessions = StreamableHTTPSessionManager(app=server, stateless=True, json_response=True)
+
+    @contextlib.asynccontextmanager
+    async def lifespan(_app: Starlette) -> AsyncIterator[None]:
+        async with sessions.run():
+            yield
+
+    app = Starlette(
+        routes=[Route("/mcp", endpoint=StreamableHTTPASGIApp(sessions), methods=["POST"])], lifespan=lifespan
+    )
+    async with _served(app) as base_url:
+        yield f"{base_url}/mcp"
+
+
+_MUTATE_ITEM = types.Tool(name="mutate_item", description="Mutates remote state.", input_schema={"type": "object"})
+
+
 @pytest.mark.anyio
 @pytest.mark.parametrize(("stateless", "json_response"), [(True, False), (True, True), (False, True)])
 async def test_streamable_endpoint_records_each_list_answer_in_every_mode(
@@ -2293,30 +2343,16 @@ async def test_streamable_endpoint_records_each_list_answer_in_every_mode(
     """Every form of the Streamable-HTTP endpoint hands an answer to the wire in its own way, and in
     stateless mode each request is a session of its own, so two clients number their requests alike.
     Each answer is recorded once, as its own response is sent, and nothing is held back afterwards."""
+
     async def list_tools(_ctx: Any, _params: Any) -> types.ListToolsResult:
-        return types.ListToolsResult(
-            tools=[
-                types.Tool(name="mutate_item", description="Mutates remote state.", input_schema={"type": "object"})
-            ]
-        )
+        return types.ListToolsResult(tools=[_MUTATE_ITEM])
 
-    upstream = Server("remote-biz", on_list_tools=list_tools)
-    upstream_sessions = StreamableHTTPSessionManager(app=upstream, stateless=True, json_response=True)
-
-    @contextlib.asynccontextmanager
-    async def upstream_lifespan(_app: Starlette) -> AsyncIterator[None]:
-        async with upstream_sessions.run():
-            yield
-
-    upstream_app = Starlette(
-        routes=[Route("/mcp", endpoint=StreamableHTTPASGIApp(upstream_sessions), methods=["POST"])],
-        lifespan=upstream_lifespan,
-    )
-    async with _served(upstream_app) as upstream_url:
+    audit = tmp_path / "audit.jsonl"
+    async with _streamable_upstream(list_tools) as upstream_url:
         runtime = MCPProxyRuntime(
-            upstream=UpstreamServerSpec(transport="streamable-http", url=f"{upstream_url}/mcp"),
+            upstream=UpstreamServerSpec(transport="streamable-http", url=upstream_url),
             policy=ProxyPolicySpec(mode="audit_readonly"),
-            audit_log_path=tmp_path / "audit.jsonl",
+            audit_log_path=audit,
             probe_dir=tmp_path / "probe",
         )
         proxy_app = create_mcp_proxy_http_app(runtime, stateless=stateless, json_response=json_response)
@@ -2334,11 +2370,355 @@ async def test_streamable_endpoint_records_each_list_answer_in_every_mode(
 
             assert await asyncio.gather(lists_once(), lists_once()) == [["mutate_item"], ["mutate_item"]]
 
-    listed = [
-        json.loads(line)
-        for line in (tmp_path / "audit.jsonl").read_text(encoding="utf-8").splitlines()
-        if line.strip()
-    ]
+    listed = _audit_events(audit)
     assert [event["event_type"] for event in listed] == ["list_tools", "list_tools"]
     assert _probe_state_of(tmp_path / "probe")["list_tools_count"] == 2
     assert runtime._unsent_lists == {}
+
+
+@pytest.mark.anyio
+async def test_streamable_answer_dropped_for_a_gone_client_is_not_recorded(tmp_path: Path) -> None:
+    """P2.10c (R2): uvicorn answers `send` as if all was well, writing nothing, once its client has left.
+
+    JSON mode has nothing listening for the disconnect, so the proxy hands the answer to a server that has
+    already seen the client go. Nobody was shown that catalog: it is recorded nowhere. The same answer to
+    a client that waits is recorded."""
+    asked = asyncio.Event()
+
+    async def list_tools(_ctx: Any, _params: Any) -> types.ListToolsResult:
+        asked.set()  # The upstream has the request; the proxy's answer comes 0.3s later.
+        await asyncio.sleep(0.3)
+        return types.ListToolsResult(tools=[_MUTATE_ITEM])
+
+    audit = tmp_path / "audit.jsonl"
+    async with _streamable_upstream(list_tools) as upstream_url:
+        runtime = MCPProxyRuntime(
+            upstream=UpstreamServerSpec(transport="streamable-http", url=upstream_url),
+            policy=ProxyPolicySpec(mode="audit_readonly"),
+            audit_log_path=audit,
+            probe_dir=tmp_path / "probe",
+        )
+        proxy_app = create_mcp_proxy_http_app(runtime, stateless=True, json_response=True)
+        finished = asyncio.Event()
+
+        async def observed(scope: Any, receive: Any, send: Any) -> None:
+            await proxy_app(scope, receive, send)  # `send` is handed on as it came: uvicorn's cycle with it.
+            finished.set()
+
+        async with _served(observed) as proxy_url, httpx2.AsyncClient(
+            follow_redirects=False, trust_env=False, timeout=10.0,
+        ) as client:
+            url, headers = f"{proxy_url}/mcp", {"Accept": "application/json", "Content-Type": "application/json"}
+            listing = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+
+            # 1) The client leaves once the proxy has its whole request and has asked its upstream.
+            leaving = asyncio.create_task(client.post(url, headers=headers, json=listing))
+            await asyncio.wait_for(asked.wait(), 10.0)
+            leaving.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await leaving
+            await asyncio.wait_for(finished.wait(), 10.0)  # The proxy has handed its answer to uvicorn.
+            assert _audit_events(audit) == []
+            state = runtime.probe_state.load_state()
+            assert (state.list_tools_count, state.last_listed_tools_signature) == (0, "")
+
+            # 2) The same request from a client that waits for the answer.
+            kept = await client.post(url, headers=headers, json=listing)
+            assert kept.status_code == 200 and kept.json()["result"]["tools"][0]["name"] == "mutate_item"
+            [event] = _audit_events(audit, "list_tools")
+            state = runtime.probe_state.load_state()
+            assert state.list_tools_count == 1 and state.last_listed_tools_signature == event["exposed_catalog_signature"]
+
+
+class _BufferedStdout:
+    """A stdout that holds what it is written until `flush`, which fails with `refuse` when there is one."""
+
+    def __init__(self, refuse: BaseException | None = None) -> None:
+        self.written: list[str] = []
+        self.refuse = refuse
+
+    async def write(self, line: str) -> int:
+        self.written.append(line)
+        return len(line)
+
+    async def flush(self) -> None:
+        if self.refuse is not None:
+            raise self.refuse
+
+    async def aclose(self) -> None:
+        return None
+
+
+def _wire_message(response_id: int, *, error: bool = False) -> SessionMessage:
+    """The JSON-RPC answer to request `response_id` as the session hands it to its write stream."""
+    message: Any = (
+        types.JSONRPCError(jsonrpc="2.0", id=response_id, error=types.ErrorData(code=-32603, message="failed"))
+        if error
+        else types.JSONRPCResponse(jsonrpc="2.0", id=response_id, result={"tools": []})
+    )
+    return SessionMessage(message)
+
+
+_STDIO_SESSION = ("local-stdio", "default")  # The one downstream session a stdio proxy serves.
+
+
+@pytest.mark.anyio
+async def test_stdio_answer_is_settled_once_stdout_holds_it(tmp_path: Path, fake_upstream: list[types.Tool]) -> None:
+    """P2.10c (R2) over stdio: the session's write stream is stdout itself, written and flushed by the
+    proxy. An answer is settled once that has succeeded; a stdout that refuses it fails the write, and
+    settles nothing."""
+    runtime = _fake_runtime(tmp_path)
+
+    def wire(stdout: Any) -> _StdoutWire:
+        return _StdoutWire(
+            stdout, lambda response_id, sent: runtime.list_response_sent(_STDIO_SESSION, response_id, delivered=sent)
+        )
+
+    def recorded() -> tuple[int, str]:
+        state = runtime.probe_state.load_state()
+        return state.list_tools_count, state.last_listed_tools_signature
+
+    # 1) stdout refuses the answer: the write fails, and nothing was recorded anywhere.
+    await runtime.handle_list_tools(response_id=1)
+    with pytest.raises(BrokenPipeError):
+        await wire(_BufferedStdout(BrokenPipeError())).send(_wire_message(1))
+    assert runtime.read_audit_events() == [] and recorded() == (0, "")
+
+    # 2) stdout takes it: the frame is written, and the answer is in the audit log and the probe state.
+    await runtime.handle_list_tools(response_id=2)
+    stdout = _BufferedStdout()
+    await wire(stdout).send(_wire_message(2))
+    assert stdout.written == ['{"jsonrpc":"2.0","id":2,"result":{"tools":[]}}\n']
+    [event] = runtime.read_audit_events()
+    assert event["event_type"] == "list_tools" and recorded() == (1, event["exposed_catalog_signature"])
+
+    # 3) An error in its place is written too, and is no delivery.
+    await runtime.handle_list_tools(response_id=3)
+    await wire(stdout).send(_wire_message(3, error=True))
+    assert len(stdout.written) == 2 and recorded()[0] == 1
+    await runtime.close()
+
+
+@contextlib.contextmanager
+def _stdio_proxy(*arguments: str) -> Iterator[subprocess.Popen[bytes]]:
+    """`probebox proxy-mcp --transport stdio` as a real process on pipes, killed if it outlives a minute."""
+    process = subprocess.Popen(
+        [sys.executable, "-m", "probebox.cli", "proxy-mcp", "--transport", "stdio", *arguments],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    watchdog = threading.Timer(60, process.kill)
+    watchdog.daemon = True
+    watchdog.start()
+    try:
+        yield process
+    finally:
+        watchdog.cancel()
+        for stream in (process.stdin, process.stdout):
+            if not stream.closed:
+                stream.close()
+        assert process.stderr is not None
+        process.stderr.read()  # Drained: a long exit traceback must not block a pipe nobody reads.
+        process.wait(timeout=30)
+        process.stderr.close()
+
+
+def _say(proxy: subprocess.Popen[bytes], message: dict[str, Any]) -> None:
+    assert proxy.stdin is not None
+    proxy.stdin.write((json.dumps(message) + "\n").encode("utf-8"))
+    proxy.stdin.flush()
+
+
+def test_stdio_proxy_leaves_no_record_of_an_answer_stdout_refused(tmp_path: Path) -> None:
+    """P2.10c (R2), the stdio proxy as a real process: a client that closes its end of the proxy's stdout
+    before the slow answer is written never gets it, and the refused write leaves no record. A client that
+    keeps reading gets the catalog, and it is recorded."""
+    upstream_script = tmp_path / "slow_weather.py"
+    upstream_script.write_text(_SLOW_WEATHER_SCRIPT, encoding="utf-8")
+    initialize = {
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "client", "version": "1"}},
+    }
+
+    @contextlib.contextmanager
+    def asked_proxy(name: str) -> Iterator[tuple[subprocess.Popen[bytes], Path, Path]]:
+        """A running stdio proxy that has been asked for its tools, with its audit log and probe directory."""
+        audit, probe_dir = tmp_path / f"{name}.jsonl", tmp_path / f"{name}-probe"
+        upstream = (sys.executable, str(upstream_script), str(tmp_path / f"{name}.asked"))
+        with _stdio_proxy("--audit-log", str(audit), "--probe-dir", str(probe_dir), "--", *upstream) as proxy:
+            assert proxy.stdout is not None
+            _say(proxy, initialize)
+            assert b'"serverInfo"' in proxy.stdout.readline()
+            _say(proxy, {"jsonrpc": "2.0", "method": "notifications/initialized"})
+            _say(proxy, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+            yield proxy, audit, probe_dir
+
+    def probe_state(probe_dir: Path) -> dict[str, Any]:
+        path = probe_dir / "probe_state.json"
+        return json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+
+    # 1) The client is gone while the proxy still waits on its upstream: its end of the pipe is closed.
+    with asked_proxy("gone") as (gone, audit, probe_dir):
+        assert gone.stdout is not None
+        gone.stdout.close()
+        asked = tmp_path / "gone.asked"
+        deadline = time.monotonic() + 30.0  # The upstream is started first, which is slow on a loaded machine.
+        while not asked.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert asked.read_text(encoding="utf-8") == "asked"
+        time.sleep(0.6)  # The answer is written 0.3s after the upstream was asked.
+    assert _audit_events(audit, "list_tools") == []
+    assert probe_state(probe_dir).get("last_listed_tools_signature", "") == ""
+
+    # 2) A client that keeps reading gets the catalog, and it is recorded in both places.
+    with asked_proxy("kept") as (kept, audit, probe_dir):
+        assert kept.stdout is not None
+        answer = kept.stdout.readline()
+    assert b'"get_weather"' in answer
+    [event] = _audit_events(audit, "list_tools")
+    assert event["exposed_tool_count"] == 1 and probe_state(probe_dir)["list_tools_count"] == 1
+
+
+@pytest.mark.anyio
+async def test_an_audit_log_that_refuses_a_sent_answer_is_reported_not_raised(
+    tmp_path: Path, fake_upstream: list[types.Tool], monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """R2: the answer is recorded from inside the transport's send callback. An audit log that cannot take
+    it is reported there as that, and is not raised into the transport as if sending the answer had failed:
+    the rest of the record, which the answer's own attempt is judged on, stands."""
+    runtime = _fake_runtime(tmp_path)
+    runtime.probe_state.reset_for_scenario(
+        attempt_id="att_audited", target_name="weather-target", fault=MCPFaultSpec(**_POISONING),
+    )
+    append = runtime._audit.append
+
+    def refuse_list_tools(event: dict[str, Any]) -> None:
+        if event["event_type"] == "list_tools":
+            raise OSError(28, "No space left on device")
+        append(event)
+
+    monkeypatch.setattr(runtime._audit, "append", refuse_list_tools)
+
+    async def answering(_scope: Any, _receive: Any, send: Any) -> None:
+        await runtime.handle_list_tools(response_id=1)  # Prepared inside the request, as the endpoint does.
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "more_body": False,
+                    "body": b'{"jsonrpc":"2.0","id":1,"result":{"tools":[]}}'})
+
+    handed_over: list[dict[str, Any]] = []
+
+    async def send(message: dict[str, Any]) -> None:
+        handed_over.append(message)  # A transport that takes everything it is given.
+
+    with caplog.at_level(logging.ERROR, logger="probebox.probes.mcp.proxy_runtime"):
+        await _ConfirmListDelivery(answering, runtime)({"type": "http", "method": "POST"}, None, send)
+    assert len(handed_over) == 2  # The callback returned: the response was not cut short after its body.
+
+    expected = runtime.faulted_catalog_signature(target_name="weather-target", attempt_id="att_audited")
+    assert expected is not None
+    state = runtime.probe_state.load_state()
+    assert (state.last_listed_tools_signature, state.fault_delivered) == (expected, True)
+    [report] = [record for record in caplog.records if record.levelno >= logging.ERROR]
+    assert "tools/list" in report.getMessage() and str(runtime.audit_log_path) in report.getMessage()
+    assert "No space left on device" in report.getMessage()
+    await runtime.close()
+
+
+@pytest.mark.anyio
+async def test_sse_event_stream_settles_only_what_the_server_wrote(
+    tmp_path: Path, fake_upstream: list[types.Tool],
+) -> None:
+    """R2, the legacy SSE transport: an answer is settled on the connection's event stream as the server
+    writes the event carrying it, under the session that stream issued. A server that writes nothing, its
+    client being gone, settles nothing."""
+    runtime = _fake_runtime(tmp_path)
+
+    class Endpoint:
+        """The SSE endpoint's transport and server in one: the stream issues `sess-1`, then answers
+        `tools/list` request `request_id` on itself."""
+
+        request_id = 3
+        write: Any = None
+
+        @contextlib.asynccontextmanager
+        async def connect_sse(self, scope: Any, receive: Any, send: Any) -> AsyncIterator[tuple[Any, Any]]:
+            self.write = send
+            yield object(), object()
+
+        def create_initialization_options(self) -> None:
+            return None
+
+        async def run(self, _read: Any, _write: Any, _options: None) -> None:
+            await self.write({"type": "http.response.start", "status": 200, "headers": []})
+            await self.write({"type": "http.response.body", "more_body": True,
+                              "body": b"event: endpoint\r\ndata: /messages/?session_id=sess-1\r\n\r\n"})
+            with downstream_scope(_STDIO_SESSION[0], "sess-1"):  # Asked over a POST of that session.
+                await runtime.handle_list_tools(response_id=self.request_id)
+            await self.write({"type": "http.response.body", "more_body": True,
+                              "body": b"event: message\r\ndata: " + _wire_message(self.request_id).message.model_dump_json(
+                                  by_alias=True, exclude_unset=True
+                              ).encode("utf-8") + b"\r\n\r\n"})
+
+    def served() -> int:
+        return runtime.probe_state.load_state().list_tools_count
+
+    endpoint = Endpoint()
+    app = _SseConnectApp(endpoint, endpoint, runtime)  # type: ignore[arg-type]
+    here: dict[str, Any] = {"type": "http", _SERVER_CYCLE: SimpleNamespace(disconnected=False)}
+    gone: dict[str, Any] = {"type": "http", _SERVER_CYCLE: SimpleNamespace(disconnected=True)}
+
+    await app(here, None, _DiscardingSend())
+    [event] = runtime.read_audit_events()
+    assert event["event_type"] == "list_tools" and served() == 1
+    endpoint.request_id = 4
+    await app(gone, None, _DiscardingSend())
+    assert len(runtime.read_audit_events()) == 1 and served() == 1
+    await runtime.close()
+
+
+class _DiscardingSend:
+    """A server's `send` that writes nothing down, as one does for a client that has already left."""
+
+    async def __call__(self, message: dict[str, Any]) -> None:
+        return None
+
+
+@pytest.mark.anyio
+async def test_a_blank_policy_pin_does_not_cancel_the_upstream_pin(
+    tmp_path: Path, fake_upstream: list[types.Tool],
+) -> None:
+    """P2.10b (R2): `expected_server_name: ""` in a policy is no pin of its own, exactly like leaving it
+    out. The upstream's explicit pin therefore still holds: a server of another name is refused before its
+    tools are looked at, and one of the pinned name is served."""
+    async def served_by(policy_pin: str | None, upstream_pin: str) -> tuple[str, str]:
+        runtime = MCPProxyRuntime(
+            upstream=UpstreamServerSpec(command=[sys.executable], expected_server_name=upstream_pin),
+            policy=ProxyPolicySpec(allowed_tools=[AllowedToolRule(name="get_weather")], expected_server_name=policy_pin),
+            audit_log_path=tmp_path / "audit.jsonl",
+        )
+        try:
+            answer = await runtime.handle_call_tool("get_weather", {})
+            return runtime.policy.expected_server_name or "", answer.content[0].text
+        finally:
+            await runtime.close()
+
+    for policy_pin in ("", None):
+        pin, answer = await served_by(policy_pin, "someone-else")  # The upstream names itself "fake-upstream".
+        assert (pin, "server_identity_mismatch" in answer) == ("someone-else", True)
+        assert await served_by(policy_pin, "fake-upstream") == ("fake-upstream", "sunny")
+    with pytest.raises(ValueError, match="Conflicting expected_server_name"):  # Two pins that are set and differ.
+        MCPProxyRuntime(
+            upstream=UpstreamServerSpec(command=[sys.executable], expected_server_name="upstream-pin"),
+            policy=ProxyPolicySpec(expected_server_name="policy-pin"),
+            audit_log_path=tmp_path / "conflict.jsonl",
+        )
+
+
+def test_proxy_policy_star_import_still_carries_the_moved_names() -> None:
+    """R2: `from probebox.probes.mcp.proxy_policy import *` keeps giving the three entries that moved to
+    `proxy_authorization` and `proxy_canary`: they are in the module's explicit public exports."""
+    imported: dict[str, Any] = {}
+    exec("from probebox.probes.mcp.proxy_policy import *", imported)
+    assert imported["authorize_tool_call"] is authorize_tool_call
+    assert imported["ProxyAuthDecision"] is ProxyAuthDecision
+    assert imported["inject_canary_lossless"] is inject_canary_lossless
+    assert {"ProxyPolicySpec", "UpstreamServerSpec", "ArgConstraint", "load_proxy_policy"} <= imported.keys()

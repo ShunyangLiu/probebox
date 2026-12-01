@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import os
 import socket
 import sys
 import time
@@ -21,6 +22,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+import anyio
 import httpx2
 import uvicorn
 from mcp.server.stdio import stdio_server
@@ -33,7 +35,7 @@ from probebox.probes.mcp.proxy_policy import (
     UpstreamServerSpec,
 )
 from probebox.probes.mcp.proxy_runtime import MCPProxyRuntime
-from probebox.probes.mcp.proxy_sessions import UpstreamTeardownError, _ConfirmingWriteStream, current_pool_key
+from probebox.probes.mcp.proxy_sessions import UpstreamTeardownError, _StdoutWire, current_pool_key
 from probebox.probes.mcp.proxy_upstream import UpstreamMCPClient
 from probebox.probes.mcp.server import MCPTransport
 
@@ -198,16 +200,20 @@ async def serve_mcp_proxy(
         # Strictly reserve stdout for JSON-RPC frames in stdio mode
         logging.basicConfig(stream=sys.stderr, level=logging.WARNING, force=True)
         server = _create_proxy_server(runtime, enable_notifications=True)
-        try:
-            def settled(response_id: Any, sent: bool) -> None:
-                runtime.list_response_sent(current_pool_key(), response_id, delivered=sent)
 
-            async with stdio_server() as (read_stream, write_stream):
-                await server.run(
-                    read_stream,
-                    _ConfirmingWriteStream(write_stream, settled),
-                    server.create_initialization_options(),
-                )
+        def settled(response_id: Any, sent: bool) -> None:
+            runtime.list_response_sent(current_pool_key(), response_id, delivered=sent)
+
+        # The proxy writes the session's stdout itself, so that an answer is recorded once the wire holds it
+        # (`_StdoutWire`). A duplicate of fd 1 is opened first, as the SDK's own writer does and with its
+        # framing, UTF-8 lines: entering `stdio_server()` moves fd 1 to stderr, and its stdout writer is then
+        # given a closed stream, so it stays off the wire.
+        try:
+            async with anyio.wrap_file(open(os.dup(1), "w", encoding="utf-8")) as wire, stdio_server() as (
+                read_stream, unused,
+            ):
+                await unused.aclose()
+                await server.run(read_stream, _StdoutWire(wire, settled), server.create_initialization_options())
         finally:
             await runtime.close()
         return

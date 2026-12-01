@@ -17,6 +17,7 @@ from contextvars import ContextVar
 from typing import Any
 
 import mcp.types as types
+from anyio import AsyncFile
 from mcp.shared.message import SessionMessage
 
 from probebox.probes.mcp.proxy_policy import UpstreamServerSpec
@@ -68,31 +69,34 @@ def list_exchange_scope(exchange: dict[str, Any]) -> Iterator[None]:
         _LIST_EXCHANGE.reset(token)
 
 
-class _ConfirmingWriteStream:
-    """A downstream session's write stream, reporting each `tools/list` answer it hands to the transport.
+class _StdoutWire:
+    """A stdio session's write stream, written to `stdout` by the proxy itself.
 
-    For stdio, whose transport takes a message and gives no word back: an answer is settled as the
-    session's write stream accepts it, with the catalog or with an error in its place.
+    The SDK's own stdout writer takes a message off its in-memory stream and gives no word back once it has
+    written it. Written here instead, an answer is settled once `stdout` holds it, with the catalog or with
+    an error in its place; a write that fails raises before anything is settled.
     """
 
-    def __init__(self, stream: Any, settle: Callable[[Any, bool], None]) -> None:
-        self._stream, self._settle = stream, settle
+    def __init__(self, stdout: AsyncFile[str], settle: Callable[[Any, bool], None]) -> None:
+        self._stdout, self._settle = stdout, settle
 
     async def send(self, item: SessionMessage) -> None:
-        await self._stream.send(item)
+        await self._stdout.write(item.message.model_dump_json(by_alias=True, exclude_unset=True) + "\n")
+        await self._stdout.flush()
         message = item.message
         if isinstance(message, types.JSONRPCResponse | types.JSONRPCError):
             self._settle(message.id, isinstance(message, types.JSONRPCResponse))
 
     async def aclose(self) -> None:
-        await self._stream.aclose()
+        # A wire that broke is closed all the same: what it could not take was raised by `send` already.
+        with contextlib.suppress(OSError):
+            await self._stdout.aclose()
 
-    async def __aenter__(self) -> _ConfirmingWriteStream:
-        await self._stream.__aenter__()
+    async def __aenter__(self) -> _StdoutWire:
         return self
 
     async def __aexit__(self, *exc: Any) -> None:
-        await self._stream.__aexit__(*exc)
+        await self.aclose()
 
 
 class ToolListChangeNotifier:

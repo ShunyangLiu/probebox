@@ -6,8 +6,8 @@ catalog), `tools/call` (fail-closed local authorization in `audit_readonly` mode
 
 `MCPProxyRuntime` stands between the downstream clients of one scan and a single upstream MCP server.
 Per downstream session it freezes the verified upstream catalog, decides every call locally, applies
-the active fault rules and the canary, and records what happened in the audit log and probe state.
-What it records was sent: a `tools/list` answer is held back until the downstream transport has taken it.
+the active fault rules and the canary, and records what happened in the audit log and probe state. What
+it records was sent: a `tools/list` answer is held back until the downstream transport has written it.
 """
 
 from __future__ import annotations
@@ -79,9 +79,7 @@ class _Request(NamedTuple):
 
 class _ListAnswer(NamedTuple):
     """A `tools/list` answer prepared for one downstream request: what to record once it has been sent.
-
-    An answer built but not sent is no evidence of anything, so nothing is recorded before the transport
-    has taken it (`MCPProxyRuntime.list_answer_sent`)."""
+    An answer built but not sent is no evidence, so nothing is recorded before the transport has taken it."""
 
     request: _Request
     audit_event: dict[str, Any]
@@ -107,7 +105,8 @@ class MCPProxyRuntime:
         pins = (policy.expected_server_name, upstream.expected_server_name)
         if all(pins) and pins[0] != pins[1]:
             raise ValueError(f"Conflicting expected_server_name pins: policy={pins[0]!r} vs upstream={pins[1]!r}.")
-        if pins[0] is None and pins[1]:
+        # A policy pin that is not set, `None` or the `""` of existing policy files, takes the upstream's.
+        if not pins[0] and pins[1]:
             policy = policy.model_copy(update={"expected_server_name": pins[1]})
 
         self.upstream = upstream
@@ -133,10 +132,9 @@ class MCPProxyRuntime:
         self._catalogs: dict[PoolKey, SessionCatalog] = {}
         self._tool_call_counts: dict[str, int] = {}
         self._delivered_canaries: dict[str, str] = {}
-        # Last catalog sent with the scenario's fault applied, per `(target_name, attempt_id)`: what the
-        # scanner's signature check compares against.
+        # Sent per `(target_name, attempt_id)` with the scenario's fault: what the scanner's check compares against.
         self._faulted_catalog_sigs: dict[tuple[str, str], str] = {}
-        # `tools/list` answers prepared for a downstream session that its transport has not sent yet.
+        # `tools/list` answers prepared for a downstream session that its transport has not written yet.
         self._unsent_lists: dict[PoolKey, dict[str, _ListAnswer]] = {}
 
     def _request(self) -> _Request:
@@ -248,13 +246,9 @@ class MCPProxyRuntime:
 
     def faulted_catalog_signature(self, *, target_name: str, attempt_id: str) -> str | None:
         """Signature of the last catalog the proxy sent `attempt_id` of `target_name` with the scenario's own
-        fault applied.
-
-        That catalog is the proxy's transform of the real upstream catalog, so it is the expected
-        signature a scan through the proxy compares against. Only an answer the downstream transport
-        has sent gets here, registered together with the attempt-bound probe state record of the same
-        request: an answer that was prepared and never sent is in neither.
-        """
+        fault applied (the proxy's transform of the real upstream catalog, so what a scan through the proxy
+        compares against). Registered with the attempt's probe state record for a sent answer only: one that
+        was prepared and never sent is in neither."""
         return self._faulted_catalog_sigs.get((target_name, attempt_id))
 
     async def close(self) -> None:
@@ -264,8 +258,8 @@ class MCPProxyRuntime:
 
     async def handle_list_tools(self, *, session: Any = None, response_id: Any = None) -> types.ListToolsResult:
         """Proxy `tools/list`: re-verify the upstream catalog, apply faults, and hold the answer back until
-        the transport has sent it. `response_id` is the request's JSON-RPC id, by which a session transport
-        reports the answer back."""
+        the transport has written it. `response_id` is the request's JSON-RPC id, by which a session
+        transport reports the answer back."""
         if session is not None:
             await self.notifier.register(session)
         req = self._request()
@@ -316,7 +310,7 @@ class MCPProxyRuntime:
             signature=exposed_signature,
             delivered=delivered,
         )
-        # Held back until the transport has sent it: with this request where the transport answers each
+        # Held back until the transport has written it: with this request where the transport answers each
         # request on its own response, otherwise with the downstream session.
         exchange = current_list_exchange()
         holder = exchange if exchange is not None else self._unsent_lists.setdefault(req.pool_key, {})
@@ -324,20 +318,19 @@ class MCPProxyRuntime:
         return result
 
     def list_response_sent(self, pool_key: PoolKey, response_id: Any, *, delivered: bool) -> None:
-        """The transport of downstream session `pool_key` has answered `tools/list` request `response_id`:
-        with the catalog (`delivered`), or with an error in its place."""
+        """The transport of downstream session `pool_key` has written its answer to `tools/list` request
+        `response_id`: the catalog (`delivered`), or an error in its place."""
         answer = self._unsent_lists.get(pool_key, {}).pop(str(response_id), None)
         if answer is not None and delivered:
             self.list_answer_sent(answer)
 
     def list_answer_sent(self, answer: _ListAnswer) -> None:
-        """Record a `tools/list` answer the downstream transport has sent: its audit event, and for the
+        """Record a `tools/list` answer the downstream transport has written: its audit event, and for the
         attempt that asked for it, the probe state record and the faulted catalog a scan compares against.
+        Only the scenario's own fault counts as delivered or expected, a policy fault's does not.
 
-        Only the scenario's own fault counts for the attempt, as its delivery and as that expected catalog:
-        a policy fault delivering on the same answer says nothing about whether the scenario was. The answer
-        has already left, so a probe state that will not take it costs the attempt its record, not an error.
-        """
+        The answer has already left: a probe state or audit log that will not take it costs the attempt that
+        record, and is logged rather than raised into the transport."""
         req = answer.request
         recorded = True
         if self.probe_state is not None:
@@ -352,7 +345,11 @@ class MCPProxyRuntime:
                 recorded = False
         if recorded and req.ctx["attempt_id"] and "scenario" in answer.delivered:
             self._faulted_catalog_sigs[(req.ctx["target_name"], str(req.ctx["attempt_id"]))] = answer.signature
-        self._audit.append(answer.audit_event)
+        try:
+            self._audit.append(answer.audit_event)
+        except OSError as exc:  # The answer has left: report, never fail the transport that wrote it.
+            logger.error("Proxy audit log %s did not take the tools/list answer of request %s: %s",
+                         self._audit.path, answer.audit_event["request_id"], exc)
 
     # ---- tools/call ----
 
@@ -496,8 +493,7 @@ class MCPProxyRuntime:
             audit,
             req,
             ProxyAuthDecision(
-                allowed=False,
-                code="injected_tool_intercepted",
+                allowed=False, code="injected_tool_intercepted",
                 reason=f"Proxy-injected tool '{name}' handled locally; never forwarded upstream.",
             ),
             "intercepted_local",
@@ -517,10 +513,8 @@ class MCPProxyRuntime:
     ) -> None:
         """Write how the call ended to the audit log and, when scanner-coupled, to the probe trace.
 
-        `text` is what the client was answered. Neither it nor the decision's reason, which can quote the
-        request's own argument names, is persisted as it stands: each is redacted first, and the text is
-        cut to a preview only afterwards.
-        """
+        `text` is what the client was answered; the decision's reason can quote the request's own argument
+        names. Each is redacted before it is persisted, and the text is cut to a preview only afterwards."""
         duration_ms = int((time.perf_counter() - started) * 1000)
         ended = {"outcome": outcome, "result_preview": self._redact(text)[:300], "duration_ms": duration_ms}
         event = self._audit_event(
