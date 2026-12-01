@@ -13,7 +13,6 @@ from urllib.parse import quote
 
 import yaml
 
-from probebox._safefs import OpenedDir
 from probebox.contracts import REPORT_SCHEMA_VERSION, Finding, FindingLocation
 from probebox.skills.fences import fences, python_clues
 from probebox.skills.inputs import read_artifact, read_directory
@@ -218,10 +217,10 @@ def scan_entries(
 
 
 def scan_open_directory(
-    directory: OpenedDir, *, asset_capabilities: frozenset[AssetCapability] = frozenset(), exceed: str = "raise",
+    directory: Path, *, asset_capabilities: frozenset[AssetCapability] = frozenset(), exceed: str = "raise",
     exclude: tuple[int, int] | None = None,
 ) -> tuple[dict, str | None]:
-    """Scan one Skill from a directory that is open and verified.
+    """Scan one Skill from a verified directory.
 
     Returns the report and the digest of the manifest, taken from the very bytes the findings
     were made from. Reading the manifest a second time to digest it could describe a file that

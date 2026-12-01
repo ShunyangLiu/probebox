@@ -4,8 +4,7 @@ Both are scanned by the same static engine as ``probebox scan-skill``. What diff
 findings point: at the asset's location on this machine rather than at a path inside a sample.
 An asset that cannot be read safely is reported as not scanned and never guessed at.
 
-An asset is scanned through the directory that was found and verified, which stays open until
-the scan is done. The digest of a Skill's manifest and the findings made from it come from the
+The digest of a Skill's manifest and the findings made from it come from the
 same bytes. Names that come from the file system are shown under a stand-in unless they are
 plain, in what is written about an asset and in the identity of each finding alike: an identity
 is a digest, and is computed from the real name.
@@ -14,9 +13,10 @@ is a digest, and is computed from the real name.
 from __future__ import annotations
 
 import hashlib
+from pathlib import Path
 from typing import Any
 
-from probebox._safefs import OpenedDir, SafeFsError
+from probebox._safefs import SafeFsError
 from probebox.contracts import make_finding_id
 from probebox.discover import sanitize
 from probebox.skills.audit import AssetCapability, scan_open_directory, scan_text_with_limits
@@ -79,11 +79,10 @@ def _anchored(report: dict[str, Any], label: str, asset_id: str) -> list[dict[st
     return findings
 
 
-def scan_skill_directory(directory: OpenedDir, name: str, label: str, asset_id: str, capabilities: frozenset[str],
+def scan_skill_directory(directory: Path, name: str, label: str, asset_id: str, capabilities: frozenset[str],
                          extra: dict[str, Any], *,
                          exclude: tuple[int, int] | None = None) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    """Scan one Skill from its directory, which is open and verified and stays so until this
-    returns. Returns the asset record and its re-anchored findings."""
+    """Scan a verified Skill directory and return its asset record and anchored findings."""
     report, digest = scan_open_directory(
         directory, asset_capabilities=frozenset(AssetCapability(item) for item in capabilities), exceed="stop",
         exclude=exclude)

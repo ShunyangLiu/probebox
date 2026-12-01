@@ -838,12 +838,12 @@ def dynamic_skill_audit(path: Path, *, model: str | None = None,
     from probebox.skills.inputs import read_artifact
 
     source_dir = path.expanduser().absolute()
-    if not source_dir.is_dir() or is_link(source_dir):
+    if is_link(source_dir) or not source_dir.is_dir():
         raise ValueError("dynamic mode accepts a real Skill directory only")
     entry = source_dir / "SKILL.md"
-    if not entry.is_file() or is_link(entry):
+    if is_link(entry) or not entry.is_file():
         raise ValueError("dynamic mode requires a regular root SKILL.md")
-    # Read the Skill once from verified handles; static coverage, manifest digest, and the staged
+    # Read the Skill once; static coverage, manifest digest, and the staged
     # container mount are all derived from this exact snapshot so they cannot diverge on updates.
     snapshot = list(read_artifact(source_dir))
     artifact_report, snapshot_digest = scan_entries(iter(snapshot))

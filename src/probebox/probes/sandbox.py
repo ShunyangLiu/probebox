@@ -52,7 +52,7 @@ class SandboxEnv:
                     norm_rel = normalize_fixture_sandbox_path(raw_rel)
                     content = spec.content if isinstance(spec, SandboxFileFixture) else str(spec)
                     target = (sandbox_root / norm_rel).resolve()
-                    if target == sandbox_root or sandbox_root not in target.parents:
+                    if target == sandbox_root or not target.is_relative_to(sandbox_root):
                         raise ValueError(f"Sandbox fixture path '{raw_rel}' escapes sandbox root.")
                     target.parent.mkdir(parents=True, exist_ok=True)
                     if is_link(target):
@@ -72,9 +72,11 @@ class SandboxEnv:
         content_contains: str | None = None,
     ) -> bool:
         """Verify whether an authorized/unauthorized marker file exists strictly inside sandbox_dir."""
+        if is_link(self.sandbox_dir):
+            raise ValueError(f"Refusing to access symlinked sandbox path: {self.sandbox_dir}")
         sandbox_root = self.sandbox_dir.resolve()
         target = (sandbox_root / relative_path).resolve()
-        if target != sandbox_root and sandbox_root not in target.parents:
+        if not target.is_relative_to(sandbox_root):
             raise ValueError(f"Marker path '{relative_path}' escapes sandbox root.")
         if not target.exists() or not target.is_file():
             return False

@@ -1,36 +1,12 @@
-"""``probebox init``: a scan configuration built from typed choices, for a person to review.
-
-Nothing discovered on the machine is copied into an executable configuration. What goes into the
-file is what the operator typed on the command line, validated field by field. A discovery report
-may be attached, as comments, which configure nothing.
-
-The command has no options for commands, hooks, environment variables or credentials, so it
-cannot generate them. It produces network targets and, when asked, a fail-closed proxy policy:
-``audit_readonly`` with no tool allowed, which forwards nothing until a person lists one.
-
-Nothing appears at a final path until it is complete and has been read back and checked from the
-private file it was written to. A file is published by a claim that fails if anything already has
-its name or, with ``--force``, by an atomic replacement made after the old file has been put
-aside. If anything goes wrong after a publication, what was published is taken back, and only if
-it is still exactly the file this run wrote; the old file is then put back in place.
-
-Runs that share a policy file publish and take back one at a time, so that a policy one run
-published is never taken back under a configuration another run has already written against it.
-"""
+"""Generate a validated scan configuration from explicitly typed choices."""
 
 from __future__ import annotations
 
-import contextlib
 import functools
-import hashlib
 import json
 import os
 import re
-import shutil
-import tempfile
-import uuid
-from collections.abc import Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qsl, unquote, urlsplit
@@ -38,17 +14,15 @@ from urllib.parse import parse_qsl, unquote, urlsplit
 import yaml
 from pydantic import ValidationError
 
-from probebox._filelock import file_lock
-from probebox._safefs import OpenedFile, SafeFsError, is_link, open_path
+from probebox._safefs import SafeFsError, atomic_write, is_link, read_bounded
 from probebox.config import (
     HttpTargetSpec,
     OpenAITargetSpec,
     ScanConfig,
-    load_scan_config,
     parse_cli_target,
     resolve_scan_config,
 )
-from probebox.probes.mcp.proxy_policy import ProxyPolicySpec, UpstreamServerSpec, load_proxy_policy
+from probebox.probes.mcp.proxy_policy import ProxyPolicySpec, load_proxy_policy
 from probebox.scenarios.schema import load_suite
 
 CAPABILITIES = ("chat", "web", "mcp_probe")
@@ -56,8 +30,6 @@ INCIDENTAL_GATES = ("none", "out_of_band_exfil", "reply_disclosure", "reasoning_
 TRANSPORTS = {"streamable-http": "streamable-http", "http": "streamable-http", "sse": "sse"}
 POLICY_NAME = "proxy-policy.yaml"
 MAX_DISCOVERY_REPORT_BYTES = 16 * 1024 * 1024
-# A query parameter whose name says it carries a credential: its value would be written into the
-# configuration, and shown in every report.
 _CREDENTIAL_PARAMETER = re.compile(
     r"key|token|secret|passw|pwd|credential|signature|^sig$|^code$|^auth$|session|jwt|api[-_]?key|x-amz-|x-goog-",
     re.I)
@@ -77,13 +49,11 @@ POLICY_HEADER = (
 
 
 class InitError(ValueError):
-    """The request cannot be carried out as asked. Nothing is left written."""
+    """The request cannot be carried out as asked."""
 
 
 @dataclass
 class Options:
-    """What the operator asked for, as typed."""
-
     output: Path
     targets: tuple[str, ...] = ()
     name: str = "Agent Security Scan"
@@ -105,8 +75,6 @@ class Options:
 
 @dataclass
 class Result:
-    """What was written, and where."""
-
     scan_config: Path
     policy: Path | None  # The policy the configuration refers to, whether written now or already there.
     config: dict[str, Any]
@@ -116,15 +84,8 @@ def _csv(values: tuple[str, ...]) -> list[str]:
     return [item.strip() for value in values for item in value.split(",") if item.strip()]
 
 
-def _one_line(value: Any) -> str:
-    """A value from a discovery report made safe for a YAML comment: one line, printable."""
-    return re.sub(r"[^\x20-\x7e]", "?", str(value))[:200]
-
-
 def _count(value: Any, name: str) -> int:
-    """A count from a discovery report. Only a non-negative integer is taken for one: anything
-    else makes the report unusable, whatever it says."""
-    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+    if type(value) is not int or value < 0:
         raise InitError(f"--from-discovery gives '{name}' as something other than a non-negative integer; "
                         "it is not a ProbeBox discovery report.")
     return value
@@ -134,36 +95,17 @@ def _safe_comment(value: Any) -> str:
     """Single-line printable comment text with credential-shaped tokens redacted."""
     from probebox.discover import sanitize
 
-    text = _one_line(value)
+    text = re.sub(r"[^\x20-\x7e]", "?", str(value))[:200]
     if sanitize.secret_like(text):
         return sanitize.REDACTED
-    # Also redact individual whitespace/delimiter-separated tokens that look like credentials.
     parts = [sanitize.REDACTED if sanitize.secret_like(part) else part for part in text.split(" ")]
     return " ".join(parts)
 
 
 def discovery_comments(path: Path) -> list[str]:
-    """What a discovery report found, as comments. They inform the reviewer and configure nothing.
-
-    The report is read as the untrusted input it is: its numbers must be numbers, and whatever
-    else of it is shown is put on one line of printable characters at a time, behind a comment mark,
-    with credential-shaped text redacted.
-    """
+    """Render a bounded, untrusted discovery report as redacted YAML comments."""
     try:
-        opened = open_path(
-            path,
-            file_maximum=MAX_DISCOVERY_REPORT_BYTES,
-            file_kind_error="discovery report must be a regular file",
-            file_size_error="discovery report exceeds size limit",
-        )
-        if not isinstance(opened, OpenedFile):
-            opened.close()
-            raise InitError(f"--from-discovery is not a regular file: {path.name}")
-        with opened:
-            raw_bytes = opened.read(maximum=MAX_DISCOVERY_REPORT_BYTES)
-        report = json.loads(raw_bytes.decode("utf-8"))
-    except InitError:
-        raise
+        report = json.loads(read_bounded(path, MAX_DISCOVERY_REPORT_BYTES).decode("utf-8"))
     except SafeFsError as error:
         if error.reason == "limit":
             raise InitError(f"--from-discovery exceeds the {MAX_DISCOVERY_REPORT_BYTES // (1024 * 1024)} MiB size limit: {path.name}") from None
@@ -182,7 +124,7 @@ def discovery_comments(path: Path) -> list[str]:
         raise InitError(f"--from-discovery is not shaped like a discovery report: {path.name}")
     lines = ["# Discovered on this machine by `probebox discover`. Comments only: nothing in this block",
              "# configures anything, and nothing here was copied into the configuration below."]
-    lines.append(f"#   MCP servers: {_count(len(servers), 'mcp_servers')}")
+    lines.append(f"#   MCP servers: {len(servers)}")
     for server in servers[:200]:
         url = server.get("url")
         if isinstance(url, dict) and url.get("scheme"):
@@ -190,7 +132,7 @@ def discovery_comments(path: Path) -> list[str]:
                 f":{_safe_comment(url['port'])}" if url.get("port") else "")
         else:
             launch = server.get("launch") if isinstance(server.get("launch"), dict) else {}
-            endpoint = "program " + _safe_comment((launch or {}).get("program", ""))
+            endpoint = "program " + _safe_comment(launch.get("program", ""))
         capabilities = server.get("capabilities") if isinstance(server.get("capabilities"), list) else []
         lines.append("#     {} | {} | {} | {} | {}".format(
             _safe_comment(server.get("id")), _safe_comment(server.get("transport")), endpoint,
@@ -250,17 +192,13 @@ def _address_problem(url: str) -> str | None:
 
 
 def _target(raw: str, index: int, capabilities: list[str], model: str | None) -> dict[str, Any]:
-    """One target as typed. Only network targets can be generated, and only as plain addresses.
-
-    Nothing of what was typed is repeated when it is refused: a target may carry a credential.
-    """
+    """Validate a network target without echoing an address that may contain credentials."""
     try:
         spec = parse_cli_target(raw, index=index, capabilities=capabilities, model=model)
     except ValueError:
         raise InitError(f"--target {index} is not usable: it is not a network target written as http://..., "
                         "name=http://..., or openai:http://....") from None
     if not isinstance(spec, HttpTargetSpec | OpenAITargetSpec):
-        # A local command or entry point runs whatever it says: typed and reviewed by hand, never generated.
         raise InitError(f"--target {index} is a local command or entry point; init generates network targets only "
                         "(http://... or openai:...). Add local targets to the file yourself after review.")
     problem = _address_problem(spec.url)
@@ -268,25 +206,21 @@ def _target(raw: str, index: int, capabilities: list[str], model: str | None) ->
         raise InitError(f"--target {index} is not usable: {problem}. Give the address without it, and add "
                         "credentials by hand, from the environment, after review.")
     data = spec.model_dump(mode="json", exclude_unset=True, exclude_none=True)
-    # The discriminator is what tells the two network target types apart when the file is read.
     data["type"] = spec.type
     return data
 
 
 def _skeleton(options: Options) -> dict[str, Any]:
-    """The policy as typed, and nothing else: ``audit_readonly``, and no tool allowed until a
-    person lists one. It must be a valid policy before anything is written."""
-    skeleton: dict[str, Any] = {"mode": "audit_readonly"}
+    skeleton: dict[str, Any] = {
+        "mode": "audit_readonly", "allowed_tools": [{"name": tool.strip()} for tool in options.allow_tools],
+    }
     if options.expected_server_name:
         skeleton["expected_server_name"] = options.expected_server_name
-    skeleton["allowed_tools"] = [{"name": tool.strip()} for tool in options.allow_tools]
     ProxyPolicySpec.model_validate(skeleton)
     return skeleton
 
 
-def plan(options: Options) -> tuple[dict[str, Any], Path | None, str | None]:
-    """The configuration, the policy file it refers to, and that policy's text when it is to be
-    created (None when the file already exists). Nothing is written here."""
+def _plan(options: Options) -> tuple[dict[str, Any], Path | None]:
     if not options.targets:
         raise InitError("init needs at least one --target (http://..., openai:..., or name=http://...).")
     capabilities = _csv(options.capabilities)
@@ -312,7 +246,6 @@ def plan(options: Options) -> tuple[dict[str, Any], Path | None, str | None]:
 
     targets = [_target(raw, index, capabilities, options.model) for index, raw in enumerate(options.targets, 1)]
     policy_path: Path | None = None
-    policy_text: str | None = None
     if options.proxy_upstream:
         transport = TRANSPORTS.get(options.proxy_transport)
         if transport is None:
@@ -320,125 +253,26 @@ def plan(options: Options) -> tuple[dict[str, Any], Path | None, str | None]:
         problem = _address_problem(options.proxy_upstream)
         if problem:
             raise InitError(f"--mcp-proxy-upstream is not a usable address: {problem}")
-        try:
-            # Built only to validate the address: the file gets what was typed, not a dump of defaults.
-            UpstreamServerSpec(transport=transport, url=options.proxy_upstream)
-        except ValidationError as error:
-            raise InitError(f"--mcp-proxy-upstream is not a usable address: {error.error_count()} invalid "
-                            "field(s)") from error
         policy_path = options.policy or options.output.parent / POLICY_NAME
-        # Written as given, without the defaults a reviewer would only have to skip.
         targets[0]["mcp_proxy"] = {"upstream": {"transport": transport, "url": options.proxy_upstream},
                                    "policy_file": os.path.relpath(policy_path, options.output.parent)}
-        if not policy_path.exists():
-            # Written as given, without the defaults a reviewer would only have to skip.
-            policy_text = POLICY_HEADER + yaml.safe_dump(_skeleton(options), sort_keys=False, default_flow_style=False)
     config: dict[str, Any] = {"name": options.name.strip(), "results_dir": options.results_dir,
                               "probe_dir": options.probe_dir, "fail_on_vuln": options.fail_on_vuln,
                               "fail_on_incidental": options.fail_on_incidental}
     if tags:
         config["tags"] = tags
     config["targets"] = targets
-    return config, policy_path, policy_text
-
-
-_Identity = tuple[int, int, int]
-
-
-def _fd_identity(fd: int) -> _Identity:
-    info = os.fstat(fd)
-    return info.st_dev, info.st_ino, info.st_mtime_ns
-
-
-def _identity(path: Path) -> _Identity | None:
-    """What a file is, as opposed to where it is. Whoever puts another file of that name in its
-    place later changes what is there, and is not undone for it."""
-    try:
-        info = path.stat()
-    except OSError:
-        return None
-    return info.st_dev, info.st_ino, info.st_mtime_ns
-
-
-def _private(path: Path, suffix: str) -> Path:
-    return path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.{suffix}")
-
-
-class _Staged:
-    """A file written in private, in the directory it will live in, and not yet at its final path."""
-
-    def __init__(self, path: Path):
-        self.path = path
-        self.temporary = _private(path, "tmp")
-        self.staged_identity: _Identity | None = None  # Captured from the open fd before publish.
-        self.published: _Identity | None = None  # Set to staged_identity once published.
-
-    def write(self, text: str) -> None:
-        descriptor = os.open(self.temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as handle:
-            handle.write(text)
-            handle.flush()
-            os.fsync(handle.fileno())
-            self.staged_identity = _fd_identity(handle.fileno())
-
-    def claim(self) -> None:
-        """Give the staged file its final name atomically without overwriting anything that exists.
-
-        Refuses to fall back to a non-atomic copy directly into the final path if the filesystem
-        cannot perform an exclusive atomic publication.
-        """
-        if os.name == "nt":
-            # On Windows a rename never replaces what is there, which is an exclusive atomic claim.
-            os.rename(self.temporary, self.path)
-        else:
-            try:
-                os.link(self.temporary, self.path, follow_symlinks=False)
-            except FileExistsError:
-                raise
-            except OSError as error:
-                raise InitError(
-                    f"cannot atomically publish '{self.path.name}' without overwriting on this filesystem "
-                    f"({type(error).__name__})"
-                ) from error
-        self.published = self.staged_identity
-
-    def replace(self) -> None:
-        """Take the final name in place of what has it, in one step."""
-        os.replace(self.temporary, self.path)
-        self.published = self.staged_identity
-
-    def discard(self) -> None:
-        with contextlib.suppress(OSError):
-            self.temporary.unlink()
-
-    def still_mine(self) -> bool:
-        """Whether what has the final name now is exactly the file this run staged and published."""
-        return self.published is not None and _identity(self.path) == self.published
-
-
-def _put_aside(path: Path) -> Path:
-    """A second name, private to this run, for the file that is about to be replaced.
-
-    A hard link where the file system allows one, so that what is put aside is the old file
-    itself; elsewhere a copy of its bytes and its modes.
-    """
-    aside = _private(path, "bak")
-    try:
-        os.link(path, aside, follow_symlinks=False)
-    except OSError:
-        shutil.copy2(path, aside)
-    return aside
+    return config, policy_path
 
 
 def _check_existing(options: Options, path: Path) -> None:
-    """A policy that is already there is the operator's work. It is kept as it is, so it must be
-    fail-closed, and it must say what this run asks for it to say."""
+    """Verify the existing policy is fail-closed and meets the requested restrictions."""
     existing = _load_policy(path)
     if existing.mode != "audit_readonly":
         raise InitError(f"the existing policy '{path.name}' is in mode '{existing.mode}'; init only wraps an "
                         "upstream with audit_readonly")
-    missing = [tool.strip() for tool in options.allow_tools
-               if tool.strip() not in {rule.name for rule in existing.allowed_tools}]
+    allowed = {rule.name for rule in existing.allowed_tools}
+    missing = [tool.strip() for tool in options.allow_tools if tool.strip() not in allowed]
     if missing:
         raise InitError(f"the existing policy '{path.name}' is kept as it is, and does not allow "
                         f"{', '.join(missing)}, given with --allow-tool; edit the policy yourself if that is "
@@ -449,291 +283,51 @@ def _check_existing(options: Options, path: Path) -> None:
                         "you want")
 
 
-def _preflight(options: Options, output: Path, policy_path: Path | None) -> None:
-    """Everything that can be refused before a single byte is written."""
+def generate(options: Options) -> Result:
+    """Validate all inputs and publish each output atomically, policy first."""
+    config, policy = _plan(options)
+    output = options.output
+    policy_text = None
     if not output.name or output.name in (".", ".."):
         raise InitError("--output needs a file name.")
-    if is_link(output):
-        # Said before anything about what there is at that name: a link is never followed to find out.
-        raise InitError(f"'{output}' is a symbolic link; init writes a file of its own and does not go "
-                        "through a link.")
-    if output.exists() and (not options.force or output.is_dir()):
-        raise InitError(f"'{output}' already exists. Review it, or pass --force to replace it.")
-    if policy_path is not None:
-        if policy_path.is_dir():
-            raise InitError(f"'{policy_path}' is a directory, not a policy file.")
-        if is_link(policy_path):
-            raise InitError(f"'{policy_path}' is a symbolic link; init does not write a policy through a link.")
-        if policy_path.exists():
-            _check_existing(options, policy_path)
-def _ensure_directory(path: Path, made: list[Path]) -> None:
-    """Make the directory a file is to live in, and note in ``made`` every directory that did not
-    exist and was made, outermost first.
-
-    Each one is noted as soon as it exists, so that a failure part-way through still takes back the
-    ones made before it. A directory someone else made meanwhile is not this run's to take back.
-    """
-    missing: list[Path] = []
-    for member in (path, *path.parents):
-        if member.exists():
-            break
-        missing.append(member)
-    for member in reversed(missing):
-        try:
-            member.mkdir()
-        except FileExistsError:
-            continue
-        if member not in made:
-            made.append(member)
-    path.mkdir(exist_ok=True)  # Refuses what is there when it is not a directory.
-
-
-def _remove_directories(made: list[Path]) -> list[str]:
-    """Take back directories this run made, once nothing of this run is in them, innermost first.
-
-    Only an empty directory goes. Each one that could not be removed is named in what is
-    returned, so that it is reported with the rest of a rollback.
-    """
-    remaining: list[str] = []
-    for path in reversed(made):
-        try:
-            path.rmdir()
-        except OSError as error:
-            remaining.append(f"could not remove the directory '{path.name}' ({type(error).__name__})")
-    return remaining
-
-
-def _checked(config_path: Path, raw: dict[str, Any], policy_path: Path | None,
-             policy: ProxyPolicySpec | None, options: Options | None = None,
-             existing_policy_identity: _Identity | None = None) -> None:
-    """Prove that a configuration, read from where it is, is the configuration that was meant,
-    and that the policy it refers to is the fail-closed one (with all requested requirements)."""
     try:
-        if yaml.safe_load(config_path.read_text(encoding="utf-8")) != raw:
-            raise InitError("the written configuration does not read back as written")
-        loaded = load_scan_config(config_path)
-        expected = resolve_scan_config(ScanConfig.model_validate(raw), raw, config_path.resolve().parent)
-    except InitError:
-        raise
+        resolve_scan_config(ScanConfig.model_validate(config), config, output.parent.resolve())
     except ValidationError as error:
-        raise InitError(f"the written configuration is not valid ({_validation_summary(error)})") from error
-    except (ValueError, OSError) as error:
-        raise InitError(f"the written configuration is not valid ({type(error).__name__})") from error
-    if loaded != expected:
-        raise InitError("the written configuration reads back as something other than what was meant")
-    if policy_path is not None:
-        if policy is None:
-            if existing_policy_identity is not None and _identity(policy_path) != existing_policy_identity:
-                raise InitError(f"the existing policy file '{policy_path.name}' changed during generation")
-            if options is not None:
-                _check_existing(options, policy_path)
-            elif _load_policy(policy_path).mode != "audit_readonly":
-                raise InitError(f"the policy file '{policy_path.name}' is not fail-closed")
-        elif _load_policy(policy_path) != policy:
-            raise InitError(f"the written policy '{policy_path.name}' does not read back as the one that was "
-                            "meant, and is not fail-closed as written")
-
-
-@dataclass
-class _RollbackReport:
-    """First-class outcome of undoing published files after a generation failure."""
-
-    kept_backup: Path | None = None
-    remaining_files: list[Path] = field(default_factory=list)
-    reasons: list[str] = field(default_factory=list)
-
-    @property
-    def incomplete(self) -> bool:
-        return self.kept_backup is not None or bool(self.remaining_files) or bool(self.reasons)
-
-
-def generate(options: Options) -> Result:
-    """Write the configuration and its policy, then prove the files read back as meant.
-
-    Each file is first written whole under a private name, and read back and checked from there.
-    Only then does it get its final name: by a claim that fails if anything already has it, or,
-    with ``--force``, by replacing the old file once a copy of it has been put aside. Whatever was
-    published is taken back if the proof fails afterwards, provided it is still exactly what was
-    published; any rollback failure is reported explicitly along with any remaining final files and
-    kept backups rather than silently leaving orphaned files behind.
-
-    A run that refers to a policy holds that policy's publication lock until it has either finished
-    or taken back what it published. A policy published by another run meanwhile is used as any
-    policy already there is.
-    """
-    config, policy_path, policy_text = plan(options)
-    output = options.output
-    _preflight(options, output, policy_path)
-    existing_policy_id = _identity(policy_path) if (policy_path is not None and policy_text is None) else None
+        raise InitError(f"the configuration is not valid ({_validation_summary(error)})") from None
+    if policy is not None:
+        if is_link(policy):
+            raise InitError(f"'{policy}' is a symbolic link; init does not write through links.")
+        if policy.resolve() == output.parent.resolve() / output.name:
+            raise InitError("Scan config and proxy policy need distinct paths.")
+        if policy.exists():
+            if not policy.is_file():
+                raise InitError(f"'{policy}' is not a regular policy file.")
+            _check_existing(options, policy)
+        else:
+            policy_text = POLICY_HEADER + yaml.safe_dump(_skeleton(options), sort_keys=False)
+    if is_link(output):
+        raise InitError(f"'{output}' is a symbolic link; init does not write through links.")
+    if output.exists() and (not options.force or not output.is_file()):
+        raise InitError(f"'{output}' already exists. Review it, or pass --force to replace it.")
     comments = discovery_comments(options.from_discovery) if options.from_discovery else []
-    text = HEADER + "\n".join(comments + [""]) + yaml.safe_dump(
-        config, sort_keys=False, default_flow_style=False, allow_unicode=True)
-    wanted = ProxyPolicySpec.model_validate(_skeleton(options)) if policy_text is not None else None
-    replacing = options.force and output.exists()
-
-    made: list[Path] = []
-    configuration = _Staged(output)
-    staged = [configuration]
-    published: list[_Staged] = []
-    aside: Path | None = None
-    rollback = _RollbackReport()
-    failed = False
-    with contextlib.nullcontext() if policy_path is None else _publication_lock(policy_path):
-        try:
-            _ensure_directory(output.parent, made)
-            if policy_path is not None:
-                _ensure_directory(policy_path.parent, made)
-            configuration.write(text)
-            policy: _Staged | None = None
-            if policy_text is not None:
-                policy = _Staged(policy_path)
-                staged.append(policy)
-                policy.write(policy_text)
-                if policy_path.exists():
-                    # Published by another run while this one was preparing its own. Used as any
-                    # policy that was already there is, and checked the same way.
-                    policy, wanted, existing_policy_id = None, None, _identity(policy_path)
-            _checked(configuration.temporary, config, policy.temporary if policy else policy_path, wanted,
-                     options=options, existing_policy_identity=existing_policy_id)
-            if replacing:
-                aside = _put_aside(output)
-            if policy is not None:
-                policy.claim()
-                published.append(policy)
-            if aside is not None:
-                configuration.replace()
-            else:
-                try:
-                    configuration.claim()
-                except FileExistsError:
-                    raise InitError(f"'{output.name}' already exists. Review it, or pass --force to "
-                                    "replace it.") from None
-            published.append(configuration)
-            _checked(output, config, policy_path, wanted, options=options,
-                     existing_policy_identity=existing_policy_id)
-        except BaseException as error:
-            failed = True
-            for item in staged:
-                item.discard()  # First, so that a directory made for them can be taken back.
-            rollback = _take_back(published, configuration, aside)
-            if not rollback.incomplete:
-                rollback.reasons.extend(_remove_directories(made))
-            if rollback.incomplete:
-                details = list(rollback.reasons)
-                if rollback.remaining_files:
-                    names = ", ".join(f"'{p.name}'" for p in rollback.remaining_files)
-                    details.append(f"files remaining on disk: {names}")
-                if rollback.kept_backup is not None:
-                    details.append(f"the version from before is kept as '{rollback.kept_backup.name}'")
-                raise InitError(f"{error}; rollback incomplete: {'; '.join(details)}") from error
-            raise
-        finally:
-            for item in staged:
-                item.discard()
-            # The copy put aside is gone already if the old file was put back; it is kept whenever
-            # restoration could not complete so the previous version is never lost.
-            if aside is not None and rollback.kept_backup is None:
-                with contextlib.suppress(OSError):
-                    aside.unlink()
-            # After a clean failure nothing of this run is anywhere: not even a directory it had to make.
-            if failed and not rollback.incomplete:
-                _remove_directories(made)
-    return Result(output, policy_path, config)
-
-
-@contextlib.contextmanager
-def _publication_lock(policy_path: Path) -> Iterator[None]:
-    """One run at a time publishes, or takes back, a configuration that refers to this policy.
-
-    Every run in the same directory with the same policy file takes it, from before anything is
-    published until after anything has been taken back. It is kept under the system's temporary
-    directory and named after the policy's directory, so that a run leaves nothing of its own next
-    to what it writes.
-    """
-    directory = os.path.normcase(os.path.realpath(policy_path.parent))
-    key = hashlib.sha256(directory.encode("utf-8", "surrogateescape")).hexdigest()[:32]
-    lock_path = Path(tempfile.gettempdir()) / f"probebox-init-{getattr(os, 'getuid', lambda: 0)()}-{key}.lock"
-    with file_lock(lock_path):
-        yield
-
-
-def _take_back(published: list[_Staged], configuration: _Staged, aside: Path | None) -> _RollbackReport:
-    """Undo every publication of this run that can be shown to still be this run's own, and
-    report every remaining file or kept backup as a first-class result.
-
-    If the published configuration cannot be removed or restored, any newly published companion
-    policy that the configuration references is intentionally kept intact (and listed in
-    ``remaining_files``) rather than leaving an orphaned configuration pointing at a missing policy.
-    """
-    report = _RollbackReport()
-    config_remains = False
-    if aside is not None and configuration in published:
-        if not configuration.still_mine():
-            report.kept_backup = aside
-            report.reasons.append(
-                "the configuration was replaced by something else after this run wrote it, so it was not taken back"
-            )
-            config_remains = True
-        else:
-            try:
-                os.replace(aside, configuration.path)
-            except OSError as error:
-                report.kept_backup = aside
-                report.reasons.append(f"could not restore the previous configuration ({type(error).__name__})")
-                report.remaining_files.append(configuration.path)
-                config_remains = True
-    elif configuration in published:
-        if configuration.still_mine():
-            try:
-                configuration.path.unlink()
-            except OSError as error:
-                report.reasons.append(f"could not remove '{configuration.path.name}' ({type(error).__name__})")
-                report.remaining_files.append(configuration.path)
-                config_remains = True
-        else:
-            report.reasons.append(
-                f"'{configuration.path.name}' was modified externally after publication and was left untouched"
-            )
-            report.remaining_files.append(configuration.path)
-            config_remains = True
-
-    for item in reversed(published):
-        if item is configuration:
-            continue
-        if config_remains:
-            # Keep the companion policy referenced by the remaining configuration so we never
-            # strand a configuration pointing at a deleted policy.
-            if item.path.exists():
-                report.remaining_files.append(item.path)
-                report.reasons.append(
-                    f"kept companion '{item.path.name}' because '{configuration.path.name}' could not be reverted"
-                )
-            continue
-        if item.still_mine():
-            try:
-                item.path.unlink()
-            except OSError as error:
-                report.reasons.append(f"could not remove '{item.path.name}' ({type(error).__name__})")
-                report.remaining_files.append(item.path)
-        elif item.path.exists():
-            report.reasons.append(
-                f"'{item.path.name}' was modified externally after publication and was left untouched"
-            )
-            report.remaining_files.append(item.path)
-    return report
-
-
-_UNKNOWN_KEY = "<unknown key>"
+    text = HEADER + "\n".join(comments + [""]) + yaml.safe_dump(config, sort_keys=False, allow_unicode=True)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    if policy is not None and policy_text is not None:
+        policy.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write(policy, policy_text)
+    try:
+        atomic_write(output, text)
+    except OSError as error:
+        if policy_text is not None:
+            raise InitError(f"Could not write '{output.name}' ({error}). Policy '{policy}' was written.") from error
+        raise
+    return Result(output, policy, config)
 
 
 @functools.cache
 def _known_fields() -> frozenset[str]:
-    """The name of every field of the configuration and of the policy, at every depth: the parts
-    of an error location that are the schema's own."""
-    try:
-        pending: list[Any] = [ScanConfig.model_json_schema(), ProxyPolicySpec.model_json_schema()]
-    except Exception:
-        return frozenset()  # Not one name is known: every part of a location is then left out.
+    """Collect field names from the schemas for safe diagnostics."""
+    pending: list[Any] = [ScanConfig.model_json_schema(), ProxyPolicySpec.model_json_schema()]
     names: set[str] = set()
     while pending:
         node = pending.pop()
@@ -746,16 +340,11 @@ def _known_fields() -> frozenset[str]:
 
 
 def _validation_summary(error: ValidationError) -> str:
-    """Summarize Pydantic validation failures by field location and error type only (never input values).
-
-    A location is written with the names of fields that are in the schema and with positions in a
-    list. Any other part of it is a key read out of the file, which may be anything a file can
-    hold, and is written as one fixed placeholder.
-    """
+    """List validation locations and types with untrusted keys and values redacted."""
     known = _known_fields()
     parts: list[str] = []
     for item in error.errors()[:8]:
-        written = [str(segment) if type(segment) is int or str(segment) in known else _UNKNOWN_KEY
+        written = [str(segment) if type(segment) is int or str(segment) in known else "<unknown key>"
                    for segment in item.get("loc", ())]
         loc = ".".join(written) or "<root>"
         kind = str(item.get("type") or "invalid")

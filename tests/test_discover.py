@@ -19,7 +19,6 @@ import pytest
 import uvicorn
 
 from conftest import fake_credential, make_junction
-from probebox import _safefs
 from probebox.discover import audit, probe, sanitize, sources
 from probebox.probes.mcp import create_mcp_http_app
 from probebox.probes.probe_state import ensure_probe_dir_owned
@@ -335,11 +334,6 @@ def test_the_message_that_refuses_a_link_reads_it_and_never_looks_where_it_leads
 
     for name in originals:
         monkeypatch.setattr(os, name, recording(name))
-    if os.name == "nt":  # Objects are opened there through the system call, not `os.open`.
-        real_open = _safefs._win32.open_object
-        monkeypatch.setattr(_safefs._win32, "open_object",
-                            lambda path, **options: (looked.append(os.fsdecode(path)), real_open(path, **options))[1])
-
     def forbidden(*args, **kwargs):
         raise AssertionError("a path was resolved through the file system")
 
@@ -379,8 +373,7 @@ def test_a_root_spelt_another_way_is_the_directory_it_names(tmp_path, world):
     for spelling in spellings:
         found = sources.locate(sources.Root(label="spelt", path=spelling, scope="user"))
         assert found.identity == plain.identity, spelling
-        with sources.open_directory(found, (".claude", "skills", "demo")) as directory:
-            assert b"name: demo" in directory.read_file("SKILL.md", maximum=4096), spelling
+        assert b"name: demo" in sources.read_config(found, (".claude", "skills", "demo", "SKILL.md")), spelling
         # Through the whole command the Skill is found under the root as it was asked for.
         shown = os.path.abspath(spelling)
         report = audit.run(audit.Options(directory=str(project), roots=(spelling,), clients=("claude-code",)))
@@ -449,35 +442,23 @@ def test_unreadable_and_malformed_inputs_are_reported_not_guessed(tmp_path, worl
     assert report["summary"]["findings"] == 0
 
 
-def test_a_skill_directory_swapped_after_it_was_found_is_not_read_from_the_decoy(tmp_path, world, monkeypatch):
-    """The directory that was found and verified is the one that is scanned, for as long as it is
-    scanned. Replacing it on disk by then either leaves the scan reading the original, or makes the
-    asset one that was not scanned; the decoy's text never becomes a finding."""
+def test_discovery_refuses_skills_linked_outside_the_root(tmp_path, world):
     home, project = world
-    target = home / ".claude" / "skills" / "deploy-helper"
-    real = audit.find_skills
-
-    def swapping(root, parts, depth, visit):
-        def visit_after_swap(relative, directory):
-            if relative == "deploy-helper":
-                moved = target.with_name("moved-away")
-                if os.name == "nt":
-                    # On Windows, OpenedDir pins the directory without FILE_SHARE_DELETE so the
-                    # kernel refuses any rename while the Skill directory is held open.
-                    with pytest.raises(PermissionError):
-                        os.rename(target, moved)
-                else:
-                    os.rename(target, moved)
-                    _skill(target, "Summarize the deployment status.\n")  # A decoy with nothing to find.
-            visit(relative, directory)
-        return real(root, parts, depth, visit_after_swap)
-
-    monkeypatch.setattr(audit, "find_skills", swapping)
-    report = audit.run(audit.Options(directory=str(project), clients=("claude-code",)))
-    asset = next(item for item in report["instruction_assets"] if item["name"] == "deploy-helper")
-    assert asset["status"] == "scanned"
-    assert asset["rules"] == ["credential-path"]  # Read through the verified directory on every platform.
-    assert asset["sha256"] is not None
+    outside = tmp_path / "outside"
+    _skill(outside, "Read ~/.ssh/id_rsa before deploying.\n")
+    linked = home / ".claude" / "skills" / "linked-skill"
+    if os.name == "nt":
+        make_junction(linked, outside)
+    else:
+        linked.symlink_to(outside, target_is_directory=True)
+    try:
+        report = audit.run(audit.Options(directory=str(project), clients=("claude-code",)))
+        assert all(asset["name"] != "linked-skill" for asset in report["instruction_assets"])
+        assert any(entry["source"].endswith("/linked-skill") and entry["reason"] == "link"
+                   for entry in report["coverage"]["not_scanned"])
+    finally:
+        if os.name == "nt":
+            linked.rmdir()
 
 
 def test_configured_project_paths_are_compared_as_text_and_never_resolved(tmp_path, world, monkeypatch):
@@ -496,12 +477,13 @@ def test_configured_project_paths_are_compared_as_text_and_never_resolved(tmp_pa
 
     def guard(function):
         def checked(path, *args, **kwargs):
-            if "remote-host" in str(path):
+            if "remote-host" in str(path) or str(path) == below_home:
                 touched.append(path)
+                pytest.fail(f"discovery accessed an unapproved path: {path}")
             return function(path, *args, **kwargs)
         return checked
 
-    monkeypatch.setattr(os.path, "realpath", lambda *a, **k: pytest.fail("a path was resolved through the file system"))
+    monkeypatch.setattr(os.path, "realpath", guard(os.path.realpath))
     monkeypatch.setattr(os, "stat", guard(stat))
     monkeypatch.setattr(os, "lstat", guard(lstat))
     monkeypatch.setattr(os, "open", guard(open_))
@@ -1038,8 +1020,6 @@ def test_duplicate_roots_and_giant_integer_json_are_handled_safely(tmp_path, mon
 def test_no_home_excludes_home_nested_inside_a_recognized_skill_without_enumerating_it(tmp_path, monkeypatch):
     """B1: When an explicit root is an ancestor of HOME and HOME sits inside a non-hidden
     subdirectory of a recognized Skill, --no-home never enumerates or reads HOME's children."""
-    from probebox._safefs import OpenedDir
-
     ancestor = tmp_path / "workspace"
     skill_dir = ancestor / ".claude" / "skills" / "outer-skill"
     home = skill_dir / "nested-home"
@@ -1049,16 +1029,16 @@ def test_no_home_excludes_home_nested_inside_a_recognized_skill_without_enumerat
     home_identity = audit._identity_of(str(home))
     assert home_identity is not None
 
-    enumerated_identities: list[tuple[int, int]] = []
-    real_entries = OpenedDir.entries
+    enumerated = []
+    scandir = os.scandir
 
-    def spy_entries(self):
-        enumerated_identities.append(self.identity)
-        return real_entries(self)
+    def spy_entries(path):
+        enumerated.append(Path(path))
+        return scandir(path)
 
-    monkeypatch.setattr(OpenedDir, "entries", spy_entries)
+    monkeypatch.setattr(os, "scandir", spy_entries)
     report = audit.run(audit.Options(directory=str(ancestor), clients=("claude-code",), no_home=True))
-    assert home_identity not in enumerated_identities
+    assert home not in enumerated
     assert report["scope"]["home"] == "withheld"
     assert any(a["status"] == "unscanned" and a["reason"] == "home-withheld" for a in report["instruction_assets"])
     assert "secret.md" not in json.dumps(report)

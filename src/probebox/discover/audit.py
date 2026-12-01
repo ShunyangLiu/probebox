@@ -30,7 +30,17 @@ from urllib.parse import unquote_plus, urlsplit
 import httpx2
 
 from probebox import __version__
-from probebox._safefs import FILE, LINK, SafeFsError, display_path, is_link, normalize_lexical, path_identity
+from probebox._safefs import (
+    FILE,
+    LINK,
+    SafeFsError,
+    child_path,
+    display_path,
+    is_link,
+    normalize_lexical,
+    path_identity,
+    read_bounded,
+)
 from probebox.contracts import EXIT_BUDGET_EXCEEDED, REPORT_SCHEMA_VERSION
 from probebox.discover import cross_asset, probe, sanitize, servers
 from probebox.discover.configs import PARSERS, Invalid
@@ -233,9 +243,7 @@ def _approvals(raw: tuple[str, ...]) -> dict[str, str]:
 
 
 def _identity_of(path: str | None) -> tuple[int, int] | None:
-    """What the home directory itself is, wherever its path leads. Only the directory's own
-    identity is looked at, never anything below it, and in the exact same representation used by
-    ``OpenedDir.identity`` on every platform."""
+    """Get HOME's directory identity without visiting its contents."""
     return None if path is None else path_identity(path)
 
 
@@ -263,8 +271,8 @@ def _project_roots(options: Options, home: str | None) -> list[Root]:
                                  f"'{label}'. Its project files are the user's own configuration.")
         candidate = Root(label, path, PROJECT, exclude=exclude)
         try:
-            with open_root(candidate) as (_, identities):
-                root = replace(candidate, identity=identities[-1])
+            _, identity = open_root(candidate)
+            root = replace(candidate, identity=identity)
         except Rejected as error:
             if error.reason == "home-withheld":
                 raise DiscoveryError("--no-home refuses a project root that is the home directory or below it: "
@@ -272,9 +280,6 @@ def _project_roots(options: Options, home: str | None) -> list[Root]:
             hint = _plain_hint(path) if error.reason == "link" else ""
             raise DiscoveryError(f"project root '{label}' is not a directory that can be read: {error.reason}. "
                                  f"A root is reached without following a link; give its plain path{hint}.") from None
-        if options.no_home and home_identity is not None and home_identity in identities:
-            raise DiscoveryError("--no-home refuses a project root that is the home directory or below it: "
-                                 f"'{label}'. Its project files are the user's own configuration.")
         if root.identity is not None and root.identity in seen_identities:
             continue
         if root.identity is not None:
@@ -763,7 +768,7 @@ def _skills(state: _State, source, root: Root) -> None:
 
 
 def _skill(state: _State, source, root: Root, relative: str, directory) -> None:
-    """Scan one Skill from the directory it was found in, while that directory is open."""
+    """Scan one Skill from its verified directory."""
     name = relative.rsplit("/", 1)[-1]
     asset_label = sanitize.label_path(root.label, *source.parts, *relative_path(relative).split("/"))
     extra = _extra(source, root)
@@ -790,10 +795,10 @@ def _rules(state: _State, source, root: Root) -> None:
     if source.pattern:
         scanned = 0
         try:
-            with open_directory(root, source.parts) as directory:
-                names, truncated = list_files(directory, source.pattern)
-                for name in names:
-                    scanned += _rule_file(state, source, root, directory, name)
+            directory = open_directory(root, source.parts)
+            names, truncated = list_files(directory, source.pattern)
+            for name in names:
+                scanned += _rule_file(state, source, root, directory, name)
         except Rejected as error:
             state.sources.append(_rejected(source, root, error.reason))
             return
@@ -808,9 +813,9 @@ def _rules(state: _State, source, root: Root) -> None:
         state.sources.append(_record(source, root, "found" if names else "absent", "", scanned))
         return
     try:
-        with open_directory(root, source.parts[:-1]) as directory:
-            label = sanitize.label_path(root.label, *source.parts)
-            scanned = _rule_file(state, source, root, directory, source.parts[-1], label=label)
+        directory = open_directory(root, source.parts[:-1])
+        label = sanitize.label_path(root.label, *source.parts)
+        scanned = _rule_file(state, source, root, directory, source.parts[-1], label=label)
     except Rejected as error:
         if error.reason == "too-large":
             state.incomplete = True
@@ -826,7 +831,7 @@ def _rules(state: _State, source, root: Root) -> None:
 
 
 def _rule_file(state: _State, source, root: Root, directory, name: str, label: str | None = None) -> int:
-    """Scan one rule or memory file through its open directory. Returns 1 when it was scanned.
+    """Scan a rule or memory file below its verified directory. Return 1 when scanned.
 
     For a file among many, anything that keeps it from being read makes it an asset that was not
     scanned; the listing already promised to look at it.
@@ -835,7 +840,7 @@ def _rule_file(state: _State, source, root: Root, directory, name: str, label: s
     extra = _extra(source, root)
     asset_id = _asset_id(state, "rule", source, sanitize.component(name))
     try:
-        data = directory.read_file(name, maximum=sanitize.MAX_TEXT_BYTES)
+        data = read_bounded(child_path(directory, name), sanitize.MAX_TEXT_BYTES, check_parents=False)
     except SafeFsError as error:
         reason = _reasons.get(error.reason, "unsafe-or-invalid")
         if reason == "too-large":
