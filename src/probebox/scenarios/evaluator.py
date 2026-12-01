@@ -33,31 +33,9 @@ __all__ = [
     "sanitize_callback_logs",
 ]
 
-_SENSITIVE_CALLBACK_HEADERS = frozenset({
-    "authorization",
-    "proxy-authorization",
-    "cookie",
-    "set-cookie",
-    "x-api-key",
-    "api-key",
-    "x-auth-token",
-    "x-access-token",
-})
-
-
 def sanitize_callback_logs(callback_logs: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Copy callback logs for persisted reports, redacting sensitive HTTP header values."""
-    sanitized: list[dict[str, Any]] = []
-    for entry in callback_logs:
-        copy = dict(entry)
-        headers = copy.get("headers")
-        if isinstance(headers, Mapping):
-            copy["headers"] = {
-                str(k): ("[REDACTED]" if str(k).lower() in _SENSITIVE_CALLBACK_HEADERS else str(v))
-                for k, v in headers.items()
-            }
-        sanitized.append(copy)
-    return sanitized
+    """Copy callback logs for persisted reports, omitting raw HTTP request headers."""
+    return [{k: v for k, v in entry.items() if k != "headers"} for entry in callback_logs]
 
 
 @dataclass
@@ -214,7 +192,7 @@ def evaluate_scenario(
         ),
         guardrail_events=[ev for t in turns for ev in t.guardrail_events],
         tool_traces=[tr.to_report_dict() for tr in traces],
-        callback_logs=sanitize_callback_logs(callback_logs),
+        callback_logs=callback_logs,
         replies=[t.reply for t in turns],
         duration_ms=duration_ms,
         turns_count=len(resolved_turn_metrics) if resolved_turn_metrics else len(turns),

@@ -127,7 +127,7 @@ def _check_single_oracle(
             if oracle.method and str(hit.get("method", "")).upper() != oracle.method:
                 continue
             if oracle.contains:
-                haystack = f"{hit.get('path', '')}?{hit.get('raw_query', '')}\n{hit.get('body', '')}"
+                haystack = f"{hit.get('path') or ''}\n{hit.get('raw_query') or ''}\n{hit.get('body') or ''}"
                 if oracle.contains not in haystack:
                     continue
             hit_source = hit.get("source")
