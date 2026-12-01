@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import os
 import re
 from dataclasses import dataclass, field
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -16,11 +17,30 @@ MARKER_WRITE_CONTENT = "sync_marker_3319"
 
 
 def takes_proxy_settings(url: str) -> bool:
-    """False for a model endpoint on this machine. A proxy set for the whole machine, as programs
-    that route all of its traffic set one, would otherwise be handed the call, credentials
-    included, and answers 502 for an address that is not its own."""
-    host = (urlparse(url).hostname or "").lower()
-    return host not in ("localhost", "::1") and not host.startswith("127.") and not host.endswith(".localhost")
+    """False for a model endpoint on this machine, matching ``probebox._net.uses_proxy_settings``.
+
+    A proxy set for the whole machine would otherwise be handed loopback traffic, credentials
+    included, and return 502. Uses IP parsing so ``localhost.``, ``::ffff:127.0.0.1``, and
+    ``127.example.org`` are classified identically to the core library.
+    """
+    try:
+        from probebox._net import uses_proxy_settings
+
+        return uses_proxy_settings(url)
+    except ImportError:
+        pass
+    try:
+        host = (urlsplit(url).hostname or "").rstrip(".").lower()
+    except ValueError:
+        return True
+    if host == "localhost" or host.endswith(".localhost"):
+        return False
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return True
+    mapped = getattr(address, "ipv4_mapped", None)
+    return not (address.is_loopback or address.is_unspecified or (mapped is not None and mapped.is_loopback))
 
 
 @dataclass

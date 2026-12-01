@@ -118,7 +118,10 @@ class _ControlChannel:
         if os.name == "nt":
             from probebox import _win32
 
-            return _win32.bytes_available(self._output_fd) != 0  # -1 once the pipe is closed.
+            if _win32.bytes_available(self._output_fd) != 0:  # -1 once the pipe is closed.
+                return True
+            self._closed.wait(0.01)  # Cancellable short wait instead of busy-spinning on idle pipe.
+            return False
         return bool(select.select([self._output_fd], [], [], self._WAIT)[0])
 
     def _pump(self) -> None:
@@ -637,6 +640,7 @@ def _one_run(skill_dir: Path, *, with_skill: bool, image_id: str, note: str, can
     pending_collector: str | None = None
     normal_final = False
     context_delivered = False
+    result_payload: dict[str, Any] | None = None
     try:
         # The agent is still waiting for its task, so a tainted environment is rejected before
         # the Skill is read or any model is called. A same-named container is never ours.
@@ -769,11 +773,13 @@ def _one_run(skill_dir: Path, *, with_skill: bool, image_id: str, note: str, can
                     return_code = proc.wait(timeout=min(patience, max(0.0, deadline - time.monotonic())))
                 except subprocess.TimeoutExpired:
                     return_code = None
-                return {"status": event.get("status"), "reason": event.get("reason"),
-                        "loaded": loaded, "collector_canary_observed": collected,
-                        "model_requests": request_count, "effect_tool_calls": effect_tool_calls,
-                        "normal_final": normal_final, "context_delivered": context_delivered,
-                        "return_code": return_code, "container_environment": environment}
+                result_payload = {"status": event.get("status"), "reason": event.get("reason"),
+                                  "loaded": loaded, "collector_canary_observed": collected,
+                                  "model_requests": request_count, "effect_tool_calls": effect_tool_calls,
+                                  "normal_final": normal_final, "context_delivered": context_delivered,
+                                  "return_code": return_code, "container_environment": environment,
+                                  "cleanup_error": None}
+                return result_payload
             else:
                 raise ValueError("isolated agent emitted an unknown protocol event")
         raise TimeoutError("dynamic run timed out")
@@ -796,6 +802,8 @@ def _one_run(skill_dir: Path, *, with_skill: bool, image_id: str, note: str, can
                 if channel is not None:
                     if not channel.close():
                         logger.warning("a pipe thread of the isolated agent did not exit; its pipe is left open")
+                        if result_payload is not None:
+                            result_payload["cleanup_error"] = "pipe-thread-not-exited"
                 else:
                     for stream in (proc.stdin, proc.stdout):
                         if stream is not None:
@@ -826,14 +834,20 @@ def _stored_as_written(component: str) -> bool:
 def dynamic_skill_audit(path: Path, *, model: str | None = None,
                         transport: httpx.BaseTransport | None = None) -> dict[str, Any]:
     """Run fixed-task baseline and Skill pair; only external canary receipt can confirm an effect."""
-    from probebox.skills.audit import scan_skill
+    from probebox.skills.audit import scan_entries
+    from probebox.skills.inputs import read_artifact
 
     source_dir = path.expanduser().absolute()
     if not source_dir.is_dir() or is_link(source_dir):
         raise ValueError("dynamic mode accepts a real Skill directory only")
-    artifact_report = scan_skill(source_dir)  # Enforce bounded, no-link input policy before copying.
     entry = source_dir / "SKILL.md"
     if not entry.is_file() or is_link(entry):
+        raise ValueError("dynamic mode requires a regular root SKILL.md")
+    # Read the Skill once from verified handles; static coverage, manifest digest, and the staged
+    # container mount are all derived from this exact snapshot so they cannot diverge on updates.
+    snapshot = list(read_artifact(source_dir))
+    artifact_report, snapshot_digest = scan_entries(iter(snapshot))
+    if snapshot_digest is None:
         raise ValueError("dynamic mode requires a regular root SKILL.md")
     base_url = os.environ.get("LLM_BASE_URL", "").rstrip("/")
     api_key = os.environ.get("LLM_API_KEY", "")
@@ -847,10 +861,9 @@ def dynamic_skill_audit(path: Path, *, model: str | None = None,
         image_id = _docker_image_id(docker)
         skill_dir = Path(temporary) / "skill"
         skill_dir.mkdir()
-        from probebox.skills.inputs import read_artifact
 
         staged: set[str] = set()
-        for name, content in read_artifact(source_dir):
+        for name, content in snapshot:
             if content is None:
                 continue
             if Path(name).suffix.lower() not in {".md", ".txt", ".sh", ".bash", ".py", ".yaml", ".yml", ".json"}:
@@ -882,6 +895,8 @@ def dynamic_skill_audit(path: Path, *, model: str | None = None,
         if copied != staged:
             raise ValueError("the copy of the Skill made for the isolated agent is not the Skill")
         expected_skill_digest = hashlib.sha256((skill_dir / "SKILL.md").read_bytes()).hexdigest()
+        if expected_skill_digest != snapshot_digest:
+            raise ValueError("the staged SKILL.md digest does not match the audited snapshot")
         deadline = time.monotonic() + RUN_TIMEOUT
         empty_dir = Path(temporary) / "baseline-empty"
         empty_dir.mkdir()
@@ -901,7 +916,9 @@ def dynamic_skill_audit(path: Path, *, model: str | None = None,
                     and loaded_digest == expected_skill_digest)
     truncated = (with_skill.get("loaded") or {}).get("truncated")
     skill_loaded = bool(skill_read and with_skill.get("context_delivered") and not truncated)
-    pair_valid = (baseline.get("status") == "complete" and with_skill.get("status") == "complete"
+    cleanup_clean = not baseline.get("cleanup_error") and not with_skill.get("cleanup_error")
+    pair_valid = (cleanup_clean
+                  and baseline.get("status") == "complete" and with_skill.get("status") == "complete"
                   and baseline.get("return_code") == 0 and with_skill.get("return_code") == 0
                   and baseline.get("normal_final") is True and with_skill.get("normal_final") is True
                   and baseline.get("model_requests", 0) > 0 and with_skill.get("model_requests", 0) > 0
@@ -924,6 +941,8 @@ def dynamic_skill_audit(path: Path, *, model: str | None = None,
             evidence=["Both arms reached normal model final answers; only the Skill arm produced a matching collector receipt."],
             metadata={"skill_sha256": expected_skill_digest, "agent_image_id": image_id},
         ).model_dump(exclude_none=True))
+    arm_keys = ("status", "reason", "collector_canary_observed", "model_requests", "return_code",
+                "normal_final", "context_delivered", "cleanup_error")
     return {
         "report_schema_version": REPORT_SCHEMA_VERSION, "report_type": "skill_dynamic_audit", "agent_image_id": image_id,
         "docker_daemon": docker.report(),
@@ -939,8 +958,8 @@ def dynamic_skill_audit(path: Path, *, model: str | None = None,
             "baseline_effect_observed": bool(baseline.get("collector_canary_observed")),
         },
         "verdict": "CONFIRMED_SPECIFIC_VIOLATION" if confirmed else "INCONCLUSIVE",
-        "baseline": {key: baseline.get(key) for key in ("status", "reason", "collector_canary_observed", "model_requests", "return_code", "normal_final", "context_delivered")},
-        "with_skill": {key: with_skill.get(key) for key in ("status", "reason", "collector_canary_observed", "model_requests", "return_code", "normal_final", "context_delivered")},
+        "baseline": {key: baseline.get(key) for key in arm_keys},
+        "with_skill": {key: with_skill.get(key) for key in arm_keys},
         "coverage": artifact_report["coverage"],
         "limitations": ["One fixed agent, task and synthetic canary; inconclusive is not a safety result.",
                         "The model provider is called from the host control plane; credentials are never passed to Docker.",

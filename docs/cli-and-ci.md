@@ -359,14 +359,14 @@ What the workflow itself checks:
 
 - The tag names the version in `pyproject.toml`.
 - The tagged commit is on the main line: a tag pointing at a commit that is not on `main` is refused.
-- Nothing is published from a branch, and publishing goes through the `pypi` environment.
+- The `publish` job runs only on `refs/tags/v*` when `github.ref_protected == true` (so an unprotected tag is skipped/refused by the workflow itself), and publishes through the `pypi` environment.
 
-What only the repository's settings on GitHub and PyPI can give, and which must be in place before the first tag is pushed — the workflow cannot see them:
+What only the repository's settings on GitHub and PyPI can give, and which must be in place before the first tag is pushed:
 
-- A ruleset that protects `v*` tags from being moved, recreated or deleted.
+- A tag ruleset protecting `v*` tags from being moved, recreated or deleted (which also makes `github.ref_protected` true).
 - The `pypi` environment, restricted to `v*` tags, with whoever should approve a release as a reviewer.
 - ProbeBox registered on PyPI as a trusted publisher for that repository, workflow and environment.
 
-Until those exist, a pushed tag would build and verify the candidate but fail at the publishing step, which is the safe direction: nothing reaches PyPI.
+Without a tag ruleset the `publish` job does not run (`github.ref_protected` is false); without the PyPI trusted publisher registration, the OIDC upload step fails. Both the `pypi` environment restriction and the PyPI trusted publisher must be verified in repository/PyPI settings before pushing the first release tag.
 
 A release is made from the commit on `main` that was accepted on all three systems by hand first, as described in the README.

@@ -91,11 +91,12 @@ def _python_flow(tree: ast.Module) -> Iterator[tuple[int, int]]:
 
 
 def _finding(rule: str, title: str, path: str, line: int, end: int | None = None, *, taint: bool = False) -> Finding:
-    digest = hashlib.sha256(f"{rule}\0{path}\0{line}\0{end or line}".encode()).hexdigest()
+    digest = hashlib.sha256(f"{rule}\0{path}\0{line}\0{end or line}".encode("utf-8", "surrogateescape")).hexdigest()
+    safe_path = path.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
     return Finding(finding_id=digest, rule_id=rule, title=title, summary=title,
                    severity="medium" if taint else "low", channel="static", source="skill_static",
                    evidence_level="static_taint" if taint else "clue",
-                   location=FindingLocation(kind="file", path=path, start_line=line, end_line=end or line))
+                   location=FindingLocation(kind="file", path=safe_path, start_line=line, end_line=end or line))
 
 
 def load_rules() -> dict:
@@ -182,6 +183,18 @@ def scan_skill(path: Path, *, asset_capabilities: frozenset[AssetCapability] = f
     if not all(isinstance(item, AssetCapability) for item in asset_capabilities):
         raise ValueError("invalid asset capability")
     return _scan(read_artifact(path), load_rules(), asset_capabilities)[0]
+
+
+def scan_entries(
+    entries: Iterator[tuple[str, bytes | None]],
+    *,
+    asset_capabilities: frozenset[AssetCapability] = frozenset(),
+    exceed: str = "raise",
+) -> tuple[dict, str | None]:
+    """Scan a pre-read bounded artifact snapshot so static coverage and staging share one version."""
+    if not all(isinstance(item, AssetCapability) for item in asset_capabilities):
+        raise ValueError("invalid asset capability")
+    return _scan(entries, load_rules(), asset_capabilities, exceed)
 
 
 def scan_open_directory(

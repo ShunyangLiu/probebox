@@ -559,8 +559,13 @@ def _cmd_discover(args: argparse.Namespace) -> None:
             write_html_report(report, Path(args.html))
         if args.sarif:
             write_sarif_report(report, Path(args.sarif))
-    except (ValueError, OSError) as error:
+    except audit.DiscoveryError as error:
         print(f"Error: {error}", file=sys.stderr)
+        raise SystemExit(EXIT_ERROR) from None
+    except (ValueError, OSError) as error:
+        from probebox.discover import sanitize
+
+        print(f"Error: discovery failed ({sanitize.failure_class(error)}).", file=sys.stderr)
         raise SystemExit(EXIT_ERROR) from None
 
     summary = report["summary"]

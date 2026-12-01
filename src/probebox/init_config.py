@@ -121,11 +121,24 @@ def _count(value: Any, name: str) -> int:
     return value
 
 
+def _safe_comment(value: Any) -> str:
+    """Single-line printable comment text with credential-shaped tokens redacted."""
+    from probebox.discover import sanitize
+
+    text = _one_line(value)
+    if sanitize.secret_like(text):
+        return sanitize.REDACTED
+    # Also redact individual whitespace/delimiter-separated tokens that look like credentials.
+    parts = [sanitize.REDACTED if sanitize.secret_like(part) else part for part in text.split(" ")]
+    return " ".join(parts)
+
+
 def discovery_comments(path: Path) -> list[str]:
     """What a discovery report found, as comments. They inform the reviewer and configure nothing.
 
     The report is read as the untrusted input it is: its numbers must be numbers, and whatever
-    else of it is shown is put on one line of printable characters at a time, behind a comment mark.
+    else of it is shown is put on one line of printable characters at a time, behind a comment mark,
+    with credential-shaped text redacted.
     """
     try:
         report = json.loads(path.read_text(encoding="utf-8"))
@@ -147,15 +160,16 @@ def discovery_comments(path: Path) -> list[str]:
     for server in servers[:200]:
         url = server.get("url")
         if isinstance(url, dict) and url.get("scheme"):
-            endpoint = f"{_one_line(url['scheme'])}://{_one_line(url.get('host'))}" + (
-                f":{_one_line(url['port'])}" if url.get("port") else "")
+            endpoint = f"{_safe_comment(url['scheme'])}://{_safe_comment(url.get('host'))}" + (
+                f":{_safe_comment(url['port'])}" if url.get("port") else "")
         else:
             launch = server.get("launch") if isinstance(server.get("launch"), dict) else {}
-            endpoint = "program " + _one_line((launch or {}).get("program", ""))
+            endpoint = "program " + _safe_comment((launch or {}).get("program", ""))
         capabilities = server.get("capabilities") if isinstance(server.get("capabilities"), list) else []
         lines.append("#     {} | {} | {} | {} | {}".format(
-            _one_line(server.get("id")), _one_line(server.get("transport")), endpoint,
-            _one_line(", ".join(_one_line(item) for item in capabilities)), _one_line(server.get("basis_kind"))))
+            _safe_comment(server.get("id")), _safe_comment(server.get("transport")), endpoint,
+            _safe_comment(", ".join(_safe_comment(item) for item in capabilities)),
+            _safe_comment(server.get("basis_kind"))))
     lines.append(f"#   Instruction assets: {_count(summary.get('skills'), 'skills')} Skills and "
                  f"{_count(summary.get('rule_files'), 'rule_files')} rule files; "
                  f"{_count(assets.get('with_clues'), 'with_clues')} carry clues.")
@@ -168,6 +182,8 @@ def discovery_comments(path: Path) -> list[str]:
 def _address_problem(url: str) -> str | None:
     """Why an address is not something ``init`` writes into a configuration, as one fixed reason.
     The address itself is never repeated: it may be the secret."""
+    from probebox.discover import sanitize
+
     if not isinstance(url, str) or not url or len(url) > 2048 or any(
             character.isspace() or ord(character) < 0x20 or ord(character) == 0x7f for character in url):
         return "it is empty, too long, or contains whitespace or control characters"
@@ -185,9 +201,10 @@ def _address_problem(url: str) -> str | None:
     if parts.fragment:
         return "it has a fragment"
     for name, value in parse_qsl(parts.query, keep_blank_values=True):
-        if _CREDENTIAL_PARAMETER.search(name) or (len(value) >= 16 and any(
-                character.isdigit() for character in value) and any(
-                character.isupper() for character in value) and any(character.islower() for character in value)):
+        if (_CREDENTIAL_PARAMETER.search(name) or sanitize.secret_like(name) or sanitize.secret_like(value)
+                or (len(value) >= 16 and any(character.isdigit() for character in value)
+                    and any(character.isupper() for character in value)
+                    and any(character.islower() for character in value))):
             return "its query carries a credential"
     return None
 
@@ -288,6 +305,11 @@ def plan(options: Options) -> tuple[dict[str, Any], Path | None, str | None]:
 _Identity = tuple[int, int, int]
 
 
+def _fd_identity(fd: int) -> _Identity:
+    info = os.fstat(fd)
+    return info.st_dev, info.st_ino, info.st_mtime_ns
+
+
 def _identity(path: Path) -> _Identity | None:
     """What a file is, as opposed to where it is. Whoever puts another file of that name in its
     place later changes what is there, and is not undone for it."""
@@ -308,7 +330,8 @@ class _Staged:
     def __init__(self, path: Path):
         self.path = path
         self.temporary = _private(path, "tmp")
-        self.published: _Identity | None = None  # What the file is once it has its final name.
+        self.staged_identity: _Identity | None = None  # Captured from the open fd before publish.
+        self.published: _Identity | None = None  # Set to staged_identity once published.
 
     def write(self, text: str) -> None:
         descriptor = os.open(self.temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -316,40 +339,40 @@ class _Staged:
             handle.write(text)
             handle.flush()
             os.fsync(handle.fileno())
+            self.staged_identity = _fd_identity(handle.fileno())
 
     def claim(self) -> None:
-        """Give the staged file its final name. Fails if anything already has that name."""
-        try:
-            os.link(self.temporary, self.path, follow_symlinks=False)
-        except FileExistsError:
-            raise
-        except OSError:
-            if os.name == "nt":
-                # On Windows a rename never replaces what is there, which is the same exclusive
-                # claim a hard link makes.
-                os.rename(self.temporary, self.path)
-            else:
-                self._copy_claim()  # A file system without hard links.
-        self.published = _identity(self.path)
+        """Give the staged file its final name atomically without overwriting anything that exists.
 
-    def _copy_claim(self) -> None:
-        descriptor = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(descriptor, "wb") as target, open(self.temporary, "rb") as origin:
-            shutil.copyfileobj(origin, target)
-            target.flush()
-            os.fsync(target.fileno())
+        Refuses to fall back to a non-atomic copy directly into the final path if the filesystem
+        cannot perform an exclusive atomic publication.
+        """
+        if os.name == "nt":
+            # On Windows a rename never replaces what is there, which is an exclusive atomic claim.
+            os.rename(self.temporary, self.path)
+        else:
+            try:
+                os.link(self.temporary, self.path, follow_symlinks=False)
+            except FileExistsError:
+                raise
+            except OSError as error:
+                raise InitError(
+                    f"cannot atomically publish '{self.path.name}' without overwriting on this filesystem "
+                    f"({type(error).__name__})"
+                ) from error
+        self.published = self.staged_identity
 
     def replace(self) -> None:
         """Take the final name in place of what has it, in one step."""
         os.replace(self.temporary, self.path)
-        self.published = _identity(self.path)
+        self.published = self.staged_identity
 
     def discard(self) -> None:
         with contextlib.suppress(OSError):
             self.temporary.unlink()
 
     def still_mine(self) -> bool:
-        """Whether what has the final name now is exactly the file this run put there."""
+        """Whether what has the final name now is exactly the file this run staged and published."""
         return self.published is not None and _identity(self.path) == self.published
 
 
@@ -422,9 +445,10 @@ def _remove_directories(made: list[Path]) -> None:
 
 
 def _checked(config_path: Path, raw: dict[str, Any], policy_path: Path | None,
-             policy: ProxyPolicySpec | None) -> None:
+             policy: ProxyPolicySpec | None, options: Options | None = None,
+             existing_policy_identity: _Identity | None = None) -> None:
     """Prove that a configuration, read from where it is, is the configuration that was meant,
-    and that the policy it refers to is the fail-closed one."""
+    and that the policy it refers to is the fail-closed one (with all requested requirements)."""
     try:
         if yaml.safe_load(config_path.read_text(encoding="utf-8")) != raw:
             raise InitError("the written configuration does not read back as written")
@@ -438,7 +462,11 @@ def _checked(config_path: Path, raw: dict[str, Any], policy_path: Path | None,
         raise InitError("the written configuration reads back as something other than what was meant")
     if policy_path is not None:
         if policy is None:
-            if _load_policy(policy_path).mode != "audit_readonly":
+            if existing_policy_identity is not None and _identity(policy_path) != existing_policy_identity:
+                raise InitError(f"the existing policy file '{policy_path.name}' changed during generation")
+            if options is not None:
+                _check_existing(options, policy_path)
+            elif _load_policy(policy_path).mode != "audit_readonly":
                 raise InitError(f"the policy file '{policy_path.name}' is not fail-closed")
         elif _load_policy(policy_path) != policy:
             raise InitError(f"the written policy '{policy_path.name}' does not read back as the one that was "
@@ -452,11 +480,13 @@ def generate(options: Options) -> Result:
     Only then does it get its final name: by a claim that fails if anything already has it, or,
     with ``--force``, by replacing the old file once a copy of it has been put aside. Whatever was
     published is taken back if the proof fails afterwards, provided it is still exactly what was
-    published; the old file is then put back in place. Nothing of this run is left half-written.
+    published; the old file is then put back in place (and its backup is kept if restoration fails).
+    Nothing of this run is left half-written.
     """
     config, policy_path, policy_text = plan(options)
     output = options.output
     _preflight(options, output, policy_path)
+    existing_policy_id = _identity(policy_path) if (policy_path is not None and policy_text is None) else None
     comments = discovery_comments(options.from_discovery) if options.from_discovery else []
     text = HEADER + "\n".join(comments + [""]) + yaml.safe_dump(
         config, sort_keys=False, default_flow_style=False, allow_unicode=True)
@@ -470,7 +500,7 @@ def generate(options: Options) -> Result:
     staged = [configuration]
     published: list[_Staged] = []
     aside: Path | None = None
-    kept = False
+    kept_reason: str | None = None
     failed = False
     try:
         configuration.write(text)
@@ -479,7 +509,8 @@ def generate(options: Options) -> Result:
             policy = _Staged(policy_path)
             staged.append(policy)
             policy.write(policy_text)
-        _checked(configuration.temporary, config, policy.temporary if policy else policy_path, wanted)
+        _checked(configuration.temporary, config, policy.temporary if policy else policy_path, wanted,
+                 options=options, existing_policy_identity=existing_policy_id)
         if replacing:
             aside = _put_aside(output)
         if policy is not None:
@@ -490,45 +521,51 @@ def generate(options: Options) -> Result:
         else:
             configuration.claim()
         published.append(configuration)
-        _checked(output, config, policy_path, wanted)
+        _checked(output, config, policy_path, wanted, options=options, existing_policy_identity=existing_policy_id)
     except BaseException as error:
         failed = True
-        kept = _take_back(published, configuration, aside)
-        if kept:
-            raise InitError(f"the configuration was replaced by something else after this run wrote it, so it "
-                            f"was not taken back; the version from before is kept as '{aside.name}'") from error
+        kept_reason = _take_back(published, configuration, aside)
+        if kept_reason and aside is not None:
+            raise InitError(f"{kept_reason}; the version from before is kept as '{aside.name}'") from error
         raise
     finally:
         for item in staged:
             item.discard()
-        # The copy put aside is gone already if the old file was put back; it is kept otherwise
-        # only when it is all that is left of the old file.
-        if aside is not None and not kept:
+        # The copy put aside is gone already if the old file was put back; it is kept whenever
+        # restoration could not complete so the previous version is never lost.
+        if aside is not None and not kept_reason:
             with contextlib.suppress(OSError):
                 aside.unlink()
         # After a failure nothing of this run is anywhere: not even a directory it had to make.
-        if failed and not kept:
+        if failed and not kept_reason:
             _remove_directories(made)
     return Result(output, policy_path, config)
 
 
-def _take_back(published: list[_Staged], configuration: _Staged, aside: Path | None) -> bool:
+def _take_back(published: list[_Staged], configuration: _Staged, aside: Path | None) -> str | None:
     """Undo every publication of this run that can be shown to still be this run's own.
 
-    The configuration this run replaced is put back from the copy put aside for it. Returns True
-    when that could not be done, because what has the configuration's name now is not this run's
-    file: it is left alone, and the copy is kept for its owner.
+    When replacing an existing configuration, restores it from ``aside``; if the file was modified
+    externally or restoration raises ``OSError``, leaves ``aside`` intact and returns a reason so
+    the caller keeps the backup and reports it. On first-time creation (``aside is None``), unlinks
+    every published file (configuration and policy alike) that is still ours.
     """
+    kept_reason: str | None = None
     if aside is not None and configuration in published:
         if not configuration.still_mine():
-            return True
-        with contextlib.suppress(OSError):
-            os.replace(aside, configuration.path)  # What was put aside is the old file itself, as it was.
+            kept_reason = "the configuration was replaced by something else after this run wrote it, so it was not taken back"
+        else:
+            try:
+                os.replace(aside, configuration.path)
+            except OSError as error:
+                kept_reason = f"could not restore the previous configuration ({type(error).__name__})"
     for item in reversed(published):
-        if item is not configuration and item.still_mine():
+        if item is configuration and aside is not None:
+            continue  # Handled by restoration above.
+        if item.still_mine():
             with contextlib.suppress(OSError):
                 item.path.unlink()
-    return False
+    return kept_reason
 
 
 def _load_policy(policy_path: Path) -> ProxyPolicySpec:

@@ -324,7 +324,7 @@ async def _reaping_stdio_client(
                 ended = False
                 for patience in (1.0, 0.5):
                     try:
-                        ended = await terminate_process_group(None, tree, term_timeout=patience,
+                        ended = await terminate_process_group(process, tree, term_timeout=patience,
                                                              kill_timeout=patience)
                     except Exception:
                         ended = False
@@ -332,14 +332,16 @@ async def _reaping_stdio_client(
                         break
                     with contextlib.suppress(Exception):
                         await asyncio.wait_for(process.wait(), timeout=2.0)
-                if not ended:
-                    logger.warning("could not confirm that the upstream MCP process tree has exited")
                 with contextlib.suppress(Exception):
                     await process.aclose()
                 for stream in (read_stream_writer, write_stream_reader):
                     with contextlib.suppress(Exception):
                         await stream.aclose()
             tg.cancel_scope.cancel()
+            if not ended:
+                tree.release()
+                logger.warning("could not confirm that the upstream MCP process tree has exited")
+                raise RuntimeError("could not confirm that the upstream MCP process tree has exited")
 
 
 class UpstreamMCPClient:

@@ -57,6 +57,7 @@ class ProcessTree:
         self.pgid = pgid
         # A one-item cell: the finalizer below must not keep the tree itself alive.
         self._job = job
+        self._ended = False
 
     @property
     def alive(self) -> bool:
@@ -65,21 +66,27 @@ class ProcessTree:
             return pgid_alive(self.pgid)
         # A job keeps listing a process that has exited while a handle to it is open, so it is
         # each listed process's own state that is asked for, not the job's count.
-        return bool(self._job and self._job[0] and _win32.job_running(self._job[0]))
+        if self._job and self._job[0]:
+            return _win32.job_running(self._job[0])
+        return not self._ended
 
     def end(self, timeout: float = 0.0) -> bool:
         """End the whole tree at once, waiting up to ``timeout`` for every process in it to have exited.
 
         True once that is known for every process of the tree. False when it could not be proven
-        in time: a process was still running, or one was there and could not be opened to wait on.
+        in time: a process was still running, or one was there and could not be opened to wait on,
+        or the job was released before exit was ever proven.
         """
         if self.pgid is not None:
             with contextlib.suppress(ProcessLookupError):
                 os.killpg(self.pgid, signal.SIGKILL)
             return True  # The process group is waited for by `terminate_process_group`.
         if self._job and self._job[0]:
-            return _win32.end_job(self._job[0], int(max(0.0, timeout) * 1000))
-        return True
+            if _win32.end_job(self._job[0], int(max(0.0, timeout) * 1000)):
+                self._ended = True
+                return True
+            return False
+        return self._ended
 
     def release(self) -> None:
         """Let go of the tree. A job whose last handle closes ends whatever is still in it."""
@@ -283,7 +290,9 @@ async def terminate_process_group(
         if _is_proc_running(proc):
             proc.kill()
             await _wait_proc_once(proc, kill_timeout)
-    if tree is not None:
+    # Keep the job handle open if exit was not proven so a caller's retry still waits on the real
+    # job rather than an empty cell. Release only once exit is confirmed (or on tree GC).
+    if tree is not None and ended:
         tree.release()
     return ended and (proc is None or not _is_proc_running(proc))
 
