@@ -32,6 +32,14 @@ PROBE_OWNER_MARKER = ".probebox_probe_dir"
 _PROBE_OWNER_VALUE = "probebox"
 # The marker holds one small JSON object and nothing else.
 _MARKER_LIMIT = 4096
+_ON_WINDOWS = os.name == "nt"
+# On Windows, MoveFileExW (os.replace) and concurrent CreateFileW against a marker being replaced
+# can fail transiently with ERROR_ACCESS_DENIED (5) or ERROR_SHARING_VIOLATION (32) while a peer
+# holds an open handle, even when opened with FILE_SHARE_DELETE.
+_WINDOWS_TRANSIENT_SHARING_ERRORS = frozenset({5, 32})
+_CLAIM_WAIT_TIMEOUT_S = 5.0
+_REPLACE_RETRY_TIMEOUT_S = 3.0
+_OPEN_SHARING_RETRY_TIMEOUT_S = 0.25
 MCP_CONFIG_FILENAME = "mcp_config.json"
 PROBE_STATE_PROTOCOL_VERSION = 2
 
@@ -132,6 +140,32 @@ def _validate_marker(ownership: Ownership, raw: bytes, resolved: Path) -> str:
     return state
 
 
+def _is_windows_sharing_conflict(exc: OSError) -> bool:
+    """Return True for transient Windows sharing/replace conflicts on the ownership marker."""
+    return _ON_WINDOWS and getattr(exc, "winerror", None) in _WINDOWS_TRANSIENT_SHARING_ERRORS
+
+
+def _replace_marker(directory: OpenedDir, source: str, destination: str) -> None:
+    """Atomically promote a staged final marker over the claiming marker.
+
+    On Windows, ``os.replace`` (``MoveFileExW``) can return ``ERROR_ACCESS_DENIED`` (5) or
+    ``ERROR_SHARING_VIOLATION`` (32) while another ProbeBox process briefly holds a handle to
+    the ``claiming`` marker, even with ``FILE_SHARE_DELETE``. Retry with bounded short backoff
+    until peers close their handles and pause between polls.
+    """
+    deadline = time.monotonic() + _REPLACE_RETRY_TIMEOUT_S
+    delay = 0.002
+    while True:
+        try:
+            directory.replace_file(source, destination)
+            return
+        except OSError as exc:
+            if not _is_windows_sharing_conflict(exc) or time.monotonic() >= deadline:
+                raise
+            time.sleep(delay)
+            delay = min(delay * 1.5, 0.02)
+
+
 def _read_existing_marker(directory: OpenedDir, resolved: Path, *, wait_claim: bool = True) -> bool:
     """Read and validate an existing marker without following links. Returns False if missing.
 
@@ -141,35 +175,57 @@ def _read_existing_marker(directory: OpenedDir, resolved: Path, *, wait_claim: b
     foreign entries before finalizing), callers wait for it to either finalize to ``owned`` or
     withdraw the marker so concurrent startup never writes business files before that check ends.
     """
-    deadline = time.monotonic() + 5.0
+    deadline = time.monotonic() + _CLAIM_WAIT_TIMEOUT_S
+    open_conflict_deadline: float | None = None
+    seen_claiming = False
+    poll_delay = 0.01
     while True:
         try:
             # Publication gives the marker a second name for a moment, so one name is not required of it.
-            marker = directory.open_file(PROBE_OWNER_MARKER, maximum=_MARKER_LIMIT, single_link=False)
+            with directory.open_file(PROBE_OWNER_MARKER, maximum=_MARKER_LIMIT, single_link=False) as marker:
+                ownership = marker.ownership()
+                raw = marker.read(maximum=_MARKER_LIMIT)
         except SafeFsError as exc:
             if exc.reason == "missing":
+                if exc.withdrawn and time.monotonic() < deadline:
+                    time.sleep(0.002)
+                    continue
                 return False
             raise RuntimeError(
                 f"Refusing to use '{resolved}': ownership marker '{PROBE_OWNER_MARKER}' "
                 f"cannot be opened safely without following symlinks ({exc})."
             ) from exc
         except OSError as exc:
+            if _is_windows_sharing_conflict(exc):
+                now = time.monotonic()
+                if open_conflict_deadline is None:
+                    open_conflict_deadline = (
+                        deadline if seen_claiming else min(deadline, now + _OPEN_SHARING_RETRY_TIMEOUT_S)
+                    )
+                elif seen_claiming:
+                    open_conflict_deadline = deadline
+                if now < open_conflict_deadline:
+                    time.sleep(0.002)
+                    continue
             raise RuntimeError(
                 f"Refusing to use '{resolved}': ownership marker '{PROBE_OWNER_MARKER}' "
                 f"cannot be opened safely without following symlinks ({type(exc).__name__})."
             ) from exc
-        with marker:
-            ownership = marker.ownership()
-            raw = marker.read(maximum=_MARKER_LIMIT)
+        open_conflict_deadline = None
         state = _validate_marker(ownership, raw, resolved)
         if state == "owned":
             return True
+        seen_claiming = True
         if not wait_claim or time.monotonic() >= deadline:
             raise RuntimeError(
                 f"Refusing to use '{resolved}': ownership marker '{PROBE_OWNER_MARKER}' "
                 "remained in claiming state during startup."
             )
-        time.sleep(0.005)
+        # Back off with small jitter after closing the handle so the claimer's Windows
+        # MoveFileExW replace observes a clean window with no open handles.
+        jitter = ((time.perf_counter_ns() >> 4) & 0x7) * 0.0005
+        time.sleep(poll_delay + jitter)
+        poll_delay = min(poll_delay * 1.5, 0.05)
 
 
 def _has_non_marker_entries(directory: OpenedDir) -> bool:
@@ -203,6 +259,8 @@ def _publish_marker(directory: OpenedDir, resolved: Path) -> None:
             os.fsync(staged_file.fileno())
         directory.publish(staged, PROBE_OWNER_MARKER)
     except FileExistsError:
+        with contextlib.suppress(OSError):
+            directory.remove(staged)
         if not _read_existing_marker(directory, resolved):
             raise RuntimeError(
                 f"Refusing to use '{resolved}': ownership marker '{PROBE_OWNER_MARKER}' vanished during startup."
@@ -228,7 +286,7 @@ def _publish_marker(directory: OpenedDir, resolved: Path) -> None:
             final_file.write(owned)
             final_file.flush()
             os.fsync(final_file.fileno())
-        directory.replace_file(final_staged, PROBE_OWNER_MARKER)
+        _replace_marker(directory, final_staged, PROBE_OWNER_MARKER)
     except OSError as exc:
         with contextlib.suppress(OSError):
             directory.remove(final_staged)
