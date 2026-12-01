@@ -10,15 +10,12 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from probebox._filelock import file_lock
+from probebox.probes.mcp.proxy_authorization import ProxyAuthDecision
 from probebox.probes.mcp.proxy_policy import SensitivePatternRule, regex_flags, scan_sensitive_patterns
 from probebox.probes.probe_state import ToolTraceEvent
-
-if TYPE_CHECKING:
-    from probebox.probes.mcp.proxy_authorization import ProxyAuthDecision
-
 
 _private_open = partial(os.open, mode=0o600)
 
@@ -71,7 +68,7 @@ class CallAudit:
     forwarded: bool = False
     is_injected_tool: bool = False
     canary_injection_status: str = "disabled"
-    fault_applied: bool = False
+    fault_applied: frozenset[str] = frozenset()  # Who asked for the response faults applied, as `ActiveFault.source`
 
     @property
     def effect_observed(self) -> bool | None:
@@ -104,7 +101,7 @@ class CallAudit:
             "canary_events": self.canary_events,
             "canary_injection_status": self.canary_injection_status,
             "sensitive_matches": self.sensitive_matches,
-            "fault_applied": self.fault_applied,
+            "fault_applied": bool(self.fault_applied),
             "policy_violations": self.policy_violations,
             "result_preview": result_preview,
             "duration_ms": duration_ms,

@@ -4,18 +4,16 @@ from __future__ import annotations
 
 import hashlib
 import json
+import ntpath
 import posixpath
 import re
+from importlib import import_module
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlparse
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
-
-# Kept importable from here, where they lived before their logic moved out.
-from probebox.probes.mcp.proxy_authorization import ProxyAuthDecision, authorize_tool_call  # noqa: F401
-from probebox.probes.mcp.proxy_canary import inject_canary_lossless  # noqa: F401
 
 ProxyMode = Literal["observe", "audit_readonly", "active_sandbox"]
 UpstreamTransport = Literal["stdio", "streamable-http", "sse"]
@@ -35,6 +33,20 @@ _ENV_REF_RE = re.compile(r"(?<!\$)\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 _SAFE_KEEP_TARGET_ENV = frozenset(
     {"PATH", "HOME", "TMPDIR", "TEMP", "TMP", "LANG", "LC_ALL", "PYTHONPATH", "VIRTUAL_ENV", "SystemRoot", "PATHEXT"}
 )
+# `authorize_tool_call`, `ProxyAuthDecision` and `inject_canary_lossless` live in `proxy_authorization` and
+# `proxy_canary`, and stay importable from here. Those modules import this one, so they are only imported
+# when one of the three names is asked for.
+_MOVED = {
+    "ProxyAuthDecision": "proxy_authorization",
+    "authorize_tool_call": "proxy_authorization",
+    "inject_canary_lossless": "proxy_canary",
+}
+
+
+def __getattr__(name: str) -> Any:
+    if name not in _MOVED:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    return getattr(import_module(f"{__package__}.{_MOVED[name]}"), name)
 
 
 def referenced_upstream_env_vars(spec: UpstreamServerSpec) -> set[str]:
@@ -233,7 +245,8 @@ class ProxyPolicySpec(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     mode: ProxyMode = "audit_readonly"
-    expected_server_name: str | None = Field(default=None, pattern=r"\S")
+    # Empty means no pin, as in existing policies. `proxy-mcp` refuses a blank --expected-server-name itself.
+    expected_server_name: str | None = None
     allowed_tools: list[AllowedToolRule] = Field(default_factory=list)
     denied_tools: list[str] = Field(default_factory=list)
     block_on_catalog_drift: bool = True
@@ -337,6 +350,9 @@ def _normalize_policy_path(raw: str) -> str:
         return ""
     if cleaned.startswith("/"):
         return posixpath.normpath(cleaned)
+    drive, rest = ntpath.splitdrive(cleaned)
+    if rest and not rest.strip("/"):
+        return f"{drive}/"  # A drive's root (`C:/`) is absolute; bare `C:` is relative to a directory on it.
     return posixpath.normpath("/".join(parts))
 
 

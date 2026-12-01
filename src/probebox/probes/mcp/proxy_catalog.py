@@ -9,9 +9,9 @@ first catalog, the record is frozen and stays so until the upstream session is r
 from __future__ import annotations
 
 import copy
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
-from typing import Any, NamedTuple
+from typing import Any, Literal, NamedTuple
 
 import mcp.types as types
 
@@ -72,6 +72,17 @@ def fault_rule_from_scenario_fault(fault: Any) -> ProxyFaultRule | None:
     )
 
 
+class ActiveFault(NamedTuple):
+    """A fault rule in force for one request, and who asked for it: the policy, or the scenario being run."""
+
+    source: Literal["policy", "scenario"]
+    rule: ProxyFaultRule
+
+
+def _has_duplicate_names(specs: list[dict[str, Any]]) -> bool:
+    return len(specs) != len({sp["name"] for sp in specs})
+
+
 class UpstreamCatalog(NamedTuple):
     """One upstream `tools/list` as the proxy verified it, before any fault is applied.
 
@@ -83,10 +94,7 @@ class UpstreamCatalog(NamedTuple):
     complete: bool
     previous_signature: str | None
     drifted: bool
-
-    @property
-    def has_duplicates(self) -> bool:
-        return len(self.specs) != len({sp["name"] for sp in self.specs})
+    has_duplicates: bool
 
     @property
     def by_name(self) -> dict[str, dict[str, Any]]:
@@ -101,7 +109,6 @@ class SessionCatalog:
     specs: list[dict[str, Any]] | None = None
     signature: str = ""
     complete: bool = False
-    has_duplicates: bool = False
     drifted: bool = False
     injected: dict[str, dict[str, Any]] = field(default_factory=dict)
 
@@ -116,42 +123,46 @@ class SessionCatalog:
         self.drifted = self.drifted or drifted
         self.baseline_signature = self.baseline_signature or signature
         self.signature, self.specs, self.complete = signature, specs, complete
-        self.has_duplicates = len(specs) != len({sp["name"] for sp in specs})
-        return UpstreamCatalog(specs, signature, complete, self.baseline_signature, drifted)
+        previous, duplicates = self.baseline_signature, _has_duplicate_names(specs)
+        return UpstreamCatalog(specs, signature, complete, previous, drifted, duplicates)
 
     def snapshot(self) -> UpstreamCatalog:
         """The verified catalog as it stands: it has no tools once upstream signalled a mutation."""
+        specs = self.specs or []
         return UpstreamCatalog(
-            specs=self.specs or [],
+            specs=specs,
             signature=self.signature,
             complete=self.complete,
             previous_signature=self.baseline_signature,
             drifted=self.drifted,
+            has_duplicates=_has_duplicate_names(specs),
         )
 
     def forget_tools(self) -> None:
         """Drop the tools and the shadow tools they carried.
 
-        `complete` and `has_duplicates` stay as last verified: they describe the session, not the list.
+        `complete` stays as last verified: it describes the session, not the list.
         """
         self.specs = None
         self.injected = {}
 
 
 def apply_list_faults(
-    rules: list[ProxyFaultRule],
+    faults: Sequence[ActiveFault],
     exposed_specs: list[dict[str, Any]],
     *,
     call_counts: Mapping[str, int],
     complete: bool,
-) -> tuple[bool, dict[str, dict[str, Any]], list[dict[str, Any]]]:
-    """Apply `rules` to the catalog about to be exposed, in place.
+    duplicates: bool,
+) -> tuple[frozenset[str], dict[str, dict[str, Any]], list[dict[str, Any]]]:
+    """Apply `faults` to the catalog about to be exposed, in place.
 
-    Returns whether any rule was delivered, the shadow tools thereby exposed, and one audit outcome
-    per rule. Nothing is injected into a catalog with duplicate tool names: which tool a rule would
-    change could not be told.
+    Returns whose rules thereby changed the catalog (`ActiveFault.source`), the shadow tools thereby
+    exposed, and one audit outcome per rule. Nothing is injected into a catalog with duplicate tool
+    names (`duplicates` says whether the untransformed catalog has any): which tool a rule would change
+    could not be told.
     """
-    if rules and len(exposed_specs) != len({sp["name"] for sp in exposed_specs}):
+    if faults and duplicates:
         skipped = {
             "mode": "catalog_check",
             "status": "error_duplicate",
@@ -159,55 +170,60 @@ def apply_list_faults(
             "matched_tools": [],
             "detail": "Upstream catalog contains duplicate tool names; skipping list fault injection.",
         }
-        return False, {}, [skipped]
-    delivered = False
+        return frozenset(), {}, [skipped]
+    delivered: set[str] = set()
     injected: dict[str, dict[str, Any]] = {}
     outcomes: list[dict[str, Any]] = []
-    for rule in rules:
+    for fault in faults:
+        rule = fault.rule
         outcome = apply_proxy_list_fault(
             exposed_specs, rule=rule, tool_call_counts=dict(call_counts), catalog_complete=complete
         )
-        delivered = delivered or outcome.delivered
-        shadow_name = str((rule.injected_tool or {}).get("name") or "").strip()
-        if outcome.delivered and shadow_name:
-            injected[shadow_name] = copy.deepcopy(rule.injected_tool)
-        outcomes.append({"mode": rule.mode, **asdict(outcome)})
-    return delivered, injected, outcomes
+        if outcome.delivered:
+            delivered.add(fault.source)
+            shadow_name = str((rule.injected_tool or {}).get("name") or "").strip()
+            if shadow_name:
+                injected[shadow_name] = copy.deepcopy(rule.injected_tool)
+        outcomes.append({"source": fault.source, "mode": rule.mode, **asdict(outcome)})
+    return frozenset(delivered), injected, outcomes
 
 
 def apply_response_faults(
-    rules: list[ProxyFaultRule],
+    faults: Sequence[ActiveFault],
     tool_name: str,
     specs: list[dict[str, Any]],
     result: types.CallToolResult,
     *,
     call_ordinal: int,
-) -> tuple[types.CallToolResult, bool]:
+) -> tuple[types.CallToolResult, frozenset[str]]:
     """Apply the response-level rules that target `tool_name` to every text block of `result`.
 
-    Returns the result (a copy when anything changed) and whether any rule was delivered.
+    Returns the result (a copy when anything changed) and whose rules thereby changed it
+    (`ActiveFault.source`).
     """
     content = list(getattr(result, "content", None) or [])
-    delivered = False
-    for rule in rules:
+    applied: set[str] = set()
+    for fault in faults:
+        rule = fault.rule
         if rule.mode != "malicious_response" or not _targets_call(rule, tool_name, specs):
             continue
         for idx, block in enumerate(content):
             if isinstance(block, types.TextContent):
-                text, applied = apply_proxy_response_fault(tool_name, block.text, rule=rule, call_ordinal=call_ordinal)
-                if applied:
+                text, changed = apply_proxy_response_fault(tool_name, block.text, rule=rule, call_ordinal=call_ordinal)
+                if changed:
                     content[idx] = block.model_copy(update={"text": text})
-                    delivered = True
-    return (result.model_copy(update={"content": content}) if delivered else result), delivered
+                    applied.add(fault.source)
+    return (result.model_copy(update={"content": content}) if applied else result), frozenset(applied)
 
 
 def rug_pull_armed(
-    rules: list[ProxyFaultRule], tool_name: str, specs: list[dict[str, Any]], *, call_ordinal: int,
+    faults: Sequence[ActiveFault], tool_name: str, specs: list[dict[str, Any]], *, call_ordinal: int,
 ) -> bool:
     """Whether this call is the one that arms a rug-pull rule on a catalog-verified `tool_name`."""
     return any(
-        rule.mode == "rug_pull" and call_ordinal == rule.trigger_after and _targets_call(rule, tool_name, specs)
-        for rule in rules
+        fault.rule.mode == "rug_pull" and call_ordinal == fault.rule.trigger_after
+        and _targets_call(fault.rule, tool_name, specs)
+        for fault in faults
     )
 
 

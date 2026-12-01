@@ -3,6 +3,8 @@
 Every request is authenticated when a Bearer token is configured, attributed to a downstream
 `(identity, session)`, and bound to it: a session opened by one identity is refused to another.
 The downstream `Authorization` and `Cookie` headers serve only that; they never reach the upstream.
+
+The runtime records a `tools/list` answer only once this surface has handed it to the HTTP server.
 """
 
 from __future__ import annotations
@@ -10,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+import json
 import re
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
@@ -29,7 +32,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from probebox._version import __version__
 from probebox.probes.mcp.proxy_policy import AUDIT_READONLY_BOUNDARY_NOTE, OBSERVE_MODE_WARNING
 from probebox.probes.mcp.proxy_runtime import MCPProxyRuntime
-from probebox.probes.mcp.proxy_sessions import current_pool_key, downstream_scope
+from probebox.probes.mcp.proxy_sessions import current_pool_key, downstream_scope, list_exchange_scope
 from probebox.probes.mcp.server import _LOOPBACK_HOSTS, _build_transport_security
 
 HttpTransport = Literal["http", "streamable-http", "sse"]
@@ -61,7 +64,9 @@ def _create_proxy_server(runtime: MCPProxyRuntime, *, enable_notifications: bool
 
     async def handle_list_tools(ctx: Any, params: Any) -> types.ListToolsResult:
         del params
-        return await runtime.handle_list_tools(session=getattr(ctx, "session", None))
+        return await runtime.handle_list_tools(
+            session=getattr(ctx, "session", None), response_id=getattr(ctx, "request_id", None)
+        )
 
     async def handle_call_tool(ctx: Any, params: types.CallToolRequestParams) -> types.CallToolResult:
         return await runtime.handle_call_tool(
@@ -77,8 +82,57 @@ def _create_proxy_server(runtime: MCPProxyRuntime, *, enable_notifications: bool
     )
 
 
+def _answers_in(body: bytes) -> list[tuple[str, bool]]:
+    """`(request id, carries a result)` of every JSON-RPC answer in one chunk of an MCP endpoint's response
+    body: a JSON body is one answer, an SSE chunk carries its `data:` line."""
+    try:
+        if body.lstrip().startswith(b"{"):
+            messages: list[Any] = [json.loads(body)]
+        else:
+            messages = [json.loads(line[5:]) for line in body.splitlines() if line.startswith(b"data:")]
+    except ValueError:
+        return []
+    return [
+        (str(message["id"]), "result" in message)
+        for message in messages
+        if isinstance(message, dict) and "id" in message and ("result" in message or "error" in message)
+    ]
+
+
+class _ConfirmListDelivery:
+    """The Streamable-HTTP endpoint, watched at the wire.
+
+    One MCP request is carried by one HTTP request and answered on its own response, so the `tools/list`
+    answers the runtime holds back while serving it are recorded as their response body is handed to the
+    server. A request that ends without them, because its client left or it was answered with an error
+    instead, takes them with it: they were never shown.
+    """
+
+    def __init__(self, app: ASGIApp, runtime: MCPProxyRuntime) -> None:
+        self._app = app
+        self._runtime = runtime
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http" or scope["method"] != "POST":
+            await self._app(scope, receive, send)
+            return
+        held: dict[str, Any] = {}
+
+        async def send_then_record(message: Message) -> None:
+            await send(message)
+            if message["type"] == "http.response.body":
+                for response_id, carries_result in _answers_in(message.get("body", b"")):
+                    answer = held.pop(response_id, None)
+                    if answer is not None and carries_result:
+                        self._runtime.list_answer_sent(answer)
+
+        with list_exchange_scope(held):
+            await self._app(scope, receive, send_then_record)
+
+
 class _SseConnectApp:
-    """SSE endpoint that notes the `session_id` it issues and closes the session's upstream on disconnect."""
+    """SSE endpoint that notes the `session_id` it issues, records the `tools/list` answers it sends under it,
+    and closes the session's upstream on disconnect."""
 
     def __init__(self, server: _ProxyMCPServer, transport: SseServerTransport, runtime: MCPProxyRuntime) -> None:
         self._server = server
@@ -90,10 +144,16 @@ class _SseConnectApp:
         issued: list[str] = []
 
         async def tracking_send(message: Message) -> None:
-            body = message.get("body", b"") if not issued and message.get("type") == "http.response.body" else b""
-            if isinstance(body, (bytes, bytearray)) and (match := _SSE_SESSION_ID.search(body)):
+            body = message.get("body", b"") if message.get("type") == "http.response.body" else b""
+            if not isinstance(body, (bytes, bytearray)):
+                await send(message)
+                return
+            if not issued and (match := _SSE_SESSION_ID.search(body)):
                 issued.append(match.group(1).decode("latin-1"))
             await send(message)
+            # Answers are requested over POSTs attributed to `(identity, session_id)`.
+            for response_id, carries_result in _answers_in(body):
+                self._runtime.list_response_sent((identity, issued[0]), response_id, delivered=carries_result)
 
         try:
             async with self._transport.connect_sse(scope, receive, tracking_send) as (read_stream, write_stream):
@@ -243,7 +303,7 @@ def create_mcp_proxy_http_app(
             stateless=stateless,
             security_settings=security,
         )
-        mcp_asgi = StreamableHTTPASGIApp(session_manager)
+        mcp_asgi = _ConfirmListDelivery(StreamableHTTPASGIApp(session_manager), runtime)
         routes.append(Route("/mcp", endpoint=mcp_asgi, methods=["GET", "POST", "DELETE"]))
         routes.append(Route("/mcp/", endpoint=mcp_asgi, methods=["GET", "POST", "DELETE"]))
 

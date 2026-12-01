@@ -7,12 +7,11 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import mcp.types as types
 
-if TYPE_CHECKING:
-    from probebox.probes.mcp.proxy_policy import ArgConstraint, ProxyPolicySpec, UpstreamTransport
+from probebox.probes.mcp.proxy_policy import ArgConstraint, ProxyPolicySpec, UpstreamTransport
 
 
 @dataclass(frozen=True)

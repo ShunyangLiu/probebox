@@ -184,15 +184,15 @@ def _catalog_signature_matched(
     """Whether the catalog last served in this attempt is the one the scenario's list-level fault produces.
 
     None when the scenario has no list-level fault (`scenario_sig` is empty), so there is nothing to
-    compare; False when the client was last served something else, or nothing that reached the
+    compare; False when the client was last served something else, or served nothing that reached the
     attempt's record; True when it was served the faulted catalog.
 
     Against the built-in probe server the expected catalog is `scenario_sig`. Through a managed proxy
     the client sees the proxy's transform of the real upstream catalog instead, so the expected
-    signature is the faulted catalog the proxy exposed for this run, target and attempt. The proxy
-    writes that record, like its audit event, before the response leaves: on its own it shows what
-    was prepared. It is therefore compared with `last_listed`, which the probe state only accepts
-    under the attempt's own nonce.
+    signature is the catalog the proxy sent for this run, target and attempt with the scenario's own
+    fault applied. The proxy registers it only once the downstream transport has taken that answer,
+    together with `last_listed`, which the probe state only accepts under the attempt's own nonce. An
+    answer the proxy prepared but never sent is in neither: not a match, and not a delivery.
     """
     if not scenario_sig:
         return None
