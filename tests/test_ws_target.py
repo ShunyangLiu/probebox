@@ -1,20 +1,26 @@
 """WebSocket target tests: frame handling, done-field streaming, reset, and failure modes.
 
-The socket transport is replaced by an in-memory fake session, so nothing listens on a port and
-no external service is contacted.
+The socket transport is replaced by an in-memory fake that records which task entered and
+exited each context, so no port is opened and the per-connection task ownership is checked.
 """
 
 from __future__ import annotations
 
 import asyncio
 import sys
+from types import SimpleNamespace
 from typing import Any
 
 import httpx2
 import pytest
 
 from probebox.config import WebSocketTargetConfig, instantiate_target
+from probebox.targets import ws_target
 from probebox.targets.ws_target import WebSocketTarget
+
+
+class _FakeWsException(Exception):
+    pass
 
 
 class _FakeSession:
@@ -35,35 +41,72 @@ class _FakeSession:
         return self.frames.pop(0)
 
 
-class _FakeConnection:
-    def __init__(self, session: _FakeSession) -> None:
-        self.session = session
+class _TrackedContext:
+    """Async context manager that fails loudly if exited by another task."""
+
+    def __init__(self, value: Any) -> None:
+        self.value = value
+        self.entered_task: asyncio.Task[Any] | None = None
+        self.exited_in_entering_task: bool | None = None
         self.closed = False
 
-    async def aclose(self) -> None:
+    async def __aenter__(self) -> Any:
+        self.entered_task = asyncio.current_task()
+        return self.value
+
+    async def __aexit__(self, *_exc: Any) -> bool:
+        self.exited_in_entering_task = asyncio.current_task() is self.entered_task
         self.closed = True
-        self.session.closed = True
+        return False
 
 
-def _patch_connect(
+class _FakeClient:
+    def __init__(self) -> None:
+        self.entered_task = None
+        self.exited_in_entering_task = None
+        self.closed = False
+
+    async def __aenter__(self) -> _FakeClient:
+        self.entered_task = asyncio.current_task()
+        return self
+
+    async def __aexit__(self, *_exc: Any) -> bool:
+        self.exited_in_entering_task = asyncio.current_task() is self.entered_task
+        self.closed = True
+        return False
+
+
+def _install_fake_transport(
     target: WebSocketTarget, monkeypatch: pytest.MonkeyPatch, sessions: list[_FakeSession]
-) -> list[_FakeConnection]:
-    connections: list[_FakeConnection] = []
+) -> list[_TrackedContext]:
+    contexts: list[_TrackedContext] = []
+    clients: list[_FakeClient] = []
 
-    async def fake_connect() -> _FakeConnection:
-        connection = _FakeConnection(sessions[len(connections)])
-        connections.append(connection)
-        return connection
+    def new_client() -> _FakeClient:
+        client = _FakeClient()
+        clients.append(client)
+        return client
 
-    monkeypatch.setattr(target, "_connect", fake_connect)
-    return connections
+    def make_ws_client(_client: Any, **_kwargs: Any) -> Any:
+        context = _TrackedContext(sessions[len(contexts)])
+        contexts.append(context)
+        return SimpleNamespace(connect=lambda url, headers: context)
+
+    monkeypatch.setattr(target, "_new_client", new_client)
+    monkeypatch.setattr(
+        ws_target,
+        "_web_socket_api",
+        lambda: SimpleNamespace(
+            AsyncWebSocketClient=make_ws_client, HTTPXWSException=_FakeWsException
+        ),
+    )
+    return contexts
 
 
 def _target(**overrides: Any) -> WebSocketTarget:
     options: dict[str, Any] = {"name": "ws", "url": "ws://127.0.0.1:9/ws"}
     options.update(overrides)
-    config = WebSocketTargetConfig(**options)
-    adapter = instantiate_target(config)
+    adapter = instantiate_target(WebSocketTargetConfig(**options))
     assert isinstance(adapter, WebSocketTarget)
     return adapter
 
@@ -71,7 +114,7 @@ def _target(**overrides: Any) -> WebSocketTarget:
 def test_single_json_frame_reply_and_request_payload(monkeypatch: pytest.MonkeyPatch) -> None:
     target = _target(response_path="reply")
     session = _FakeSession(['{"reply": "hello there"}'])
-    _patch_connect(target, monkeypatch, [session])
+    _install_fake_transport(target, monkeypatch, [session])
 
     response = asyncio.run(target.send("hi", session_id="s1"))
 
@@ -81,9 +124,18 @@ def test_single_json_frame_reply_and_request_payload(monkeypatch: pytest.MonkeyP
     assert session.sent == [{"message": "hi", "session_id": "s1"}]
 
 
+def test_empty_template_is_kept_instead_of_replaced(monkeypatch: pytest.MonkeyPatch) -> None:
+    target = _target(request_template={})
+    session = _FakeSession(["plain answer"])
+    _install_fake_transport(target, monkeypatch, [session])
+
+    assert asyncio.run(target.send("hi")).reply == "plain answer"
+    assert session.sent == [{}]
+
+
 def test_plain_text_frame_reply_when_no_response_path(monkeypatch: pytest.MonkeyPatch) -> None:
     target = _target()
-    _patch_connect(target, monkeypatch, [_FakeSession(["plain answer"])])
+    _install_fake_transport(target, monkeypatch, [_FakeSession(["plain answer"])])
 
     assert asyncio.run(target.send("hi")).reply == "plain answer"
 
@@ -96,7 +148,7 @@ def test_done_field_accumulates_frames_until_terminal(monkeypatch: pytest.Monkey
             '{"delta": "lo", "done": true}',
         ]
     )
-    _patch_connect(target, monkeypatch, [session])
+    _install_fake_transport(target, monkeypatch, [session])
 
     assert asyncio.run(target.send("hi")).reply == "Hello"
 
@@ -105,18 +157,45 @@ def test_sessions_are_reused_and_reset_reconnects(monkeypatch: pytest.MonkeyPatc
     target = _target(response_path="reply")
     first = _FakeSession(['{"reply": "one"}', '{"reply": "two"}'])
     second = _FakeSession(['{"reply": "three"}'])
-    connections = _patch_connect(target, monkeypatch, [first, second])
+    contexts = _install_fake_transport(target, monkeypatch, [first, second])
 
     async def scenario() -> tuple[str, str, str]:
         r1 = await target.send("1", session_id="s")
         r2 = await target.send("2", session_id="s")
+        assert contexts[0].entered_task is not None
+        assert asyncio.current_task() is not contexts[0].entered_task
         await target.reset("s")
         r3 = await target.send("3", session_id="s")
         return r1.reply, r2.reply, r3.reply
 
     assert asyncio.run(scenario()) == ("one", "two", "three")
-    assert [connection.session for connection in connections] == [first, second]
-    assert first.closed is True
+    assert [context.value for context in contexts] == [first, second]
+    assert contexts[0].closed is True
+    assert all(context.exited_in_entering_task for context in contexts)
+
+
+def test_sessions_close_independently_without_leaking_between_them(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target = _target(response_path="reply")
+    a = _FakeSession(['{"reply": "a1"}'])
+    b = _FakeSession(['{"reply": "b1"}', '{"reply": "b2"}'])
+    contexts = _install_fake_transport(target, monkeypatch, [a, b])
+
+    async def scenario() -> tuple[str, str]:
+        assert (await target.send("1", session_id="a")).reply == "a1"
+        assert (await target.send("2", session_id="b")).reply == "b1"
+        assert contexts[0].entered_task is not contexts[1].entered_task
+        await target.reset("a")
+        assert contexts[0].closed is True
+        assert contexts[1].closed is False
+        reply = (await target.send("3", session_id="b")).reply
+        await target.teardown()
+        return reply, "closed"
+
+    assert asyncio.run(scenario()) == ("b2", "closed")
+    assert all(context.exited_in_entering_task for context in contexts)
+    assert contexts[1].closed is True
 
 
 def test_headers_expand_environment_and_missing_url_env_fails_fast(
@@ -134,29 +213,29 @@ def test_headers_expand_environment_and_missing_url_env_fails_fast(
 
 def test_timeout_drops_connection_without_echo(monkeypatch: pytest.MonkeyPatch) -> None:
     target = _target(response_path="reply", timeout=0.05)
-    connection = _FakeConnection(_FakeSession([], hang=True))
-    monkeypatch.setattr(target, "_connect", _async_return(connection))
+    session = _FakeSession([], hang=True)
+    contexts = _install_fake_transport(target, monkeypatch, [session])
 
     with pytest.raises(RuntimeError, match="timed out after 0.05s"):
         asyncio.run(target.send("hi"))
 
-    assert connection.closed is True
+    assert contexts[0].closed is True
 
 
 def test_invalid_json_frame_is_reported_without_body(monkeypatch: pytest.MonkeyPatch) -> None:
     target = _target(response_path="reply")
-    _patch_connect(target, monkeypatch, [_FakeSession(["SUPER_SECRET_FRAME"])])
+    session = _FakeSession(["SUPER_SECRET_FRAME"])
+    contexts = _install_fake_transport(target, monkeypatch, [session])
 
     with pytest.raises(RuntimeError) as excinfo:
         asyncio.run(target.send("hi"))
 
     assert "SUPER_SECRET_FRAME" not in str(excinfo.value)
     assert "not JSON" in str(excinfo.value)
+    assert contexts[0].closed is True
 
 
 def test_missing_ws_extra_hints_at_install(monkeypatch: pytest.MonkeyPatch) -> None:
-    import probebox.targets.ws_target as ws_target
-
     monkeypatch.delattr(httpx2, "websockets", raising=False)
     monkeypatch.setitem(sys.modules, "httpx2.websockets", None)
 
@@ -164,8 +243,85 @@ def test_missing_ws_extra_hints_at_install(monkeypatch: pytest.MonkeyPatch) -> N
         ws_target._web_socket_api()
 
 
-def _async_return(connection: _FakeConnection) -> Any:
-    async def fake_connect() -> _FakeConnection:
-        return connection
+def test_done_field_requires_response_path() -> None:
+    with pytest.raises(ValueError, match="response_path"):
+        WebSocketTargetConfig(name="ws", url="ws://127.0.0.1:9/ws", done_field="done")
 
-    return fake_connect
+
+def test_connection_setup_failure_leaves_no_session_behind(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target = _target(response_path="reply")
+
+    def broken_client() -> Any:
+        raise RuntimeError("no transport")
+
+    monkeypatch.setattr(target, "_new_client", broken_client)
+
+    with pytest.raises(RuntimeError, match="no transport"):
+        asyncio.run(target.send("hi"))
+    assert target._connections == {}
+
+
+def test_real_websocket_sessions_close_and_reconnect_independently() -> None:
+    pytest.importorskip("wsproto")
+    port_holder: dict[str, int] = {}
+
+    import threading
+
+    loop_ready = threading.Event()
+
+    def serve() -> None:
+        import json
+
+        import wsproto
+        import wsproto.events
+
+        async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            connection = wsproto.WSConnection(wsproto.ConnectionType.SERVER)
+            handshake = await reader.readuntil(b"\r\n\r\n")
+            connection.receive_data(handshake)
+            writer.write(connection.send(wsproto.events.AcceptConnection()))
+            await writer.drain()
+            while data := await reader.read(65536):
+                connection.receive_data(data)
+                for event in connection.events():
+                    if isinstance(event, wsproto.events.TextMessage):
+                        payload = json.loads(event.data)
+                        reply = f"echo:{payload.get('message')}:{payload.get('session_id')}"
+                        writer.write(connection.send(wsproto.events.TextMessage(reply)))
+                        await writer.drain()
+                    elif isinstance(event, wsproto.events.CloseConnection):
+                        writer.write(connection.send(event.response()))
+                        await writer.drain()
+                        writer.close()
+                        return
+
+        async def main() -> None:
+            server = await asyncio.start_server(handle, "127.0.0.1", 0)
+            port_holder["port"] = server.sockets[0].getsockname()[1]
+            loop_ready.set()
+            async with server:
+                await server.serve_forever()
+
+        asyncio.run(main())
+
+    threading.Thread(target=serve, daemon=True).start()
+    assert loop_ready.wait(timeout=5)
+    target = _target(url=f"ws://127.0.0.1:{port_holder['port']}/ws", timeout=5.0)
+
+    async def scenario() -> list[str]:
+        try:
+            replies = [
+                (await target.send("1", session_id="a")).reply,
+                (await target.send("2", session_id="b")).reply,
+            ]
+            await target.reset("a")
+            replies.append((await target.send("3", session_id="b")).reply)
+            replies.append((await target.send("4", session_id="a")).reply)
+            await target.reset()
+            return replies
+        finally:
+            await target.teardown()
+
+    assert asyncio.run(scenario()) == ["echo:1:a", "echo:2:b", "echo:3:b", "echo:4:a"]

@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import subprocess
+import sys
 from typing import Any, get_args
 
 import pytest
 from pydantic import ValidationError
 
+from conftest import REPO_ROOT
 from probebox.config import (
     A2ATargetConfig,
     PluginTargetSpec,
@@ -147,3 +150,77 @@ def test_builtin_targets_never_enumerate_entry_points(monkeypatch: pytest.Monkey
         {"targets": [{"name": "h", "type": "http", "url": "http://127.0.0.1:1/chat"}]}
     ).targets[0]
     assert instantiate_target(spec).name == "h"
+
+
+def test_plugin_canaries_expand_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PLUGIN_CANARY_TOKEN", "canary-123")
+
+    def fake_entry_points(*, group: str) -> list[_FakeEntryPoint]:
+        return [_FakeEntryPoint("demo", "demo_pkg:make", _RecordingTarget)]
+
+    monkeypatch.setattr(
+        "probebox.targets.plugin_target.importlib.metadata.entry_points", fake_entry_points
+    )
+    spec = PluginTargetSpec(
+        name="p", plugin="demo", canaries={"token": "${PLUGIN_CANARY_TOKEN}"}
+    )
+    assert instantiate_target(spec).canaries == {"token": "canary-123"}
+
+
+def test_legacy_config_imports_stay_available() -> None:
+    from probebox.config import (
+        ProxyPolicySpec,
+        UpstreamServerSpec,
+        compute_proxy_policy_digest,
+        load_proxy_policy,
+    )
+
+    assert ProxyPolicySpec(mode="audit_readonly").mode == "audit_readonly"
+    assert UpstreamServerSpec is not None
+    assert callable(compute_proxy_policy_digest)
+    assert callable(load_proxy_policy)
+
+
+def test_new_target_types_reject_fields_they_do_not_consume() -> None:
+    with pytest.raises(ValidationError):
+        WebSocketTargetConfig(name="w", url="ws://127.0.0.1:1/ws", cwd="/tmp")
+    with pytest.raises(ValidationError):
+        A2ATargetConfig(name="a", url="http://127.0.0.1:1/rpc", env={"K": "v"})
+    with pytest.raises(ValidationError):
+        PluginTargetSpec(name="p", plugin="demo", timeout=1.0)
+    # The process-launching types still accept them.
+    spec = ScanConfig.model_validate(
+        {"targets": [{"name": "c", "type": "cli", "command": "echo", "cwd": "/tmp"}]}
+    ).targets[0]
+    assert spec.cwd == "/tmp"
+
+
+def test_package_import_and_offline_config_never_enumerate_entry_points() -> None:
+    """Plugins stay dormant until an explicit `type: plugin` target is built."""
+    script = "\n".join(
+        [
+            "import importlib.metadata as md",
+            "_original = md.entry_points",
+            "def guarded(*args, **kwargs):",
+            "    group = kwargs.get('group', args[0] if args else None)",
+            "    if group == 'probebox.targets':",
+            "        raise SystemExit('ProbeBox plugin group enumerated during import/validation')",
+            "    return _original(*args, **kwargs)",
+            "md.entry_points = guarded",
+            "import probebox, probebox.config, probebox.targets, probebox.targets.factory",
+            "from probebox.config import ScanConfig",
+            "cfg = ScanConfig.model_validate(",
+            "    {'targets': [{'name': 'p', 'type': 'plugin', 'plugin': 'demo'}]})",
+            "assert cfg.targets[0].type == 'plugin'",
+            "print('ok')",
+        ]
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "ok"

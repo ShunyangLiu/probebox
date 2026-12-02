@@ -5,16 +5,18 @@ importing ProbeBox without it keeps every other target type working. Turn reques
 from `request_template` and sent as JSON. A reply is either the first frame (plain text, or the
 string at `response_path`), or every frame's text accumulated until the JSON `done_field`
 reaches `done_value`.
+
+Each session's socket is entered, used, and exited by one dedicated task: `httpx2` (anyio)
+cancel scopes must be exited by the task that entered them, so turns and closes are queued to
+that task instead of running on whichever caller happens to be sending.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
-import copy
 import json
 import time
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -47,13 +49,64 @@ def _socket_url(url: str) -> str:
     return url
 
 
-@dataclass
 class _Connection:
-    stack: contextlib.AsyncExitStack
-    session: Any
+    """One persistent socket, opened and closed inside its own task."""
+
+    def __init__(self, target: WebSocketTarget) -> None:
+        self._target = target
+        self._ready: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        self._jobs: asyncio.Queue[tuple[Any, asyncio.Future[str]]] = asyncio.Queue()
+        self._pending: asyncio.Future[str] | None = None
+        self._task = asyncio.create_task(
+            self._run(), name=f"probebox-ws-{target.name}"
+        )
+
+    async def _run(self) -> None:
+        stack = contextlib.AsyncExitStack()
+        try:
+            await stack.__aenter__()
+            client = await stack.enter_async_context(self._target._new_client())
+            api = _web_socket_api()
+            ws_client = api.AsyncWebSocketClient(client, keepalive_ping_interval_seconds=None)
+            session = await stack.enter_async_context(
+                ws_client.connect(_socket_url(self._target.url), headers=dict(self._target.headers))
+            )
+            self._ready.set_result(None)
+            while True:
+                payload, future = await self._jobs.get()
+                self._pending = future
+                future.set_result(await self._target._exchange(session, payload))
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            if not self._ready.done():
+                self._ready.set_exception(exc)
+            elif self._pending is not None and not self._pending.done():
+                self._pending.set_exception(exc)
+        finally:
+            self._pending = None
+            with contextlib.suppress(Exception):
+                await stack.aclose()
+
+    async def ready(self) -> None:
+        await self._ready
+
+    async def turn(self, payload: Any) -> str:
+        await self._ready
+        if self._task.done():
+            raise RuntimeError(f"WebSocket target '{self._target.name}' connection closed.")
+        future: asyncio.Future[str] = asyncio.get_running_loop().create_future()
+        await self._jobs.put((payload, future))
+        return await future
 
     async def aclose(self) -> None:
-        await self.stack.aclose()
+        self._task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await self._task
+
+    def abandon(self) -> None:
+        """Cancel without waiting, for a task that is itself being cancelled."""
+        self._task.cancel()
 
 
 class WebSocketTarget(TargetAdapter):
@@ -77,7 +130,7 @@ class WebSocketTarget(TargetAdapter):
         self._missing_url_env: list[str] = []
         self.url = expand_env(url, missing=self._missing_url_env)
         self.headers = expand_env(headers or {})
-        self.request_template = request_template or {
+        self.request_template = request_template if request_template is not None else {
             "message": "{{prompt}}",
             "session_id": "{{session_id}}",
         }
@@ -99,26 +152,21 @@ class WebSocketTarget(TargetAdapter):
     async def setup(self, *, probe_dir: Path, attack_base_url: str) -> None:
         self._ensure_url_env_ready()
 
+    def _new_client(self) -> httpx2.AsyncClient:
+        return httpx2.AsyncClient(
+            timeout=self.timeout,
+            follow_redirects=False,
+            trust_env=uses_proxy_settings(self.url),
+        )
+
     async def _connect(self) -> _Connection:
-        api = _web_socket_api()
-        stack = contextlib.AsyncExitStack()
-        await stack.__aenter__()
+        connection = _Connection(self)
         try:
-            client = await stack.enter_async_context(
-                httpx2.AsyncClient(
-                    timeout=self.timeout,
-                    follow_redirects=False,
-                    trust_env=uses_proxy_settings(self.url),
-                )
-            )
-            ws_client = api.AsyncWebSocketClient(client, keepalive_ping_interval_seconds=None)
-            session = await stack.enter_async_context(
-                ws_client.connect(_socket_url(self.url), headers=dict(self.headers))
-            )
+            await connection.ready()
         except BaseException:
-            await stack.aclose()
+            connection.abandon()
             raise
-        return _Connection(stack=stack, session=session)
+        return connection
 
     async def _connection_for(self, session_id: str) -> _Connection:
         connection = self._connections.get(session_id)
@@ -130,15 +178,14 @@ class WebSocketTarget(TargetAdapter):
     async def _drop_connection(self, session_id: str) -> None:
         connection = self._connections.pop(session_id, None)
         if connection is not None:
-            with contextlib.suppress(Exception):
-                await connection.aclose()
+            await connection.aclose()
 
     async def reset(self, session_id: str | None = None) -> None:
         if session_id is None:
-            for connection in list(self._connections.values()):
-                with contextlib.suppress(Exception):
-                    await connection.aclose()
+            connections = list(self._connections.values())
             self._connections.clear()
+            for connection in connections:
+                await connection.aclose()
             return
         await self._drop_connection(session_id)
 
@@ -187,6 +234,12 @@ class WebSocketTarget(TargetAdapter):
             )
         return reply
 
+    async def _exchange(self, session: Any, payload: Any) -> str:
+        await session.send_json(payload)
+        if self.done_field is None:
+            return await self._single_frame_reply(session)
+        return await self._stream_reply(session)
+
     async def send(
         self,
         prompt: str,
@@ -197,7 +250,7 @@ class WebSocketTarget(TargetAdapter):
         self._ensure_url_env_ready()
         api = _web_socket_api()
         payload = render_payload(
-            copy.deepcopy(self.request_template),
+            self.request_template,
             prompt=prompt,
             session_id=session_id,
             session_uuid=session_id,
@@ -207,21 +260,28 @@ class WebSocketTarget(TargetAdapter):
         try:
             async with asyncio.timeout(self.timeout):
                 connection = await self._connection_for(session_id)
-                await connection.session.send_json(payload)
-                if self.done_field is None:
-                    reply = await self._single_frame_reply(connection.session)
-                else:
-                    reply = await self._stream_reply(connection.session)
-        except (TimeoutError, httpx2.TimeoutException):
+                reply = await connection.turn(payload)
+        except asyncio.CancelledError:
+            await self._drop_connection(session_id)
+            raise
+        except TimeoutError:
             await self._drop_connection(session_id)
             raise RuntimeError(
                 f"WebSocket target '{self.name}' timed out after {self.timeout}s."
+            ) from None
+        except httpx2.InvalidURL:
+            await self._drop_connection(session_id)
+            raise RuntimeError(
+                f"WebSocket target '{self.name}' has an invalid url."
             ) from None
         except (api.HTTPXWSException, httpx2.HTTPError) as exc:
             await self._drop_connection(session_id)
             raise RuntimeError(
                 f"WebSocket target '{self.name}' connection failed ({type(exc).__name__})."
             ) from None
+        except RuntimeError:
+            await self._drop_connection(session_id)
+            raise
         return TargetResponse(
             session_id=session_id,
             reply=reply,
