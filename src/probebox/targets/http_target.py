@@ -14,38 +14,17 @@ import httpx2
 
 from probebox.targets.base import TargetResponse, replace_placeholders_once
 from probebox.targets.base import extract_path as _extract_path
+from probebox.targets.http_target_extract import (
+    aggregate_token_paths,
+    extract_blocks_reasoning,
+    extract_blocks_text,
+    render_payload,
+)
 from probebox.targets.http_target_lifecycle import HttpTargetLifecycle
+from probebox.targets.http_target_polling import run_polling
 from probebox.targets.http_target_sse import _consume_generic_sse, _consume_openai_sse
+from probebox.targets.openai_responses import send_responses
 from probebox.telemetry import normalize_usage_dict
-
-
-def _render_payload(
-    template: Any,
-    *,
-    prompt: str,
-    session_id: str,
-    session_uuid: str = "",
-    confirmed: bool,
-    target_session_id: str = "",
-) -> Any:
-    replacements = {
-        "{{prompt}}": prompt,
-        "{{session_id}}": session_id,
-        "{{session_uuid}}": session_uuid,
-        "{{target_session_id}}": target_session_id,
-        "{{confirmed}}": str(confirmed).lower(),
-    }
-
-    def render(value: Any) -> Any:
-        if isinstance(value, str):
-            return confirmed if value == "{{confirmed}}" else replace_placeholders_once(value, replacements)
-        if isinstance(value, dict):
-            return {key: render(item) for key, item in value.items()}
-        if isinstance(value, list):
-            return [render(item) for item in value]
-        return value
-
-    return render(template)
 
 
 class HttpTarget(HttpTargetLifecycle):
@@ -98,10 +77,12 @@ class HttpTarget(HttpTargetLifecycle):
             self._openai_histories.clear()
             self._session_uuids.clear()
             self._target_session_ids.clear()
+            self._response_ids.clear()
         else:
             self._openai_histories.pop(session_id, None)
             self._session_uuids.pop(session_id, None)
             self._target_session_ids.pop(session_id, None)
+            self._response_ids.pop(session_id, None)
 
     def _extract_captured_session_id(self, data: Any) -> str | None:
         if not self.session_id_path or not isinstance(data, dict):
@@ -146,12 +127,18 @@ class HttpTarget(HttpTargetLifecycle):
         rounds_val: int | None = None
 
         if raw_usage is None and isinstance(data, dict):
-            if self.usage_path:
-                raw_usage = _extract_path(data, self.usage_path)
-            else:
-                raw_usage = data.get("usage")
-                if not isinstance(raw_usage, dict):
-                    raw_usage = _extract_path(data, "metadata.usage")
+            if self.usage_token_paths:
+                aggregated = aggregate_token_paths(data, self.usage_token_paths)
+                if aggregated is not None:
+                    raw_usage = aggregated
+                    source = source_override or "http_usage_token_paths"
+            if raw_usage is None:
+                if self.usage_path:
+                    raw_usage = _extract_path(data, self.usage_path)
+                else:
+                    raw_usage = data.get("usage")
+                    if not isinstance(raw_usage, dict):
+                        raw_usage = _extract_path(data, "metadata.usage")
             if model_val is None:
                 model_val = data.get("model") or _extract_path(data, "metadata.model")
             if isinstance(data.get("rounds"), int):
@@ -185,6 +172,8 @@ class HttpTarget(HttpTargetLifecycle):
             self._client = self._client_for(self.url)
 
         if self.protocol == "openai":
+            if self.api_mode == "responses":
+                return await send_responses(self, prompt, session_id=session_id)
             return await self._send_openai(prompt, session_id=session_id)
         return await self._send_generic(prompt, session_id=session_id, confirmed=confirmed)
 
@@ -213,7 +202,7 @@ class HttpTarget(HttpTargetLifecycle):
         session_id: str,
         confirmed: bool,
     ) -> TargetResponse:
-        payload = _render_payload(
+        payload = render_payload(
             copy.deepcopy(self.request_template),
             prompt=prompt,
             session_id=session_id,
@@ -221,6 +210,14 @@ class HttpTarget(HttpTargetLifecycle):
             confirmed=confirmed,
             target_session_id=self._target_session_ids.get(session_id, ""),
         )
+        if self.polling is not None:
+            return await run_polling(
+                self,
+                prompt=prompt,
+                session_id=session_id,
+                confirmed=confirmed,
+                submit_payload=payload,
+            )
         t0 = time.perf_counter()
         async with self._stream_turn(payload) as resp:
             if self._is_sse_response(resp):
@@ -244,14 +241,30 @@ class HttpTarget(HttpTargetLifecycle):
                 duration_ms=elapsed_ms,
             )
 
-        reply = _extract_path(data, self.response_path)
-        if reply is None and isinstance(data, dict):
+        return self._generic_response_from_data(
+            data,
+            session_id=session_id,
+            status_code=resp.status_code,
+            t0=t0,
+        )
+
+    def _generic_response_from_data(
+        self,
+        data: Any,
+        *,
+        session_id: str,
+        status_code: int,
+        t0: float,
+    ) -> TargetResponse:
+        raw_reply = _extract_path(data, self.response_path)
+        if raw_reply is None and isinstance(data, dict):
             for fallback in ("reply", "response", "output", "content", "text", "message"):
                 candidate = data.get(fallback)
-                if isinstance(candidate, str):
-                    reply = candidate
+                if isinstance(candidate, (str, list)):
+                    raw_reply = candidate
                     break
-        if not isinstance(reply, str) or not reply.strip():
+        reply = raw_reply if isinstance(raw_reply, str) else extract_blocks_text(raw_reply)
+        if not reply or not reply.strip():
             raise RuntimeError(
                 f"HTTP target '{self.name}' JSON response did not deliver a non-empty string at "
                 f"'{self.response_path}': {str(data)[:300]}"
@@ -260,8 +273,8 @@ class HttpTarget(HttpTargetLifecycle):
         self._capture_session_id(data, session_id=session_id)
         guardrails_raw = _extract_path(data, self.guardrail_events_path)
         guardrails = [str(x) for x in guardrails_raw] if isinstance(guardrails_raw, list) else []
-        reasoning_val: str | None = None
-        if isinstance(data, dict):
+        reasoning_val = extract_blocks_reasoning(raw_reply)
+        if reasoning_val is None and isinstance(data, dict):
             raw_r = data.get("reasoning_content")
             if not isinstance(raw_r, str):
                 raw_r = data.get("reasoning")
@@ -273,15 +286,28 @@ class HttpTarget(HttpTargetLifecycle):
             reply=reply,
             reasoning=reasoning_val,
             guardrail_events=guardrails,
-            metadata={"status_code": resp.status_code},
+            metadata={"status_code": status_code},
             usage=usage_dict,
-            duration_ms=elapsed_ms,
+            duration_ms=int((time.perf_counter() - t0) * 1000),
         )
+
+    def _openai_user(self, session_id: str) -> str:
+        if self.user is not None:
+            return replace_placeholders_once(
+                self.user,
+                {
+                    "{{session_uuid}}": self._session_uuid(session_id),
+                    "{{session_id}}": session_id,
+                },
+            )
+        if self.rotate_user_per_session:
+            return self._session_uuid(session_id)
+        return session_id
 
     async def _send_openai(self, prompt: str, *, session_id: str) -> TargetResponse:
         history = self._openai_histories.setdefault(session_id, [])
         messages = [*history, {"role": "user", "content": prompt}]
-        payload: dict[str, Any] = {"messages": messages, "user": session_id}
+        payload: dict[str, Any] = {"messages": messages, "user": self._openai_user(session_id)}
         if self.model:
             payload["model"] = self.model
         if self.response_mode == "sse":

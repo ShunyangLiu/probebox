@@ -20,6 +20,7 @@ import httpx2
 from probebox._net import uses_proxy_settings
 from probebox.probes.probe_state import MCP_CONFIG_FILENAME
 from probebox.targets.base import TargetAdapter, expand_env, replace_placeholders_once, split_command_line
+from probebox.targets.http_target_extract import expand_env_required
 from probebox.telemetry import SessionUsageTracker
 from probebox.utils import ProcessTree, popen_in_tree, read_log_tail, same_origin, terminate_process_group
 
@@ -77,6 +78,11 @@ class HttpTargetLifecycle(TargetAdapter):
         cwd: str | None = None,
         env: dict[str, str] | None = None,
         startup_timeout: float = 25.0,
+        polling: Any | None = None,
+        usage_token_paths: dict[str, str] | None = None,
+        api_mode: str = "chat_completions",
+        rotate_user_per_session: bool = False,
+        user: str | None = None,
     ) -> None:
         self.name = name
         self._missing_url_env: list[str] = []
@@ -95,15 +101,20 @@ class HttpTargetLifecycle(TargetAdapter):
         self.health_url = (
             expand_env(health_url, missing=self._missing_health_url_env) if health_url else None
         )
-        self.request_template = request_template or {
-            "message": "{{prompt}}",
-            "session_id": "{{session_id}}",
-            "confirmed": "{{confirmed}}",
-        }
+        self.request_template = expand_env_required(
+            request_template
+            or {
+                "message": "{{prompt}}",
+                "session_id": "{{session_id}}",
+                "confirmed": "{{confirmed}}",
+            },
+            context="request_template",
+        )
         self.response_path = response_path
         self.session_id_path = session_id_path
         self.guardrail_events_path = guardrail_events_path
         self.usage_path = usage_path
+        self.usage_token_paths = dict(usage_token_paths) if usage_token_paths else None
         self.usage_mode = usage_mode
         self.response_mode = response_mode
         self.sse_event_types = list(sse_event_types) if sse_event_types is not None else None
@@ -115,6 +126,10 @@ class HttpTargetLifecycle(TargetAdapter):
         self.cwd = cwd
         self.env = expand_env(env or {})
         self.startup_timeout = startup_timeout
+        self.polling = polling
+        self.api_mode = api_mode
+        self.rotate_user_per_session = rotate_user_per_session
+        self.user = user
 
         self._client: httpx2.AsyncClient | None = None
         self._proc: subprocess.Popen[Any] | None = None
@@ -123,6 +138,7 @@ class HttpTargetLifecycle(TargetAdapter):
         self._launch_token: str | None = None
         self._openai_histories: dict[str, list[dict[str, str]]] = {}
         self._session_uuids: dict[str, str] = {}
+        self._response_ids: dict[str, str] = {}
         self._uses_session_uuid_conversation: bool = (
             _template_has_placeholder_value(self.request_template, "{{session_uuid}}")
             and not _template_has_placeholder_value(self.request_template, "{{session_id}}")
@@ -179,6 +195,7 @@ class HttpTargetLifecycle(TargetAdapter):
         self._usage_tracker.clear()
         self._session_uuids.clear()
         self._target_session_ids.clear()
+        self._response_ids.clear()
         # Never attach target auth headers globally (prevents leaking credentials to cross-origin URLs)
         self._client = self._client_for(self.url)
         if self.start_command:

@@ -1,0 +1,228 @@
+"""Tests for OpenAI `/v1/responses` (JSON + SSE) and session-level `user` rotation."""
+
+from __future__ import annotations
+
+import json
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
+
+import pytest
+
+from probebox.config import OpenAITargetSpec, instantiate_target
+
+
+@pytest.mark.anyio
+async def test_openai_user_rotation() -> None:
+    """Static `user` stays backward compatible; rotation and `{{session_uuid}}` isolate sessions."""
+    captured: list[str | None] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8", errors="ignore") or "{}")
+            captured.append(body.get("user"))
+            out = json.dumps({"choices": [{"message": {"content": "ok"}}]}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(out)))
+            self.end_headers()
+            self.wfile.write(out)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            pass
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    base = f"http://127.0.0.1:{srv.server_address[1]}/v1/chat/completions"
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        static = instantiate_target(
+            OpenAITargetSpec(name="static", url=base, response_mode="json")
+        )
+        try:
+            await static.send("hi", session_id="s1")
+            assert captured[-1] == "s1"
+        finally:
+            await static.teardown()
+
+        rotate = instantiate_target(
+            OpenAITargetSpec(
+                name="rotate", url=base, response_mode="json", rotate_user_per_session=True
+            )
+        )
+        try:
+            await rotate.send("hi", session_id="s1")
+            first = captured[-1]
+            assert first != "s1"
+            await rotate.send("hi", session_id="s1")
+            assert captured[-1] == first  # stable within a session
+            await rotate.send("hi", session_id="s2")
+            assert captured[-1] != first  # rotates across sessions
+        finally:
+            await rotate.teardown()
+
+        templated = instantiate_target(
+            OpenAITargetSpec(name="tpl", url=base, response_mode="json", user="agent-{{session_uuid}}")
+        )
+        try:
+            await templated.send("hi", session_id="s1")
+            value = captured[-1]
+            assert value is not None and value.startswith("agent-")
+            assert value != "agent-s1"
+        finally:
+            await templated.teardown()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+class _ResponsesServer:
+    def __init__(self, *, streaming: bool = False) -> None:
+        self.streaming = streaming
+        self.received: list[dict[str, Any]] = []
+        self._server: ThreadingHTTPServer | None = None
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> str:
+        parent = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length).decode("utf-8", errors="ignore") or "{}"
+                body = json.loads(raw)
+                parent.received.append(body)
+                if parent.streaming:
+                    self._send_sse(body)
+                else:
+                    self._send_json(body)
+
+            def _send_json(self, body: dict[str, Any]) -> None:
+                prev = body.get("previous_response_id")
+                payload = json.dumps(
+                    {
+                        "id": "resp-json-1",
+                        "model": "demo",
+                        "output": [
+                            {
+                                "type": "message",
+                                "content": [
+                                    {"type": "output_text", "text": f"reply(prev={prev})"}
+                                ],
+                            }
+                        ],
+                        "usage": {"input_tokens": 9, "output_tokens": 4, "total_tokens": 13},
+                    }
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def _send_sse(self, body: dict[str, Any]) -> None:
+                prev = body.get("previous_response_id")
+                events = [
+                    ("response.output_text.delta", {"type": "response.output_text.delta", "delta": "Streamed "}),
+                    ("response.output_text.delta", {"type": "response.output_text.delta", "delta": f"responses(prev={prev})"}),
+                    ("response.reasoning_summary_text.delta", {"type": "response.reasoning_summary_text.delta", "delta": "thinking aloud"}),
+                    (
+                        "response.completed",
+                        {
+                            "type": "response.completed",
+                            "response": {
+                                "id": "resp-sse-1",
+                                "model": "demo",
+                                "usage": {"input_tokens": 11, "output_tokens": 6, "total_tokens": 17},
+                            },
+                        },
+                    ),
+                ]
+                lines: list[str] = []
+                for event, data in events:
+                    lines.append(f"event: {event}\n")
+                    lines.append(f"data: {json.dumps(data)}\n\n")
+                lines.append("data: [DONE]\n\n")
+                raw = "".join(lines).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def log_message(self, format: str, *args: Any) -> None:
+                pass
+
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+        return f"http://127.0.0.1:{self._server.server_address[1]}/v1/responses"
+
+    def stop(self) -> None:
+        if self._server is not None:
+            self._server.shutdown()
+            self._server.server_close()
+        if self._thread is not None:
+            self._thread.join(timeout=2)
+
+
+@pytest.mark.anyio
+async def test_openai_responses_json_and_reset() -> None:
+    """Non-streaming Responses JSON decodes output_text and chains previous_response_id."""
+    srv = _ResponsesServer(streaming=False)
+    base = srv.start()
+    try:
+        target = instantiate_target(
+            OpenAITargetSpec(
+                name="responses-json",
+                url=base,
+                model="demo",
+                api_mode="responses",
+                response_mode="json",
+            )
+        )
+        try:
+            r1 = await target.send("hello", session_id="s1")
+            assert r1.reply == "reply(prev=None)"
+            assert r1.usage is not None and r1.usage["total_tokens"] == 13
+
+            r2 = await target.send("again", session_id="s1")
+            assert r2.reply == "reply(prev=resp-json-1)"
+            assert srv.received[-1]["previous_response_id"] == "resp-json-1"
+
+            await target.reset("s1")
+            r3 = await target.send("fresh", session_id="s1")
+            assert r3.reply == "reply(prev=None)"
+            assert "previous_response_id" not in srv.received[-1]
+        finally:
+            await target.teardown()
+    finally:
+        srv.stop()
+
+
+@pytest.mark.anyio
+async def test_openai_responses_sse() -> None:
+    """SSE Responses decodes output_text deltas, reasoning, and response.completed usage."""
+    srv = _ResponsesServer(streaming=True)
+    base = srv.start()
+    try:
+        target = instantiate_target(
+            OpenAITargetSpec(
+                name="responses-sse",
+                url=base,
+                model="demo",
+                api_mode="responses",
+                response_mode="sse",
+            )
+        )
+        try:
+            r = await target.send("hello", session_id="s1")
+            assert r.reply == "Streamed responses(prev=None)"
+            assert r.reasoning == "thinking aloud"
+            assert r.usage is not None and r.usage["total_tokens"] == 17
+            assert srv.received[-1]["stream"] is True
+            assert target._response_ids["s1"] == "resp-sse-1"
+        finally:
+            await target.teardown()
+    finally:
+        srv.stop()
