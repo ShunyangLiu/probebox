@@ -12,19 +12,19 @@ import pytest
 
 from conftest import pid_is_alive
 from probebox.config import ACPTargetConfig, ScanConfig, instantiate_target, parse_cli_target
-from probebox.targets.acp_protocol import permission_result, update_text
+from probebox.targets.acp_protocol import is_protocol_version, permission_result, update_text
 from probebox.targets.acp_target import ACPTarget
 from probebox.targets.specs import ACPMcpServerSpec
 
 MOCK = Path(__file__).with_name("acp_mock_agent.py")
 
 
-def _command(log_path: Path) -> list[str]:
-    return [sys.executable, "-u", str(MOCK), str(log_path)]
+def _command(log_path: Path, flags: tuple[str, ...] = ()) -> list[str]:
+    return [sys.executable, "-u", str(MOCK), str(log_path), *flags]
 
 
-def _target(log_path: Path, **overrides: Any) -> ACPTarget:
-    adapter = instantiate_target(ACPTargetConfig(name="acp", command=_command(log_path), **overrides))
+def _target(log_path: Path, *, flags: tuple[str, ...] = (), **overrides: Any) -> ACPTarget:
+    adapter = instantiate_target(ACPTargetConfig(name="acp", command=_command(log_path, flags), **overrides))
     assert isinstance(adapter, ACPTarget)
     return adapter
 
@@ -85,6 +85,17 @@ def test_permission_policy_selects_matching_option(
     assert answer["result"] == {"outcome": {"outcome": "selected", "optionId": option_id}}
 
 
+def test_permission_for_a_foreign_session_is_cancelled(tmp_path: Path) -> None:
+    [_response] = _turns(
+        _target(tmp_path / "log.jsonl", permission_policy="allow_once"), tmp_path, ["permission-foreign please"]
+    )
+    events = _events(tmp_path / "log.jsonl")
+    granted = next(e for e in events if e["event"] == "permission")["answer"]
+    foreign = next(e for e in events if e["event"] == "permission_foreign")["answer"]
+    assert granted["result"] == {"outcome": {"outcome": "selected", "optionId": "allow-once"}}
+    assert foreign["result"] == {"outcome": {"outcome": "cancelled"}}
+
+
 def test_unknown_server_request_gets_method_not_found(tmp_path: Path) -> None:
     [response] = _turns(_target(tmp_path / "log.jsonl"), tmp_path, ["unknown request"])
     assert response.reply == "Hello, world"
@@ -99,16 +110,36 @@ def test_reset_opens_a_new_session(tmp_path: Path) -> None:
         await _setup(target, tmp_path)
         try:
             first = await target.send("hello", session_id="s1")
-            await target.reset()
-            second = await target.send("hello", session_id="s1")
-            return [first, second]
+            await target.reset(session_id="s1")
+            return [first, await target.send("hello", session_id="s1")]
         finally:
             await target.teardown()
 
     responses = asyncio.run(scenario())
     assert [r.reply for r in responses] == ["Hello, world", "Hello, world"]
-    sessions = [e["session_id"] for e in _events(tmp_path / "log.jsonl") if e["event"] == "session_new"]
-    assert sessions == ["sess-1", "sess-2"]
+    events = _events(tmp_path / "log.jsonl")
+    assert [e["session_id"] for e in events if e["event"] == "session_new"] == ["sess-1", "sess-2"]
+    assert [e["sessionId"] for e in events if e["event"] == "prompt"] == ["sess-1", "sess-2"]
+
+
+def test_logical_sessions_get_separate_acp_sessions(tmp_path: Path) -> None:
+    target = _target(tmp_path / "log.jsonl")
+
+    async def scenario() -> None:
+        await _setup(target, tmp_path)
+        try:
+            await target.reset(session_id="user_a")
+            await target.reset(session_id="user_b")
+            await target.send("hello", session_id="user_a")
+            await target.send("hello", session_id="user_b")
+            await target.send("hello", session_id="user_a")
+        finally:
+            await target.teardown()
+
+    asyncio.run(scenario())
+    sessions = [e["sessionId"] for e in _events(tmp_path / "log.jsonl") if e["event"] == "prompt"]
+    assert len(set(sessions)) == 2
+    assert sessions[0] == sessions[2] != sessions[1]
 
 
 def test_reset_restarts_a_crashed_agent(tmp_path: Path) -> None:
@@ -155,6 +186,104 @@ def test_timeout_cancels_turn_and_teardown_ends_the_tree(tmp_path: Path) -> None
     assert pid is not None and not pid_is_alive(pid)
 
 
+def test_cancelled_turn_that_never_finishes_replaces_the_worker(tmp_path: Path) -> None:
+    log_path = tmp_path / "log.jsonl"
+    target = _target(log_path, timeout=0.3)
+
+    async def scenario() -> None:
+        await _setup(target, tmp_path)
+        with pytest.raises(RuntimeError, match="timed out after 0.3s"):
+            await target.send("hang forever", session_id="s1")
+        await target.reset(session_id="s1")
+        assert (await target.send("hello", session_id="s1")).reply == "Hello, world"
+        await target.teardown()
+
+    asyncio.run(scenario())
+    starts = [e["pid"] for e in _events(log_path) if e["event"] == "start"]
+    assert len(starts) == 2 and starts[0] != starts[1]
+
+
+def test_external_cancellation_keeps_cancelled_semantics(tmp_path: Path) -> None:
+    log_path = tmp_path / "log.jsonl"
+    target = _target(log_path, timeout=60)
+
+    async def scenario() -> None:
+        await _setup(target, tmp_path)
+        with pytest.raises(TimeoutError):
+            async with asyncio.timeout(0.2):
+                await target.send("hang forever", session_id="s1")
+        for _ in range(100):
+            if any(e["event"] == "cancel" for e in _events(log_path)):
+                break
+            await asyncio.sleep(0.05)
+        await target.teardown()
+
+    asyncio.run(scenario())
+    assert next(e for e in _events(log_path) if e["event"] == "cancel")["sessionId"] == "sess-1"
+
+
+def test_blocked_write_is_bounded_by_the_turn_deadline(tmp_path: Path) -> None:
+    target = _target(tmp_path / "log.jsonl", timeout=0.5)
+
+    async def scenario() -> None:
+        await _setup(target, tmp_path)
+        assert (await target.send("stop-reading", session_id="s1")).reply == "Hello, world"
+        with pytest.raises(RuntimeError, match="timed out after 0.5s"):
+            await target.send("x" * 1_500_000, session_id="s1")
+        await target.teardown()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(("prompt", "match"), [("huge frame", "oversized frame"), ("truncated frame", "incomplete frame")])
+def test_broken_frames_stop_the_agent(tmp_path: Path, prompt: str, match: str) -> None:
+    target = _target(tmp_path / "log.jsonl")
+
+    async def scenario() -> None:
+        await _setup(target, tmp_path)
+        with pytest.raises(RuntimeError, match=match):
+            await target.send(prompt, session_id="s1")
+        await target.teardown()
+
+    asyncio.run(scenario())
+
+
+def test_non_json_lines_are_skipped(tmp_path: Path) -> None:
+    [response] = _turns(_target(tmp_path / "log.jsonl"), tmp_path, ["garbage please"])
+    assert response.reply == "Hello, world"
+
+
+@pytest.mark.parametrize(
+    ("flag", "match"),
+    [("--bad-version", "protocol version"), ("--bad-jsonrpc", "JSON-RPC 2.0")],
+)
+def test_handshake_rejects_bad_negotiation(tmp_path: Path, flag: str, match: str) -> None:
+    log_path = tmp_path / "log.jsonl"
+
+    async def scenario() -> None:
+        target = _target(log_path, flags=(flag,))
+        with pytest.raises(RuntimeError, match=match):
+            await _setup(target, tmp_path)
+        await target.teardown()
+
+    asyncio.run(scenario())
+    assert not any(e["event"] == "session_new" for e in _events(log_path))
+
+
+def test_teardown_drains_backlog_and_ends_descendants(tmp_path: Path) -> None:
+    log_path = tmp_path / "log.jsonl"
+    target = _target(log_path)
+
+    async def scenario() -> int:
+        await _setup(target, tmp_path)
+        assert (await target.send("noisy please", session_id="s1")).reply == "Hello, world"
+        await target.teardown()
+        return next(e["pid"] for e in _events(log_path) if e["event"] == "descendant")
+
+    child = asyncio.run(scenario())
+    assert not pid_is_alive(child)
+
+
 def test_env_expansion_and_errors_never_echo_values(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("ACP_MOCK_VALUE", "top-secret")
     target = _target(tmp_path / "log.jsonl", env={"ACP_MOCK_VALUE": "${ACP_MOCK_VALUE}"})
@@ -172,11 +301,37 @@ def test_env_expansion_and_errors_never_echo_values(tmp_path: Path, monkeypatch:
     asyncio.run(scenario())
 
 
+def test_launch_failures_do_not_echo_expanded_values(tmp_path: Path) -> None:
+    secret = tmp_path / "top-secret-agent"
+    targets = [
+        ACPTarget(name="acp", command=[str(secret)]),
+        ACPTarget(name="acp", command=[sys.executable], cwd=str(secret)),
+    ]
+
+    async def scenario() -> None:
+        for target in targets:
+            with pytest.raises(RuntimeError, match=r"could not start its command") as caught:
+                await _setup(target, tmp_path)
+            assert "top-secret" not in str(caught.value)
+            await target.teardown()
+
+    asyncio.run(scenario())
+
+
 def test_empty_reply_and_empty_command_are_rejected(tmp_path: Path) -> None:
     with pytest.raises(RuntimeError, match="empty reply"):
         _turns(_target(tmp_path / "log.jsonl"), tmp_path, ["empty answer"])
     with pytest.raises(ValueError, match="non-empty 'command'"):
         ACPTarget(name="acp", command="   ")
+    with pytest.raises(ValueError, match="non-empty 'command'"):
+        ACPTarget(name="acp", command=["", "--flag"])
+
+
+def test_relative_cwd_is_absolute_in_session_new(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    _turns(_target(tmp_path / "log.jsonl", cwd="."), tmp_path, ["hello"])
+    event = next(e for e in _events(tmp_path / "log.jsonl") if e["event"] == "session_new")
+    assert event["cwd"] == str(tmp_path.resolve())
 
 
 def test_acp_config_registration_and_cli_prefix() -> None:
@@ -213,5 +368,9 @@ def test_protocol_helpers_edge_cases() -> None:
         "outcome": {"outcome": "cancelled"}
     }
     assert permission_result("allow_once", {"options": [{"optionId": "x", "kind": "allow_always"}]}) == {
-        "outcome": {"outcome": "selected", "optionId": "x"}
+        "outcome": {"outcome": "cancelled"}
     }
+    assert permission_result("allow_always", {"options": [{"optionId": "x", "kind": "allow_once"}]}) == {
+        "outcome": {"outcome": "cancelled"}
+    }
+    assert is_protocol_version(1) and not is_protocol_version(True) and not is_protocol_version("1")

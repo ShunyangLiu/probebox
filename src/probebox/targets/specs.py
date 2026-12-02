@@ -198,7 +198,11 @@ class ACPMcpServerSpec(BaseModel):
 
 
 class ACPTargetConfig(_ProcessTargetSpec):
-    """Declarative specification for an ACP (Agent Client Protocol) stdio agent."""
+    """Declarative specification for an ACP (Agent Client Protocol) stdio agent.
+
+    A string `command` is split with the host platform's own quoting rules, which differ for
+    backslashes; use a list when one configuration is shared across platforms.
+    """
 
     type: Literal["acp"] = "acp"
     command: str | list[str]
