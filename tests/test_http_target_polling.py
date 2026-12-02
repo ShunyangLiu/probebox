@@ -412,3 +412,184 @@ async def test_http_polling_max_attempts_immediate() -> None:
             await target.teardown()
     finally:
         srv.stop()
+
+
+@pytest.mark.anyio
+async def test_http_polling_zero_interval_continues() -> None:
+    """`poll_interval_seconds=0` keeps polling immediately until a terminal status arrives."""
+
+    class Handler(BaseHTTPRequestHandler):
+        poll_calls = 0
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            if self.path == "/submit":
+                payload = {"job_id": "job-z", "status": "queued"}
+            else:
+                type(self).poll_calls += 1
+                if type(self).poll_calls == 1:
+                    payload = {"status": "running"}
+                else:
+                    payload = {"status": "done", "reply": "zero-ok"}
+            out = json.dumps(payload).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(out)))
+            self.end_headers()
+            self.wfile.write(out)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            pass
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    base = f"http://127.0.0.1:{srv.server_address[1]}"
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        target = instantiate_target(
+            _polling_spec(
+                base,
+                polling=HttpPollingSpec(
+                    job_id_path="job_id",
+                    status_path="status",
+                    status_url=f"{base}/poll",
+                    poll_interval_seconds=0,
+                    timeout_seconds=5.0,
+                ),
+            )
+        )
+        try:
+            reply = await target.send("x", session_id="s1")
+            assert reply.reply == "zero-ok"
+        finally:
+            await target.teardown()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+@pytest.mark.anyio
+async def test_http_fallback_skips_empty_array_for_text() -> None:
+    """A `reply: []` fallback candidate keeps searching and finds a later `text` string."""
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            payload = json.dumps({"reply": [], "text": "旧接口正文"}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            pass
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        target = instantiate_target(
+            HttpTargetSpec(
+                name="fallback",
+                url=f"http://127.0.0.1:{port}/chat",
+                response_path="missing.path",
+            )
+        )
+        try:
+            reply = await target.send("hi", session_id="s1")
+            assert reply.reply == "旧接口正文"
+        finally:
+            await target.teardown()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+@pytest.mark.anyio
+async def test_http_empty_reply_redacts_env_secret(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A 2xx response echoing an env value but delivering no reply never leaks it back."""
+    monkeypatch.setenv("PROBEBOX_TEST_APP_ID", "app-secret-value")
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8", errors="ignore") or "{}")
+            payload = json.dumps({"appId": body.get("appId"), "status": "ok"}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            pass
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        target = instantiate_target(
+            HttpTargetSpec(
+                name="empty-reply",
+                url=f"http://127.0.0.1:{port}/chat",
+                request_template={"appId": "${PROBEBOX_TEST_APP_ID}", "prompt": "{{prompt}}"},
+            )
+        )
+        try:
+            with pytest.raises(RuntimeError) as exc_info:
+                await target.send("hi", session_id="s1")
+            assert "app-secret-value" not in str(exc_info.value)
+            assert "[REDACTED]" in str(exc_info.value)
+        finally:
+            await target.teardown()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+@pytest.mark.anyio
+async def test_http_sse_error_redacts_env_secret(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An SSE error event echoing an expanded `${ENV_VAR}` never leaks it back."""
+    monkeypatch.setenv("PROBEBOX_TEST_APP_ID", "app-secret-value")
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            raw = (
+                b"event: error\n"
+                b'data: {"error": "bad appId app-secret-value"}\n\n'
+            )
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            pass
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        target = instantiate_target(
+            HttpTargetSpec(
+                name="sse-error",
+                url=f"http://127.0.0.1:{port}/chat",
+                request_template={"appId": "${PROBEBOX_TEST_APP_ID}", "prompt": "{{prompt}}"},
+                response_mode="sse",
+            )
+        )
+        try:
+            with pytest.raises(RuntimeError) as exc_info:
+                await target.send("hi", session_id="s1")
+            assert "app-secret-value" not in str(exc_info.value)
+            assert "[REDACTED]" in str(exc_info.value)
+        finally:
+            await target.teardown()
+    finally:
+        srv.shutdown()
+        srv.server_close()

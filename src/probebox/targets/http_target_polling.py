@@ -118,14 +118,16 @@ async def run_polling(
                 f"HTTP polling target '{target.name}' exceeded max_attempts={spec.max_attempts}."
             )
         try:
-            poll_resp = await target._admin_request(
-                "POST", poll_url, headers=poll_headers, json_body=poll_payload, timeout=remaining
-            )
-        except httpx2.TimeoutException:
+            async with asyncio.timeout(remaining):
+                poll_resp = await target._admin_request(
+                    "POST", poll_url, headers=poll_headers, json_body=poll_payload,
+                    timeout=remaining,
+                )
+                poll_data = _read_json(target, poll_resp, step="poll")
+        except (httpx2.TimeoutException, TimeoutError):
             raise RuntimeError(
                 f"HTTP polling target '{target.name}' timed out after {spec.timeout_seconds}s."
             ) from None
-        poll_data = _read_json(target, poll_resp, step="poll")
         status = _extract_path(poll_data, spec.status_path)
         status_str = str(status).strip().lower() if status is not None else ""
         if status_str in failed:
@@ -133,6 +135,10 @@ async def run_polling(
                 f"HTTP polling target '{target.name}' failed with status '{status_str}'."
             )
         if status_str in done:
+            if time.monotonic() > deadline:
+                raise RuntimeError(
+                    f"HTTP polling target '{target.name}' timed out after {spec.timeout_seconds}s."
+                )
             return target._generic_response_from_data(
                 poll_data,
                 session_id=session_id,
@@ -143,9 +149,10 @@ async def run_polling(
             raise RuntimeError(
                 f"HTTP polling target '{target.name}' exceeded max_attempts={spec.max_attempts}."
             )
-        sleep_for = min(spec.poll_interval_seconds, deadline - time.monotonic())
-        if sleep_for <= 0:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
             raise RuntimeError(
                 f"HTTP polling target '{target.name}' timed out after {spec.timeout_seconds}s."
             )
-        await asyncio.sleep(sleep_for)
+        if spec.poll_interval_seconds > 0:
+            await asyncio.sleep(min(spec.poll_interval_seconds, remaining))

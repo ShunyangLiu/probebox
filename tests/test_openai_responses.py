@@ -430,3 +430,51 @@ async def test_openai_responses_user_field() -> None:
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+@pytest.mark.anyio
+async def test_openai_responses_json_in_progress_status_rejected() -> None:
+    """An explicit `in_progress` status with body and id is not a completed reply."""
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            self.rfile.read(length)
+            payload = json.dumps(
+                {
+                    "id": "resp-in-progress",
+                    "model": "demo",
+                    "status": "in_progress",
+                    "output": [
+                        {
+                            "type": "message",
+                            "content": [{"type": "output_text", "text": "partial"}],
+                        }
+                    ],
+                }
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            pass
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    base = f"http://127.0.0.1:{srv.server_address[1]}/v1/responses"
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        target = instantiate_target(
+            OpenAITargetSpec(name="r", url=base, model="demo", api_mode="responses", response_mode="json")
+        )
+        try:
+            with pytest.raises(RuntimeError, match="completed"):
+                await target.send("hi", session_id="s1")
+            assert "s1" not in target._response_ids  # partial id must not be saved
+        finally:
+            await target.teardown()
+    finally:
+        srv.shutdown()
+        srv.server_close()

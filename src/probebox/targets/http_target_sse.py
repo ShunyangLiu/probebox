@@ -11,6 +11,7 @@ import httpx2
 
 from probebox.targets.base import TargetResponse
 from probebox.targets.base import extract_path as _extract_path
+from probebox.targets.http_target_extract import redact_secrets
 from probebox.telemetry import normalize_usage_dict
 
 if TYPE_CHECKING:
@@ -128,6 +129,7 @@ async def _consume_generic_sse(
                 )
             except ValueError:
                 err_msg = stripped
+            err_msg = redact_secrets(str(err_msg), target._template_env_secrets)
             raise RuntimeError(f"HTTP SSE target '{target.name}' emitted error event: {err_msg}")
         try:
             data = json.loads(stripped)
@@ -147,6 +149,7 @@ async def _consume_generic_sse(
         ev_name = str(data.get("event") or sse_event or "message").strip() or "message"
         if ev_name == "error":
             err_msg = data.get("message") or data.get("error") or str(data)[:300]
+            err_msg = redact_secrets(str(err_msg), target._template_env_secrets)
             raise RuntimeError(f"HTTP SSE target '{target.name}' emitted error event: {err_msg}")
         if target.sse_end_event and ev_name == target.sse_end_event:
             saw_end_event = True
