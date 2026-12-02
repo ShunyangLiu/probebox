@@ -73,8 +73,8 @@ def build_responses_payload(target: HttpTarget, prompt: str, session_id: str) ->
 def _check_responses_status(target: HttpTarget, data: Any) -> None:
     """Reject errors and any explicit status other than `completed` before decoding a reply.
 
-    A compatible endpoint that omits ``status`` is accepted as before; when ``status`` is
-    present it must be the terminal ``completed`` (never ``in_progress``/``queued``).
+    A compatible endpoint that omits ``status`` is accepted as before; any explicit value
+    (including ``null``/blank/non-string) must be the terminal ``completed``.
     """
     if not isinstance(data, dict):
         return
@@ -82,10 +82,12 @@ def _check_responses_status(target: HttpTarget, data: Any) -> None:
         raise RuntimeError(
             f"OpenAI Responses target '{target.name}' returned an error: {str(data['error'])[:300]}"
         )
-    status = data.get("status")
-    if isinstance(status, str) and status.strip() and status.strip().lower() != "completed":
+    if "status" not in data:
+        return
+    status = data["status"]
+    if not isinstance(status, str) or status.strip().lower() != "completed":
         raise RuntimeError(
-            f"OpenAI Responses target '{target.name}' returned status '{status}' instead of 'completed'."
+            f"OpenAI Responses target '{target.name}' returned status {status!r} instead of 'completed'."
         )
 
 

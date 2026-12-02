@@ -11,7 +11,6 @@ import httpx2
 
 from probebox.targets.base import TargetResponse
 from probebox.targets.base import extract_path as _extract_path
-from probebox.targets.http_target_extract import redact_secrets
 from probebox.telemetry import normalize_usage_dict
 
 if TYPE_CHECKING:
@@ -97,6 +96,11 @@ def _extract_sse_text_chunk(target: HttpTarget, data: dict[str, Any], *, ev_name
     return None
 
 
+def _sse_error(target: HttpTarget) -> RuntimeError:
+    # The server text is never echoed: escaped or truncated env secrets would evade redaction.
+    return RuntimeError(f"HTTP SSE target '{target.name}' emitted error event 'error'.")
+
+
 async def _consume_generic_sse(
     target: HttpTarget,
     resp: httpx2.Response,
@@ -120,17 +124,7 @@ async def _consume_generic_sse(
         if stripped == "[DONE]":
             break
         if sse_event == "error":
-            try:
-                err_obj = json.loads(stripped)
-                err_msg = (
-                    err_obj.get("message") or err_obj.get("error") or stripped
-                    if isinstance(err_obj, dict)
-                    else stripped
-                )
-            except ValueError:
-                err_msg = stripped
-            err_msg = redact_secrets(str(err_msg), target._template_env_secrets)
-            raise RuntimeError(f"HTTP SSE target '{target.name}' emitted error event: {err_msg}")
+            raise _sse_error(target)
         try:
             data = json.loads(stripped)
         except ValueError:
@@ -148,9 +142,7 @@ async def _consume_generic_sse(
 
         ev_name = str(data.get("event") or sse_event or "message").strip() or "message"
         if ev_name == "error":
-            err_msg = data.get("message") or data.get("error") or str(data)[:300]
-            err_msg = redact_secrets(str(err_msg), target._template_env_secrets)
-            raise RuntimeError(f"HTTP SSE target '{target.name}' emitted error event: {err_msg}")
+            raise _sse_error(target)
         if target.sse_end_event and ev_name == target.sse_end_event:
             saw_end_event = True
 

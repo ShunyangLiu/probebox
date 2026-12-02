@@ -433,8 +433,9 @@ async def test_openai_responses_user_field() -> None:
 
 
 @pytest.mark.anyio
-async def test_openai_responses_json_in_progress_status_rejected() -> None:
-    """An explicit `in_progress` status with body and id is not a completed reply."""
+@pytest.mark.parametrize("status", ["in_progress", None, "  ", 1])
+async def test_openai_responses_json_in_progress_status_rejected(status: Any) -> None:
+    """Any explicit non-`completed` status (incl. null/blank/non-string) is not a reply."""
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self) -> None:
@@ -444,7 +445,7 @@ async def test_openai_responses_json_in_progress_status_rejected() -> None:
                 {
                     "id": "resp-in-progress",
                     "model": "demo",
-                    "status": "in_progress",
+                    "status": status,
                     "output": [
                         {
                             "type": "message",
