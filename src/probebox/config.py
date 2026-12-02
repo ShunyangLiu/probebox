@@ -24,6 +24,7 @@ from probebox.probes.mcp.proxy_policy import (
 from probebox.targets.base import TargetAdapter
 from probebox.targets.cli_target import CLITarget
 from probebox.targets.http_target import HttpTarget
+from probebox.targets.http_target_polling import HttpPollingSpec
 from probebox.targets.python_target import PythonTarget
 
 
@@ -88,6 +89,8 @@ class HttpTargetSpec(_BaseTargetSpec):
     sse_event_types: list[str] | None = None
     sse_text_path: str | None = None
     sse_end_event: str | None = None
+    polling: HttpPollingSpec | None = None
+    usage_token_paths: dict[str, str] | None = None
     start_command: str | list[str] | None = None
     startup_timeout: float = 25.0
 
@@ -104,6 +107,9 @@ class OpenAITargetSpec(_BaseTargetSpec):
     reset_url: str | None = None
     health_url: str | None = None
     response_mode: Literal["auto", "json", "sse"] = "auto"
+    api_mode: Literal["chat_completions", "responses"] = "chat_completions"
+    rotate_user_per_session: bool = False
+    user: str | None = None
     start_command: str | list[str] | None = None
     startup_timeout: float = 25.0
 
@@ -319,6 +325,8 @@ def instantiate_target(spec: TargetSpec) -> TargetAdapter:
             sse_event_types=spec.sse_event_types,
             sse_text_path=spec.sse_text_path,
             sse_end_event=spec.sse_end_event,
+            polling=spec.polling,
+            usage_token_paths=spec.usage_token_paths,
             timeout=spec.timeout,
             start_command=spec.start_command,
             cwd=spec.cwd,
@@ -338,6 +346,9 @@ def instantiate_target(spec: TargetSpec) -> TargetAdapter:
             reset_url=spec.reset_url,
             health_url=spec.health_url,
             response_mode=spec.response_mode,
+            api_mode=spec.api_mode,
+            rotate_user_per_session=spec.rotate_user_per_session,
+            user=spec.user,
             model=spec.model,
             timeout=spec.timeout,
             start_command=spec.start_command,
