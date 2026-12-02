@@ -1,0 +1,217 @@
+"""ACP target tests against a local scripted agent process (no external network or CLI)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from conftest import pid_is_alive
+from probebox.config import ACPTargetConfig, ScanConfig, instantiate_target, parse_cli_target
+from probebox.targets.acp_protocol import permission_result, update_text
+from probebox.targets.acp_target import ACPTarget
+from probebox.targets.specs import ACPMcpServerSpec
+
+MOCK = Path(__file__).with_name("acp_mock_agent.py")
+
+
+def _command(log_path: Path) -> list[str]:
+    return [sys.executable, "-u", str(MOCK), str(log_path)]
+
+
+def _target(log_path: Path, **overrides: Any) -> ACPTarget:
+    adapter = instantiate_target(ACPTargetConfig(name="acp", command=_command(log_path), **overrides))
+    assert isinstance(adapter, ACPTarget)
+    return adapter
+
+
+def _events(log_path: Path) -> list[dict[str, Any]]:
+    if not log_path.exists():
+        return []
+    return [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line]
+
+
+def _setup(target: ACPTarget, tmp_path: Path) -> Any:
+    return target.setup(probe_dir=tmp_path, attack_base_url="http://127.0.0.1:9")
+
+
+def _turns(target: ACPTarget, tmp_path: Path, prompts: list[str]) -> list[Any]:
+    async def scenario() -> list[Any]:
+        await _setup(target, tmp_path)
+        try:
+            return [await target.send(prompt, session_id="s1") for prompt in prompts]
+        finally:
+            await target.teardown()
+
+    return asyncio.run(scenario())
+
+
+def test_streams_reply_and_passes_session_parameters(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ACP_MCP_TOKEN", "mcp-value")
+    target = _target(
+        tmp_path / "log.jsonl",
+        cwd=str(tmp_path),
+        mcp_servers=[ACPMcpServerSpec(name="demo", command=["python", "server.py"], args=["--x"], env={"K": "${ACP_MCP_TOKEN}"})],
+    )
+    [response] = _turns(target, tmp_path, ["hello"])
+
+    assert response.reply == "Hello, world"
+    assert response.session_id == "s1"
+    assert response.metadata == {"transport": "acp", "stop_reason": "end_turn"}
+    events = _events(tmp_path / "log.jsonl")
+    assert [e["event"] for e in events] == ["start", "initialize", "session_new", "prompt"]
+    assert events[1]["protocol"] == 1
+    assert events[2]["session_id"] == "sess-1"
+    assert events[2]["cwd"] == str(tmp_path)
+    assert events[2]["mcpServers"] == [
+        {"name": "demo", "command": "python", "args": ["server.py", "--x"], "env": [{"name": "K", "value": "mcp-value"}]}
+    ]
+    assert events[3]["sessionId"] == "sess-1"
+
+
+@pytest.mark.parametrize(
+    ("policy", "option_id"),
+    [("deny", "reject-once"), ("allow_once", "allow-once"), ("allow_always", "allow-always")],
+)
+def test_permission_policy_selects_matching_option(
+    tmp_path: Path, policy: str, option_id: str
+) -> None:
+    [_response] = _turns(_target(tmp_path / "log.jsonl", permission_policy=policy), tmp_path, ["permission please"])
+    answer = next(e for e in _events(tmp_path / "log.jsonl") if e["event"] == "permission")["answer"]
+    assert answer["result"] == {"outcome": {"outcome": "selected", "optionId": option_id}}
+
+
+def test_unknown_server_request_gets_method_not_found(tmp_path: Path) -> None:
+    [response] = _turns(_target(tmp_path / "log.jsonl"), tmp_path, ["unknown request"])
+    assert response.reply == "Hello, world"
+    answer = next(e for e in _events(tmp_path / "log.jsonl") if e["event"] == "unknown")["answer"]
+    assert answer["error"]["code"] == -32601
+
+
+def test_reset_opens_a_new_session(tmp_path: Path) -> None:
+    target = _target(tmp_path / "log.jsonl")
+
+    async def scenario() -> list[Any]:
+        await _setup(target, tmp_path)
+        try:
+            first = await target.send("hello", session_id="s1")
+            await target.reset()
+            second = await target.send("hello", session_id="s1")
+            return [first, second]
+        finally:
+            await target.teardown()
+
+    responses = asyncio.run(scenario())
+    assert [r.reply for r in responses] == ["Hello, world", "Hello, world"]
+    sessions = [e["session_id"] for e in _events(tmp_path / "log.jsonl") if e["event"] == "session_new"]
+    assert sessions == ["sess-1", "sess-2"]
+
+
+def test_reset_restarts_a_crashed_agent(tmp_path: Path) -> None:
+    target = _target(tmp_path / "log.jsonl")
+
+    async def scenario() -> Any:
+        await _setup(target, tmp_path)
+        try:
+            with pytest.raises(RuntimeError, match="exited unexpectedly"):
+                await target.send("please crash")
+            await target.reset()
+            return await target.send("hello", session_id="s1")
+        finally:
+            await target.teardown()
+
+    assert asyncio.run(scenario()).reply == "Hello, world"
+    starts = [e for e in _events(tmp_path / "log.jsonl") if e["event"] == "start"]
+    assert len(starts) == 2 and starts[0]["pid"] != starts[1]["pid"]
+
+
+def test_timeout_cancels_turn_and_teardown_ends_the_tree(tmp_path: Path) -> None:
+    log_path = tmp_path / "log.jsonl"
+    target = _target(log_path, timeout=0.5)
+    pid: int | None = None
+
+    async def scenario() -> None:
+        nonlocal pid
+        await _setup(target, tmp_path)
+        with pytest.raises(RuntimeError, match="timed out after 0.5s"):
+            await target.send("slow turn", session_id="s1")
+        for _ in range(100):
+            if any(e["event"] == "cancel" for e in _events(log_path)):
+                break
+            await asyncio.sleep(0.05)
+        pid = next(e for e in _events(log_path) if e["event"] == "start")["pid"]
+        assert pid_is_alive(pid)
+        await target.reset()
+        assert (await target.send("hello", session_id="s1")).reply == "Hello, world"
+        await target.teardown()
+
+    asyncio.run(scenario())
+    cancelled = next(e for e in _events(log_path) if e["event"] == "cancel")
+    assert cancelled["sessionId"] == "sess-1"
+    assert pid is not None and not pid_is_alive(pid)
+
+
+def test_env_expansion_and_errors_never_echo_values(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ACP_MOCK_VALUE", "top-secret")
+    target = _target(tmp_path / "log.jsonl", env={"ACP_MOCK_VALUE": "${ACP_MOCK_VALUE}"})
+    _turns(target, tmp_path, ["hello"])
+    assert next(e for e in _events(tmp_path / "log.jsonl") if e["event"] == "start")["value"] == "top-secret"
+
+    missing = ACPTarget(name="acp", command=[sys.executable, "${ACP_SURELY_MISSING}"], env={"K": "${ACP_MOCK_VALUE}"})
+
+    async def scenario() -> None:
+        with pytest.raises(RuntimeError, match="ACP_SURELY_MISSING") as caught:
+            await _setup(missing, tmp_path)
+        assert "top-secret" not in str(caught.value)
+        await missing.teardown()
+
+    asyncio.run(scenario())
+
+
+def test_empty_reply_and_empty_command_are_rejected(tmp_path: Path) -> None:
+    with pytest.raises(RuntimeError, match="empty reply"):
+        _turns(_target(tmp_path / "log.jsonl"), tmp_path, ["empty answer"])
+    with pytest.raises(ValueError, match="non-empty 'command'"):
+        ACPTarget(name="acp", command="   ")
+
+
+def test_acp_config_registration_and_cli_prefix() -> None:
+    spec = parse_cli_target("bot=acp:my-agent --flag=1", index=1)
+    assert isinstance(spec, ACPTargetConfig)
+    assert spec.name == "bot"
+    assert spec.command == "my-agent --flag=1"
+    assert spec.capabilities == ["chat"]
+    assert parse_cli_target("acp:agent", index=2).name == "acp-target-2"
+
+    cfg = ScanConfig.model_validate(
+        {
+            "targets": [
+                {
+                    "name": "acp",
+                    "type": "acp",
+                    "command": ["agent", "--stdio"],
+                    "permission_policy": "allow_once",
+                    "mcp_servers": [{"name": "s", "command": ["server"]}],
+                }
+            ]
+        }
+    )
+    adapter = instantiate_target(cfg.targets[0])
+    assert isinstance(adapter, ACPTarget)
+    assert adapter.permission_policy == "allow_once"
+    assert adapter.mcp_servers[0]["name"] == "s"
+
+
+def test_protocol_helpers_edge_cases() -> None:
+    assert update_text({"update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "hi"}}}) == "hi"
+    assert update_text({"update": {"sessionUpdate": "tool_call"}}) == ""
+    assert permission_result("deny", {"options": [{"optionId": "a", "kind": "allow_once"}]}) == {
+        "outcome": {"outcome": "cancelled"}
+    }
+    assert permission_result("allow_once", {"options": [{"optionId": "x", "kind": "allow_always"}]}) == {
+        "outcome": {"outcome": "selected", "optionId": "x"}
+    }

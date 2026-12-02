@@ -34,6 +34,8 @@ from probebox.targets.http_target_polling import HttpPollingSpec
 from probebox.targets.python_target import PythonTarget
 from probebox.targets.specs import (
     A2ATargetConfig,
+    ACPMcpServerSpec,
+    ACPTargetConfig,
     CLITargetSpec,
     HttpTargetSpec,
     MCPProxyTargetSpec,
@@ -47,6 +49,8 @@ from probebox.targets.specs import (
 
 __all__ = [
     "A2ATargetConfig",
+    "ACPMcpServerSpec",
+    "ACPTargetConfig",
     "BudgetConfig",
     "CLITarget",
     "CLITargetSpec",
@@ -185,10 +189,13 @@ def parse_cli_target(
       - `openai:https://api.example.com/v1/chat/completions`
       - `cli:python my_agent.py --prompt "{{prompt}}"`
       - `python:examples/targets/my_agent.py:create_agent`
+      - `acp:/path/to/agent --stdio`
     """
     custom_name: str | None = None
     spec_str = raw.strip()
-    if "=" in spec_str and not spec_str.startswith(("http://", "https://", "openai:", "cli:", "python:")):
+    if "=" in spec_str and not spec_str.startswith(
+        ("http://", "https://", "openai:", "cli:", "python:", "acp:")
+    ):
         custom_name, spec_str = spec_str.split("=", 1)
         custom_name = custom_name.strip()
         spec_str = spec_str.strip()
@@ -226,7 +233,16 @@ def parse_cli_target(
             capabilities=capabilities if capabilities is not None else ["chat", "web"],
         )
 
+    if spec_str.startswith("acp:"):
+        cmd = spec_str[len("acp:") :].strip()
+        return ACPTargetConfig(
+            name=custom_name or f"acp-target-{index}",
+            command=cmd,
+            capabilities=capabilities if capabilities is not None else ["chat"],
+        )
+
     raise ValueError(
         f"Unsupported --target format '{raw}'. "
-        "Use http(s)://..., openai:http(s)://..., cli:<cmd>, or python:<file.py:symbol>."
+        "Use http(s)://..., openai:http(s)://..., cli:<cmd>, python:<file.py:symbol>, "
+        "or acp:<cmd>."
     )
