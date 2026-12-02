@@ -139,6 +139,31 @@ def test_kindless_task_snapshot_prevents_message_from_completing(
     assert "ended before the task completed" in text
 
 
+def test_kindless_completion_keeps_streamed_artifacts(
+    a2a_server: ThreadingHTTPServer,
+) -> None:
+    target = _target(server_endpoint(a2a_server), stream=True)
+
+    async def scenario() -> str:
+        try:
+            return (await target.send("stream-artifact-then-compat-status", session_id="s")).reply
+        finally:
+            await target.teardown()
+
+    assert asyncio.run(scenario()) == "done"
+
+
+def test_message_without_parts_does_not_complete_the_stream(
+    a2a_server: ThreadingHTTPServer,
+) -> None:
+    text = _error_text(
+        _target(server_endpoint(a2a_server), stream=True),
+        prompt="stream-parts-then-malformed-message",
+    )
+
+    assert "task ended in state 'failed'" in text
+
+
 def test_standalone_message_with_task_id_is_a_complete_reply(
     a2a_server: ThreadingHTTPServer,
 ) -> None:

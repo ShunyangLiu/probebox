@@ -116,9 +116,13 @@ class StreamAccumulator:
         """The event's kind, or `None` when it must not affect this stream.
 
         A Message that arrives once the stream has become a task stream is ignored, and with it
-        any `contextId` it carries: the task's context is the one this stream is about.
+        any `contextId` it carries: the task's context is the one this stream is about. A Message
+        without a list-shaped `parts` is malformed and must neither complete the stream nor
+        rewrite its context, so the next terminal event is still consumed.
         """
         kind = stream_event_kind(result)
+        if kind == "message" and not isinstance(result.get("parts"), list):
+            return None
         if kind in ("message", "parts") and self.task_seen:
             return None
         return kind
@@ -183,9 +187,11 @@ def stream_event_kind(result: dict[str, Any]) -> str | None:
     """Classify one `message/stream` result event by its own type.
 
     Task-family events are an explicit `task`, `status-update` or `artifact-update`, plus a
-    v0.3 Task snapshot that omits `kind` but carries a `status` object. A standalone `Message`
-    may carry an optional `taskId`; that alone does not make the event part of a task stream.
-    `parts` is a compatibility Message without `kind`. Anything else is ignored.
+    v0.3 Task snapshot that omits `kind` but carries a `status` object. The kindless snapshot is
+    incremental: it establishes the task branch but keeps merging artifacts, so only an explicit
+    `task` replaces the artifact set. A standalone `Message` may carry an optional `taskId`; that
+    alone does not make the event part of a task stream. `parts` is a compatibility Message
+    without `kind`. Anything else is ignored.
     """
     kind = result.get("kind")
     if isinstance(kind, str):
@@ -193,7 +199,7 @@ def stream_event_kind(result: dict[str, Any]) -> str | None:
         return normalized if normalized in _EVENT_KINDS else None
     if kind is None:
         if isinstance(result.get("status"), dict):
-            return "task"
+            return "status-update"
         if isinstance(result.get("parts"), list):
             return "parts"
     return None
