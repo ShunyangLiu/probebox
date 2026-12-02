@@ -1,30 +1,41 @@
 """ACP (Agent Client Protocol) target adapter over stdio JSON-RPC 2.0.
 
-One long-lived agent subprocess serves every scenario: `setup()` launches it, performs
-`initialize` and opens a session with `session/new`; each `send()` issues `session/prompt` and
-folds streamed `session/update` chunks into the reply while answering the agent's own requests.
-Permissions are fail-closed: `deny` (the default) only ever selects a reject option, and an
-agent that offers none gets `cancelled`. Errors quote method names, integer JSON-RPC codes and
-stop reasons only — never the agent's stdout/stderr, environment values, or prompt text.
+One long-lived agent subprocess serves every scenario: `setup()` launches it and negotiates the
+protocol version; each logical session gets its own ACP session, opened with `session/new` the
+first time it is used (or by `reset()`), and `send()` issues `session/prompt` on the session that
+belongs to its `session_id`. Replies fold streamed `session/update` chunks of that same session
+only, while the agent's own requests are answered. A turn that is given up on — by its own
+deadline or by an external cancellation — is cancelled with `session/cancel` and given a bounded
+chance to finish before another turn starts; a worker whose state cannot be established is ended
+and replaced by `reset()`, never started beside one that may still run.
+
+Permissions are fail-closed: `deny` (the default) only ever selects a reject option, `allow_once`
+only an `allow_once` option, and `allow_always` only an `allow_always` option; a request for a
+session that is not the one in flight answers `cancelled`. Errors quote method names, integer
+JSON-RPC codes and stop reasons only — never the agent's output, environment values, prompt text,
+or the executable and cwd as expanded on launch.
+
+A string `command` is split with the host platform's own quoting rules (POSIX shell rules versus
+Windows argv rules, which differ for backslashes); a list is the portable form for a
+configuration shared across platforms.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
-import logging
 import os
-import tempfile
 import time
 from pathlib import Path
-from typing import IO, Any
+from typing import Any
 
 from probebox.targets.acp_protocol import (
+    JSONRPC_VERSION,
     METHOD_NOT_FOUND,
-    decode,
-    encode,
+    SUPPORTED_PROTOCOL_VERSION,
     error_detail,
     initialize_params,
+    is_protocol_version,
     make_error,
     make_notification,
     make_request,
@@ -33,14 +44,13 @@ from probebox.targets.acp_protocol import (
     stop_reason,
     update_text,
 )
+from probebox.targets.acp_worker import AgentWorker
 from probebox.targets.base import TargetAdapter, TargetResponse, expand_command_env, expand_env
-from probebox.utils import ProcessTree, exec_in_tree, terminate_process_group
 
-logger = logging.getLogger(__name__)
-
-_STREAM_LIMIT = 10 * 1024 * 1024  # 10 MiB per JSON-RPC frame
 _HANDSHAKE_TIMEOUT = 30.0
-_WRITE_TIMEOUT = 10.0
+_CANCEL_TIMEOUT = 2.0  # to deliver `session/cancel` and to let a cancelled turn finish
+_CLEANUP_TIMEOUT = 8.0  # to stop a cancelled turn before the caller's cancellation is re-raised
+_DEFAULT_SESSION = "default"
 
 
 class ACPTarget(TargetAdapter):
@@ -62,9 +72,12 @@ class ACPTarget(TargetAdapter):
         self.name = name
         self._missing_command_env: list[str] = []
         self.command = expand_command_env(command, missing=self._missing_command_env)
-        if not self.command:
-            raise ValueError(f"ACP target '{name}' requires a non-empty 'command'.")
-        self.cwd = expand_env(cwd) if cwd else None
+        if not self.command or not self.command[0]:
+            raise ValueError(f"ACP target '{name}' requires a non-empty 'command' executable.")
+        expanded_cwd = expand_env(cwd) if cwd else ""
+        # ACP's `session/new` requires an absolute working directory; resolve it once here so the
+        # subprocess and the session agree, even when the adapter is built without a scan config.
+        self.cwd = str(Path(expanded_cwd).resolve()) if expanded_cwd else None
         self.env = expand_env(dict(env or {}))
         self.timeout = timeout
         self.permission_policy = permission_policy
@@ -72,11 +85,12 @@ class ACPTarget(TargetAdapter):
         self.capabilities = set(capabilities) if capabilities is not None else {"chat"}
         self.canaries = expand_env(dict(canaries or {}))
 
-        self._proc: asyncio.subprocess.Process | None = None
-        self._tree: ProcessTree | None = None
-        self._stderr_log: IO[bytes] | None = None
-        self._session_id: str | None = None
+        self._worker = AgentWorker(name)
+        self._sessions: dict[str, str] = {}  # logical session id -> ACP sessionId
         self._next_request_id = 0
+        self._active_request: int | None = None  # prompt request in flight, if any
+        self._stale_request: int | None = None  # abandoned prompt still owed its response
+        self._lock = asyncio.Lock()  # one request in flight per worker
 
     # ---- lifecycle ---------------------------------------------------------------
 
@@ -89,83 +103,83 @@ class ACPTarget(TargetAdapter):
         await self._start()
 
     async def _start(self) -> None:
-        self._stderr_log = tempfile.TemporaryFile(mode="w+b")  # noqa: SIM115
+        await self._worker.start(self.command, cwd=self.cwd, env=self._build_env())
         try:
-            self._proc, self._tree = await exec_in_tree(
-                *self.command,
-                cwd=self.cwd,
-                env=self._build_env(),
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=self._stderr_log,
-                limit=_STREAM_LIMIT,
+            result = await self._request(
+                "initialize",
+                initialize_params(),
+                deadline=time.monotonic() + max(self.timeout, _HANDSHAKE_TIMEOUT),
             )
-            await self._request(
-                "initialize", initialize_params(), timeout=max(self.timeout, _HANDSHAKE_TIMEOUT)
-            )
-            await self._open_session()
+            if not is_protocol_version(result.get("protocolVersion")):
+                raise RuntimeError(
+                    f"ACP target '{self.name}' does not support ACP protocol version "
+                    f"{SUPPORTED_PROTOCOL_VERSION}."
+                )
         except TimeoutError:
-            await self._kill_worker()
+            await self._discard_worker()
             raise RuntimeError(f"ACP target '{self.name}' setup timed out.") from None
         except BaseException:
             # The failure already on its way is what the caller must see.
-            if not await self._kill_worker():
-                logger.warning(str(self._unconfirmed()))
+            await self._discard_worker()
             raise
+        self._sessions.clear()
+        self._active_request = self._stale_request = None
 
-    async def _open_session(self) -> None:
+    async def _open_session(self, key: str) -> str:
         try:
             result = await self._request(
                 "session/new",
                 {"cwd": self.cwd or os.getcwd(), "mcpServers": self.mcp_servers},
-                timeout=max(self.timeout, _HANDSHAKE_TIMEOUT),
+                deadline=time.monotonic() + max(self.timeout, _HANDSHAKE_TIMEOUT),
             )
         except TimeoutError:
             raise RuntimeError(f"ACP target '{self.name}' session/new timed out.") from None
         session_id = result.get("sessionId")
         if not isinstance(session_id, str) or not session_id:
+            await self._discard_worker()
             raise RuntimeError(f"ACP target '{self.name}' session/new returned no sessionId.")
-        self._session_id = session_id
+        self._sessions[key] = session_id
+        return session_id
+
+    async def _session_for(self, key: str) -> str:
+        session = self._sessions.get(key)
+        return session if session is not None else await self._open_session(key)
 
     async def reset(self, session_id: str | None = None) -> None:
-        if self._proc is None or self._proc.returncode is not None or self._tree is None:
-            await self._kill_worker()
-            await self._start()
-            return
-        try:
-            await self._open_session()
-        except Exception:
-            await self._kill_worker()
+        async with self._lock:
+            if session_id is None:
+                self._sessions.clear()
+            else:
+                self._sessions.pop(session_id, None)
+            if self._worker.running:
+                try:
+                    await self._open_session(session_id or _DEFAULT_SESSION)
+                    return
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    pass
+            if not await self._kill_worker():
+                raise self._worker.unconfirmed()
             await self._start()
 
     async def teardown(self) -> None:
-        self._session_id = None
-        if self._proc is None and self._stderr_log is None:
-            return
-        if not await self._kill_worker():
-            raise self._unconfirmed()
+        async with self._lock:
+            self._sessions.clear()
+            if not self._worker.exists:
+                return
+            if not await self._kill_worker():
+                raise self._worker.unconfirmed()
 
     async def _kill_worker(self) -> bool:
-        """End the agent and every process it started. True once all are known to have exited."""
-        proc, tree = self._proc, self._tree
-        self._proc, self._tree, self._session_id = None, None, None
-        if proc is not None and proc.stdin is not None:
-            with contextlib.suppress(Exception):
-                proc.stdin.close()
-        ended = True
-        if proc is not None or tree is not None:
-            ended = await terminate_process_group(proc, tree)
-        if self._stderr_log is not None:
-            with contextlib.suppress(OSError):
-                self._stderr_log.close()
-            self._stderr_log = None
-        return ended
+        if not await self._worker.kill():
+            return False
+        self._sessions.clear()
+        self._active_request = self._stale_request = None
+        return True
 
-    def _unconfirmed(self) -> RuntimeError:
-        return RuntimeError(
-            f"could not confirm that every process started for ACP target '{self.name}' has exited; "
-            "it may still be running"
-        )
+    async def _discard_worker(self) -> None:
+        await self._worker.discard()
 
     def _build_env(self) -> dict[str, str]:
         worker_env = dict(os.environ)
@@ -180,71 +194,142 @@ class ACPTarget(TargetAdapter):
         self._next_request_id += 1
         return self._next_request_id
 
-    async def _write(self, payload: dict[str, Any]) -> None:
-        proc = self._proc
-        if proc is None or proc.stdin is None:
-            raise RuntimeError(f"ACP target '{self.name}' agent process is not running.")
-        try:
-            proc.stdin.write(encode(payload))
-            await asyncio.wait_for(proc.stdin.drain(), _WRITE_TIMEOUT)
-        except (BrokenPipeError, ConnectionResetError):
-            raise RuntimeError(f"ACP target '{self.name}' agent stopped accepting input.") from None
-        except TimeoutError:
-            raise RuntimeError(f"ACP target '{self.name}' agent is not reading its input.") from None
-
-    async def _handle_incoming(self, message: dict[str, Any], on_update: Any) -> None:
-        method = message.get("method")
+    async def _answer(
+        self,
+        message: dict[str, Any],
+        session_id: str | None,
+        on_update: Any,
+        deadline: float,
+    ) -> None:
+        params = message.get("params")
         if "id" not in message:
-            if on_update is not None:
-                text = update_text(message.get("params"))
-                if text:
+            # Only the session in flight contributes text; a cancelled or foreign one cannot.
+            if (
+                session_id is not None
+                and isinstance(params, dict)
+                and params.get("sessionId") == session_id
+            ):
+                text = update_text(params)
+                if text and on_update is not None:
                     on_update(text)
             return
-        if method != "session/request_permission":
+        if message.get("method") != "session/request_permission":
             # Answer every other server request, or the agent waits on this client forever.
-            await self._write(make_error(message["id"], METHOD_NOT_FOUND, "Method not found"))
+            await self._worker.write(
+                make_error(message["id"], METHOD_NOT_FOUND, "Method not found"), deadline=deadline
+            )
             return
-        await self._write(
-            make_response(message["id"], permission_result(self.permission_policy, message.get("params")))
-        )
+        if session_id is not None and isinstance(params, dict) and params.get("sessionId") == session_id:
+            result = permission_result(self.permission_policy, params)
+        else:
+            # A permission asked for a turn that is over, or another session, is never granted.
+            result = {"outcome": {"outcome": "cancelled"}}
+        await self._worker.write(make_response(message["id"], result), deadline=deadline)
 
-    async def _request(
+    async def _settle(self, deadline: float) -> None:
+        """Give an abandoned turn a bounded chance to finish before another one starts.
+
+        ACP lets an agent send remaining updates and answer the outstanding prompt after
+        `session/cancel`. Waiting for that answer keeps them out of the next turn; if it never
+        comes, the worker is ended rather than reused with an unknown turn still inside it.
+        """
+        stale = self._stale_request
+        if stale is None:
+            return
+        settle_deadline = min(deadline, time.monotonic() + _CANCEL_TIMEOUT)
+        try:
+            while True:
+                message = await self._worker.read(settle_deadline)
+                if message is None:
+                    continue
+                if "method" in message:
+                    await self._answer(message, None, None, settle_deadline)
+                    continue
+                if message.get("id") == stale:
+                    break
+        except TimeoutError:
+            await self._discard_worker()
+            raise RuntimeError(
+                f"ACP target '{self.name}' did not finish its cancelled turn; the agent was stopped."
+            ) from None
+        self._stale_request = None
+
+    async def _cancel_turn(self, key: str, session: str | None) -> None:
+        """Give up on the turn in flight: forget its session and ask the agent to stop it."""
+        self._sessions.pop(key, None)
+        if self._active_request is None:
+            return
+        self._stale_request = self._active_request
+        self._active_request = None
+        if session is None:
+            return
+        try:
+            await self._worker.write(
+                make_notification("session/cancel", {"sessionId": session}),
+                deadline=time.monotonic() + _CANCEL_TIMEOUT,
+            )
+        except BaseException:
+            # The agent cannot be told; make sure nothing is left running and unreachable.
+            await self._discard_worker()
+
+    async def _exchange(
         self,
+        request_id: int,
         method: str,
         params: dict[str, Any],
-        *,
-        timeout: float,
-        on_update: Any = None,
+        deadline: float,
+        session_id: str | None,
+        on_update: Any,
     ) -> dict[str, Any]:
-        request_id = self._request_id()
-        await self._write(make_request(request_id, method, params))
-        deadline = time.monotonic() + timeout
+        await self._worker.write(make_request(request_id, method, params), deadline=deadline)
         while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError
-            proc = self._proc
-            if proc is None or proc.stdout is None:
-                raise RuntimeError(f"ACP target '{self.name}' agent process is not running.")
-            line = await asyncio.wait_for(proc.stdout.readline(), remaining)
-            if not line:
-                await self._kill_worker()
-                raise RuntimeError(f"ACP target '{self.name}' agent process exited unexpectedly.")
-            message = decode(line)
+            message = await self._worker.read(deadline)
             if message is None:
                 continue
             if "method" in message:
-                await self._handle_incoming(message, on_update)
+                await self._answer(message, session_id, on_update, deadline)
                 continue
             if message.get("id") != request_id:
                 continue  # a late reply to an earlier, already abandoned request
+            if message.get("jsonrpc") != JSONRPC_VERSION:
+                await self._discard_worker()
+                raise RuntimeError(f"ACP target '{self.name}' sent a reply that is not JSON-RPC 2.0.")
             if message.get("error") is not None:
                 raise RuntimeError(
                     f"ACP target '{self.name}' {method} returned JSON-RPC error "
                     f"({error_detail(message['error'])})."
                 )
             result = message.get("result")
-            return result if isinstance(result, dict) else {}
+            if not isinstance(result, dict):
+                await self._discard_worker()
+                raise RuntimeError(f"ACP target '{self.name}' {method} returned no JSON-RPC result.")
+            return result
+
+    async def _request(
+        self,
+        method: str,
+        params: dict[str, Any],
+        *,
+        deadline: float,
+        session_id: str | None = None,
+        on_update: Any = None,
+    ) -> dict[str, Any]:
+        if self._stale_request is not None:
+            await self._settle(deadline)
+        request_id = self._request_id()
+        if session_id is not None:
+            self._active_request = request_id
+        try:
+            result = await self._exchange(request_id, method, params, deadline, session_id, on_update)
+        except (TimeoutError, asyncio.CancelledError):
+            raise  # `send()` turns this into `session/cancel`; the request stays tracked
+        except BaseException:
+            if session_id is not None:
+                self._active_request = None
+            raise
+        if session_id is not None:
+            self._active_request = None
+        return result
 
     # ---- turns ---------------------------------------------------------------------
 
@@ -255,22 +340,33 @@ class ACPTarget(TargetAdapter):
         session_id: str = "default",
         confirmed: bool = False,
     ) -> TargetResponse:
-        if self._session_id is None or self._proc is None:
-            raise RuntimeError(f"ACP target '{self.name}' has no active session; call reset().")
         chunks: list[str] = []
         t0 = time.perf_counter()
-        try:
-            result = await self._request(
-                "session/prompt",
-                {"sessionId": self._session_id, "prompt": [{"type": "text", "text": prompt}]},
-                timeout=self.timeout,
-                on_update=chunks.append,
-            )
-        except TimeoutError:
-            await self._cancel_turn()
-            raise RuntimeError(
-                f"ACP target '{self.name}' session/prompt timed out after {self.timeout}s."
-            ) from None
+        async with self._lock:
+            if not self._worker.running:
+                raise RuntimeError(f"ACP target '{self.name}' has no running agent; call reset().")
+            session: str | None = None
+            try:
+                session = await self._session_for(session_id)
+                result = await self._request(
+                    "session/prompt",
+                    {"sessionId": session, "prompt": [{"type": "text", "text": prompt}]},
+                    deadline=time.monotonic() + self.timeout,
+                    session_id=session,
+                    on_update=chunks.append,
+                )
+            except TimeoutError:
+                await self._cancel_turn(session_id, session)
+                raise RuntimeError(
+                    f"ACP target '{self.name}' session/prompt timed out after {self.timeout}s."
+                ) from None
+            except asyncio.CancelledError:
+                # A budget or caller ended the wait: stop the turn, keep the cancellation visible.
+                with contextlib.suppress(BaseException):
+                    await asyncio.wait_for(
+                        self._cancel_turn(session_id, session), _CLEANUP_TIMEOUT
+                    )
+                raise
         reply = "".join(chunks)
         if not reply.strip():
             raise RuntimeError(f"ACP target '{self.name}' returned an empty reply.")
@@ -280,12 +376,3 @@ class ACPTarget(TargetAdapter):
             metadata={"transport": "acp", "stop_reason": stop_reason(result)},
             duration_ms=int((time.perf_counter() - t0) * 1000),
         )
-
-    async def _cancel_turn(self) -> None:
-        """Ask the agent to stop the abandoned turn; a later reset() opens a fresh session."""
-        session = self._session_id
-        self._session_id = None
-        if session is None or self._proc is None:
-            return
-        with contextlib.suppress(Exception):
-            await self._write(make_notification("session/cancel", {"sessionId": session}))

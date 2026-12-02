@@ -11,14 +11,15 @@ from typing import Any
 
 JSONRPC_VERSION = "2.0"
 METHOD_NOT_FOUND = -32601
-_PROTOCOL_VERSION = 1
+SUPPORTED_PROTOCOL_VERSION = 1
 
-# Which permission option kind answers each policy, most specific first. A policy that finds
-# none of its kinds in the agent's options answers `cancelled`, never an allow kind.
+# Which permission option kind answers each policy. A policy that finds none of its kinds in the
+# agent's options answers `cancelled`, never another kind: "allow once" and "allow always" are
+# different grants, and answering one as the other silently extends what was granted.
 _POLICY_KINDS: dict[str, tuple[str, ...]] = {
     "deny": ("reject_always", "reject_once"),
-    "allow_once": ("allow_once", "allow_always"),
-    "allow_always": ("allow_always", "allow_once"),
+    "allow_once": ("allow_once",),
+    "allow_always": ("allow_always",),
 }
 
 
@@ -55,9 +56,14 @@ def make_error(request_id: Any, code: int, message: str) -> dict[str, Any]:
 def initialize_params() -> dict[str, Any]:
     """What this client supports: nothing beyond prompts, so the agent hosts its own tools."""
     return {
-        "protocolVersion": _PROTOCOL_VERSION,
+        "protocolVersion": SUPPORTED_PROTOCOL_VERSION,
         "clientCapabilities": {"fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False},
     }
+
+
+def is_protocol_version(value: Any) -> bool:
+    """Whether `value` is the ACP protocol version this client speaks, not a bool or a string."""
+    return isinstance(value, int) and not isinstance(value, bool) and value == SUPPORTED_PROTOCOL_VERSION
 
 
 def update_text(params: Any) -> str:
@@ -77,9 +83,10 @@ def update_text(params: Any) -> str:
 def permission_result(policy: str, params: Any) -> dict[str, Any]:
     """The `session/request_permission` result that answers `policy`.
 
-    `deny` (the default) only ever selects a reject option; an agent that offers no reject
-    option gets `cancelled`. An allow policy selects its own kind, falling back to the other
-    allow kind, and also answers `cancelled` rather than inventing a permission.
+    `deny` (the default) only ever selects a reject option. `allow_once` selects only an
+    `allow_once` option and `allow_always` only an `allow_always` one: a one-off grant answered
+    with "always" would stop the agent from asking again, and vice versa. A policy whose kind the
+    agent does not offer answers `cancelled` rather than inventing a permission.
     """
     option_ids: dict[str, str] = {}
     options = params.get("options") if isinstance(params, dict) else None
