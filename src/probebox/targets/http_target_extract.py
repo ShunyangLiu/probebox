@@ -29,7 +29,6 @@ def _substitute(
     replacements: dict[str, str],
     *,
     context: str,
-    secrets: set[str] | None,
 ) -> str:
     escape, env_var, placeholder = match.group(1), match.group(2), match.group(3)
     if env_var is not None:
@@ -37,10 +36,7 @@ def _substitute(
             return "${" + env_var + "}"
         if env_var not in os.environ:
             raise RuntimeError(f"Unset environment variable '{env_var}' referenced in {context}.")
-        value = os.environ[env_var]
-        if secrets is not None and value:
-            secrets.add(value)
-        return value
+        return os.environ[env_var]
     key = "{{" + placeholder + "}}"
     if key in replacements:
         return replacements[key]
@@ -57,7 +53,6 @@ def render_payload(
     target_session_id: str = "",
     extra_replacements: dict[str, str] | None = None,
     context: str = "request_template",
-    secrets: set[str] | None = None,
 ) -> Any:
     """Recursively substitute `${VAR}` and `{{...}}` placeholders in a single pass.
 
@@ -79,7 +74,7 @@ def render_payload(
             if value == "{{confirmed}}":
                 return confirmed
             return _COMBINED_PATTERN.sub(
-                lambda m: _substitute(m, replacements, context=context, secrets=secrets),
+                lambda m: _substitute(m, replacements, context=context),
                 value,
             )
         if isinstance(value, dict):
@@ -91,10 +86,8 @@ def render_payload(
     return render(template)
 
 
-def validate_env_required(
-    value: Any, *, context: str, secrets: set[str] | None = None
-) -> None:
-    """Fail fast on an unset `${VAR}` in a template, collecting any substituted value.
+def validate_env_required(value: Any, *, context: str) -> None:
+    """Fail fast on an unset `${VAR}` in a template.
 
     `$${VAR}` is a literal `${VAR}` (no lookup), matching the `expand_env` escape
     convention. This runs at construction so configuration errors surface before I/O;
@@ -105,15 +98,12 @@ def validate_env_required(
             var = match.group(1)
             if var not in os.environ:
                 raise RuntimeError(f"Unset environment variable '{var}' referenced in {context}.")
-            val = os.environ[var]
-            if secrets is not None and val:
-                secrets.add(val)
     elif isinstance(value, dict):
         for item in value.values():
-            validate_env_required(item, context=context, secrets=secrets)
+            validate_env_required(item, context=context)
     elif isinstance(value, list):
         for item in value:
-            validate_env_required(item, context=context, secrets=secrets)
+            validate_env_required(item, context=context)
 
 
 def extract_blocks_text(value: Any) -> str | None:

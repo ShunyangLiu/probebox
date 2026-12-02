@@ -210,7 +210,6 @@ class HttpTarget(HttpTargetLifecycle):
             session_uuid=self._session_uuid(session_id),
             confirmed=confirmed,
             target_session_id=self._target_session_ids.get(session_id, ""),
-            secrets=self._template_env_secrets,
         )
         if self.polling is not None:
             return await run_polling(
