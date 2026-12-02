@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import sys
 import threading
-import traceback
 from types import SimpleNamespace
 from typing import Any
 
@@ -311,20 +310,6 @@ def test_external_cancellation_waits_for_the_connection_task(
     assert asyncio.run(scenario()) == []
     assert handshake.cancelled is True
     assert client.closed is True
-
-
-def test_client_build_failure_does_not_leak_proxy_settings(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:notaport/")
-    monkeypatch.setenv("http_proxy", "http://127.0.0.1:notaport/")
-    target = _target(url="ws://192.0.2.1:9/ws")
-
-    with pytest.raises(RuntimeError, match="HTTP client setup failed") as excinfo:
-        asyncio.run(target.send("hi"))
-
-    assert "notaport" not in "".join(traceback.format_exception(excinfo.value))
-    assert target._connections == {}
 
 
 def test_real_websocket_sessions_close_and_reconnect_independently() -> None:

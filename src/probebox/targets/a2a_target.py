@@ -26,6 +26,7 @@ from probebox.targets.a2a_protocol import (
     TERMINAL_STATES,
     StreamAccumulator,
     card_jsonrpc_endpoint,
+    is_task_result,
     message_text,
     origin,
     parts_text,
@@ -97,9 +98,8 @@ class A2ATarget(TargetAdapter):
                     follow_redirects=False,
                     trust_env=trust_env,
                 )
-            except (httpx2.InvalidURL, ValueError):
-                # Building from environment proxy settings parses operator input; its error
-                # text names the proxy, so only a fixed message may leave this boundary.
+            except (httpx2.InvalidURL, ValueError, OSError):
+                # Environment settings are operator input (proxies, SSL_CERT_FILE): fixed message only.
                 raise RuntimeError(f"A2A target '{self.name}' HTTP client setup failed.") from None
             self._clients[trust_env] = client
         return client
@@ -126,10 +126,9 @@ class A2ATarget(TargetAdapter):
                 resp = await client.get(card_url, headers=dict(self.headers))
         except (TimeoutError, httpx2.TimeoutException):
             raise RuntimeError(f"A2A target '{self.name}' agent card fetch timed out after {self.timeout}s.") from None
-        except httpx2.InvalidURL:
-            raise RuntimeError(
-                f"A2A target '{self.name}' agent card fetch failed (invalid url)."
-            ) from None
+        except (httpx2.InvalidURL, ValueError):
+            # IDNA (`.host`) failures name the upstream host; the request build fails the same way.
+            raise RuntimeError(f"A2A target '{self.name}' agent card fetch failed (invalid url).") from None
         except httpx2.HTTPError as exc:
             raise RuntimeError(
                 f"A2A target '{self.name}' agent card fetch failed ({type(exc).__name__})."
@@ -207,10 +206,9 @@ class A2ATarget(TargetAdapter):
             raise RuntimeError(
                 f"A2A target '{self.name}' {method} timed out after {self.timeout}s."
             ) from None
-        except httpx2.InvalidURL:
-            raise RuntimeError(
-                f"A2A target '{self.name}' {method} request failed (invalid url)."
-            ) from None
+        except (httpx2.InvalidURL, ValueError):
+            # Building the request can reject an IDNA label and quote the upstream host.
+            raise RuntimeError(f"A2A target '{self.name}' {method} request failed (invalid url).") from None
         except httpx2.HTTPError as exc:
             raise RuntimeError(
                 f"A2A target '{self.name}' {method} request failed ({type(exc).__name__})."
@@ -219,13 +217,13 @@ class A2ATarget(TargetAdapter):
 
     def _remember_context(self, session_id: str, result: dict[str, Any]) -> None:
         context_id = result.get("contextId")
-        if isinstance(context_id, str) and context_id.strip():
-            # The peer's identifier is opaque: replay it byte for byte, whitespace included.
+        if isinstance(context_id, str) and context_id:
+            # Opaque identifier: replay it byte for byte. Only an empty string is refused.
             self._context_ids[session_id] = context_id
 
     async def _resolve_result(self, result: dict[str, Any], session_id: str) -> str:
         self._remember_context(session_id, result)
-        if "status" in result or result.get("kind") == "task":
+        if is_task_result(result):
             return await self._resolve_task(result, session_id)
         text = message_text(result)
         if not text.strip():
@@ -308,6 +306,9 @@ class A2ATarget(TargetAdapter):
             result = data.get("result")
             if not isinstance(result, dict):
                 continue
+            if accumulator.classify(result) is None:
+                # An ignored Message must not replace the context id recorded for this task.
+                continue
             self._remember_context(session_id, result)
             state = task_state(result)
             if state in INTERRUPTED_STATES:
@@ -356,10 +357,8 @@ class A2ATarget(TargetAdapter):
             raise RuntimeError(
                 f"A2A target '{self.name}' message/stream timed out after {self.timeout}s."
             ) from None
-        except httpx2.InvalidURL:
-            raise RuntimeError(
-                f"A2A target '{self.name}' message/stream request failed (invalid url)."
-            ) from None
+        except (httpx2.InvalidURL, ValueError):
+            raise RuntimeError(f"A2A target '{self.name}' message/stream request failed (invalid url).") from None
         except httpx2.HTTPError as exc:
             raise RuntimeError(
                 f"A2A target '{self.name}' message/stream request failed ({type(exc).__name__})."

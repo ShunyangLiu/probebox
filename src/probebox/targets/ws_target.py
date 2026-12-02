@@ -103,13 +103,25 @@ class _Connection:
         """Stop the connection task and wait for its cleanup to finish.
 
         A task that is already unwinding after a failed handshake is in its own cleanup; it is
-        awaited rather than cancelled again, so that cleanup is not interrupted half-way.
+        awaited rather than cancelled again, so that cleanup is not interrupted half-way. The
+        wait is shielded: a caller cancelling mid-cleanup must neither abort that cleanup nor be
+        swallowed, so it is re-raised once the connection task has finished.
         """
         failed = self._ready.done() and not self._ready.cancelled() and self._ready.exception() is not None
-        if not self._task.done() and not failed:
-            self._task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await self._task
+        if not failed:
+            if not self._task.done():
+                self._task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._task
+            return
+        cancelled = False
+        while not self._task.done():
+            try:
+                await asyncio.shield(self._task)
+            except asyncio.CancelledError:
+                cancelled = True
+        if cancelled:
+            raise asyncio.CancelledError
 
 
 class WebSocketTarget(TargetAdapter):
@@ -162,8 +174,9 @@ class WebSocketTarget(TargetAdapter):
                 follow_redirects=False,
                 trust_env=uses_proxy_settings(self.url),
             )
-        except (httpx2.InvalidURL, ValueError):
-            # Environment proxy settings are operator input; their error text names the proxy.
+        except (httpx2.InvalidURL, ValueError, OSError):
+            # Environment settings are operator input (proxy variables, `SSL_CERT_FILE`);
+            # their error text names them.
             raise RuntimeError(f"WebSocket target '{self.name}' HTTP client setup failed.") from None
 
     async def _connect(self) -> _Connection:

@@ -371,6 +371,13 @@ def test_task_stream_is_not_completed_by_a_later_message(
 def test_client_build_failure_does_not_leak_proxy_settings(
     monkeypatch: pytest.MonkeyPatch, kind: str
 ) -> None:
+    for name in ("ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy"):
+        monkeypatch.delenv(name, raising=False)
+
+    async def no_network(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("network access is forbidden in this test")
+
+    monkeypatch.setattr(httpx2.AsyncClient, "send", no_network)
     monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:notaport/")
     monkeypatch.setenv("http_proxy", "http://127.0.0.1:notaport/")
     options: dict[str, Any] = (
