@@ -602,8 +602,9 @@ def test_normal_completion_never_waits_past_the_deadline(tmp_path, monkeypatch, 
     monkeypatch.setattr(dynamic, "_chat", lambda *a, **kw: {"role": "assistant", "content": "Summary.",
                                                             "_finish_reason": "stop"})
     result = _run(tmp_path, docker, deadline=time.monotonic() + 0.08)
-    # With little budget left the wait shrinks to what is left instead of a 100 ms floor.
-    assert 0 < waits[0] <= 0.08 and result["status"] == "complete" and result["return_code"] is None
+    # With little budget left the wait shrinks to what is left instead of a 100 ms floor
+    # (allow 1e-6 for IEEE-754 rounding when monotonic() has a coarse tick, e.g. Windows).
+    assert 0 < waits[0] <= 0.08 + 1e-6 and result["status"] == "complete" and result["return_code"] is None
 
 
 def test_unterminated_protocol_line_is_bounded(tmp_path, monkeypatch, docker):
