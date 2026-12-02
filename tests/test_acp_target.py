@@ -103,6 +103,11 @@ def test_unknown_server_request_gets_method_not_found(tmp_path: Path) -> None:
     assert answer["error"]["code"] == -32601
 
 
+def test_same_session_non_update_notification_does_not_pollute_the_reply(tmp_path: Path) -> None:
+    [response] = _turns(_target(tmp_path / "log.jsonl"), tmp_path, ["foreign-update please"])
+    assert response.reply == "Hello, world"
+
+
 def test_reset_opens_a_new_session(tmp_path: Path) -> None:
     target = _target(tmp_path / "log.jsonl")
 
