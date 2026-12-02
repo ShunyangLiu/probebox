@@ -12,7 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from probebox.targets.base import TargetResponse
 from probebox.targets.base import extract_path as _extract_path
-from probebox.targets.http_target_extract import redact_secrets, render_payload
+from probebox.targets.http_target_extract import render_payload
 
 if TYPE_CHECKING:
     from probebox.targets.http_target import HttpTarget
@@ -45,17 +45,16 @@ def _lower_set(values: list[str]) -> frozenset[str]:
 def _read_json(
     target: HttpTarget, resp: Any, *, step: str, accepted: tuple[int, ...] = (200, 201)
 ) -> Any:
-    text = redact_secrets(resp.text, target._template_env_secrets)
     if resp.status_code not in accepted:
         raise RuntimeError(
             f"HTTP polling target '{target.name}' {step} returned status "
-            f"{resp.status_code}: {text[:300]}"
+            f"{resp.status_code}."
         )
     try:
         return resp.json()
     except ValueError as exc:
         raise RuntimeError(
-            f"HTTP polling target '{target.name}' {step} returned invalid JSON: {text[:300]}"
+            f"HTTP polling target '{target.name}' {step} returned invalid JSON ({type(exc).__name__})."
         ) from exc
 
 
