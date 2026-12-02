@@ -18,7 +18,6 @@ from probebox.targets.http_target_extract import (
     aggregate_token_paths,
     extract_blocks_reasoning,
     extract_blocks_text,
-    redact_secrets,
     render_payload,
 )
 from probebox.targets.http_target_lifecycle import HttpTargetLifecycle
@@ -192,10 +191,8 @@ class HttpTarget(HttpTargetLifecycle):
             if response.status_code not in accepted_statuses:
                 label = "OpenAI HTTP" if openai else "HTTP"
                 status_kind = "non-200" if openai else "non-final"
-                body = (await response.aread()).decode("utf-8", errors="ignore")
-                body = redact_secrets(body, self._template_env_secrets)
                 raise RuntimeError(
-                    f"{label} target '{self.name}' returned {status_kind} status {response.status_code}: {body[:400]}"
+                    f"{label} target '{self.name}' returned {status_kind} status {response.status_code}."
                 )
             yield response
 

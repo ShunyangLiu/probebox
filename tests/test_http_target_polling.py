@@ -291,7 +291,7 @@ async def test_http_error_echo_redacts_env_secret(monkeypatch: pytest.MonkeyPatc
             with pytest.raises(RuntimeError) as exc_info:
                 await target.send("hi", session_id="s1")
             assert "app-secret" not in str(exc_info.value)
-            assert "[REDACTED]" in str(exc_info.value)
+            assert "bad appId" not in str(exc_info.value)
         finally:
             await target.teardown()
     finally:

@@ -87,7 +87,7 @@ def _check_responses_status(target: HttpTarget, data: Any) -> None:
     status = data["status"]
     if not isinstance(status, str) or status.strip().lower() != "completed":
         raise RuntimeError(
-            f"OpenAI Responses target '{target.name}' returned status {status!r} instead of 'completed'."
+            f"OpenAI Responses target '{target.name}' did not return a 'completed' status."
         )
 
 

@@ -7,7 +7,6 @@ wildcard token aggregation used by FastGPT-style multi-node responses.
 
 from __future__ import annotations
 
-import json
 import os
 import re
 from typing import Any
@@ -115,21 +114,6 @@ def validate_env_required(
     elif isinstance(value, list):
         for item in value:
             validate_env_required(item, context=context, secrets=secrets)
-
-
-def redact_secrets(text: str, secrets: set[str]) -> str:
-    """Mask every known expanded secret value (raw or JSON-escaped) in a diagnostic string."""
-    if not secrets:
-        return text
-    variants = {
-        form
-        for secret in secrets
-        if secret
-        for form in (secret, json.dumps(secret)[1:-1], json.dumps(secret, ensure_ascii=False)[1:-1])
-    }
-    for variant in sorted(variants, key=len, reverse=True):
-        text = text.replace(variant, "[REDACTED]")
-    return text
 
 
 def extract_blocks_text(value: Any) -> str | None:
