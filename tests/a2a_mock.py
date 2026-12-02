@@ -82,6 +82,8 @@ class _A2AHandler(BaseHTTPRequestHandler):
             return given if given in state["issued"] else None
         state["counter"] += 1
         context_id = f"ctx-{state['counter']}"
+        if state.get("pad_context"):
+            context_id = f"  {context_id}  "
         state["issued"].add(context_id)
         return context_id
 
@@ -188,6 +190,27 @@ class _A2AHandler(BaseHTTPRequestHandler):
                 ]
             )
             return
+        if text == "stream-task-then-message":
+            self._sse(
+                [
+                    {
+                        "jsonrpc": "2.0",
+                        "id": request_id,
+                        "result": {**task, "kind": "status-update", "status": {"state": "working"}},
+                    },
+                    {
+                        "jsonrpc": "2.0",
+                        "id": request_id,
+                        "result": {
+                            "kind": "message",
+                            "role": "agent",
+                            "parts": [{"kind": "text", "text": "early reply"}],
+                            "contextId": context_id,
+                        },
+                    },
+                ]
+            )
+            return
         if text == "stream-message":
             self._sse(
                 [
@@ -245,6 +268,7 @@ def serve() -> Iterator[ThreadingHTTPServer]:
         "received_contexts": [],
         "issued": set(),
         "counter": 0,
+        "pad_context": False,
     }
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -254,4 +278,3 @@ def serve() -> Iterator[ThreadingHTTPServer]:
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
-

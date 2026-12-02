@@ -4,15 +4,17 @@ from __future__ import annotations
 
 import asyncio
 import time
+import traceback
 from collections.abc import Iterator
 from http.server import ThreadingHTTPServer
 from typing import Any
 
+import httpx2
 import pytest
 
 from a2a_mock import UPSTREAM_SECRET, serve, server_endpoint
 from probebox.config import A2ATargetConfig, instantiate_target
-from probebox.targets.a2a_protocol import task_state
+from probebox.targets.a2a_protocol import origin, task_state
 from probebox.targets.a2a_target import A2ATarget
 
 
@@ -254,3 +256,133 @@ def test_task_state_cannot_carry_upstream_text() -> None:
     assert task_state({"status": {"state": "queued"}}) == "unknown"
     assert task_state({"status": {"state": "Working"}}) == "working"
     assert task_state({"status": {}}) == ""
+
+
+def _error_traceback(target: A2ATarget) -> str:
+    async def scenario() -> None:
+        try:
+            await target.send("hi")
+        finally:
+            await target.teardown()
+
+    try:
+        asyncio.run(scenario())
+    except RuntimeError:
+        return traceback.format_exc()
+    raise AssertionError("expected the A2A turn to fail")
+
+
+def test_origin_does_not_merge_a_trailing_dot_host() -> None:
+    plain = origin(httpx2.URL("http://example.com/rpc"))
+    dotted = origin(httpx2.URL("http://example.com./rpc"))
+    assert plain == ("http", "example.com", 80)
+    assert plain != dotted
+    assert origin(httpx2.URL("ftp://example.com/rpc")) is None
+
+
+def test_agent_card_origin_does_not_merge_a_trailing_dot_host(
+    a2a_server: ThreadingHTTPServer,
+) -> None:
+    port = a2a_server.server_address[1]
+    a2a_server.state["card"] = {"name": "mock", "url": f"http://127.0.0.1:{port}/rpc"}
+    adapter = instantiate_target(
+        A2ATargetConfig(name="a2a", agent_card_url=f"http://localhost.:{port}/card")
+    )
+
+    message = _send_error(adapter, "hello")
+
+    assert "different origin" in message
+    assert not [entry for entry in a2a_server.state["requests"] if entry[0] == "POST"]
+
+
+def test_agent_card_same_dotted_origin_is_requested_at_the_validated_host(
+    a2a_server: ThreadingHTTPServer,
+) -> None:
+    base = f"http://localhost.:{a2a_server.server_address[1]}"
+    a2a_server.state["card"] = {"name": "mock", "url": f"{base}/rpc"}
+    adapter = instantiate_target(A2ATargetConfig(name="a2a", agent_card_url=f"{base}/card"))
+
+    assert _send_once(adapter).reply == "hi there"
+    hosts = [entry[2].get("Host") for entry in a2a_server.state["requests"] if entry[0] == "POST"]
+    assert hosts == [f"localhost.:{a2a_server.server_address[1]}"]
+
+
+@pytest.mark.parametrize("preferred", [123, "", "  ", None, "GRPC"])
+def test_agent_card_requires_an_explicit_jsonrpc_binding(
+    a2a_server: ThreadingHTTPServer, preferred: Any
+) -> None:
+    base = server_endpoint(a2a_server)
+    a2a_server.state["card"] = {
+        "name": "mock",
+        "url": f"{base}/rpc",
+        "preferredTransport": preferred,
+    }
+    adapter = instantiate_target(A2ATargetConfig(name="a2a", agent_card_url=f"{base}/card"))
+
+    message = _send_error(adapter, "hello")
+
+    assert "no JSON-RPC interface" in message
+    assert not [entry for entry in a2a_server.state["requests"] if entry[0] == "POST"]
+
+
+def test_agent_card_blank_interface_transport_is_not_jsonrpc(
+    a2a_server: ThreadingHTTPServer,
+) -> None:
+    base = server_endpoint(a2a_server)
+    a2a_server.state["card"] = {
+        "name": "mock",
+        "url": f"{base}/rest",
+        "preferredTransport": "GRPC",
+        "additionalInterfaces": [{"url": f"{base}/rpc", "transport": "  "}],
+    }
+    adapter = instantiate_target(A2ATargetConfig(name="a2a", agent_card_url=f"{base}/card"))
+
+    message = _send_error(adapter, "hello")
+
+    assert "no JSON-RPC interface" in message
+    assert not [entry for entry in a2a_server.state["requests"] if entry[0] == "POST"]
+
+
+def test_context_id_is_replayed_exactly_as_issued(a2a_server: ThreadingHTTPServer) -> None:
+    a2a_server.state["pad_context"] = True
+    target = _target(server_endpoint(a2a_server))
+
+    async def scenario() -> None:
+        try:
+            await target.send("hello", session_id="s")
+            await target.send("hello", session_id="s")
+        finally:
+            await target.teardown()
+
+    asyncio.run(scenario())
+    assert a2a_server.state["received_contexts"] == [None, "  ctx-1  "]
+
+
+def test_task_stream_is_not_completed_by_a_later_message(
+    a2a_server: ThreadingHTTPServer,
+) -> None:
+    message = _send_error(
+        _target(server_endpoint(a2a_server), stream=True), "stream-task-then-message"
+    )
+    assert "ended before the task completed" in message
+
+
+@pytest.mark.parametrize("kind", ["direct", "stream", "card"])
+def test_client_build_failure_does_not_leak_proxy_settings(
+    monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:notaport/")
+    monkeypatch.setenv("http_proxy", "http://127.0.0.1:notaport/")
+    options: dict[str, Any] = (
+        {"agent_card_url": "http://192.0.2.1:9/card"}
+        if kind == "card"
+        else {"url": "http://192.0.2.1:9/rpc"}
+    )
+    if kind == "stream":
+        options["stream"] = True
+    target = instantiate_target(A2ATargetConfig(name="a2a", **options))
+
+    text = _error_traceback(target)
+
+    assert "HTTP client setup failed" in text
+    assert "notaport" not in text

@@ -100,13 +100,16 @@ class _Connection:
         return await future
 
     async def aclose(self) -> None:
-        self._task.cancel()
+        """Stop the connection task and wait for its cleanup to finish.
+
+        A task that is already unwinding after a failed handshake is in its own cleanup; it is
+        awaited rather than cancelled again, so that cleanup is not interrupted half-way.
+        """
+        failed = self._ready.done() and not self._ready.cancelled() and self._ready.exception() is not None
+        if not self._task.done() and not failed:
+            self._task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await self._task
-
-    def abandon(self) -> None:
-        """Cancel without waiting, for a task that is itself being cancelled."""
-        self._task.cancel()
 
 
 class WebSocketTarget(TargetAdapter):
@@ -153,18 +156,24 @@ class WebSocketTarget(TargetAdapter):
         self._ensure_url_env_ready()
 
     def _new_client(self) -> httpx2.AsyncClient:
-        return httpx2.AsyncClient(
-            timeout=self.timeout,
-            follow_redirects=False,
-            trust_env=uses_proxy_settings(self.url),
-        )
+        try:
+            return httpx2.AsyncClient(
+                timeout=self.timeout,
+                follow_redirects=False,
+                trust_env=uses_proxy_settings(self.url),
+            )
+        except (httpx2.InvalidURL, ValueError):
+            # Environment proxy settings are operator input; their error text names the proxy.
+            raise RuntimeError(f"WebSocket target '{self.name}' HTTP client setup failed.") from None
 
     async def _connect(self) -> _Connection:
         connection = _Connection(self)
         try:
             await connection.ready()
         except BaseException:
-            connection.abandon()
+            # A timeout or cancellation here must not return before the half-open connection
+            # has run its cleanup; otherwise its task outlives teardown.
+            await connection.aclose()
             raise
         return connection
 
