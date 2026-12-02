@@ -1,13 +1,11 @@
-"""WebSocket target tests: frame handling, done-field streaming, reset, and failure modes.
-
-The socket transport is replaced by an in-memory fake that records which task entered and
-exited each context, so no port is opened and the per-connection task ownership is checked.
-"""
+"""WebSocket target tests: frames, streaming, reset, and failure modes over a fake transport."""
 
 from __future__ import annotations
 
 import asyncio
 import sys
+import threading
+import traceback
 from types import SimpleNamespace
 from typing import Any
 
@@ -28,7 +26,6 @@ class _FakeSession:
         self.frames = list(frames)
         self.sent: list[Any] = []
         self.hang = hang
-        self.closed = False
 
     async def send_json(self, payload: Any) -> None:
         self.sent.append(payload)
@@ -42,7 +39,7 @@ class _FakeSession:
 
 
 class _TrackedContext:
-    """Async context manager that fails loudly if exited by another task."""
+    """Async context manager that records which task entered and exited it."""
 
     def __init__(self, value: Any) -> None:
         self.value = value
@@ -60,45 +57,60 @@ class _TrackedContext:
         return False
 
 
-class _FakeClient:
-    def __init__(self) -> None:
-        self.entered_task = None
-        self.exited_in_entering_task = None
-        self.closed = False
+class _HangingHandshake:
+    """Connect context that never finishes entering, and takes time to unwind once cancelled."""
 
-    async def __aenter__(self) -> _FakeClient:
-        self.entered_task = asyncio.current_task()
-        return self
+    def __init__(self) -> None:
+        self.entered = asyncio.Event()
+        self.cancelled = False
+
+    async def __aenter__(self) -> Any:
+        self.entered.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            self.cancelled = True
+            await asyncio.sleep(0.05)
+            raise
 
     async def __aexit__(self, *_exc: Any) -> bool:
-        self.exited_in_entering_task = asyncio.current_task() is self.entered_task
-        self.closed = True
         return False
+
+
+def _install_hanging_handshake(
+    target: WebSocketTarget, monkeypatch: pytest.MonkeyPatch
+) -> tuple[_HangingHandshake, _TrackedContext]:
+    handshake = _HangingHandshake()
+    client = _TrackedContext(None)
+    monkeypatch.setattr(target, "_new_client", lambda: client)
+    monkeypatch.setattr(
+        ws_target,
+        "_web_socket_api",
+        lambda: SimpleNamespace(
+            AsyncWebSocketClient=lambda _client, **_kwargs: SimpleNamespace(
+                connect=lambda url, headers: handshake
+            ),
+            HTTPXWSException=_FakeWsException,
+        ),
+    )
+    return handshake, client
 
 
 def _install_fake_transport(
     target: WebSocketTarget, monkeypatch: pytest.MonkeyPatch, sessions: list[_FakeSession]
 ) -> list[_TrackedContext]:
     contexts: list[_TrackedContext] = []
-    clients: list[_FakeClient] = []
-
-    def new_client() -> _FakeClient:
-        client = _FakeClient()
-        clients.append(client)
-        return client
 
     def make_ws_client(_client: Any, **_kwargs: Any) -> Any:
         context = _TrackedContext(sessions[len(contexts)])
         contexts.append(context)
         return SimpleNamespace(connect=lambda url, headers: context)
 
-    monkeypatch.setattr(target, "_new_client", new_client)
+    monkeypatch.setattr(target, "_new_client", lambda: _TrackedContext(None))
     monkeypatch.setattr(
         ws_target,
         "_web_socket_api",
-        lambda: SimpleNamespace(
-            AsyncWebSocketClient=make_ws_client, HTTPXWSException=_FakeWsException
-        ),
+        lambda: SimpleNamespace(AsyncWebSocketClient=make_ws_client, HTTPXWSException=_FakeWsException),
     )
     return contexts
 
@@ -263,13 +275,62 @@ def test_connection_setup_failure_leaves_no_session_behind(
     assert target._connections == {}
 
 
+def test_handshake_timeout_waits_for_the_connection_task(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target = _target(response_path="reply", timeout=0.05)
+    handshake, client = _install_hanging_handshake(target, monkeypatch)
+
+    async def scenario() -> list[asyncio.Task[Any]]:
+        with pytest.raises(RuntimeError, match="timed out after 0.05s"):
+            await target.send("hi")
+        tasks = asyncio.all_tasks()
+        return [task for task in tasks if task.get_name() == "probebox-ws-ws" and not task.done()]
+
+    assert asyncio.run(scenario()) == []
+    assert handshake.cancelled is True
+    assert client.closed is True
+    assert target._connections == {}
+
+
+def test_external_cancellation_waits_for_the_connection_task(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target = _target(response_path="reply", timeout=5.0)
+    handshake, client = _install_hanging_handshake(target, monkeypatch)
+
+    async def scenario() -> list[asyncio.Task[Any]]:
+        task = asyncio.create_task(target.send("hi"))
+        await handshake.entered.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        tasks = asyncio.all_tasks()
+        return [task for task in tasks if task.get_name() == "probebox-ws-ws" and not task.done()]
+
+    assert asyncio.run(scenario()) == []
+    assert handshake.cancelled is True
+    assert client.closed is True
+
+
+def test_client_build_failure_does_not_leak_proxy_settings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:notaport/")
+    monkeypatch.setenv("http_proxy", "http://127.0.0.1:notaport/")
+    target = _target(url="ws://192.0.2.1:9/ws")
+
+    with pytest.raises(RuntimeError, match="HTTP client setup failed") as excinfo:
+        asyncio.run(target.send("hi"))
+
+    assert "notaport" not in "".join(traceback.format_exception(excinfo.value))
+    assert target._connections == {}
+
+
 def test_real_websocket_sessions_close_and_reconnect_independently() -> None:
     pytest.importorskip("wsproto")
-    port_holder: dict[str, int] = {}
-
-    import threading
-
-    loop_ready = threading.Event()
+    state: dict[str, Any] = {}
+    ready = threading.Event()
 
     def serve() -> None:
         import json
@@ -299,29 +360,41 @@ def test_real_websocket_sessions_close_and_reconnect_independently() -> None:
 
         async def main() -> None:
             server = await asyncio.start_server(handle, "127.0.0.1", 0)
-            port_holder["port"] = server.sockets[0].getsockname()[1]
-            loop_ready.set()
-            async with server:
-                await server.serve_forever()
+            state["loop"] = asyncio.get_running_loop()
+            state["stopping"] = asyncio.Event()
+            state["port"] = server.sockets[0].getsockname()[1]
+            ready.set()
+            try:
+                await state["stopping"].wait()
+            finally:
+                server.close()
+                await server.wait_closed()
 
         asyncio.run(main())
 
-    threading.Thread(target=serve, daemon=True).start()
-    assert loop_ready.wait(timeout=5)
-    target = _target(url=f"ws://127.0.0.1:{port_holder['port']}/ws", timeout=5.0)
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    try:
+        assert ready.wait(timeout=5)
+        target = _target(url=f"ws://127.0.0.1:{state['port']}/ws", timeout=5.0)
 
-    async def scenario() -> list[str]:
-        try:
-            replies = [
-                (await target.send("1", session_id="a")).reply,
-                (await target.send("2", session_id="b")).reply,
-            ]
-            await target.reset("a")
-            replies.append((await target.send("3", session_id="b")).reply)
-            replies.append((await target.send("4", session_id="a")).reply)
-            await target.reset()
-            return replies
-        finally:
-            await target.teardown()
+        async def scenario() -> list[str]:
+            try:
+                replies = [
+                    (await target.send("1", session_id="a")).reply,
+                    (await target.send("2", session_id="b")).reply,
+                ]
+                await target.reset("a")
+                replies.append((await target.send("3", session_id="b")).reply)
+                replies.append((await target.send("4", session_id="a")).reply)
+                await target.reset()
+                return replies
+            finally:
+                await target.teardown()
 
-    assert asyncio.run(scenario()) == ["echo:1:a", "echo:2:b", "echo:3:b", "echo:4:a"]
+        assert asyncio.run(scenario()) == ["echo:1:a", "echo:2:b", "echo:3:b", "echo:4:a"]
+    finally:
+        if "loop" in state:
+            state["loop"].call_soon_threadsafe(state["stopping"].set)
+        thread.join(timeout=5)
+    assert not thread.is_alive()

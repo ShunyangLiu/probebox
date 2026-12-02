@@ -6,7 +6,8 @@ Kept free of I/O so `a2a_target.py` stays focused on transport and turn lifecycl
 from __future__ import annotations
 
 from typing import Any
-from urllib.parse import urlsplit
+
+import httpx2
 
 TEXT_KINDS = frozenset({"text", "text/plain"})
 TERMINAL_STATES = frozenset({"completed", "failed", "canceled", "rejected"})
@@ -16,7 +17,7 @@ _KNOWN_STATES = frozenset(
 )
 
 _DEFAULT_PORTS = {"http": 80, "https": 443}
-_JSONRPC_TRANSPORTS = frozenset({"", "JSONRPC", "JSON-RPC"})
+_JSONRPC_TRANSPORTS = frozenset({"JSONRPC", "JSON-RPC"})
 
 
 def parts_text(parts: Any) -> str:
@@ -97,7 +98,8 @@ class StreamAccumulator:
     """Fold v0.3 `message/stream` result events into one reply.
 
     A `Task` snapshot replaces the artifact set, an `artifact-update` appends only when its
-    top-level `append` is true, and a `Message` event is a complete single-message reply.
+    top-level `append` is true, and a `Message` event is a complete reply only when the stream
+    has not already become a task stream.
     """
 
     def __init__(self) -> None:
@@ -129,7 +131,7 @@ class StreamAccumulator:
             for artifact in artifacts_of(result):
                 merge_artifact(self._artifacts, self._order, artifact, append=False)
             self._message_chunks.append(status_message_text(result))
-        elif isinstance(result.get("parts"), list):
+        elif isinstance(result.get("parts"), list) and not self.task_seen:
             self._message_chunks.append(parts_text(result["parts"]))
             self.message_complete = kind == "message"
 
@@ -145,24 +147,31 @@ class StreamAccumulator:
         )
 
 
-def origin(url: str) -> tuple[str, str, int] | None:
-    """`(scheme, host, port)` for an absolute http(s) URL, or None when it is not one."""
-    try:
-        parts = urlsplit(url)
-        scheme = parts.scheme.lower()
-        host = (parts.hostname or "").rstrip(".").lower()
-        port = parts.port if parts.port is not None else _DEFAULT_PORTS.get(scheme)
-    except ValueError:
+def origin(url: httpx2.URL) -> tuple[str, str, int] | None:
+    """`(scheme, host, port)` for an absolute http(s) URL, exactly as `httpx2` will send it.
+
+    The host is not rewritten: a trailing dot is a different name to the transport and to
+    proxy exclusion rules, so it must not compare equal to the same name without it.
+    """
+    scheme = url.scheme
+    host = url.host
+    if scheme not in _DEFAULT_PORTS or not host:
         return None
-    if scheme not in _DEFAULT_PORTS or not host or port is None:
-        return None
+    port = url.port if url.port is not None else _DEFAULT_PORTS[scheme]
     return scheme, host, port
 
 
 def card_jsonrpc_endpoint(card: dict[str, Any]) -> str | None:
-    """The JSON-RPC endpoint a v0.3 agent card advertises, honouring `preferredTransport`."""
+    """The JSON-RPC endpoint a v0.3 agent card advertises, honouring `preferredTransport`.
+
+    An omitted `preferredTransport` means the default JSON-RPC transport on `url`. A present
+    field is only trusted when it names a JSON-RPC binding; anything else (wrong type, blank,
+    another transport) must be paired with an explicit JSON-RPC entry in `additionalInterfaces`.
+    """
     preferred = card.get("preferredTransport")
-    if not isinstance(preferred, str) or preferred.strip().upper() in _JSONRPC_TRANSPORTS:
+    if "preferredTransport" not in card or (
+        isinstance(preferred, str) and preferred.strip().upper() in _JSONRPC_TRANSPORTS
+    ):
         endpoint = card.get("url")
         return endpoint.strip() if isinstance(endpoint, str) and endpoint.strip() else None
     interfaces = card.get("additionalInterfaces")

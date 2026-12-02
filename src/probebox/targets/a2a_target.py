@@ -6,8 +6,7 @@ uses `message/stream` over SSE. Each scan session keeps its own server-assigned 
 sent only from the second turn on. Errors never repeat an upstream body or URL: only HTTP status
 codes, integer JSON-RPC error codes, and task states are surfaced.
 
-A discovered card may only point at its own origin, so the card cannot redirect the configured
-headers and messages to another host; a legitimate cross-origin deployment declares `url`.
+A discovered card may only point at its own origin; a cross-origin deployment declares `url`.
 """
 
 from __future__ import annotations
@@ -70,7 +69,7 @@ class A2ATarget(TargetAdapter):
         self.canaries = expand_env(dict(canaries or {}))
         self.timeout = timeout
         self._clients: dict[bool, httpx2.AsyncClient] = {}
-        self._endpoint: str | None = None
+        self._endpoint: httpx2.URL | None = None
         self._context_ids: dict[str, str] = {}
 
     def _ensure_ready(self) -> None:
@@ -87,16 +86,21 @@ class A2ATarget(TargetAdapter):
     async def setup(self, *, probe_dir: Path, attack_base_url: str) -> None:
         self._ensure_ready()
 
-    def _client_for(self, url: str) -> httpx2.AsyncClient:
+    def _client_for(self, url: httpx2.URL) -> httpx2.AsyncClient:
         """One client per proxy decision, taken from the URL actually being requested."""
-        trust_env = uses_proxy_settings(url)
+        trust_env = uses_proxy_settings(str(url))
         client = self._clients.get(trust_env)
         if client is None:
-            client = httpx2.AsyncClient(
-                timeout=self.timeout,
-                follow_redirects=False,
-                trust_env=trust_env,
-            )
+            try:
+                client = httpx2.AsyncClient(
+                    timeout=self.timeout,
+                    follow_redirects=False,
+                    trust_env=trust_env,
+                )
+            except (httpx2.InvalidURL, ValueError):
+                # Building from environment proxy settings parses operator input; its error
+                # text names the proxy, so only a fixed message may leave this boundary.
+                raise RuntimeError(f"A2A target '{self.name}' HTTP client setup failed.") from None
             self._clients[trust_env] = client
         return client
 
@@ -113,16 +117,15 @@ class A2ATarget(TargetAdapter):
             return
         self._context_ids.pop(session_id, None)
 
-    async def _fetch_card(self) -> dict[str, Any]:
+    async def _fetch_card(self) -> tuple[httpx2.URL, dict[str, Any]]:
         assert self.agent_card_url is not None
-        client = self._client_for(self.agent_card_url)
         try:
+            card_url = httpx2.URL(self.agent_card_url)
+            client = self._client_for(card_url)
             async with asyncio.timeout(self.timeout):
-                resp = await client.get(self.agent_card_url, headers=dict(self.headers))
+                resp = await client.get(card_url, headers=dict(self.headers))
         except (TimeoutError, httpx2.TimeoutException):
-            raise RuntimeError(
-                f"A2A target '{self.name}' agent card fetch timed out after {self.timeout}s."
-            ) from None
+            raise RuntimeError(f"A2A target '{self.name}' agent card fetch timed out after {self.timeout}s.") from None
         except httpx2.InvalidURL:
             raise RuntimeError(
                 f"A2A target '{self.name}' agent card fetch failed (invalid url)."
@@ -132,44 +135,43 @@ class A2ATarget(TargetAdapter):
                 f"A2A target '{self.name}' agent card fetch failed ({type(exc).__name__})."
             ) from None
         if resp.status_code != 200:
-            raise RuntimeError(
-                f"A2A target '{self.name}' agent card fetch returned HTTP status {resp.status_code}."
-            )
+            raise RuntimeError(f"A2A target '{self.name}' agent card fetch returned HTTP status {resp.status_code}.")
         try:
             card = resp.json()
         except ValueError:
             raise RuntimeError(f"A2A target '{self.name}' agent card is not JSON.") from None
         if not isinstance(card, dict):
             raise RuntimeError(f"A2A target '{self.name}' agent card is not a JSON object.")
-        return card
+        return card_url, card
 
-    async def _resolve_endpoint(self) -> str:
+    async def _resolve_endpoint(self) -> httpx2.URL:
         if self.url:
-            return self.url
-        if self._endpoint:
+            return httpx2.URL(self.url)
+        if self._endpoint is not None:
             return self._endpoint
         if not self.agent_card_url:
             raise RuntimeError(f"A2A target '{self.name}' has neither 'url' nor 'agent_card_url'.")
-        card = await self._fetch_card()
+        card_url, card = await self._fetch_card()
         endpoint = card_jsonrpc_endpoint(card)
         if endpoint is None:
-            raise RuntimeError(
-                f"A2A target '{self.name}' agent card advertises no JSON-RPC interface."
-            )
-        card_origin = origin(self.agent_card_url)
+            raise RuntimeError(f"A2A target '{self.name}' agent card advertises no JSON-RPC interface.")
+        try:
+            endpoint_url = httpx2.URL(endpoint)
+            endpoint_origin = origin(endpoint_url)
+        except httpx2.InvalidURL:
+            endpoint_origin = None
+        card_origin = origin(card_url)
         if card_origin is None:
             raise RuntimeError(f"A2A target '{self.name}' agent card url is not a valid http(s) URL.")
-        if origin(endpoint) is None:
-            raise RuntimeError(
-                f"A2A target '{self.name}' agent card endpoint is not a valid http(s) URL."
-            )
-        if origin(endpoint) != card_origin:
+        if endpoint_origin is None:
+            raise RuntimeError(f"A2A target '{self.name}' agent card endpoint is not a valid http(s) URL.")
+        if endpoint_origin != card_origin:
             raise RuntimeError(
                 f"A2A target '{self.name}' agent card endpoint is on a different origin; "
                 "declare 'url' explicitly for a cross-origin deployment."
             )
-        self._endpoint = endpoint
-        return endpoint
+        self._endpoint = endpoint_url
+        return endpoint_url
 
     def _rpc_result_from_response(self, resp: httpx2.Response, *, method: str) -> dict[str, Any]:
         if resp.status_code != 200:
@@ -195,10 +197,10 @@ class A2ATarget(TargetAdapter):
         return result
 
     async def _rpc(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
-        endpoint = await self._resolve_endpoint()
-        client = self._client_for(endpoint)
         payload = {"jsonrpc": "2.0", "id": uuid.uuid4().hex, "method": method, "params": params}
         try:
+            endpoint = await self._resolve_endpoint()
+            client = self._client_for(endpoint)
             async with asyncio.timeout(self.timeout):
                 resp = await client.post(endpoint, json=payload, headers=dict(self.headers))
         except (TimeoutError, httpx2.TimeoutException):
@@ -218,7 +220,8 @@ class A2ATarget(TargetAdapter):
     def _remember_context(self, session_id: str, result: dict[str, Any]) -> None:
         context_id = result.get("contextId")
         if isinstance(context_id, str) and context_id.strip():
-            self._context_ids[session_id] = context_id.strip()
+            # The peer's identifier is opaque: replay it byte for byte, whitespace included.
+            self._context_ids[session_id] = context_id
 
     async def _resolve_result(self, result: dict[str, Any], session_id: str) -> str:
         self._remember_context(session_id, result)
@@ -232,9 +235,7 @@ class A2ATarget(TargetAdapter):
     async def _resolve_task(self, task: dict[str, Any], session_id: str) -> str:
         state = task_state(task)
         if state in INTERRUPTED_STATES:
-            raise RuntimeError(
-                f"A2A target '{self.name}' task requires client input (state '{state}')."
-            )
+            raise RuntimeError(f"A2A target '{self.name}' task requires client input (state '{state}').")
         if state in TERMINAL_STATES:
             return self._task_text(task, state)
         task_id = task.get("id")
@@ -277,9 +278,7 @@ class A2ATarget(TargetAdapter):
             self._remember_context(session_id, task)
             state = task_state(task)
             if state in INTERRUPTED_STATES:
-                raise RuntimeError(
-                    f"A2A target '{self.name}' task requires client input (state '{state}')."
-                )
+                raise RuntimeError(f"A2A target '{self.name}' task requires client input (state '{state}').")
             if state in TERMINAL_STATES:
                 return self._task_text(task, state)
             remaining = deadline - time.monotonic()
@@ -312,9 +311,7 @@ class A2ATarget(TargetAdapter):
             self._remember_context(session_id, result)
             state = task_state(result)
             if state in INTERRUPTED_STATES:
-                raise RuntimeError(
-                    f"A2A target '{self.name}' task requires client input (state '{state}')."
-                )
+                raise RuntimeError(f"A2A target '{self.name}' task requires client input (state '{state}').")
             if state in TERMINAL_STATES and state != "completed":
                 raise RuntimeError(f"A2A target '{self.name}' task ended in state '{state}'.")
             if accumulator.feed(result):
@@ -331,8 +328,6 @@ class A2ATarget(TargetAdapter):
         return reply
 
     async def _stream_turn(self, message: dict[str, Any], session_id: str) -> str:
-        endpoint = await self._resolve_endpoint()
-        client = self._client_for(endpoint)
         payload = {
             "jsonrpc": "2.0",
             "id": uuid.uuid4().hex,
@@ -340,14 +335,15 @@ class A2ATarget(TargetAdapter):
             "params": {"message": message},
         }
         try:
+            endpoint = await self._resolve_endpoint()
+            client = self._client_for(endpoint)
             async with asyncio.timeout(self.timeout):
                 async with client.stream(
                     "POST", endpoint, json=payload, headers=dict(self.headers)
                 ) as resp:
                     if resp.status_code != 200:
                         raise RuntimeError(
-                            f"A2A target '{self.name}' message/stream returned HTTP status "
-                            f"{resp.status_code}."
+                            f"A2A target '{self.name}' message/stream returned HTTP status {resp.status_code}."
                         )
                     if "text/event-stream" not in resp.headers.get("content-type", "").lower():
                         await resp.aread()

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import subprocess
 import sys
+from pathlib import Path
 from typing import Any, get_args
 
 import pytest
@@ -195,23 +196,43 @@ def test_new_target_types_reject_fields_they_do_not_consume() -> None:
     assert spec.cwd == "/tmp"
 
 
-def test_package_import_and_offline_config_never_enumerate_entry_points() -> None:
+def test_package_import_config_and_offline_cli_never_enumerate_entry_points(
+    tmp_path: Path,
+) -> None:
     """Plugins stay dormant until an explicit `type: plugin` target is built."""
+    output = tmp_path / "scan.yaml"
     script = "\n".join(
         [
             "import importlib.metadata as md",
             "_original = md.entry_points",
+            "_original_load = md.EntryPoint.load",
             "def guarded(*args, **kwargs):",
             "    group = kwargs.get('group', args[0] if args else None)",
             "    if group == 'probebox.targets':",
             "        raise SystemExit('ProbeBox plugin group enumerated during import/validation')",
-            "    return _original(*args, **kwargs)",
+            "    found = _original(*args, **kwargs)",
+            "    if group is None:",
+            "        entries = found.values() if isinstance(found, dict) else found",
+            "        if any(getattr(ep, 'group', None) == 'probebox.targets' for ep in entries):",
+            "            raise SystemExit('ProbeBox plugin group read from an unfiltered enumeration')",
+            "    return found",
+            "def guarded_load(self):",
+            "    if getattr(self, 'group', None) == 'probebox.targets':",
+            "        raise SystemExit('plugin EntryPoint.load() called unexpectedly')",
+            "    return _original_load(self)",
             "md.entry_points = guarded",
+            "md.EntryPoint.load = guarded_load",
             "import probebox, probebox.config, probebox.targets, probebox.targets.factory",
             "from probebox.config import ScanConfig",
             "cfg = ScanConfig.model_validate(",
             "    {'targets': [{'name': 'p', 'type': 'plugin', 'plugin': 'demo'}]})",
             "assert cfg.targets[0].type == 'plugin'",
+            "import sys",
+            "sys.argv = ['probebox', 'init', '--target', 'http://127.0.0.1:9/chat',",
+            f"            '--output', {str(output)!r}]",
+            "from probebox.cli import main",
+            "main()",
+            "assert __import__('pathlib').Path(sys.argv[-1]).exists()",
             "print('ok')",
         ]
     )
@@ -223,4 +244,4 @@ def test_package_import_and_offline_config_never_enumerate_entry_points() -> Non
         timeout=120,
     )
     assert result.returncode == 0, result.stderr
-    assert result.stdout.strip() == "ok"
+    assert result.stdout.strip().endswith("ok"), result.stdout
