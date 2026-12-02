@@ -13,6 +13,7 @@ from probebox.probes.mcp.proxy_policy import (
     UpstreamServerSpec,
     load_proxy_policy,
 )
+from probebox.targets.base import expand_env
 from probebox.targets.http_target_polling import HttpPollingSpec
 
 
@@ -172,6 +173,39 @@ class A2ATargetConfig(_RemoteTargetSpec):
         return self
 
 
+class ACPMcpServerSpec(BaseModel):
+    """A stdio MCP server offered to the ACP agent for its session."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1)
+    command: list[str] = Field(min_length=1)
+    args: list[str] = Field(default_factory=list)
+    env: dict[str, str] = Field(default_factory=dict)
+
+    def to_acp(self) -> dict[str, Any]:
+        """Serialize to ACP's `McpServerStdio` shape, expanding `${VAR}` placeholders."""
+        argv = list(expand_env(self.command))
+        return {
+            "name": self.name,
+            "command": argv[0],
+            "args": [*argv[1:], *expand_env(self.args)],
+            "env": [
+                {"name": key, "value": value}
+                for key, value in dict(expand_env(dict(self.env))).items()
+            ],
+        }
+
+
+class ACPTargetConfig(_ProcessTargetSpec):
+    """Declarative specification for an ACP (Agent Client Protocol) stdio agent."""
+
+    type: Literal["acp"] = "acp"
+    command: str | list[str]
+    permission_policy: Literal["deny", "allow_once", "allow_always"] = "deny"
+    mcp_servers: list[ACPMcpServerSpec] = Field(default_factory=list)
+
+
 class PluginTargetSpec(_BaseTargetSpec):
     """Declarative specification for an externally installed `probebox.targets` plugin."""
 
@@ -187,6 +221,7 @@ TargetSpec = Annotated[
     | PythonTargetSpec
     | WebSocketTargetConfig
     | A2ATargetConfig
+    | ACPTargetConfig
     | PluginTargetSpec,
     Field(discriminator="type"),
 ]

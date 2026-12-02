@@ -7,6 +7,7 @@ from typing import Any
 
 from probebox.probes.mcp.proxy_policy import compute_proxy_policy_digest
 from probebox.targets.a2a_target import A2ATarget
+from probebox.targets.acp_target import ACPTarget
 from probebox.targets.base import TargetAdapter
 from probebox.targets.cli_target import CLITarget
 from probebox.targets.http_target import HttpTarget
@@ -14,6 +15,7 @@ from probebox.targets.plugin_target import load_plugin_target
 from probebox.targets.python_target import PythonTarget
 from probebox.targets.specs import (
     A2ATargetConfig,
+    ACPTargetConfig,
     CLITargetSpec,
     HttpTargetSpec,
     OpenAITargetSpec,
@@ -145,6 +147,20 @@ def _build_a2a(spec: A2ATargetConfig) -> TargetAdapter:
     )
 
 
+def _build_acp(spec: ACPTargetConfig) -> TargetAdapter:
+    return ACPTarget(
+        name=spec.name,
+        command=spec.command,
+        permission_policy=spec.permission_policy,
+        mcp_servers=[server.to_acp() for server in spec.mcp_servers],
+        capabilities=set(spec.capabilities),
+        canaries=spec.canaries,
+        cwd=spec.cwd,
+        env=spec.env,
+        timeout=spec.timeout,
+    )
+
+
 def _build_plugin(spec: PluginTargetSpec) -> TargetAdapter:
     return load_plugin_target(spec)
 
@@ -156,6 +172,7 @@ TARGET_BUILDERS: dict[str, Callable[[Any], TargetAdapter]] = {
     "python": _build_python,
     "websocket": _build_websocket,
     "a2a": _build_a2a,
+    "acp": _build_acp,
     "plugin": _build_plugin,
 }
 

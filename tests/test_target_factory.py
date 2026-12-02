@@ -13,12 +13,14 @@ from pydantic import ValidationError
 from conftest import REPO_ROOT
 from probebox.config import (
     A2ATargetConfig,
+    ACPTargetConfig,
     PluginTargetSpec,
     ScanConfig,
     WebSocketTargetConfig,
     instantiate_target,
 )
 from probebox.targets.a2a_target import A2ATarget
+from probebox.targets.acp_target import ACPTarget
 from probebox.targets.base import TargetAdapter, TargetResponse
 from probebox.targets.factory import TARGET_BUILDERS
 from probebox.targets.plugin_target import load_plugin_target
@@ -55,7 +57,7 @@ def test_registry_covers_every_target_spec_type() -> None:
     """Every discriminated `type` in the TargetSpec union has a registered builder."""
     variants = get_args(get_args(TargetSpec)[0])
     union_types = {variant.model_fields["type"].default for variant in variants}
-    assert union_types == {"http", "openai", "cli", "python", "websocket", "a2a", "plugin"}
+    assert union_types == {"http", "openai", "cli", "python", "websocket", "a2a", "acp", "plugin"}
     assert set(TARGET_BUILDERS) == union_types
 
 
@@ -65,14 +67,18 @@ def test_scan_config_builds_protocol_adapters() -> None:
             "targets": [
                 {"name": "ws", "type": "websocket", "url": "ws://127.0.0.1:1/ws"},
                 {"name": "a2a", "type": "a2a", "agent_card_url": "http://127.0.0.1:1/card"},
+                {"name": "acp", "type": "acp", "command": ["agent", "--stdio"]},
             ]
         }
     )
     assert isinstance(cfg.targets[0], WebSocketTargetConfig)
     assert isinstance(cfg.targets[1], A2ATargetConfig)
+    assert isinstance(cfg.targets[2], ACPTargetConfig)
     assert isinstance(instantiate_target(cfg.targets[0]), WebSocketTarget)
     assert isinstance(instantiate_target(cfg.targets[1]), A2ATarget)
+    assert isinstance(instantiate_target(cfg.targets[2]), ACPTarget)
     assert instantiate_target(cfg.targets[0]).capabilities == {"chat", "web"}
+    assert instantiate_target(cfg.targets[2]).capabilities == {"chat", "web"}
 
 
 def test_a2a_requires_url_or_agent_card() -> None:
