@@ -18,6 +18,7 @@ from probebox.targets.http_target_extract import (
     aggregate_token_paths,
     extract_blocks_reasoning,
     extract_blocks_text,
+    redact_secrets,
     render_payload,
 )
 from probebox.targets.http_target_lifecycle import HttpTargetLifecycle
@@ -132,13 +133,15 @@ class HttpTarget(HttpTargetLifecycle):
                 if aggregated is not None:
                     raw_usage = aggregated
                     source = source_override or "http_usage_token_paths"
-            if raw_usage is None:
-                if self.usage_path:
-                    raw_usage = _extract_path(data, self.usage_path)
-                else:
-                    raw_usage = data.get("usage")
-                    if not isinstance(raw_usage, dict):
-                        raw_usage = _extract_path(data, "metadata.usage")
+                # Explicit token paths are authoritative: when they yield no count,
+                # report unknown usage instead of falling back to placeholder top-level
+                # `usage` (e.g. FastGPT's `1/1/1`).
+            elif self.usage_path:
+                raw_usage = _extract_path(data, self.usage_path)
+            else:
+                raw_usage = data.get("usage")
+                if not isinstance(raw_usage, dict):
+                    raw_usage = _extract_path(data, "metadata.usage")
             if model_val is None:
                 model_val = data.get("model") or _extract_path(data, "metadata.model")
             if isinstance(data.get("rounds"), int):
@@ -190,6 +193,7 @@ class HttpTarget(HttpTargetLifecycle):
                 label = "OpenAI HTTP" if openai else "HTTP"
                 status_kind = "non-200" if openai else "non-final"
                 body = (await response.aread()).decode("utf-8", errors="ignore")
+                body = redact_secrets(body, self._template_env_secrets)
                 raise RuntimeError(
                     f"{label} target '{self.name}' returned {status_kind} status {response.status_code}: {body[:400]}"
                 )
@@ -209,6 +213,7 @@ class HttpTarget(HttpTargetLifecycle):
             session_uuid=self._session_uuid(session_id),
             confirmed=confirmed,
             target_session_id=self._target_session_ids.get(session_id, ""),
+            secrets=self._template_env_secrets,
         )
         if self.polling is not None:
             return await run_polling(

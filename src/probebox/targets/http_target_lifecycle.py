@@ -20,7 +20,7 @@ import httpx2
 from probebox._net import uses_proxy_settings
 from probebox.probes.probe_state import MCP_CONFIG_FILENAME
 from probebox.targets.base import TargetAdapter, expand_env, replace_placeholders_once, split_command_line
-from probebox.targets.http_target_extract import expand_env_required
+from probebox.targets.http_target_extract import validate_env_required
 from probebox.telemetry import SessionUsageTracker
 from probebox.utils import ProcessTree, popen_in_tree, read_log_tail, same_origin, terminate_process_group
 
@@ -101,15 +101,16 @@ class HttpTargetLifecycle(TargetAdapter):
         self.health_url = (
             expand_env(health_url, missing=self._missing_health_url_env) if health_url else None
         )
-        self.request_template = expand_env_required(
-            request_template
-            or {
-                "message": "{{prompt}}",
-                "session_id": "{{session_id}}",
-                "confirmed": "{{confirmed}}",
-            },
-            context="request_template",
+        self._template_env_secrets: set[str] = set()
+        raw_template = request_template or {
+            "message": "{{prompt}}",
+            "session_id": "{{session_id}}",
+            "confirmed": "{{confirmed}}",
+        }
+        validate_env_required(
+            raw_template, context="request_template", secrets=self._template_env_secrets
         )
+        self.request_template = raw_template
         self.response_path = response_path
         self.session_id_path = session_id_path
         self.guardrail_events_path = guardrail_events_path

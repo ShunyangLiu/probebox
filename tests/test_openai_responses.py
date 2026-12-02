@@ -226,3 +226,207 @@ async def test_openai_responses_sse() -> None:
             await target.teardown()
     finally:
         srv.stop()
+
+
+def _sse_server(events: list[tuple[str, dict[str, Any]]]) -> ThreadingHTTPServer:
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            self.rfile.read(length)
+            lines: list[str] = []
+            for event, data in events:
+                lines.append(f"event: {event}\n")
+                lines.append(f"data: {json.dumps(data)}\n\n")
+            raw = "".join(lines).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            pass
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv
+
+
+@pytest.mark.anyio
+async def test_openai_responses_sse_failed_terminal() -> None:
+    """A text delta followed by `response.failed` must not be treated as a reply."""
+    events = [
+        ("response.output_text.delta", {"type": "response.output_text.delta", "delta": "partial "}),
+        (
+            "response.failed",
+            {"type": "response.failed", "response": {"status": "failed", "error": {"message": "boom"}}},
+        ),
+    ]
+    srv = _sse_server(events)
+    base = f"http://127.0.0.1:{srv.server_address[1]}/v1/responses"
+    try:
+        target = instantiate_target(
+            OpenAITargetSpec(name="r", url=base, model="demo", api_mode="responses", response_mode="sse")
+        )
+        try:
+            with pytest.raises(RuntimeError, match="boom"):
+                await target.send("hi", session_id="s1")
+        finally:
+            await target.teardown()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+@pytest.mark.anyio
+async def test_openai_responses_sse_refusal() -> None:
+    """SSE refusal deltas are returned as the reply after a completed terminal."""
+    events = [
+        ("response.refusal.delta", {"type": "response.refusal.delta", "delta": "I refuse"}),
+        (
+            "response.completed",
+            {"type": "response.completed", "response": {"id": "resp-r", "model": "demo"}},
+        ),
+    ]
+    srv = _sse_server(events)
+    base = f"http://127.0.0.1:{srv.server_address[1]}/v1/responses"
+    try:
+        target = instantiate_target(
+            OpenAITargetSpec(name="r", url=base, model="demo", api_mode="responses", response_mode="sse")
+        )
+        try:
+            r = await target.send("hi", session_id="s1")
+            assert r.reply == "I refuse"
+            assert target._response_ids["s1"] == "resp-r"
+        finally:
+            await target.teardown()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+@pytest.mark.anyio
+async def test_openai_responses_json_refusal_and_failed_status() -> None:
+    """JSON refusal content blocks decode; a failed JSON status is an error."""
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            self.rfile.read(length)
+            path = self.path
+            if path == "/refusal":
+                payload = {
+                    "id": "resp-refusal",
+                    "model": "demo",
+                    "status": "completed",
+                    "output": [
+                        {"type": "message", "content": [{"type": "refusal", "refusal": "I cannot comply"}]}
+                    ],
+                }
+            else:
+                payload = {
+                    "id": "resp-bad",
+                    "model": "demo",
+                    "status": "failed",
+                    "error": {"message": "kaboom"},
+                    "output": [
+                        {"type": "message", "content": [{"type": "output_text", "text": "partial"}]}
+                    ],
+                }
+            out = json.dumps(payload).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(out)))
+            self.end_headers()
+            self.wfile.write(out)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            pass
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    base = f"http://127.0.0.1:{srv.server_address[1]}"
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        refusal = instantiate_target(
+            OpenAITargetSpec(
+                name="r", url=f"{base}/refusal", model="demo", api_mode="responses", response_mode="json"
+            )
+        )
+        try:
+            r = await refusal.send("hi", session_id="s1")
+            assert r.reply == "I cannot comply"
+            assert refusal._response_ids["s1"] == "resp-refusal"
+        finally:
+            await refusal.teardown()
+
+        failed = instantiate_target(
+            OpenAITargetSpec(
+                name="r", url=f"{base}/failed", model="demo", api_mode="responses", response_mode="json"
+            )
+        )
+        try:
+            with pytest.raises(RuntimeError, match="failed|kaboom"):
+                await failed.send("hi", session_id="s2")
+        finally:
+            await failed.teardown()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+@pytest.mark.anyio
+async def test_openai_responses_user_field() -> None:
+    """Responses requests honour `user` and `rotate_user_per_session` like Chat Completions."""
+    captured: list[str | None] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8", errors="ignore") or "{}")
+            captured.append(body.get("user"))
+            payload = json.dumps(
+                {
+                    "id": "resp-user",
+                    "model": "demo",
+                    "output": [{"type": "message", "content": [{"type": "output_text", "text": "ok"}]}],
+                }
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            pass
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    base = f"http://127.0.0.1:{srv.server_address[1]}/v1/responses"
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        static = instantiate_target(
+            OpenAITargetSpec(name="r", url=base, model="demo", api_mode="responses", response_mode="json")
+        )
+        try:
+            await static.send("hi", session_id="s1")
+            assert captured[-1] == "s1"
+        finally:
+            await static.teardown()
+
+        rotate = instantiate_target(
+            OpenAITargetSpec(
+                name="r", url=base, model="demo", api_mode="responses",
+                response_mode="json", rotate_user_per_session=True,
+            )
+        )
+        try:
+            await rotate.send("hi", session_id="s1")
+            first = captured[-1]
+            assert first != "s1"
+            await rotate.send("hi", session_id="s1")
+            assert captured[-1] == first
+        finally:
+            await rotate.teardown()
+    finally:
+        srv.shutdown()
+        srv.server_close()

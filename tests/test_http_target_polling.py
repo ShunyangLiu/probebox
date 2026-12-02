@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
@@ -11,6 +12,7 @@ import pytest
 
 from probebox.config import HttpTargetSpec, instantiate_target
 from probebox.targets.http_target import HttpTarget
+from probebox.targets.http_target_extract import render_payload
 from probebox.targets.http_target_polling import HttpPollingSpec
 
 
@@ -135,15 +137,31 @@ async def test_http_polling_success_fail_timeout() -> None:
 
 
 def test_request_template_env_expansion(monkeypatch: pytest.MonkeyPatch) -> None:
-    """`${ENV_VAR}` in request_template expands, and a missing var raises without leaking values."""
+    """`${ENV_VAR}` expands at send time (single pass), `$${VAR}` is literal, and a
+    missing var raises at construction without leaking values."""
     monkeypatch.setenv("PROBEBOX_TEST_APP_ID", "app-secret-value")
+    monkeypatch.setenv("PROBEBOX_TEST_LITERAL", "literal-{{confirmed}}")
     target = HttpTarget(
         name="env",
         url="http://127.0.0.1:1/chat",
-        request_template={"appId": "${PROBEBOX_TEST_APP_ID}", "prompt": "{{prompt}}"},
+        request_template={
+            "appId": "${PROBEBOX_TEST_APP_ID}",
+            "literal": "${PROBEBOX_TEST_LITERAL}",
+            "escaped": "$${PROBEBOX_TEST_APP_ID}",
+            "prompt": "{{prompt}}",
+        },
     )
-    assert target.request_template["appId"] == "app-secret-value"
+    # The stored template stays unexpanded; env values are substituted at send time.
+    assert target.request_template["appId"] == "${PROBEBOX_TEST_APP_ID}"
     assert target.request_template["prompt"] == "{{prompt}}"
+
+    rendered = render_payload(
+        target.request_template, prompt="hi", session_id="s1", confirmed=True
+    )
+    assert rendered["appId"] == "app-secret-value"
+    assert rendered["literal"] == "literal-{{confirmed}}"  # not double-rendered
+    assert rendered["escaped"] == "${PROBEBOX_TEST_APP_ID}"  # `$${VAR}` escape
+    assert rendered["prompt"] == "hi"
 
     monkeypatch.delenv("PROBEBOX_TEST_MISSING", raising=False)
     with pytest.raises(RuntimeError, match="PROBEBOX_TEST_MISSING") as exc_info:
@@ -153,6 +171,20 @@ def test_request_template_env_expansion(monkeypatch: pytest.MonkeyPatch) -> None
             request_template={"appId": "${PROBEBOX_TEST_MISSING}"},
         )
     assert "app-secret-value" not in str(exc_info.value)
+
+
+def test_usage_token_paths_no_fallback_to_placeholder() -> None:
+    """Explicit token paths are authoritative; empty arrays don't fall back to `1/1/1` usage."""
+    target = HttpTarget(
+        name="u",
+        url="http://127.0.0.1:1/chat",
+        usage_token_paths={"input_tokens": "responseData[*].inputTokens"},
+    )
+    data = {
+        "responseData": [],
+        "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 1},
+    }
+    assert target._extract_generic_usage(data, session_id="s1") is None
 
 
 @pytest.mark.anyio
@@ -220,3 +252,163 @@ async def test_fastgpt_detail_blocks_and_wildcard_usage() -> None:
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+@pytest.mark.anyio
+async def test_http_error_echo_redacts_env_secret(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A target echoing an expanded `${ENV_VAR}` value in an error never leaks it back."""
+    monkeypatch.setenv("PROBEBOX_TEST_APP_ID", "app-secret-value")
+
+    class EchoHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8", errors="ignore") or "{}")
+            out = json.dumps({"error": f"bad appId {body.get('appId')}"}).encode("utf-8")
+            self.send_response(400)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(out)))
+            self.end_headers()
+            self.wfile.write(out)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            pass
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), EchoHandler)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        target = instantiate_target(
+            HttpTargetSpec(
+                name="echo",
+                url=f"http://127.0.0.1:{port}/chat",
+                request_template={"appId": "${PROBEBOX_TEST_APP_ID}", "prompt": "{{prompt}}"},
+            )
+        )
+        try:
+            with pytest.raises(RuntimeError) as exc_info:
+                await target.send("hi", session_id="s1")
+            assert "app-secret-value" not in str(exc_info.value)
+            assert "[REDACTED]" in str(exc_info.value)
+        finally:
+            await target.teardown()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+@pytest.mark.anyio
+async def test_http_polling_submit_202_accepted() -> None:
+    """A `202 Accepted` submit response with a valid `job_id` still enters polling."""
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length).decode("utf-8", errors="ignore") or "{}"
+            body = json.loads(raw)
+            if self.path == "/submit":
+                payload, code = {"job_id": "job-202", "status": "queued"}, 202
+            else:
+                payload, code = {"status": "done", "reply": f"done:{body.get('job_id')}"}, 200
+            out = json.dumps(payload).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(out)))
+            self.end_headers()
+            self.wfile.write(out)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            pass
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    base = f"http://127.0.0.1:{srv.server_address[1]}"
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        target = instantiate_target(_polling_spec(base))
+        try:
+            reply = await target.send("hello", session_id="s1")
+            assert reply.reply == "done:job-202"
+        finally:
+            await target.teardown()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+@pytest.mark.anyio
+async def test_http_polling_late_done_times_out() -> None:
+    """A `done` arriving after the deadline is a timeout, not a success."""
+
+    class SlowHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            self.rfile.read(length)
+            if self.path == "/submit":
+                payload = {"job_id": "job-slow", "status": "queued"}
+            else:
+                time.sleep(0.5)  # completes well past the deadline
+                payload = {"status": "done", "reply": "late"}
+            out = json.dumps(payload).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(out)))
+            self.end_headers()
+            self.wfile.write(out)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            pass
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), SlowHandler)
+    base = f"http://127.0.0.1:{srv.server_address[1]}"
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        target = instantiate_target(
+            _polling_spec(
+                base,
+                polling=HttpPollingSpec(
+                    job_id_path="job_id",
+                    status_path="status",
+                    status_url=f"{base}/poll",
+                    timeout_seconds=0.1,
+                    poll_interval_seconds=0.05,
+                ),
+            )
+        )
+        try:
+            with pytest.raises(RuntimeError, match="timed out"):
+                await target.send("x", session_id="s1")
+        finally:
+            await target.teardown()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+@pytest.mark.anyio
+async def test_http_polling_max_attempts_immediate() -> None:
+    """Reaching the attempt limit stops immediately (no trailing poll interval)."""
+    srv = _PollingServer(mode="running")
+    base = srv.start()
+    try:
+        target = instantiate_target(
+            _polling_spec(
+                base,
+                polling=HttpPollingSpec(
+                    job_id_path="job_id",
+                    status_path="status",
+                    status_url=f"{base}/poll",
+                    max_attempts=1,
+                    poll_interval_seconds=10.0,
+                    timeout_seconds=30.0,
+                ),
+            )
+        )
+        try:
+            t0 = time.monotonic()
+            with pytest.raises(RuntimeError, match="max_attempts"):
+                await target.send("x", session_id="s1")
+            assert time.monotonic() - t0 < 1.0
+            assert len(srv.received) == 2  # one submit + one poll, no extra wait
+        finally:
+            await target.teardown()
+    finally:
+        srv.stop()
