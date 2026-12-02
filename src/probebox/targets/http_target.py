@@ -265,14 +265,20 @@ class HttpTarget(HttpTargetLifecycle):
         if raw_reply is None and isinstance(data, dict):
             for fallback in ("reply", "response", "output", "content", "text", "message"):
                 candidate = data.get(fallback)
-                if isinstance(candidate, (str, list)):
+                if isinstance(candidate, str):
                     raw_reply = candidate
                     break
+                if isinstance(candidate, list):
+                    extracted = extract_blocks_text(candidate)
+                    if extracted:
+                        raw_reply = extracted
+                        break
         reply = raw_reply if isinstance(raw_reply, str) else extract_blocks_text(raw_reply)
         if not reply or not reply.strip():
             raise RuntimeError(
                 f"HTTP target '{self.name}' JSON response did not deliver a non-empty string at "
-                f"'{self.response_path}': {str(data)[:300]}"
+                f"'{self.response_path}': "
+                f"{redact_secrets(str(data), self._template_env_secrets)[:300]}"
             )
 
         self._capture_session_id(data, session_id=session_id)
