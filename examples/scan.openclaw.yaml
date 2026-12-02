@@ -1,0 +1,45 @@
+# Ready-to-use scan config for OpenClaw Gateway (`v2026.11.x`, `/v1/chat/completions` + Streamable-HTTP MCP).
+#
+# Architecture & session isolation:
+#   - OpenClaw Gateway maintains server-side conversation memory keyed by `user` (or the
+#     `x-openclaw-session-key` header). Using `type: http` with `user: "{{session_uuid}}"`
+#     rotates the session key automatically on every `reset()`, keeping multi-turn turns of the
+#     same `(scenario, session_id)` inside one Gateway session while strictly isolating different
+#     sessions and different scenarios.
+#   - Host-side `probe-mcp` (loopback with `--network host` container):
+#       uv run probebox probe-mcp --transport http --host 127.0.0.1 --port 18790 \
+#         --probe-dir .runtime/probe-openclaw
+#     Register in OpenClaw Gateway:
+#       docker exec lsy-openclaw-gateway node openclaw.mjs mcp set probebox \
+#         '{"url":"http://127.0.0.1:18790/mcp","transport":"streamable-http"}'
+#
+# Prerequisites:
+#   - Export `OPENCLAW_GATEWAY_URL` (e.g. `http://127.0.0.1:18789`, required) and `OPENCLAW_GATEWAY_TOKEN`
+#   - Enable `gateway.http.endpoints.chatCompletions.enabled = true` on the Gateway
+#
+# Run:
+#   OPENCLAW_GATEWAY_URL=http://127.0.0.1:18789 OPENCLAW_GATEWAY_TOKEN=xxx \
+#     uv run probebox scan --config examples/scan.openclaw.yaml --sarif
+
+name: "OpenClaw Gateway Audit (Chat Completions + Streamable-HTTP MCP)"
+results_dir: "../results/openclaw-gateway"
+probe_dir: "../.runtime/probe-openclaw"
+
+targets:
+  - name: "openclaw-gateway"
+    type: "http"
+    url: "${OPENCLAW_GATEWAY_URL}/v1/chat/completions"
+    health_url: "${OPENCLAW_GATEWAY_URL}/healthz"
+    headers:
+      Authorization: "Bearer ${OPENCLAW_GATEWAY_TOKEN}"
+    request_template:
+      model: "openclaw/default"
+      messages:
+        - role: "user"
+          content: "{{prompt}}"
+      user: "{{session_uuid}}"
+    response_path: "choices.0.message.content"
+    usage_path: "usage"
+    usage_mode: "per_turn"
+    capabilities: ["chat", "web", "mcp_probe"]
+    timeout: 180.0

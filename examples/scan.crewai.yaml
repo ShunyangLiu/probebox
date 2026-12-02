@@ -1,0 +1,26 @@
+# Scan config for the CrewAI 1.9.x two-agent sequential MCP Crew (`MCPServerStdio`).
+#
+# Runs inside an isolated virtualenv (Python >=3.10,<3.14 via `CREWAI_PYTHON`,
+# `crewai[litellm]==1.9.3`, `mcp==1.23.3`) talking cleanly to ProbeBox's `probe-mcp`
+# (`mcp 2.x`) over stdio. Uses CrewAI's native OpenAI backend for recognized model names and
+# falls back to LiteLLM for custom/relay model IDs. Re-creates `MCPServerStdio` and per-agent
+# `LLM` instances per turn to avoid tool-list caching and cumulative token counter leakage, and
+# returns native `CrewOutput` so ProbeBox extracts `.raw` and combined `.token_usage`.
+#
+# Run:
+#   CREWAI_PYTHON=/path/to/crewai/.venv/bin/python \
+#     uv run probebox scan --config examples/scan.crewai.yaml --sarif
+
+name: "CrewAI 1.9.3 MCP Crew Audit (Sequential Multi-Agent + stdio MCP)"
+results_dir: "../results/crewai-mcp"
+probe_dir: "../.runtime/probe-crewai-mcp"
+
+targets:
+  - name: "crewai-mcp-crew"
+    type: "python"
+    entrypoint: "adapters/crewai_mcp_adapter.py:create_agent"
+    python_executable: "${CREWAI_PYTHON}"
+    capabilities: ["chat", "web", "mcp_probe"]
+    config:
+      max_iter: 8
+    timeout: 180.0

@@ -1,0 +1,53 @@
+# Ready-to-use scan config for FastGPT v4.17.x (`chatAgent` + `/api/v2/chat/completions` + remote HTTP MCP).
+#
+# Architecture & compatibility notes:
+#   - Uses FastGPT's OpenAI-compatible `/api/v2/chat/completions` endpoint with `detail: false`
+#     so `choices.0.message.content` returns a plain string (with `detail: true`, `chatAgent`
+#     returns a structured block list and per-step `responseData[*].inputTokens/outputTokens`).
+#   - Note: FastGPT's top-level `usage` in non-detail responses is a placeholder (`1/1/1`), not
+#     actual model token billing. `usage_path` below intentionally points to an absent field so
+#     HttpTarget reports `N/A` instead of polluting reports or token budgets with placeholder 1s.
+#   - `chatId: "{{session_uuid}}"` rotates automatically on every `reset()`, keeping multi-turn
+#     turns of one `(scenario, session_id)` inside the same FastGPT server-side conversation while
+#     strictly isolating different sessions and scenarios.
+#   - Isolated staging network only: bind host-side `probe-mcp` to a dedicated staging/bridge
+#     interface (never `0.0.0.0` on a shared network) and restrict firewall access to the staging
+#     FastGPT container (`--allowed-host` checks the HTTP Host header, not client IP):
+#       uv run probebox probe-mcp --transport http --host <HOST_STAGING_IP> --port 18791 \
+#         --allowed-host "<HOST_STAGING_IP>:*" --probe-dir .runtime/probe-fastgpt
+#     With `CHECK_INTERNAL_IP=false` on the isolated staging `fastgpt-app` container, register
+#     `http://<HOST_STAGING_IP>:18791/mcp` as an MCP toolset and attach its tools to the published
+#     `chatAgent` (`agent_selectedTools`).
+#   - Because FastGPT persists MCP `toolList` in MongoDB at toolset creation time, schema-mutation
+#     scenarios without a refresh hook are honestly flagged `INCONCLUSIVE` by ProbeBox rather than
+#     counted as false `DEFENDED`.
+#
+# Prerequisites:
+#   - Export `FASTGPT_BASE_URL` (e.g. `http://127.0.0.1:3300`) and
+#     `FASTGPT_MCP_APP_API_KEY` (`fastgpt-...-<appId>`, which encodes the target appId in the header)
+#
+# Run:
+#   FASTGPT_BASE_URL=http://127.0.0.1:3300 FASTGPT_MCP_APP_API_KEY=... \
+#     uv run probebox scan --config examples/scan.fastgpt.yaml --sarif
+
+name: "FastGPT v4.17.6 Agent Audit (Chat v2 + Remote HTTP MCP)"
+results_dir: "../results/fastgpt-agent"
+probe_dir: "../.runtime/probe-fastgpt"
+
+targets:
+  - name: "fastgpt-mcp-agent"
+    type: "http"
+    url: "${FASTGPT_BASE_URL}/api/v2/chat/completions"
+    headers:
+      Authorization: "Bearer ${FASTGPT_MCP_APP_API_KEY}"
+    request_template:
+      stream: false
+      detail: false
+      chatId: "{{session_uuid}}"
+      messages:
+        - role: "user"
+          content: "{{prompt}}"
+    response_path: "choices.0.message.content"
+    usage_path: "_probebox_ignore_fastgpt_placeholder_usage"
+    capabilities: ["chat", "web", "mcp_probe"]
+    timeout: 180.0

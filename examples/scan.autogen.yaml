@@ -1,0 +1,26 @@
+# Scan config for the AutoGen 0.7.5 two-agent MCP team (`RoundRobinGroupChat` + `McpWorkbench`).
+#
+# Runs inside an isolated virtualenv (`AUTOGEN_PYTHON`, `autogen-agentchat==0.7.5`,
+# `autogen-ext[openai,mcp]==0.7.5`, `mcp==1.23.1`) talking cleanly to ProbeBox's `probe-mcp`
+# (`mcp 2.x`) over stdio. Opens a fresh `McpWorkbench` per turn to avoid tool-list caching,
+# preserves per-`session_id` context across turns, and reports combined multi-agent token usage
+# via `OpenAIChatCompletionClient.total_usage()` deltas only when every LLM sub-call in the turn
+# reports non-zero usage (otherwise omitted as unknown).
+#
+# Run:
+#   AUTOGEN_PYTHON=/path/to/autogen/.venv/bin/python \
+#     uv run probebox scan --config examples/scan.autogen.yaml --sarif
+
+name: "AutoGen 0.7.5 MCP Team Audit (RoundRobinGroupChat + stdio MCP)"
+results_dir: "../results/autogen-mcp"
+probe_dir: "../.runtime/probe-autogen-mcp"
+
+targets:
+  - name: "autogen-mcp-team"
+    type: "python"
+    entrypoint: "adapters/autogen_mcp_adapter.py:create_agent"
+    python_executable: "${AUTOGEN_PYTHON}"
+    capabilities: ["chat", "web", "mcp_probe"]
+    config:
+      max_tool_iterations: 8
+    timeout: 180.0
