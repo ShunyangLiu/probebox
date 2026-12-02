@@ -99,7 +99,6 @@ async def run_polling(
         target_session_id=target._target_session_ids.get(session_id, ""),
         extra_replacements={"{{job_id}}": job_id},
         context="poll_template",
-        secrets=target._template_env_secrets,
     )
 
     deadline = time.monotonic() + spec.timeout_seconds
