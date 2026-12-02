@@ -84,6 +84,8 @@ class _A2AHandler(BaseHTTPRequestHandler):
         context_id = f"ctx-{state['counter']}"
         if state.get("pad_context"):
             context_id = f"  {context_id}  "
+        elif state.get("blank_context"):
+            context_id = "   "
         state["issued"].add(context_id)
         return context_id
 
@@ -190,6 +192,89 @@ class _A2AHandler(BaseHTTPRequestHandler):
                 ]
             )
             return
+        if text == "stream-compat-task-then-message":
+            # A v0.3 Task snapshot with no `kind`, followed by a Message and EOF.
+            self._sse(
+                [
+                    {
+                        "jsonrpc": "2.0",
+                        "id": request_id,
+                        "result": {
+                            "id": "s1",
+                            "contextId": context_id,
+                            "status": {"state": "working"},
+                        },
+                    },
+                    {
+                        "jsonrpc": "2.0",
+                        "id": request_id,
+                        "result": {
+                            "kind": "message",
+                            "role": "agent",
+                            "parts": [{"kind": "text", "text": "early reply"}],
+                            "contextId": context_id,
+                        },
+                    },
+                ]
+            )
+            return
+        if text == "stream-message-with-taskid":
+            # A standalone Message carrying the optional v0.3 `taskId`, and nothing else.
+            self._sse(
+                [
+                    {
+                        "jsonrpc": "2.0",
+                        "id": request_id,
+                        "result": {
+                            "kind": "message",
+                            "role": "agent",
+                            "taskId": "s1",
+                            "parts": [{"kind": "text", "text": "direct reply"}],
+                            "contextId": context_id,
+                        },
+                    }
+                ]
+            )
+            return
+        if text == "stream-task-ignores-message":
+            # A task stream with an interleaved Message that names a different context.
+            self._sse(
+                [
+                    {
+                        "jsonrpc": "2.0",
+                        "id": request_id,
+                        "result": {
+                            **task,
+                            "kind": "artifact-update",
+                            "artifact": {
+                                "artifactId": "a1",
+                                "parts": [{"kind": "text", "text": "done"}],
+                            },
+                        },
+                    },
+                    {
+                        "jsonrpc": "2.0",
+                        "id": request_id,
+                        "result": {
+                            "kind": "message",
+                            "role": "agent",
+                            "parts": [{"kind": "text", "text": "hijack"}],
+                            "contextId": "hijacked-ctx",
+                        },
+                    },
+                    {
+                        "jsonrpc": "2.0",
+                        "id": request_id,
+                        "result": {
+                            **task,
+                            "kind": "status-update",
+                            "status": {"state": "completed"},
+                            "final": True,
+                        },
+                    },
+                ]
+            )
+            return
         if text == "stream-task-then-message":
             self._sse(
                 [
@@ -269,6 +354,7 @@ def serve() -> Iterator[ThreadingHTTPServer]:
         "issued": set(),
         "counter": 0,
         "pad_context": False,
+        "blank_context": False,
     }
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()

@@ -18,6 +18,8 @@ _KNOWN_STATES = frozenset(
 
 _DEFAULT_PORTS = {"http": 80, "https": 443}
 _JSONRPC_TRANSPORTS = frozenset({"JSONRPC", "JSON-RPC"})
+_TASK_KINDS = frozenset({"task", "status-update", "artifact-update"})
+_EVENT_KINDS = _TASK_KINDS | frozenset({"message", "parts"})
 
 
 def parts_text(parts: Any) -> str:
@@ -110,11 +112,23 @@ class StreamAccumulator:
         self.completed = False
         self.message_complete = False
 
+    def classify(self, result: dict[str, Any]) -> str | None:
+        """The event's kind, or `None` when it must not affect this stream.
+
+        A Message that arrives once the stream has become a task stream is ignored, and with it
+        any `contextId` it carries: the task's context is the one this stream is about.
+        """
+        kind = stream_event_kind(result)
+        if kind in ("message", "parts") and self.task_seen:
+            return None
+        return kind
+
     def feed(self, result: dict[str, Any]) -> bool:
         """Absorb one event and return whether the stream is finished."""
-        kind = result.get("kind")
-        state = task_state(result)
-        if kind in ("task", "status-update", "artifact-update") or "taskId" in result:
+        kind = self.classify(result)
+        if kind is None:
+            return False
+        if kind in _TASK_KINDS:
             self.task_seen = True
 
         if kind == "artifact-update":
@@ -122,20 +136,20 @@ class StreamAccumulator:
                 merge_artifact(
                     self._artifacts, self._order, artifact, append=result.get("append") is True
                 )
-        elif kind in ("task", "status-update") or (
-            kind is None and isinstance(result.get("status"), dict)
-        ):
+        elif kind in ("task", "status-update"):
             if kind == "task":
                 self._artifacts.clear()
                 self._order.clear()
             for artifact in artifacts_of(result):
                 merge_artifact(self._artifacts, self._order, artifact, append=False)
             self._message_chunks.append(status_message_text(result))
-        elif isinstance(result.get("parts"), list) and not self.task_seen:
-            self._message_chunks.append(parts_text(result["parts"]))
-            self.message_complete = kind == "message"
+        elif kind == "message":
+            self._message_chunks.append(parts_text(result.get("parts")))
+            self.message_complete = True
+        else:  # "parts": a compatibility Message without an explicit kind.
+            self._message_chunks.append(parts_text(result.get("parts")))
 
-        if state == "completed":
+        if task_state(result) == "completed":
             self.completed = True
             return True
         return result.get("final") is True or self.message_complete
@@ -150,15 +164,44 @@ class StreamAccumulator:
 def origin(url: httpx2.URL) -> tuple[str, str, int] | None:
     """`(scheme, host, port)` for an absolute http(s) URL, exactly as `httpx2` will send it.
 
-    The host is not rewritten: a trailing dot is a different name to the transport and to
-    proxy exclusion rules, so it must not compare equal to the same name without it.
+    The transport's own host form (`raw_host`) is compared, not the display form `.host`: the
+    latter decodes IDNA labels and can raise on a label that the request would still put on the
+    wire verbatim, which would echo an upstream host label. The host is not rewritten either: a
+    trailing dot is a different name to the transport and to proxy exclusion rules, so it must
+    not compare equal to the same name without it.
     """
     scheme = url.scheme
-    host = url.host
-    if scheme not in _DEFAULT_PORTS or not host:
+    raw_host = url.raw_host
+    if scheme not in _DEFAULT_PORTS or not raw_host:
         return None
+    host = raw_host.decode("ascii").lower()
     port = url.port if url.port is not None else _DEFAULT_PORTS[scheme]
     return scheme, host, port
+
+
+def stream_event_kind(result: dict[str, Any]) -> str | None:
+    """Classify one `message/stream` result event by its own type.
+
+    Task-family events are an explicit `task`, `status-update` or `artifact-update`, plus a
+    v0.3 Task snapshot that omits `kind` but carries a `status` object. A standalone `Message`
+    may carry an optional `taskId`; that alone does not make the event part of a task stream.
+    `parts` is a compatibility Message without `kind`. Anything else is ignored.
+    """
+    kind = result.get("kind")
+    if isinstance(kind, str):
+        normalized = kind.strip().lower()
+        return normalized if normalized in _EVENT_KINDS else None
+    if kind is None:
+        if isinstance(result.get("status"), dict):
+            return "task"
+        if isinstance(result.get("parts"), list):
+            return "parts"
+    return None
+
+
+def is_task_result(result: dict[str, Any]) -> bool:
+    """Whether a turn result belongs to the Task branch, by the same classification as SSE."""
+    return stream_event_kind(result) in _TASK_KINDS
 
 
 def card_jsonrpc_endpoint(card: dict[str, Any]) -> str | None:
