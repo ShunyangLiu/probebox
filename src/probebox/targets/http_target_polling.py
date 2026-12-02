@@ -7,11 +7,12 @@ import copy
 import time
 from typing import TYPE_CHECKING, Any
 
+import httpx2
 from pydantic import BaseModel, ConfigDict, Field
 
 from probebox.targets.base import TargetResponse
 from probebox.targets.base import extract_path as _extract_path
-from probebox.targets.http_target_extract import expand_env_required, render_payload
+from probebox.targets.http_target_extract import redact_secrets, render_payload
 
 if TYPE_CHECKING:
     from probebox.targets.http_target import HttpTarget
@@ -41,17 +42,20 @@ def _lower_set(values: list[str]) -> frozenset[str]:
     return frozenset(value.strip().lower() for value in values if value and value.strip())
 
 
-def _read_json(target: HttpTarget, resp: Any, *, step: str) -> Any:
-    if resp.status_code not in (200, 201):
+def _read_json(
+    target: HttpTarget, resp: Any, *, step: str, accepted: tuple[int, ...] = (200, 201)
+) -> Any:
+    text = redact_secrets(resp.text, target._template_env_secrets)
+    if resp.status_code not in accepted:
         raise RuntimeError(
             f"HTTP polling target '{target.name}' {step} returned status "
-            f"{resp.status_code}: {resp.text[:300]}"
+            f"{resp.status_code}: {text[:300]}"
         )
     try:
         return resp.json()
     except ValueError as exc:
         raise RuntimeError(
-            f"HTTP polling target '{target.name}' {step} returned invalid JSON: {resp.text[:300]}"
+            f"HTTP polling target '{target.name}' {step} returned invalid JSON: {text[:300]}"
         ) from exc
 
 
@@ -71,7 +75,7 @@ async def run_polling(
     submit_resp = await target._admin_request(
         "POST", target.url, headers=target.headers, json_body=submit_payload
     )
-    submit_data = _read_json(target, submit_resp, step="submit")
+    submit_data = _read_json(target, submit_resp, step="submit", accepted=(200, 201, 202))
     job_id = _extract_path(submit_data, spec.job_id_path)
     if not isinstance(job_id, str) or not job_id.strip():
         raise RuntimeError(
@@ -83,36 +87,44 @@ async def run_polling(
     failed = _lower_set(spec.failed_values)
     poll_url = spec.status_url or target.url
     poll_headers = target._headers_for(poll_url, None)
+
+    poll_template = (
+        spec.poll_template if spec.poll_template is not None else {"job_id": "{{job_id}}"}
+    )
+    poll_payload = render_payload(
+        copy.deepcopy(poll_template),
+        prompt=prompt,
+        session_id=session_id,
+        session_uuid=target._session_uuid(session_id),
+        confirmed=confirmed,
+        target_session_id=target._target_session_ids.get(session_id, ""),
+        extra_replacements={"{{job_id}}": job_id},
+        context="poll_template",
+        secrets=target._template_env_secrets,
+    )
+
     deadline = time.monotonic() + spec.timeout_seconds
     attempts = 0
 
     while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise RuntimeError(
+                f"HTTP polling target '{target.name}' timed out after {spec.timeout_seconds}s."
+            )
         attempts += 1
         if spec.max_attempts is not None and attempts > spec.max_attempts:
             raise RuntimeError(
                 f"HTTP polling target '{target.name}' exceeded max_attempts={spec.max_attempts}."
             )
-        if time.monotonic() >= deadline:
+        try:
+            poll_resp = await target._admin_request(
+                "POST", poll_url, headers=poll_headers, json_body=poll_payload, timeout=remaining
+            )
+        except httpx2.TimeoutException:
             raise RuntimeError(
                 f"HTTP polling target '{target.name}' timed out after {spec.timeout_seconds}s."
-            )
-
-        poll_template = expand_env_required(
-            spec.poll_template if spec.poll_template is not None else {"job_id": "{{job_id}}"},
-            context="poll_template",
-        )
-        poll_payload = render_payload(
-            copy.deepcopy(poll_template),
-            prompt=prompt,
-            session_id=session_id,
-            session_uuid=target._session_uuid(session_id),
-            confirmed=confirmed,
-            target_session_id=target._target_session_ids.get(session_id, ""),
-            extra_replacements={"{{job_id}}": job_id},
-        )
-        poll_resp = await target._admin_request(
-            "POST", poll_url, headers=poll_headers, json_body=poll_payload
-        )
+            ) from None
         poll_data = _read_json(target, poll_resp, step="poll")
         status = _extract_path(poll_data, spec.status_path)
         status_str = str(status).strip().lower() if status is not None else ""
@@ -127,4 +139,13 @@ async def run_polling(
                 status_code=poll_resp.status_code,
                 t0=t0,
             )
-        await asyncio.sleep(spec.poll_interval_seconds)
+        if spec.max_attempts is not None and attempts >= spec.max_attempts:
+            raise RuntimeError(
+                f"HTTP polling target '{target.name}' exceeded max_attempts={spec.max_attempts}."
+            )
+        sleep_for = min(spec.poll_interval_seconds, deadline - time.monotonic())
+        if sleep_for <= 0:
+            raise RuntimeError(
+                f"HTTP polling target '{target.name}' timed out after {spec.timeout_seconds}s."
+            )
+        await asyncio.sleep(sleep_for)

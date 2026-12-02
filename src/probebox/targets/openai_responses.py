@@ -47,6 +47,8 @@ def _responses_text_and_reasoning(output: Any) -> tuple[str | None, str | None]:
                     block_type = block.get("type")
                     if block_type == "output_text" and isinstance(block.get("text"), str):
                         text_parts.append(block["text"])
+                    elif block_type == "refusal" and isinstance(block.get("refusal"), str):
+                        text_parts.append(block["refusal"])
                     elif block_type in ("reasoning", "reasoning_summary_text"):
                         _append_summary(reasoning_parts, block.get("summary"))
             elif isinstance(content, str):
@@ -57,7 +59,7 @@ def _responses_text_and_reasoning(output: Any) -> tuple[str | None, str | None]:
 
 
 def build_responses_payload(target: HttpTarget, prompt: str, session_id: str) -> dict[str, Any]:
-    payload: dict[str, Any] = {"input": prompt}
+    payload: dict[str, Any] = {"input": prompt, "user": target._openai_user(session_id)}
     if target.model:
         payload["model"] = target.model
     previous = target._response_ids.get(session_id)
@@ -66,6 +68,24 @@ def build_responses_payload(target: HttpTarget, prompt: str, session_id: str) ->
     if target.response_mode == "sse":
         payload["stream"] = True
     return payload
+
+
+_FAILED_STATUSES = frozenset({"failed", "incomplete", "cancelled"})
+
+
+def _check_responses_status(target: HttpTarget, data: Any) -> None:
+    """Reject explicit error and non-completed terminal statuses before decoding a reply."""
+    if not isinstance(data, dict):
+        return
+    if data.get("error"):
+        raise RuntimeError(
+            f"OpenAI Responses target '{target.name}' returned an error: {str(data['error'])[:300]}"
+        )
+    status = data.get("status")
+    if isinstance(status, str) and status.strip().lower() in _FAILED_STATUSES:
+        raise RuntimeError(
+            f"OpenAI Responses target '{target.name}' finished with status '{status}'."
+        )
 
 
 def _json_response(
@@ -78,10 +98,11 @@ def _json_response(
 ) -> TargetResponse:
     if not isinstance(data, dict):
         raise RuntimeError(f"OpenAI Responses target '{target.name}' returned a non-object body.")
+    _check_responses_status(target, data)
     reply, reasoning = _responses_text_and_reasoning(data.get("output"))
     if not reply:
         raise RuntimeError(
-            f"OpenAI Responses target '{target.name}' returned no output_text content."
+            f"OpenAI Responses target '{target.name}' returned no output_text or refusal content."
         )
     response_id = data.get("id")
     if isinstance(response_id, str) and response_id:
@@ -115,6 +136,7 @@ async def _consume_sse(
     last_usage: dict[str, Any] | None = None
     last_model: str | None = None
     response_id: str | None = None
+    saw_completed = False
 
     async for sse_event, raw_data in _iter_sse_events(resp):
         stripped = raw_data.strip()
@@ -137,7 +159,7 @@ async def _consume_sse(
                 f"OpenAI Responses SSE target '{target.name}' error: {str(data['error'])[:300]}"
             )
         event_type = str(data.get("type") or sse_event or "").strip()
-        if event_type == "response.output_text.delta":
+        if event_type in ("response.output_text.delta", "response.refusal.delta"):
             delta = data.get("delta")
             if isinstance(delta, str):
                 text_chunks.append(delta)
@@ -149,6 +171,16 @@ async def _consume_sse(
             delta = data.get("delta")
             if isinstance(delta, str):
                 reasoning_chunks.append(delta)
+        elif event_type in ("response.failed", "response.incomplete"):
+            response = data.get("response")
+            err = data.get("error")
+            if not err and isinstance(response, dict):
+                err = response.get("error")
+            detail = str(err) if err else ""
+            raise RuntimeError(
+                f"OpenAI Responses SSE target '{target.name}' ended with '{event_type}'"
+                + (f": {detail[:300]}" if detail else "")
+            )
         elif event_type == "response.completed":
             completed = data.get("response")
             if isinstance(completed, dict):
@@ -158,12 +190,19 @@ async def _consume_sse(
                     last_usage = completed["usage"]
                 if completed.get("model"):
                     last_model = str(completed["model"])
+            saw_completed = True
+            break
 
+    if not saw_completed:
+        raise RuntimeError(
+            f"OpenAI Responses SSE target '{target.name}' stream ended without "
+            "response.completed."
+        )
     content = "".join(text_chunks)
     if not content.strip():
         raise RuntimeError(
-            f"OpenAI Responses SSE target '{target.name}' stream ended without "
-            "output_text delta content."
+            f"OpenAI Responses SSE target '{target.name}' completed without "
+            "output_text or refusal delta content."
         )
     if response_id:
         target._response_ids[session_id] = response_id

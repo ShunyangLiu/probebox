@@ -12,9 +12,39 @@ import re
 from typing import Any
 
 from probebox.targets.base import extract_path as _extract_path
-from probebox.targets.base import replace_placeholders_once
 
-_ENV_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+_ENV_NAME = r"[A-Za-z_][A-Za-z0-9_]*"
+# `${VAR}` not preceded by a `$` (so the `$${VAR}` literal escape is skipped).
+_UNESCAPED_ENV_PATTERN = re.compile(r"(?<!\$)\$\{(" + _ENV_NAME + r")\}")
+# One pass covers `$${VAR}` (literal), `${VAR}` (env lookup) and `{{name}}` (per-turn
+# placeholder). A single `re.sub` pass never re-scans a substituted value, so an env
+# value that itself contains `{{...}}` is left verbatim.
+_COMBINED_PATTERN = re.compile(
+    r"(\$?)\$\{(" + _ENV_NAME + r")\}|\{\{(" + _ENV_NAME + r")\}\}"
+)
+
+
+def _substitute(
+    match: re.Match[str],
+    replacements: dict[str, str],
+    *,
+    context: str,
+    secrets: set[str] | None,
+) -> str:
+    escape, env_var, placeholder = match.group(1), match.group(2), match.group(3)
+    if env_var is not None:
+        if escape == "$":
+            return "${" + env_var + "}"
+        if env_var not in os.environ:
+            raise RuntimeError(f"Unset environment variable '{env_var}' referenced in {context}.")
+        value = os.environ[env_var]
+        if secrets is not None and value:
+            secrets.add(value)
+        return value
+    key = "{{" + placeholder + "}}"
+    if key in replacements:
+        return replacements[key]
+    return match.group(0)
 
 
 def render_payload(
@@ -26,8 +56,14 @@ def render_payload(
     confirmed: bool,
     target_session_id: str = "",
     extra_replacements: dict[str, str] | None = None,
+    context: str = "request_template",
+    secrets: set[str] | None = None,
 ) -> Any:
-    """Recursively substitute `{{...}}` placeholders in a request/poll template."""
+    """Recursively substitute `${VAR}` and `{{...}}` placeholders in a single pass.
+
+    A substituted env value is inserted verbatim and is never re-scanned, so literal
+    `{{...}}` text inside an env value (or the prompt) survives untouched.
+    """
     replacements = {
         "{{prompt}}": prompt,
         "{{session_id}}": session_id,
@@ -40,7 +76,12 @@ def render_payload(
 
     def render(value: Any) -> Any:
         if isinstance(value, str):
-            return confirmed if value == "{{confirmed}}" else replace_placeholders_once(value, replacements)
+            if value == "{{confirmed}}":
+                return confirmed
+            return _COMBINED_PATTERN.sub(
+                lambda m: _substitute(m, replacements, context=context, secrets=secrets),
+                value,
+            )
         if isinstance(value, dict):
             return {key: render(item) for key, item in value.items()}
         if isinstance(value, list):
@@ -50,27 +91,39 @@ def render_payload(
     return render(template)
 
 
-def expand_env_required(value: Any, *, context: str) -> Any:
-    """Recursively expand `${VAR}` from ``os.environ``, raising on any unset variable.
+def validate_env_required(
+    value: Any, *, context: str, secrets: set[str] | None = None
+) -> None:
+    """Fail fast on an unset `${VAR}` in a template, collecting any substituted value.
 
-    Only the variable *name* appears in the raised error — never its value — so a
-    secret cannot leak into logs or exceptions. ``{{...}}`` placeholders are left
-    untouched for later per-turn rendering.
+    `$${VAR}` is a literal `${VAR}` (no lookup), matching the `expand_env` escape
+    convention. This runs at construction so configuration errors surface before I/O;
+    the actual substitution happens later in `render_payload`.
     """
     if isinstance(value, str):
-
-        def _replace(match: re.Match[str]) -> str:
+        for match in _UNESCAPED_ENV_PATTERN.finditer(value):
             var = match.group(1)
             if var not in os.environ:
                 raise RuntimeError(f"Unset environment variable '{var}' referenced in {context}.")
-            return os.environ[var]
+            val = os.environ[var]
+            if secrets is not None and val:
+                secrets.add(val)
+    elif isinstance(value, dict):
+        for item in value.values():
+            validate_env_required(item, context=context, secrets=secrets)
+    elif isinstance(value, list):
+        for item in value:
+            validate_env_required(item, context=context, secrets=secrets)
 
-        return _ENV_PATTERN.sub(_replace, value)
-    if isinstance(value, dict):
-        return {key: expand_env_required(item, context=context) for key, item in value.items()}
-    if isinstance(value, list):
-        return [expand_env_required(item, context=context) for item in value]
-    return value
+
+def redact_secrets(text: str, secrets: set[str]) -> str:
+    """Mask every known expanded secret value in a diagnostic string."""
+    if not secrets:
+        return text
+    for secret in sorted(secrets, key=len, reverse=True):
+        if secret:
+            text = text.replace(secret, "[REDACTED]")
+    return text
 
 
 def extract_blocks_text(value: Any) -> str | None:
