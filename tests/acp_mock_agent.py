@@ -5,7 +5,7 @@ Usage: python -u acp_mock_agent.py <log_path> [--bad-version | --bad-jsonrpc]
 Every event is appended to the JSON-lines log so the tests can assert what the agent received
 (session parameters, prompt text, permission answers, cancel notifications). Prompt words select
 the scenario: `permission`, `permission-foreign`, `unknown`, `slow`, `hang`, `crash`, `empty`,
-`truncated`, `huge`, `noisy`, `stop-reading`; anything else streams a reply. A cancelled `slow`
+`truncated`, `huge`, `noisy`, `stop-reading`, `foreign-update`; anything else streams a reply. A cancelled `slow`
 turn is answered with `stopReason: "cancelled"`; a `hang` turn never is.
 """
 
@@ -149,6 +149,21 @@ while True:
         if "noisy" in text:
             child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
             record("descendant", pid=child.pid)
+        if "foreign-update" in text:
+            # Same session, same-shaped payload, but not a `session/update` notification.
+            send(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "session/notice",
+                    "params": {
+                        "sessionId": params.get("sessionId"),
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {"type": "text", "text": "leaked "},
+                        },
+                    },
+                }
+            )
         if "garbage" in text:
             sys.stdout.write("this line is not JSON\n")
             sys.stdout.flush()

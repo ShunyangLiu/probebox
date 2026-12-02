@@ -203,9 +203,11 @@ class ACPTarget(TargetAdapter):
     ) -> None:
         params = message.get("params")
         if "id" not in message:
-            # Only the session in flight contributes text; a cancelled or foreign one cannot.
+            # Only a `session/update` for the session in flight contributes text; a cancelled,
+            # foreign or differently-typed notification cannot.
             if (
-                session_id is not None
+                message.get("method") == "session/update"
+                and session_id is not None
                 and isinstance(params, dict)
                 and params.get("sessionId") == session_id
             ):
