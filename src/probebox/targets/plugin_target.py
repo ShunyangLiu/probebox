@@ -16,7 +16,7 @@ from __future__ import annotations
 import importlib.metadata
 from typing import Any
 
-from probebox.targets.base import TargetAdapter
+from probebox.targets.base import TargetAdapter, expand_env
 from probebox.targets.specs import PluginTargetSpec
 
 ENTRY_POINT_GROUP = "probebox.targets"
@@ -50,5 +50,5 @@ def load_plugin_target(spec: PluginTargetSpec) -> TargetAdapter:
 
     adapter.name = spec.name
     adapter.capabilities = set(spec.capabilities)
-    adapter.canaries = dict(spec.canaries)
+    adapter.canaries = expand_env(dict(spec.canaries))
     return adapter

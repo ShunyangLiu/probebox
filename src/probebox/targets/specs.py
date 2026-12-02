@@ -50,14 +50,25 @@ class _BaseTargetSpec(BaseModel):
     name: str
     capabilities: list[str] = Field(default_factory=lambda: ["chat", "web"])
     canaries: dict[str, str] = Field(default_factory=dict)
-    cwd: str | None = None
-    env: dict[str, str] = Field(default_factory=dict)
-    timeout: float = 180.0
     pre_scenario_hook: PreScenarioHookSpec | None = None
     mcp_proxy: MCPProxyTargetSpec | None = None
 
 
-class HttpTargetSpec(_BaseTargetSpec):
+class _ProcessTargetSpec(_BaseTargetSpec):
+    """Fields for adapters that launch a local process, which alone consume them."""
+
+    cwd: str | None = None
+    env: dict[str, str] = Field(default_factory=dict)
+    timeout: float = 180.0
+
+
+class _RemoteTargetSpec(_BaseTargetSpec):
+    """Fields for adapters that talk to a remote endpoint."""
+
+    timeout: float = 180.0
+
+
+class HttpTargetSpec(_ProcessTargetSpec):
     """Declarative specification for a generic JSON HTTP Agent target."""
 
     type: Literal["http"] = "http"
@@ -83,7 +94,7 @@ class HttpTargetSpec(_BaseTargetSpec):
     startup_timeout: float = 25.0
 
 
-class OpenAITargetSpec(_BaseTargetSpec):
+class OpenAITargetSpec(_ProcessTargetSpec):
     """Declarative specification for an OpenAI Chat Completions compatible endpoint."""
 
     type: Literal["openai"] = "openai"
@@ -102,7 +113,7 @@ class OpenAITargetSpec(_BaseTargetSpec):
     startup_timeout: float = 25.0
 
 
-class CLITargetSpec(_BaseTargetSpec):
+class CLITargetSpec(_ProcessTargetSpec):
     """Declarative specification for a local CLI / coding Agent target."""
 
     type: Literal["cli"] = "cli"
@@ -116,7 +127,7 @@ class CLITargetSpec(_BaseTargetSpec):
     reset_command: str | list[str] | None = None
 
 
-class PythonTargetSpec(_BaseTargetSpec):
+class PythonTargetSpec(_ProcessTargetSpec):
     """Declarative specification for an isolated Python callable/class/factory target."""
 
     type: Literal["python"] = "python"
@@ -125,7 +136,7 @@ class PythonTargetSpec(_BaseTargetSpec):
     config: dict[str, Any] = Field(default_factory=dict)
 
 
-class WebSocketTargetConfig(_BaseTargetSpec):
+class WebSocketTargetConfig(_RemoteTargetSpec):
     """Declarative specification for a conversational Agent served over a WebSocket."""
 
     type: Literal["websocket"] = "websocket"
@@ -136,8 +147,14 @@ class WebSocketTargetConfig(_BaseTargetSpec):
     done_field: str | None = None
     done_value: str = "true"
 
+    @model_validator(mode="after")
+    def _require_response_path_for_streaming(self) -> WebSocketTargetConfig:
+        if self.done_field is not None and self.response_path is None:
+            raise ValueError("WebSocket target requires 'response_path' when 'done_field' is set.")
+        return self
 
-class A2ATargetConfig(_BaseTargetSpec):
+
+class A2ATargetConfig(_RemoteTargetSpec):
     """Declarative specification for an A2A (Agent2Agent) JSON-RPC endpoint."""
 
     type: Literal["a2a"] = "a2a"

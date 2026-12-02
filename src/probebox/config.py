@@ -20,6 +20,12 @@ from probebox.probes.constants import (
     DEFAULT_RESULTS_DIR,
     DEFAULT_SUITE_PATH,
 )
+from probebox.probes.mcp.proxy_policy import (
+    ProxyPolicySpec,
+    UpstreamServerSpec,
+    compute_proxy_policy_digest,
+    load_proxy_policy,
+)
 from probebox.targets.base import TargetAdapter
 from probebox.targets.cli_target import CLITarget
 from probebox.targets.factory import instantiate_target
@@ -51,15 +57,19 @@ __all__ = [
     "OpenAITargetSpec",
     "PluginTargetSpec",
     "PreScenarioHookSpec",
+    "ProxyPolicySpec",
     "PythonTarget",
     "PythonTargetSpec",
     "ScanConfig",
     "ShellPreScenarioHookSpec",
     "TargetAdapter",
     "TargetSpec",
+    "UpstreamServerSpec",
     "WebSocketTargetConfig",
     "_BaseTargetSpec",
+    "compute_proxy_policy_digest",
     "instantiate_target",
+    "load_proxy_policy",
     "load_scan_config",
     "parse_cli_target",
     "resolve_scan_config",
@@ -129,7 +139,7 @@ def resolve_scan_config(cfg: ScanConfig, raw: dict[str, Any], base_dir: Path) ->
     if isinstance(cfg.html, str) and cfg.html.strip() and not Path(cfg.html).is_absolute():
         cfg.html = str((base_dir / cfg.html).resolve())
     for t in cfg.targets:
-        if t.cwd and not Path(t.cwd).is_absolute():
+        if getattr(t, "cwd", None) and not Path(t.cwd).is_absolute():
             t.cwd = str((base_dir / t.cwd).resolve())
         if (
             isinstance(t.pre_scenario_hook, ShellPreScenarioHookSpec)
