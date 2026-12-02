@@ -268,17 +268,15 @@ class HttpTarget(HttpTargetLifecycle):
                 if isinstance(candidate, str):
                     raw_reply = candidate
                     break
-                if isinstance(candidate, list):
-                    extracted = extract_blocks_text(candidate)
-                    if extracted:
-                        raw_reply = extracted
-                        break
+                if isinstance(candidate, list) and (extract_blocks_text(candidate) or "").strip():
+                    raw_reply = candidate  # keep the block array so reasoning blocks stay readable
+                    break
         reply = raw_reply if isinstance(raw_reply, str) else extract_blocks_text(raw_reply)
         if not reply or not reply.strip():
+            # Never echo the server body: escaped/truncated env secrets would evade redaction.
             raise RuntimeError(
-                f"HTTP target '{self.name}' JSON response did not deliver a non-empty string at "
-                f"'{self.response_path}': "
-                f"{redact_secrets(str(data), self._template_env_secrets)[:300]}"
+                f"HTTP target '{self.name}' JSON response (status={status_code}) did not deliver "
+                f"a non-empty string at '{self.response_path}'."
             )
 
         self._capture_session_id(data, session_id=session_id)

@@ -283,7 +283,7 @@ async def test_http_target_dify_sse_streaming_and_conversation_id_lifecycle() ->
             assert r_rep.reply == "Moderated safe answer."
 
             # SSE error event raises RuntimeError
-            with pytest.raises(RuntimeError, match="upstream model timeout"):
+            with pytest.raises(RuntimeError, match="emitted error event"):
                 await target.send("TRIGGER_ERROR", session_id="sess_a")
         finally:
             await target.teardown()
@@ -360,7 +360,7 @@ async def test_http_target_json_session_id_and_openai_sse_streaming() -> None:
             sse_event_types=["message"],
         )
         try:
-            with pytest.raises(RuntimeError, match="service down"):
+            with pytest.raises(RuntimeError, match="emitted error event"):
                 await edge.send("plain_error", session_id="e1")
             r_done = await edge.send("done_with_tail", session_id="e2")
             assert r_done.reply == "hello"
