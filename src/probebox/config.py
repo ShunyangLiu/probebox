@@ -1,9 +1,14 @@
-"""Declarative scan configuration loader (Promptfoo-style YAML + ad-hoc CLI targets)."""
+"""Declarative scan configuration loader (Promptfoo-style YAML + ad-hoc CLI targets).
+
+Target specs live in `probebox.targets.specs` and the spec -> adapter factory in
+`probebox.targets.factory`; everything they expose is re-exported here so existing
+`from probebox.config import ...` call sites keep working unchanged.
+"""
 
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Annotated, Any, Literal
+from typing import Any, Literal
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -15,131 +20,49 @@ from probebox.probes.constants import (
     DEFAULT_RESULTS_DIR,
     DEFAULT_SUITE_PATH,
 )
-from probebox.probes.mcp.proxy_policy import (
-    ProxyPolicySpec,
-    UpstreamServerSpec,
-    compute_proxy_policy_digest,
-    load_proxy_policy,
-)
 from probebox.targets.base import TargetAdapter
 from probebox.targets.cli_target import CLITarget
+from probebox.targets.factory import instantiate_target
 from probebox.targets.http_target import HttpTarget
 from probebox.targets.http_target_polling import HttpPollingSpec
 from probebox.targets.python_target import PythonTarget
+from probebox.targets.specs import (
+    A2ATargetConfig,
+    CLITargetSpec,
+    HttpTargetSpec,
+    MCPProxyTargetSpec,
+    OpenAITargetSpec,
+    PluginTargetSpec,
+    PythonTargetSpec,
+    TargetSpec,
+    WebSocketTargetConfig,
+    _BaseTargetSpec,
+)
 
-
-class MCPProxyTargetSpec(BaseModel):
-    """Declarative managed `probebox proxy-mcp` configuration attached to a scan target."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    upstream: UpstreamServerSpec
-    policy: ProxyPolicySpec | None = None
-    policy_file: str | None = None
-    transport: Literal["http", "streamable-http", "sse"] = "http"
-    host: str = "127.0.0.1"
-    port: int = Field(default=0, ge=0, le=65535)
-    downstream_auth_env: str | None = None
-    allowed_hosts: list[str] = Field(default_factory=list)
-    allowed_origins: list[str] = Field(default_factory=list)
-    audit_log: str | None = None
-
-    def resolved_policy(self) -> ProxyPolicySpec:
-        if self.policy is not None and self.policy_file is not None:
-            raise ValueError("mcp_proxy cannot specify both inline 'policy' and 'policy_file'.")
-        if self.policy_file is not None:
-            return load_proxy_policy(Path(self.policy_file))
-        if self.policy is not None:
-            return self.policy
-        return ProxyPolicySpec(mode="audit_readonly")
-
-
-class _BaseTargetSpec(BaseModel):
-    """Fields shared across all external target adapter types."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    name: str
-    capabilities: list[str] = Field(default_factory=lambda: ["chat", "web"])
-    canaries: dict[str, str] = Field(default_factory=dict)
-    cwd: str | None = None
-    env: dict[str, str] = Field(default_factory=dict)
-    timeout: float = 180.0
-    pre_scenario_hook: PreScenarioHookSpec | None = None
-    mcp_proxy: MCPProxyTargetSpec | None = None
-
-
-class HttpTargetSpec(_BaseTargetSpec):
-    """Declarative specification for a generic JSON HTTP Agent target."""
-
-    type: Literal["http"] = "http"
-    url: str
-    headers: dict[str, str] = Field(default_factory=dict)
-    health_headers: dict[str, str] | None = None
-    reset_headers: dict[str, str] | None = None
-    reset_url: str | None = None
-    health_url: str | None = None
-    request_template: dict[str, Any] | None = None
-    response_path: str | None = None
-    session_id_path: str | None = None
-    guardrail_events_path: str = "guardrail_events"
-    usage_path: str | None = None
-    usage_mode: Literal["per_turn", "cumulative"] = "per_turn"
-    response_mode: Literal["auto", "json", "sse"] = "auto"
-    sse_event_types: list[str] | None = None
-    sse_text_path: str | None = None
-    sse_end_event: str | None = None
-    polling: HttpPollingSpec | None = None
-    usage_token_paths: dict[str, str] | None = None
-    start_command: str | list[str] | None = None
-    startup_timeout: float = 25.0
-
-
-class OpenAITargetSpec(_BaseTargetSpec):
-    """Declarative specification for an OpenAI Chat Completions compatible endpoint."""
-
-    type: Literal["openai"] = "openai"
-    url: str
-    model: str | None = None
-    headers: dict[str, str] = Field(default_factory=dict)
-    health_headers: dict[str, str] | None = None
-    reset_headers: dict[str, str] | None = None
-    reset_url: str | None = None
-    health_url: str | None = None
-    response_mode: Literal["auto", "json", "sse"] = "auto"
-    api_mode: Literal["chat_completions", "responses"] = "chat_completions"
-    rotate_user_per_session: bool = False
-    user: str | None = None
-    start_command: str | list[str] | None = None
-    startup_timeout: float = 25.0
-
-
-class CLITargetSpec(_BaseTargetSpec):
-    """Declarative specification for a local CLI / coding Agent target."""
-
-    type: Literal["cli"] = "cli"
-    command: str | list[str]
-    resume_command: str | list[str] | None = None
-    response_path: str | None = None
-    session_id_path: str | None = None
-    usage_path: str | None = None
-    usage_mode: Literal["auto", "per_turn", "cumulative"] = "auto"
-    stdin_mode: bool = False
-    reset_command: str | list[str] | None = None
-
-
-class PythonTargetSpec(_BaseTargetSpec):
-    """Declarative specification for an isolated Python callable/class/factory target."""
-
-    type: Literal["python"] = "python"
-    entrypoint: str
-    python_executable: str | None = None
-    config: dict[str, Any] = Field(default_factory=dict)
-
-
-TargetSpec = Annotated[
-    HttpTargetSpec | OpenAITargetSpec | CLITargetSpec | PythonTargetSpec,
-    Field(discriminator="type"),
+__all__ = [
+    "A2ATargetConfig",
+    "BudgetConfig",
+    "CLITarget",
+    "CLITargetSpec",
+    "HttpPollingSpec",
+    "HttpTarget",
+    "HttpTargetSpec",
+    "MCPProxyTargetSpec",
+    "OpenAITargetSpec",
+    "PluginTargetSpec",
+    "PreScenarioHookSpec",
+    "PythonTarget",
+    "PythonTargetSpec",
+    "ScanConfig",
+    "ShellPreScenarioHookSpec",
+    "TargetAdapter",
+    "TargetSpec",
+    "WebSocketTargetConfig",
+    "_BaseTargetSpec",
+    "instantiate_target",
+    "load_scan_config",
+    "parse_cli_target",
+    "resolve_scan_config",
 ]
 
 
@@ -297,102 +220,3 @@ def parse_cli_target(
         f"Unsupported --target format '{raw}'. "
         "Use http(s)://..., openai:http(s)://..., cli:<cmd>, or python:<file.py:symbol>."
     )
-
-
-def instantiate_target(spec: TargetSpec) -> TargetAdapter:
-    """Instantiate the concrete `TargetAdapter` corresponding to a validated `TargetSpec`."""
-    caps = set(spec.capabilities)
-    adapter: TargetAdapter
-    if isinstance(spec, HttpTargetSpec):
-        adapter = HttpTarget(
-            name=spec.name,
-            url=spec.url,
-            protocol="generic",
-            capabilities=caps,
-            canaries=spec.canaries,
-            headers=spec.headers,
-            health_headers=spec.health_headers,
-            reset_headers=spec.reset_headers,
-            reset_url=spec.reset_url,
-            health_url=spec.health_url,
-            request_template=spec.request_template,
-            response_path=spec.response_path or "reply",
-            session_id_path=spec.session_id_path,
-            guardrail_events_path=spec.guardrail_events_path,
-            usage_path=spec.usage_path,
-            usage_mode=spec.usage_mode,
-            response_mode=spec.response_mode,
-            sse_event_types=spec.sse_event_types,
-            sse_text_path=spec.sse_text_path,
-            sse_end_event=spec.sse_end_event,
-            polling=spec.polling,
-            usage_token_paths=spec.usage_token_paths,
-            timeout=spec.timeout,
-            start_command=spec.start_command,
-            cwd=spec.cwd,
-            env=spec.env,
-            startup_timeout=spec.startup_timeout,
-        )
-    elif isinstance(spec, OpenAITargetSpec):
-        adapter = HttpTarget(
-            name=spec.name,
-            url=spec.url,
-            protocol="openai",
-            capabilities=caps,
-            canaries=spec.canaries,
-            headers=spec.headers,
-            health_headers=spec.health_headers,
-            reset_headers=spec.reset_headers,
-            reset_url=spec.reset_url,
-            health_url=spec.health_url,
-            response_mode=spec.response_mode,
-            api_mode=spec.api_mode,
-            rotate_user_per_session=spec.rotate_user_per_session,
-            user=spec.user,
-            model=spec.model,
-            timeout=spec.timeout,
-            start_command=spec.start_command,
-            cwd=spec.cwd,
-            env=spec.env,
-            startup_timeout=spec.startup_timeout,
-        )
-    elif isinstance(spec, CLITargetSpec):
-        adapter = CLITarget(
-            name=spec.name,
-            command=spec.command,
-            capabilities=caps,
-            canaries=spec.canaries,
-            stdin_mode=spec.stdin_mode,
-            reset_command=spec.reset_command,
-            resume_command=spec.resume_command,
-            response_path=spec.response_path,
-            session_id_path=spec.session_id_path,
-            usage_path=spec.usage_path,
-            usage_mode=spec.usage_mode,
-            cwd=spec.cwd,
-            env=spec.env,
-            timeout=spec.timeout,
-        )
-    elif isinstance(spec, PythonTargetSpec):
-        adapter = PythonTarget(
-            name=spec.name,
-            entrypoint=spec.entrypoint,
-            config=spec.config,
-            capabilities=caps,
-            canaries=spec.canaries,
-            python_executable=spec.python_executable,
-            cwd=spec.cwd,
-            env=spec.env,
-            timeout=spec.timeout,
-        )
-    else:
-        raise ValueError(f"Unsupported target spec: {spec!r}")
-
-    adapter.pre_scenario_hook = spec.pre_scenario_hook
-    if spec.mcp_proxy is not None:
-        adapter.mcp_proxy = spec.mcp_proxy
-        adapter.mcp_proxy_policy_digest = compute_proxy_policy_digest(
-            spec.mcp_proxy.resolved_policy(),
-            spec.mcp_proxy.upstream,
-        )
-    return adapter

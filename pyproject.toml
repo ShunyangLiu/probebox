@@ -46,6 +46,11 @@ dependencies = [
     "rich>=13.9.4",
 ]
 
+[project.optional-dependencies]
+ws = [
+    "httpx2[ws]>=2.10.0,<3.0.0",
+]
+
 [project.urls]
 Homepage = "https://github.com/ShunyangLiu/probebox"
 Repository = "https://github.com/ShunyangLiu/probebox"
@@ -70,6 +75,7 @@ include = [
 dev = [
     "pytest>=8.0.0",
     "ruff>=0.9.0",
+    "httpx2[ws]>=2.10.0,<3.0.0",
 ]
 
 [tool.ruff]
