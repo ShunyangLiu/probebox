@@ -265,13 +265,38 @@ class _A2AHandler(BaseHTTPRequestHandler):
                     {
                         "jsonrpc": "2.0",
                         "id": request_id,
+                        # No `contextId`: a wrongly honoured Message above cannot be masked here.
                         "result": {
-                            **task,
                             "kind": "status-update",
+                            "id": "s1",
                             "status": {"state": "completed"},
                             "final": True,
                         },
                     },
+                ]
+            )
+            return
+        def _ev(result: dict[str, Any]) -> dict[str, Any]:
+            return {"jsonrpc": "2.0", "id": request_id, "result": result}
+
+        if text == "stream-artifact-then-compat-status":
+            # An artifact update, then a kindless Task completion that carries no artifacts.
+            self._sse(
+                [
+                    _ev({**task, "kind": "artifact-update",
+                         "artifact": {"artifactId": "a1", "parts": [{"kind": "text", "text": "done"}]}}),
+                    _ev({"id": "s1", "contextId": context_id, "status": {"state": "completed"}}),
+                ]
+            )
+            return
+        if text == "stream-parts-then-malformed-message":
+            # A kindless Message fragment, a Message without `parts`, then a Task failure.
+            self._sse(
+                [
+                    _ev({"id": "s1", "contextId": context_id,
+                         "parts": [{"kind": "text", "text": "fragment"}]}),
+                    _ev({"kind": "message", "role": "agent", "contextId": context_id}),
+                    _ev({**task, "status": {"state": "failed"}}),
                 ]
             )
             return
