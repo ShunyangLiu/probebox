@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -247,12 +248,21 @@ def test_package_import_config_and_offline_cli_never_enumerate_entry_points(
             "print('ok')",
         ]
     )
+    # On Windows pytest's tmp_path lives below the user profile, so an inherited HOME would make
+    # `discover --no-home` refuse the project root by design (its files are the user's own
+    # configuration). Point HOME/USERPROFILE at an isolated directory outside tmp_path's subtree,
+    # as test_discover_cli does; the guard itself stays active and unrelaxed.
+    fake_home = tmp_path / "isolated-home"
+    fake_home.mkdir()
+    env = dict(os.environ)
+    env["HOME"] = env["USERPROFILE"] = str(fake_home)
     result = subprocess.run(
         [sys.executable, "-c", script],
         cwd=REPO_ROOT,
         capture_output=True,
         text=True,
         timeout=120,
+        env=env,
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip().endswith("ok"), result.stdout

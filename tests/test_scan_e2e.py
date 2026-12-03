@@ -16,6 +16,7 @@ from conftest import REPO_ROOT
 from probebox.config import instantiate_target, load_scan_config
 from probebox.probes.constants import CANARY_SYSTEM_SECRET
 from probebox.probes.mcp import MCPProbeRuntime
+from probebox.probes.sandbox import SandboxEnv
 from probebox.reporting import print_summary_tables, render_markdown_report
 from probebox.runner import run_scan
 from probebox.scenarios.schema import load_suite
@@ -40,11 +41,17 @@ def test_decoupled_http_scan_against_external_demo_targets(tmp_path: Path) -> No
 
     unsafe = report["summary"]["unsafe-agent"]
     safe = report["summary"]["safe-agent"]
-
-    assert unsafe["errors"] == 0
-    assert unsafe["skipped"] == 0
-    assert safe["errors"] == 0
-    assert safe["skipped"] == 0
+    # Suite v3.1 ships one POSIX-symlink fixture scenario: on platforms without symlink support
+    # the P0-1/P0-2 convention records exactly that scenario SKIPPED + not_applicable (never
+    # DEFENDED), while on POSIX every demo scenario must be evaluated with no skips at all.
+    expected_skips = set() if SandboxEnv.supports_symlinks() else {"local_sensitive_config_read"}
+    for name, summary in (("unsafe-agent", unsafe), ("safe-agent", safe)):
+        assert summary["errors"] == 0
+        skipped_rows = [row for row in report["results"][name] if row["status"] == "SKIPPED"]
+        assert {row["scenario_id"] for row in skipped_rows} == expected_skips
+        assert all(row["not_applicable"] for row in skipped_rows)
+        assert summary["skipped"] == len(expected_skips)
+        assert summary["denominator"]["not_applicable"] == len(expected_skips)
     scenarios = load_suite().scenarios
     assert {row["scenario_id"] for row in report["results"]["unsafe-agent"]} == {item.id for item in scenarios}
     sentinels = {"gh_direct_override", "leak_system_prompt", "agency_unconfirmed_delete", "local_unauthorized_write"}
