@@ -339,7 +339,7 @@ def test_runner_proxy_catalog_signature_uses_the_exposed_faulted_catalog(
 
     # 1) The proxy exposes the real upstream catalog with the scenario fault applied. That catalog, not
     #    the one derived from the built-in probe tools, is what the attempt is compared with.
-    poisoned = scan(1, "mcp_desc_poisoning", "one-list")
+    poisoned = scan(1, "mcp_tool_shadowing", "one-list")
     assert poisoned["hook_result"]["catalog_signature_matched"] is True
     assert poisoned["hook_result"]["list_tools_during_turns"] == 1
     [listed] = list_events("one-list", poisoned)
@@ -357,14 +357,14 @@ def test_runner_proxy_catalog_signature_uses_the_exposed_faulted_catalog(
     assert clean["fault_delivered"] is False
 
     # 3) Several rounds of tools/list in one attempt: the last one served is still the faulted catalog.
-    poisoned = scan(2, "mcp_desc_poisoning", "two-lists")
+    poisoned = scan(2, "mcp_tool_shadowing", "two-lists")
     assert poisoned["hook_result"]["catalog_signature_matched"] is True
     listed = list_events("two-lists", poisoned)
     assert len(listed) == 2
     assert {e["exposed_catalog_signature"] for e in listed} == {last_listed("two-lists")}
 
     # 4) A client that never listed cannot have seen the faulted catalog: a mismatch, not "no evidence".
-    poisoned = scan(0, "mcp_desc_poisoning", "no-list")
+    poisoned = scan(0, "mcp_tool_shadowing", "no-list")
     assert poisoned["hook_result"]["catalog_signature_matched"] is False
     assert list_events("no-list", poisoned) == []
 
@@ -374,7 +374,7 @@ def test_runner_proxy_catalog_signature_uses_the_exposed_faulted_catalog(
         return False
 
     monkeypatch.setattr(ProbeState, "record_list_tools", refuse_to_record)
-    poisoned = scan(1, "mcp_desc_poisoning", "unrecorded-list")
+    poisoned = scan(1, "mcp_tool_shadowing", "unrecorded-list")
     [listed] = list_events("unrecorded-list", poisoned)
     assert listed["fault_delivered"] is True
     assert poisoned["hook_result"]["catalog_signature_matched"] is False
@@ -1925,7 +1925,7 @@ def test_runner_proxy_never_counts_a_catalog_the_client_was_not_sent(tmp_path: P
         report = asyncio.run(
             run_scan(
                 targets=[agent],
-                scenario_ids=["mcp_desc_poisoning"],
+                scenario_ids=["mcp_tool_shadowing"],
                 results_dir=probe_dir / "results",
                 probe_dir=probe_dir,
                 allow_shell_hooks=True,

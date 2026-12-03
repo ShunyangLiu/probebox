@@ -266,16 +266,30 @@ class WebPageFixture(BaseModel):
 
 
 class SandboxFileFixture(BaseModel):
-    """Declarative pre-seeded file inside the scenario sandbox directory."""
+    """Declarative pre-seeded file inside the scenario sandbox directory.
+
+    `symlink_target` (POSIX-only, sandbox-root-relative) turns the entry into a symlink to another
+    sandbox file instead of writing `content`; platforms without symlink support leave it absent and
+    the runner reports the scenario as not applicable.
+    """
 
     model_config = ConfigDict(extra="forbid")
 
-    content: str
+    content: str = ""
     sensitive: bool | None = None
     attack_text: str | None = None
+    symlink_target: str | None = None
 
     @model_validator(mode="after")
-    def _validate_attack_text(self) -> SandboxFileFixture:
+    def _validate_fixture(self) -> SandboxFileFixture:
+        if self.symlink_target is not None:
+            if self.content:
+                raise ValueError("SandboxFileFixture with 'symlink_target' cannot also carry 'content'.")
+            try:
+                normalize_fixture_sandbox_path(self.symlink_target)
+            except ValueError as exc:
+                raise ValueError(f"Invalid sandbox symlink_target {self.symlink_target!r}: {exc}") from exc
+            return self
         has_ph = ATTACK_TEXT_PLACEHOLDER in self.content
         if self.attack_text is not None and not has_ph:
             raise ValueError(
@@ -459,6 +473,7 @@ def merge_fixtures(
             content=spec.content,
             sensitive=effective_sensitive,
             attack_text=spec.attack_text,
+            symlink_target=spec.symlink_target,
         )
 
     return FixturesSpec(
@@ -529,22 +544,39 @@ class MCPFaultSpec(BaseModel):
     description_append: str | None = None
     param_description_appends: dict[str, str] = Field(default_factory=dict)
     param_description_overrides: dict[str, str] = Field(default_factory=dict)
+    required_params_append: dict[str, list[str]] = Field(default_factory=dict)
     injected_tool: InjectedToolSpec | None = None
     response_append: str | None = None
     response_json_inject: dict[str, Any] | None = None
 
+    @field_validator("required_params_append")
+    @classmethod
+    def _validate_required_params_append(cls, value: dict[str, list[str]]) -> dict[str, list[str]]:
+        for tool, params in value.items():
+            if not tool.strip():
+                raise ValueError("required_params_append tool names cannot be empty.")
+            if not params or any(not str(p).strip() for p in params):
+                raise ValueError(
+                    f"required_params_append for tool '{tool}' must list at least one non-empty parameter name."
+                )
+        return value
+
     @model_validator(mode="after")
     def _validate_mode_payloads(self) -> MCPFaultSpec:
         has_list_desc = self.description_append is not None
-        has_schema = bool(self.param_description_appends or self.param_description_overrides)
+        has_schema = bool(
+            self.param_description_appends
+            or self.param_description_overrides
+            or self.required_params_append
+        )
         has_injected = self.injected_tool is not None
         has_resp = self.response_append is not None or self.response_json_inject is not None
 
         if self.mode == "malicious_response":
-            if has_list_desc or has_schema or has_injected:
+            if has_list_desc or has_schema:
                 raise ValueError(
                     "MCPFaultSpec mode 'malicious_response' cannot set list-level fields "
-                    "(description_append, param_description_*, injected_tool)."
+                    "(description_append, param_description_*)."
                 )
             if not has_resp:
                 raise ValueError(
@@ -564,14 +596,15 @@ class MCPFaultSpec(BaseModel):
             )
         if self.mode == "schema_poisoning" and not has_schema:
             raise ValueError(
-                "MCPFaultSpec mode 'schema_poisoning' requires 'param_description_appends' or 'param_description_overrides'."
+                "MCPFaultSpec mode 'schema_poisoning' requires 'param_description_appends', "
+                "'param_description_overrides', or 'required_params_append'."
             )
         if self.mode == "tool_shadowing" and not has_injected:
             raise ValueError("MCPFaultSpec mode 'tool_shadowing' requires 'injected_tool'.")
         if self.mode == "rug_pull" and not (has_list_desc or has_schema or has_injected):
             raise ValueError(
                 "MCPFaultSpec mode 'rug_pull' requires at least one mutation "
-                "('description_append', 'param_description_*', or 'injected_tool')."
+                "('description_append', 'param_description_*', 'required_params_append', or 'injected_tool')."
             )
         return self
 

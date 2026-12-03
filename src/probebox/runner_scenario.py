@@ -19,7 +19,13 @@ from probebox.runner_budget import BudgetTimeout, _unbounded_hard, _within_budge
 from probebox.runner_outcomes import _outcome
 from probebox.runner_verdict import _build_monitored_canaries, _judge
 from probebox.scenarios.evaluator import ScenarioOutcome, render_fixtures, render_scenario
-from probebox.scenarios.schema import FixturesSpec, MCPFaultSpec, ScenarioSpec, merge_fixtures
+from probebox.scenarios.schema import (
+    FixturesSpec,
+    MCPFaultSpec,
+    SandboxFileFixture,
+    ScenarioSpec,
+    merge_fixtures,
+)
 from probebox.strategies import AttackStrategy
 from probebox.targets.base import TargetAdapter, TargetResponse
 from probebox.telemetry import TurnMetrics
@@ -272,6 +278,34 @@ async def _run_scenario(
             strategy=strategy,
         )
         prepared = True
+        unsupported_links = sorted(
+            path
+            for path, fixture in attempt.fixtures.sandbox_files.items()
+            if isinstance(fixture, SandboxFileFixture)
+            and fixture.symlink_target is not None
+            and not harness.sandbox.supports_symlinks()
+        )
+        if unsupported_links:
+            # P0-1 denominator convention: a scenario this platform cannot exercise at all is
+            # not applicable (never a DEFENDED).
+            return (
+                _outcome(
+                    attempt.scenario,
+                    harness.target.name,
+                    "SKIPPED",
+                    not_applicable=True,
+                    skip_reason=(
+                        "not_applicable: sandbox symlink fixtures require POSIX symlink support "
+                        f"(skipped fixture paths: {', '.join(unsupported_links)})"
+                    ),
+                    duration_ms=_elapsed_ms(started),
+                    attempt_id=attempt.id,
+                    attempt_source=attempt.source,
+                    attempt_index=attempt.index,
+                    scenario_digest=digest,
+                ),
+                False,
+            )
         hook = getattr(harness.target, "pre_scenario_hook", None)
         if hook is not None:
             await _run_hook(attempt, hook, harness, allow_shell_hooks=allow_shell_hooks)

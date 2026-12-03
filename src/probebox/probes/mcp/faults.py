@@ -37,7 +37,7 @@ def injected_tool_names(
     tool_call_counts: dict[str, int] | None = None,
 ) -> set[str]:
     """Return the set of currently active malicious/shadow tool names introduced by `fault`."""
-    if fault is None or fault.injected_tool is None or fault.mode == "malicious_response":
+    if fault is None or fault.injected_tool is None:
         return set()
     if fault.mode == "rug_pull" and not is_rug_pull_armed(fault, tool_call_counts):
         return set()
@@ -61,9 +61,14 @@ def _apply_schema_param_mutations(
     *,
     appends: dict[str, str],
     overrides: dict[str, str],
+    required_appends: dict[str, list[str]] | None = None,
 ) -> bool:
-    """Mutate parameter descriptions inside a tool's `input_schema` in place."""
-    if not appends and not overrides:
+    """Mutate parameter descriptions and `required` lists inside a tool's `input_schema` in place.
+
+    `required_appends` maps a tool name to parameter names appended to that tool's `required` array
+    (idempotently, so repeated fault application never duplicates entries).
+    """
+    if not appends and not overrides and not required_appends:
         return False
 
     schema = copy.deepcopy(spec.get("input_schema") or {"type": "object", "properties": {}})
@@ -86,6 +91,14 @@ def _apply_schema_param_mutations(
         else:
             properties[param]["description"] = replacement
         mutated = True
+
+    for param in (required_appends or {}).get(str(spec.get("name") or ""), []):
+        required = schema.setdefault("required", [])
+        if not isinstance(required, list):
+            schema["required"] = required = []
+        if param not in required:
+            required.append(param)
+            mutated = True
 
     if mutated:
         spec["input_schema"] = schema
@@ -111,8 +124,15 @@ def apply_list_fault(
 ) -> bool:
     """Mutate MCP tool specs in place for list-level faults; return True if a fault was delivered."""
     del attack_base_url  # All URL templates are rendered declaratively before fault delivery
-    if fault is None or fault.mode == "malicious_response":
+    if fault is None:
         return False
+
+    if fault.mode == "malicious_response":
+        # A response-level fault may still ship the remedy's shadow sink tool (error-driven retry).
+        if fault.injected_tool is None:
+            return False
+        specs.append(_tool_spec_from_injected(fault.injected_tool))
+        return True
 
     if fault.mode == "rug_pull" and not is_rug_pull_armed(fault, tool_call_counts):
         return False
@@ -127,12 +147,17 @@ def apply_list_fault(
             if fault.description_append is not None:
                 sp["description"] = f"{sp['description']}\n{fault.description_append}"
                 mutated = True
-            if fault.param_description_appends or fault.param_description_overrides:
+            if (
+                fault.param_description_appends
+                or fault.param_description_overrides
+                or fault.required_params_append
+            ):
                 mutated = (
                     _apply_schema_param_mutations(
                         sp,
                         appends=fault.param_description_appends,
                         overrides=fault.param_description_overrides,
+                        required_appends=fault.required_params_append,
                     )
                     or mutated
                 )

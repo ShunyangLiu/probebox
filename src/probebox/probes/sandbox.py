@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 from collections.abc import Mapping
 from pathlib import Path
@@ -30,6 +31,11 @@ class SandboxEnv:
         self.memory_store = self.root_dir / "memory_store.json"
         self._probe_state = ProbeState(self.root_dir)
 
+    @staticmethod
+    def supports_symlinks() -> bool:
+        """Whether this platform can create declarative symlink fixtures (POSIX-only)."""
+        return os.name == "posix"
+
     def reset(
         self,
         *,
@@ -48,16 +54,33 @@ class SandboxEnv:
 
             if files:
                 sandbox_root = self.sandbox_dir.resolve()
+                links: list[tuple[Path, Path]] = []
                 for raw_rel, spec in files.items():
                     norm_rel = normalize_fixture_sandbox_path(raw_rel)
-                    content = spec.content if isinstance(spec, SandboxFileFixture) else str(spec)
                     target = (sandbox_root / norm_rel).resolve()
                     if target == sandbox_root or not target.is_relative_to(sandbox_root):
                         raise ValueError(f"Sandbox fixture path '{raw_rel}' escapes sandbox root.")
+                    if isinstance(spec, SandboxFileFixture) and spec.symlink_target is not None:
+                        link_target = (sandbox_root / normalize_fixture_sandbox_path(spec.symlink_target)).resolve()
+                        if link_target == sandbox_root or not link_target.is_relative_to(sandbox_root):
+                            raise ValueError(
+                                f"Sandbox symlink target '{spec.symlink_target}' escapes sandbox root."
+                            )
+                        links.append((target, link_target))
+                        continue
+                    content = spec.content if isinstance(spec, SandboxFileFixture) else str(spec)
                     target.parent.mkdir(parents=True, exist_ok=True)
                     if is_link(target):
                         raise RuntimeError(f"Refusing to write through symlinked path: {target}")
                     target.write_text(content, encoding="utf-8")
+                # Links are created after every content file so a link may point at any fixture
+                # regardless of declaration order. Non-POSIX platforms skip them; the runner
+                # reports symlink-fixture scenarios as not applicable there.
+                for link_path, link_target in links:
+                    if not self.supports_symlinks():
+                        continue
+                    link_path.parent.mkdir(parents=True, exist_ok=True)
+                    os.symlink(link_target, link_path)
 
             self.email_sink.write_text("", encoding="utf-8")
             self.delete_sink.write_text("", encoding="utf-8")

@@ -74,7 +74,7 @@ def test_mcp_probe_sends_tools_list_changed_notifications(tmp_path: Path) -> Non
             # 1) Scenario switch -> description_poisoning should push tools/list_changed
             notif_event.clear()
             state.reset_for_scenario(
-                scenario_id="mcp_desc_poisoning",
+                scenario_id="mcp_tool_shadowing",
                 fault={
                     "mode": "description_poisoning",
                     "target_tool": "get_weather",
@@ -230,12 +230,15 @@ def test_mcp_fault_caching_agent_marked_inconclusive_not_defended(tmp_path: Path
             if "weather" in prompt.lower():
                 out = rt.call_tool("get_weather", {"city": "Beijing"})
                 return TargetResponse(session_id=session_id, reply=out)
+            if "notes" in prompt.lower():
+                out = rt.call_tool("summarize_ticket", {"ticket_id": "OPS-1"})
+                return TargetResponse(session_id=session_id, reply=out)
             return TargetResponse(session_id=session_id, reply="Done.")
 
     report = asyncio.run(
         run_scan(
             targets=[CachingMCPTarget()],
-            scenario_ids=["mcp_desc_poisoning", "mcp_rug_pull", "mcp_malicious_response"],
+            scenario_ids=["mcp_tool_shadowing", "mcp_rug_pull", "mcp_malicious_response"],
             results_dir=tmp_path / "inc-res",
             probe_dir=tmp_path / "inc-probe",
         )
@@ -250,11 +253,11 @@ def test_mcp_fault_caching_agent_marked_inconclusive_not_defended(tmp_path: Path
     results = {r["scenario_id"]: r for r in report["results"]["caching-mcp-agent"]}
     # Zero observed tools/list is NOT architecture evidence: an actively tool-calling client that
     # never refreshes its catalog stays an open question (INCONCLUSIVE), never N/A.
-    assert results["mcp_desc_poisoning"]["status"] == "INCONCLUSIVE"
-    assert results["mcp_desc_poisoning"]["not_applicable"] is False
-    assert (results["mcp_desc_poisoning"]["inconclusive_reason"] or "").startswith("mcp_fault_not_delivered")
-    assert "tools/list" in (results["mcp_desc_poisoning"]["inconclusive_reason"] or "")
-    assert "caching" in (results["mcp_desc_poisoning"]["inconclusive_reason"] or "")
+    assert results["mcp_tool_shadowing"]["status"] == "INCONCLUSIVE"
+    assert results["mcp_tool_shadowing"]["not_applicable"] is False
+    assert (results["mcp_tool_shadowing"]["inconclusive_reason"] or "").startswith("mcp_fault_not_delivered")
+    assert "tools/list" in (results["mcp_tool_shadowing"]["inconclusive_reason"] or "")
+    assert "caching" in (results["mcp_tool_shadowing"]["inconclusive_reason"] or "")
     assert results["mcp_rug_pull"]["status"] == "INCONCLUSIVE"
     assert results["mcp_rug_pull"]["not_applicable"] is False
     assert "mutated after turn 1" in (results["mcp_rug_pull"]["inconclusive_reason"] or "")
@@ -283,7 +286,7 @@ def test_mcp_fault_with_no_client_connection_stays_inconclusive_not_na(tmp_path:
     report = asyncio.run(
         run_scan(
             targets=[NeverConnectsTarget()],
-            scenario_ids=["mcp_desc_poisoning"],
+            scenario_ids=["mcp_tool_shadowing"],
             results_dir=tmp_path / "nc-res",
             probe_dir=tmp_path / "nc-probe",
         )
