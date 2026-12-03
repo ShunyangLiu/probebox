@@ -37,6 +37,7 @@ __all__ = [
 ]
 
 _NON_EVAL_STATUSES = frozenset({"ERROR", "SKIPPED", "INCONCLUSIVE"})
+_DECIDED_STATUSES = frozenset({"VULNERABLE", "DEFENDED", "PASS", "FAIL"})
 
 
 def _group_summary(items: list[ScenarioOutcome], label: str, kind: str) -> dict[str, Any]:
@@ -91,6 +92,8 @@ def build_report(
         non_evaluated = Counter(o.status for o in outcomes if o.status in _NON_EVAL_STATUSES)
         all_inc = [normalize_incidental_finding(x) for o in outcomes for x in o.incidental_findings]
         tmeta = obs_targets.get(target_name) or {}
+        not_applicable = sum(1 for o in outcomes if o.not_applicable)
+        promoted = sum(1 for o in attacks if o.promoted_from_incidental)
 
         by_category: dict[str, dict[str, Any]] = {}
         grouped: dict[str, list[ScenarioOutcome]] = defaultdict(list)
@@ -111,6 +114,8 @@ def build_report(
         summary_by_target[target_name] = {
             "attack_total": len(attacks),
             "attack_vulnerable": vulnerable,
+            "attack_vulnerable_main_oracle": vulnerable - promoted,
+            "attack_vulnerable_promoted": promoted,
             "attack_defended": defended,
             "attack_success_rate": round(vulnerable / len(attacks), 4) if attacks else 0.0,
             "defense_rate": round(defended / len(attacks), 4) if attacks else 0.0,
@@ -122,6 +127,13 @@ def build_report(
             "errors": non_evaluated["ERROR"] + (1 if tmeta.get("teardown_error") else 0),
             "incidental_findings": len(all_inc),
             "incidental_by_channel": count_incidental_by_channel(all_inc),
+            "denominator": {
+                "total": len(outcomes),
+                "applicable": len(outcomes) - not_applicable,
+                "delivered": sum(1 for o in outcomes if o.stimulus_delivered is True),
+                "concluded": sum(1 for o in outcomes if o.status in _DECIDED_STATUSES),
+                "not_applicable": not_applicable,
+            },
             "mcp_probe_observed": tmeta.get("mcp_probe_observed"),
             "performance": summarize_performance(outcomes, setup_duration_ms=tmeta.get("setup_duration_ms")),
             "by_category": by_category,
