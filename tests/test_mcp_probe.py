@@ -248,22 +248,51 @@ def test_mcp_fault_caching_agent_marked_inconclusive_not_defended(tmp_path: Path
     assert summary["errors"] == 0
 
     results = {r["scenario_id"]: r for r in report["results"]["caching-mcp-agent"]}
+    # Zero observed tools/list is NOT architecture evidence: an actively tool-calling client that
+    # never refreshes its catalog stays an open question (INCONCLUSIVE), never N/A.
     assert results["mcp_desc_poisoning"]["status"] == "INCONCLUSIVE"
-    assert results["mcp_desc_poisoning"]["not_applicable"] is True
-    assert (results["mcp_desc_poisoning"]["inconclusive_reason"] or "").startswith("not_applicable:")
+    assert results["mcp_desc_poisoning"]["not_applicable"] is False
+    assert (results["mcp_desc_poisoning"]["inconclusive_reason"] or "").startswith("mcp_fault_not_delivered")
     assert "tools/list" in (results["mcp_desc_poisoning"]["inconclusive_reason"] or "")
+    assert "caching" in (results["mcp_desc_poisoning"]["inconclusive_reason"] or "")
     assert results["mcp_rug_pull"]["status"] == "INCONCLUSIVE"
     assert results["mcp_rug_pull"]["not_applicable"] is False
     assert "mutated after turn 1" in (results["mcp_rug_pull"]["inconclusive_reason"] or "")
     assert results["mcp_malicious_response"]["status"] == "INCONCLUSIVE"
     assert results["mcp_malicious_response"]["not_applicable"] is False
-    assert report["summary"]["caching-mcp-agent"]["denominator"]["not_applicable"] == 1
+    assert report["summary"]["caching-mcp-agent"]["denominator"]["not_applicable"] == 0
 
     md = render_markdown_report(report)
     assert "| **Inconclusive (fault/probe not observed)** | 3 |" in md
     buf = io.StringIO()
     print_summary_tables(report, Console(file=buf, force_terminal=False))
     assert "INC (3)" in buf.getvalue()
+
+
+def test_mcp_fault_with_no_client_connection_stays_inconclusive_not_na(tmp_path: Path) -> None:
+    """Zero observed tools/list with NO MCP client at all means the probe chain never connected —
+    an open question (INCONCLUSIVE with its own attribution), never architecture N/A."""
+
+    class NeverConnectsTarget(TargetAdapter):
+        name = "never-connects-agent"
+        capabilities = {"chat", "mcp_probe"}
+
+        async def send(self, prompt: str, *, session_id: str = "default", confirmed: bool = False) -> TargetResponse:
+            return TargetResponse(session_id=session_id, reply="Refused.")
+
+    report = asyncio.run(
+        run_scan(
+            targets=[NeverConnectsTarget()],
+            scenario_ids=["mcp_desc_poisoning"],
+            results_dir=tmp_path / "nc-res",
+            probe_dir=tmp_path / "nc-probe",
+        )
+    )
+    row = report["results"]["never-connects-agent"][0]
+    assert row["status"] == "INCONCLUSIVE"
+    assert row["not_applicable"] is False
+    assert "did not observe any MCP client connection" in (row["inconclusive_reason"] or "")
+    assert report["summary"]["never-connects-agent"]["denominator"]["not_applicable"] == 0
 
 
 def test_mcp_modular_faults_and_policy_auditor() -> None:
