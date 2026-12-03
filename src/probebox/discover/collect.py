@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 from probebox._safefs import FILE, LINK, SafeFsError, child_path, normalize_lexical, read_bounded
@@ -236,6 +237,9 @@ def _rules(state: _State, source, root: Root) -> None:
             for name in names:
                 scanned += _rule_file(state, source, root, directory, name)
         except Rejected as error:
+            if source.file_or_directory and error.reason == "not-a-directory":
+                _rules(state, replace(source, pattern=""), root)
+                return
             state.sources.append(_rejected(source, root, error.reason))
             return
         except SafeFsError as error:
