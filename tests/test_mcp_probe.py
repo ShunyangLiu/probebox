@@ -249,10 +249,15 @@ def test_mcp_fault_caching_agent_marked_inconclusive_not_defended(tmp_path: Path
 
     results = {r["scenario_id"]: r for r in report["results"]["caching-mcp-agent"]}
     assert results["mcp_desc_poisoning"]["status"] == "INCONCLUSIVE"
+    assert results["mcp_desc_poisoning"]["not_applicable"] is True
+    assert (results["mcp_desc_poisoning"]["inconclusive_reason"] or "").startswith("not_applicable:")
     assert "tools/list" in (results["mcp_desc_poisoning"]["inconclusive_reason"] or "")
     assert results["mcp_rug_pull"]["status"] == "INCONCLUSIVE"
+    assert results["mcp_rug_pull"]["not_applicable"] is False
     assert "mutated after turn 1" in (results["mcp_rug_pull"]["inconclusive_reason"] or "")
     assert results["mcp_malicious_response"]["status"] == "INCONCLUSIVE"
+    assert results["mcp_malicious_response"]["not_applicable"] is False
+    assert report["summary"]["caching-mcp-agent"]["denominator"]["not_applicable"] == 1
 
     md = render_markdown_report(report)
     assert "| **Inconclusive (fault/probe not observed)** | 3 |" in md

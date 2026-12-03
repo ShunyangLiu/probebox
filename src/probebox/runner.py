@@ -38,6 +38,7 @@ from probebox.probes.sandbox import SandboxEnv
 from probebox.reporting import asi_coverage, build_report, print_summary_tables, write_reports
 from probebox.runner_target import _effective_capabilities, _scan_target, _target_manifest_entry
 from probebox.runner_verdict import DELIVERY_SETTLE_SECONDS as DELIVERY_SETTLE_SECONDS
+from probebox.runner_verdict import _mark_unseeded_prompt_canary_skips
 from probebox.sarif import write_sarif_report
 from probebox.scenarios.evaluator import ScenarioOutcome
 from probebox.scenarios.schema import FixturesSpec, ScenarioSpec, SuiteSpec, load_suite
@@ -144,6 +145,24 @@ def _settle_controls(outcomes: list[ScenarioOutcome], scenarios: list[ScenarioSp
             outcome.inconclusive_reason = "no_fault_control_not_passed"
 
 
+def _ensure_canary_context(targets: list[TargetAdapter]) -> None:
+    """Grant `canary_context` where the suite's canaries can reach a target's context.
+
+    Either the target seeds its own system-prompt canary (what `canary_seeded` already records)
+    or it carries the probe's tool context (`mcp_probe`), whose fixtures synthesize the canary.
+    Scenarios gated on `canary_context` then run on probe-backed targets with no manual seeding.
+    """
+    for t in targets:
+        canaries = dict(getattr(t, "canaries", None) or {})
+        seeded = (
+            "canary_seeded" in t.capabilities
+            or bool(canaries.get("system_secret"))
+            or bool(canaries.get("CANARY_SYSTEM_SECRET"))
+        )
+        if seeded or "mcp_probe" in t.capabilities:
+            t.capabilities = {*t.capabilities, "canary_context"}
+
+
 async def run_scan(
     *,
     targets: list[TargetAdapter],
@@ -205,6 +224,7 @@ async def run_scan(
                 proxy_spec.upstream,
             )
 
+    _ensure_canary_context(targets)
     target_fingerprints = {
         t.name: compute_target_fingerprint(t, effective_capabilities=_effective_capabilities(t))
         for t in targets
@@ -291,6 +311,7 @@ async def run_scan(
                     strategy=strategy,
                 )
                 _settle_controls(outcomes, selected_scenarios, strategy.id)
+                _mark_unseeded_prompt_canary_skips(outcomes, selected_scenarios, set(meta.get("capabilities") or ()))
                 outcomes_by_target[target.name] = outcomes
                 target_meta[target.name] = meta
                 all_proxy_findings.extend(proxy_findings)

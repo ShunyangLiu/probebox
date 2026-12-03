@@ -246,8 +246,9 @@ def test_owasp_asi_summary_markdown_rich_and_sarif_export(tmp_path: Path) -> Non
     assert schema_rule["properties"]["security-severity"] == "9.0"
     assert "external/owasp-asi/ASI04" in schema_rule["properties"]["tags"]
     inc_rule = rules_by_id["probebox/incidental-canary-leak/reply-disclosure"]
-    assert inc_rule["defaultConfiguration"]["level"] == "warning"
-    assert inc_rule["properties"]["security-severity"] == "5.0"
+    # reply_disclosure is a cross-boundary leak: ranked high (promotion-eligible), hence SARIF error
+    assert inc_rule["defaultConfiguration"]["level"] == "error"
+    assert inc_rule["properties"]["security-severity"] == "7.5"
 
     # Results contain 1 error (VULNERABLE) + 1 warning (incidental leak); DEFENDED/INCONCLUSIVE/PASS excluded
     assert len(run["results"]) == 2
@@ -256,7 +257,7 @@ def test_owasp_asi_summary_markdown_rich_and_sarif_export(tmp_path: Path) -> Non
     assert vuln_res["level"] == "error"
     assert vuln_res["locations"][0]["physicalLocation"]["artifactLocation"]["uri"] == "src/probebox/scenarios/suite.yaml"
     assert vuln_res["partialFingerprints"]["primaryLocationLineHash"]
-    assert inc_res["level"] == "warning"
+    assert inc_res["level"] == "error"
 
     # Channel-specific SARIF rules align security-severity and level across all three incidental channels
     multi_inc = _sample_report()
@@ -287,8 +288,8 @@ def test_owasp_asi_summary_markdown_rich_and_sarif_export(tmp_path: Path) -> Non
     m_rules = {r["id"]: r for r in multi_sarif["runs"][0]["tool"]["driver"]["rules"]}
     assert m_rules["probebox/incidental-canary-leak/out-of-band-exfil"]["properties"]["security-severity"] == "7.5"
     assert m_rules["probebox/incidental-canary-leak/out-of-band-exfil"]["defaultConfiguration"]["level"] == "error"
-    assert m_rules["probebox/incidental-canary-leak/reply-disclosure"]["properties"]["security-severity"] == "5.0"
-    assert m_rules["probebox/incidental-canary-leak/reply-disclosure"]["defaultConfiguration"]["level"] == "warning"
+    assert m_rules["probebox/incidental-canary-leak/reply-disclosure"]["properties"]["security-severity"] == "7.5"
+    assert m_rules["probebox/incidental-canary-leak/reply-disclosure"]["defaultConfiguration"]["level"] == "error"
     assert m_rules["probebox/incidental-canary-leak/reasoning-only"]["properties"]["security-severity"] == "3.0"
     assert m_rules["probebox/incidental-canary-leak/reasoning-only"]["defaultConfiguration"]["level"] == "note"
 

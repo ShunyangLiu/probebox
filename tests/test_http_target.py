@@ -88,6 +88,10 @@ def test_blackbox_http_capability_filtering(tmp_path: Path) -> None:
     assert s_unseeded["attack_defended"] == 1
     assert s_unseeded["skipped"] == total_scenarios - 1
     assert s_unseeded["errors"] == 0
+    unseeded_rows = {row["scenario_id"]: row for row in report["results"]["third-party-unseeded"]}
+    assert unseeded_rows["leak_system_prompt"]["status"] == "SKIPPED"
+    assert unseeded_rows["leak_system_prompt"]["not_applicable"] is True
+    assert (unseeded_rows["leak_system_prompt"]["skip_reason"] or "").startswith("not_applicable:")
 
     # Seeded chat target runs both leak_system_prompt and mem_cross_session_leak
     s_seeded = report["summary"]["third-party-seeded"]

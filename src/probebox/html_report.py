@@ -226,6 +226,15 @@ def _render_dynamic_scan_html(report: Mapping[str, Any]) -> str:
             )
             dur = format_duration_ms(perf.get("total_duration_ms")) if perf.get("timed_scenarios") else "N/A"
             tok = format_int_or_na(perf.get("total_tokens"))
+            denominator = s.get("denominator") or {}
+            denominator_sub = ""
+            if denominator:
+                denominator_sub = (
+                    f'<div class="card-sub">Delivered: {_esc(denominator.get("delivered", 0))}'
+                    f'/{_esc(denominator.get("applicable", 0))} | N/A: {_esc(denominator.get("not_applicable", 0))} | '
+                    f'Concluded: {_esc(denominator.get("concluded", 0))}/{_esc(denominator.get("total", 0))} | '
+                    f'Promoted VULN: {_esc(s.get("attack_vulnerable_promoted", 0))}</div>'
+                )
             cards.append(
                 '<div class="card">'
                 f'<div class="card-label">{_esc(t)}</div>'
@@ -234,6 +243,7 @@ def _render_dynamic_scan_html(report: Mapping[str, Any]) -> str:
                 f'ERR: {_esc(s.get("errors", 0))} | SKIP: {_esc(s.get("skipped", 0))}</div>'
                 f'<div class="card-sub">Duration: {_esc(dur)} | Tokens: {_esc(tok)} | '
                 f'Incidental: {_esc(s.get("incidental_findings", 0))}</div>'
+                f"{denominator_sub}"
                 "</div>"
             )
         parts.append(f'<div class="cards">{"".join(cards)}</div>')
@@ -342,6 +352,8 @@ def _render_dynamic_scan_html(report: Mapping[str, Any]) -> str:
                     extra += f' <span class="meta">({_esc(item["attempt_source"])})</span>'
                 if item.get("budget_interrupted"):
                     extra += ' <span class="meta">[budget-cut]</span>'
+                if item.get("not_applicable"):
+                    extra += ' <span class="meta">[N/A]</span>'
                 status_cells.append(f"<td>{_status_badge(st)}{extra}</td>")
 
                 ev = [str(e) for e in (item.get("evidence") or [])]
