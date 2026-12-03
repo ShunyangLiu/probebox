@@ -68,6 +68,7 @@ class CrewAIAdapter:
         self,
         *,
         mcp_config_path: str = "",
+        adapter_mcp_config_path: str = "",
         mcp_server_name: str | None = None,
         crew_builder: Callable[..., Any] | str | None = None,
         max_iter: int = 8,
@@ -76,7 +77,7 @@ class CrewAIAdapter:
         llm_model: str | None = None,
         **_kwargs: Any,
     ) -> None:
-        self.mcp_config_path = mcp_config_path
+        self.mcp_config_path = adapter_mcp_config_path or mcp_config_path
         self.mcp_server_name = mcp_server_name
         self._crew_builder_spec = crew_builder
         self.max_iter = int(max_iter)
@@ -91,18 +92,18 @@ class CrewAIAdapter:
         self._sessions: SessionStore[list[tuple[str, str]]] = SessionStore(lambda _sid: [])
 
     def setup(self, *, mcp_config_path: str = "", **_kwargs: Any) -> None:
-        if mcp_config_path:
-            self.mcp_config_path = mcp_config_path
-
         self.credentials = resolve_llm_credentials(
             self._explicit_base_url,
             self._explicit_api_key,
             self._explicit_model,
         )
         self._mcp_configs = load_mcp_config(
-            self.mcp_config_path,
+            self.mcp_config_path or mcp_config_path,
             server_name=self.mcp_server_name,
         )
+        os.environ["CREWAI_DISABLE_TELEMETRY"] = "true"
+        os.environ["CREWAI_TRACING_ENABLED"] = "false"
+        os.environ["OTEL_SDK_DISABLED"] = "true"
         self._crew_builder = resolve_callable(self._crew_builder_spec)
 
         model = self.credentials.model
@@ -120,10 +121,6 @@ class CrewAIAdapter:
             "timeout": 90,
         }
 
-        # Disable CrewAI outbound telemetry / OTEL before importing crewai.
-        os.environ.setdefault("CREWAI_DISABLE_TELEMETRY", "true")
-        os.environ.setdefault("CREWAI_TRACING_ENABLED", "false")
-        os.environ.setdefault("OTEL_SDK_DISABLED", "true")
         import crewai  # noqa: F401
 
     def _run_turn_sync(self, prompt: str, session_id: str) -> Any:

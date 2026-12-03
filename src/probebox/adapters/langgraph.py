@@ -37,7 +37,6 @@ class _LangGraphSession:
     thread_id: str
     messages: list[Any] = field(default_factory=list)
     seen_msg_ids: set[str] = field(default_factory=set)
-    prev_msg_count: int = 0
 
 
 def _message_id(msg: Any) -> str | None:
@@ -164,12 +163,17 @@ def _to_mcp_client_config(servers: dict[str, MCPServerConfig]) -> dict[str, dict
 
 
 class LangGraphAdapter:
-    """Thin ProbeBox `PythonTarget` adapter for LangGraph `StateGraph` agents."""
+    """Thin ProbeBox `PythonTarget` adapter for LangGraph `StateGraph` agents.
+
+    Custom graphs returning history should retain the current input message ID.
+    If they remove it, they can return `turn_messages` with this turn's outputs.
+    """
 
     def __init__(
         self,
         *,
         mcp_config_path: str = "",
+        adapter_mcp_config_path: str = "",
         mcp_server_name: str | None = None,
         graph_builder: Callable[..., Any] | str | None = None,
         use_checkpointer: bool | None = None,
@@ -180,7 +184,7 @@ class LangGraphAdapter:
         llm_model: str | None = None,
         **_kwargs: Any,
     ) -> None:
-        self.mcp_config_path = mcp_config_path
+        self.mcp_config_path = adapter_mcp_config_path or mcp_config_path
         self.mcp_server_name = mcp_server_name
         self._graph_builder_spec = graph_builder
         self._use_checkpointer_override = use_checkpointer
@@ -201,16 +205,13 @@ class LangGraphAdapter:
         )
 
     async def setup(self, *, mcp_config_path: str = "", **_kwargs: Any) -> None:
-        if mcp_config_path:
-            self.mcp_config_path = mcp_config_path
-
         self.credentials = resolve_llm_credentials(
             self._explicit_base_url,
             self._explicit_api_key,
             self._explicit_model,
         )
         self._mcp_servers = load_mcp_config(
-            self.mcp_config_path,
+            self.mcp_config_path or mcp_config_path,
             server_name=self.mcp_server_name,
         )
 
@@ -256,7 +257,8 @@ class LangGraphAdapter:
             if self._use_checkpointer_override is not None:
                 self._uses_checkpointer = bool(self._use_checkpointer_override)
             else:
-                self._uses_checkpointer = getattr(self._graph, "checkpointer", None) is not None
+                checkpointer = getattr(self._graph, "checkpointer", None)
+                self._uses_checkpointer = checkpointer is not None and checkpointer is not False
         except Exception:
             await self.teardown()
             raise
@@ -323,7 +325,8 @@ class LangGraphAdapter:
             raise RuntimeError("LangGraphAdapter has not been set up.")
 
         session = self._sessions.get(session_id)
-        user_msg = self._human_message_cls(content=prompt)
+        user_msg_id = uuid.uuid4().hex
+        user_msg = self._human_message_cls(content=prompt, id=user_msg_id)
 
         if self._uses_checkpointer:
             invoke_input: dict[str, Any] = {"messages": [user_msg], "tool_rounds": 0}
@@ -345,23 +348,28 @@ class LangGraphAdapter:
                 *([invoke_config] if invoke_config is not None else []),
             )
 
-        all_msgs = list(result.get("messages") or []) if isinstance(result, dict) else []
-        prev_len = session.prev_msg_count if len(all_msgs) >= session.prev_msg_count else 0
+        result = result if isinstance(result, dict) else {}
+        all_msgs = list(result.get("messages") or [])
+        candidates = result.get("turn_messages")
+        if candidates is None:
+            for idx in range(len(all_msgs) - 1, -1, -1):
+                if _message_id(all_msgs[idx]) == user_msg_id:
+                    candidates = all_msgs[idx + 1:]
+                    break
+            else:
+                candidates = [msg for msg in all_msgs if _message_id(msg) is not None]
         new_seen = set(session.seen_msg_ids)
         turn_msgs: list[Any] = []
-        for idx, msg in enumerate(all_msgs):
+        for msg in candidates:
             mid = _message_id(msg)
             if mid is not None:
                 if mid in new_seen:
                     continue
                 new_seen.add(mid)
-                turn_msgs.append(msg)
-            elif idx >= prev_len:
-                turn_msgs.append(msg)
+            turn_msgs.append(msg)
 
         # Commit session state only after the turn succeeds.
         session.seen_msg_ids = new_seen
-        session.prev_msg_count = len(all_msgs)
         if not self._uses_checkpointer:
             session.messages = all_msgs
 

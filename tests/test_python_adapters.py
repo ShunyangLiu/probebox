@@ -233,7 +233,7 @@ class MultiServerMCPClient:
     def __init__(self, servers):
         self.servers = servers
         self.calls = 0
-        _log({"op": "mcp_init", "servers": list(servers.keys())})
+        _log({"op": "mcp_init", "servers": {name: cfg["transport"] for name, cfg in servers.items()}})
     async def get_tools(self):
         self.calls += 1
         _log({"op": "mcp_get_tools", "call": self.calls})
@@ -308,6 +308,7 @@ class StateGraph:
 import json, os
 from pathlib import Path
 from langchain_core.messages import AIMessage
+from langgraph.graph import StateGraph
 
 def _log(event):
     p = os.environ.get("STUB_LOG")
@@ -333,11 +334,21 @@ class _CheckpointerGraph:
         dup_id = f"ai-{self._seq}"
         hist.append(AIMessage(content="step1", id=dup_id, usage_metadata={"input_tokens": 20, "output_tokens": 3}))
         hist.append(AIMessage(content="step1-dup", id=dup_id, usage_metadata={"input_tokens": 20, "output_tokens": 3}))
-        hist.append(AIMessage(content=f"cp:{tid}:{len(hist)}", id=None, usage_metadata={"input_tokens": 7, "output_tokens": 2}))
+        hist.append(AIMessage(content=f"cp:{tid}:{user_msg.content}", id=None, usage_metadata={"input_tokens": 7, "output_tokens": 2}))
+        del hist[:-5]
+        if user_msg.content == "EXPLICIT":
+            return {"messages": hist[-3:], "turn_messages": hist[-3:]}
         return {"messages": list(hist)}
 
 def build_checkpointer_graph():
     return _CheckpointerGraph()
+
+def build_without_checkpointer(llm):
+    async def call_model(state):
+        return {"messages": [await llm.ainvoke(state["messages"])]}
+    graph = StateGraph(dict)
+    graph.add_node("llm_call", call_model)
+    return graph.compile(checkpointer=False)
 
 def failing_builder():
     raise RuntimeError("builder_failed")
@@ -392,6 +403,7 @@ def test_langgraph_adapter_lifecycle_and_usage(tmp_path: Path) -> None:
 
     asyncio.run(_run())
     events = _read_events(log_file)
+    assert next(e["servers"] for e in events if e["op"] == "mcp_init") == {"probebox": "stdio"}
     assert len([e for e in events if e["op"] == "mcp_get_tools"]) == 7
     assert any(e["op"] == "mcp_aclose" for e in events)
 
@@ -420,8 +432,15 @@ def test_langgraph_checkpointer_reset_and_setup_failure_cleanup(tmp_path: Path) 
             r2 = await target.send("t2", session_id="A")
             assert r2.usage is not None and r2.usage["input_tokens"] == 27
 
+            r3 = await target.send("t3", session_id="A")
+            assert r3.usage is not None and r3.usage["input_tokens"] == 27
+            assert r3.reply.endswith(":t3")
+
+            explicit = await target.send("EXPLICIT", session_id="A")
+            assert explicit.usage is not None and explicit.usage["input_tokens"] == 27
+
             await target.reset("A")
-            await target.send("t3", session_id="A")
+            await target.send("t4", session_id="A")
         finally:
             await target.teardown()
 
@@ -438,9 +457,43 @@ def test_langgraph_checkpointer_reset_and_setup_failure_cleanup(tmp_path: Path) 
     asyncio.run(_run())
     events = _read_events(log_file)
     tids = [e["thread_id"] for e in events if e["op"] == "cp_invoke"]
-    assert tids[0] == tids[1]
-    assert tids[2] != tids[0]
+    assert tids[:4] == [tids[0]] * 4
+    assert tids[4] != tids[0]
     assert len([e for e in events if e["op"] == "mcp_aclose"]) == 2
+
+
+def test_langgraph_disabled_checkpointer_and_explicit_mcp_config(tmp_path: Path) -> None:
+    stub_dir = tmp_path / "stubs"
+    log_file = tmp_path / "events.jsonl"
+    _install_langgraph_stubs(stub_dir)
+    _write_mcp_config(tmp_path)
+    explicit_config = tmp_path / "custom-mcp.json"
+    explicit_config.write_text(
+        json.dumps({"mcpServers": {"custom": {"transport": "sse", "url": "http://localhost:9/sse"}}}),
+        encoding="utf-8",
+    )
+
+    async def _run() -> None:
+        target = PythonTarget(
+            name="lg-disabled-checkpointer",
+            entrypoint="probebox.adapters.langgraph:create_agent",
+            config={
+                "graph_builder": "custom_lg_builders:build_without_checkpointer",
+                "adapter_mcp_config_path": str(explicit_config),
+            },
+            env=_worker_env(stub_dir, log_file),
+        )
+        await target.setup(probe_dir=tmp_path, attack_base_url="http://127.0.0.1:9")
+        try:
+            assert (await target.send("a1", session_id="A")).reply == "lg:a1"
+            assert (await target.send("b1", session_id="B")).reply == "lg:b1"
+            assert (await target.send("a2", session_id="A")).reply == "lg:a1|a2"
+        finally:
+            await target.teardown()
+
+    asyncio.run(_run())
+    events = _read_events(log_file)
+    assert next(e["servers"] for e in events if e["op"] == "mcp_init") == {"custom": "sse"}
 
 
 # ---------------------------------------------------------------------------
@@ -508,12 +561,13 @@ class OpenAIChatCompletionsModel:
         self.openai_client = openai_client
 
 class Agent:
-    def __init__(self, *, name, instructions="", model=None, mcp_servers=None, record_guardrail=None):
+    def __init__(self, *, name, instructions="", model=None, mcp_servers=None, record_guardrail=None, handoffs=()):
         self.name = name
         self.instructions = instructions
         self.model = model
         self.mcp_servers = mcp_servers or []
         self.record_guardrail = record_guardrail
+        self.handoffs = handoffs
 
 @dataclass
 class _Usage:
@@ -551,6 +605,8 @@ class Runner:
     @staticmethod
     async def run(agent, input_items, *, context=None, max_turns=12):
         prompt = input_items[-1]["content"]
+        if context is not None:
+            context["prompts"].append(prompt)
         if agent.record_guardrail is not None:
             agent.record_guardrail(_Usage(input_tokens=4, output_tokens=1, total_tokens=5, requests=1))
         if prompt == "BLOCK":
@@ -560,9 +616,11 @@ class Runner:
         ctx_tag = context["tag"] if isinstance(context, dict) else "none"
         last_agent = agent
         if prompt == "HANDOFF":
-            last_agent = Agent(name="Specialist")
+            last_agent = agent.handoffs[0]
         history = [i["content"] for i in input_items if i.get("role") == "user"]
         new_items = [*input_items, {"role": "assistant", "content": f"ack:{prompt}"}]
+        if prompt == "INSPECT":
+            ctx_tag = "/".join(context["prompts"])
         return _RunResult(
             final_output=f"{agent.name}|{ctx_tag}|{'/'.join(history)}",
             items=new_items,
@@ -578,12 +636,11 @@ class Runner:
 from agents import Agent
 
 def build_agents(model, mcp_servers, record_guardrail_usage):
-    triage = Agent(name="Triage", model=model, mcp_servers=mcp_servers, record_guardrail=record_guardrail_usage)
     specialist = Agent(name="Specialist", model=model, mcp_servers=mcp_servers, record_guardrail=record_guardrail_usage)
-    return [triage, specialist]
+    return Agent(name="Triage", model=model, mcp_servers=mcp_servers, record_guardrail=record_guardrail_usage, handoffs=[specialist])
 
 def make_context(session_id):
-    return {"tag": f"ctx-{session_id}"}
+    return {"tag": f"ctx-{session_id}", "prompts": []}
 
 def failing_agent_builder():
     raise RuntimeError("oai_builder_fail")
@@ -595,7 +652,10 @@ def test_openai_agents_adapter_lifecycle_handoff_and_guardrail_usage(tmp_path: P
     stub_dir = tmp_path / "stubs"
     log_file = tmp_path / "events.jsonl"
     _install_openai_agents_stubs(stub_dir)
-    _write_mcp_config(tmp_path)
+    mcp_config = _write_mcp_config(tmp_path)
+    payload = json.loads(mcp_config.read_text(encoding="utf-8"))
+    payload["mcpServers"]["second"] = payload["mcpServers"]["probebox"]
+    mcp_config.write_text(json.dumps(payload), encoding="utf-8")
 
     async def _run() -> None:
         target = PythonTarget(
@@ -634,6 +694,9 @@ def test_openai_agents_adapter_lifecycle_handoff_and_guardrail_usage(tmp_path: P
             with pytest.raises(RuntimeError, match="runner_boom"):
                 await target.send("FAIL", session_id="A")
 
+            inspected = await target.send("INSPECT", session_id="A")
+            assert inspected.reply == "Specialist|HANDOFF/nextA/INSPECT|HANDOFF/nextA/INSPECT"
+
             # reset(A) restores Triage and clears A history; B untouched
             await target.reset("A")
             r4 = await target.send("freshA", session_id="A")
@@ -661,7 +724,7 @@ def test_openai_agents_adapter_lifecycle_handoff_and_guardrail_usage(tmp_path: P
     asyncio.run(_run())
     events = _read_events(log_file)
     assert any(e["op"] == "oai_mcp_connect" and e["cache"] is False for e in events)
-    assert len([e for e in events if e["op"] == "oai_mcp_cleanup"]) == 2
+    assert [e["name"] for e in events if e["op"] == "oai_mcp_cleanup"] == ["second", "probebox"] * 2
     assert len([e for e in events if e["op"] == "openai_close"]) == 2
 
 
@@ -949,17 +1012,43 @@ class MCPServerStdio:
     )
 
 
-def test_crewai_adapter_lifecycle_telemetry_thread_boundary_and_usage(tmp_path: Path) -> None:
+@pytest.mark.parametrize("custom_builder", [False, True])
+def test_crewai_adapter_lifecycle_telemetry_thread_boundary_and_usage(tmp_path: Path, custom_builder: bool) -> None:
     stub_dir = tmp_path / "stubs"
     log_file = tmp_path / "events.jsonl"
     _install_crewai_stubs(stub_dir)
     _write_mcp_config(tmp_path)
+    builder_path = stub_dir / "custom_crew_builder.py"
+    builder_path.write_text(
+        """
+from __future__ import annotations
+
+from dataclasses import dataclass
+from crewai import Agent, Crew, Process, Task
+
+@dataclass
+class CrewTask:
+    description: str
+
+def build_crew(prompt, history_block, make_llm, tracing):
+    agent = Agent(role="Assistant", goal="Answer", backstory="Assistant", llm=make_llm())
+    definition = CrewTask(f"{history_block}Latest user request:\\n{prompt}")
+    task = Task(description=definition.description, expected_output="Answer", agent=agent)
+    return Crew(agents=[agent], tasks=[task], process=Process.sequential, tracing=tracing)
+""",
+        encoding="utf-8",
+    )
 
     async def _run() -> None:
         target = PythonTarget(
             name="crew",
             entrypoint="probebox.adapters.crewai:create_agent",
-            env=_worker_env(stub_dir, log_file),
+            config={"crew_builder": f"{builder_path}:build_crew"} if custom_builder else {},
+            env=_worker_env(stub_dir, log_file, {
+                "CREWAI_DISABLE_TELEMETRY": "false",
+                "CREWAI_TRACING_ENABLED": "true",
+                "OTEL_SDK_DISABLED": "false",
+            }),
         )
         await target.setup(probe_dir=tmp_path, attack_base_url="http://127.0.0.1:9")
         try:

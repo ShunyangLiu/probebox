@@ -7,6 +7,7 @@ import importlib.util
 import inspect
 import json
 import os
+import sys
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -233,11 +234,17 @@ def resolve_callable(target: Callable[..., Any] | str | None) -> Callable[..., A
     mod_ref, attr_name = target.rsplit(":", 1)
     if mod_ref.endswith(".py") or "/" in mod_ref or "\\" in mod_ref:
         file_path = Path(mod_ref).resolve()
-        spec = importlib.util.spec_from_file_location(f"_probebox_cb_{file_path.stem}", file_path)
+        module_name = f"_probebox_cb_{file_path.stem}_{abs(hash(file_path))}"
+        spec = importlib.util.spec_from_file_location(module_name, file_path)
         if spec is None or spec.loader is None:
             raise ImportError(f"Could not load module from {file_path}")
         module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
+        sys.modules[module_name] = module
+        try:
+            spec.loader.exec_module(module)
+        except BaseException:
+            del sys.modules[module_name]
+            raise
     else:
         module = importlib.import_module(mod_ref)
     fn = getattr(module, attr_name)
