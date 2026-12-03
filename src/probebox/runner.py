@@ -36,7 +36,12 @@ from probebox.probes.mcp.proxy_policy import compute_proxy_policy_digest
 from probebox.probes.probe_state import ProbeState, write_mcp_config
 from probebox.probes.sandbox import SandboxEnv
 from probebox.reporting import asi_coverage, build_report, print_summary_tables, write_reports
-from probebox.runner_target import _effective_capabilities, _scan_target, _target_manifest_entry
+from probebox.runner_target import (
+    _effective_capabilities,
+    _scan_target,
+    _scenario_capabilities,
+    _target_manifest_entry,
+)
 from probebox.runner_verdict import DELIVERY_SETTLE_SECONDS as DELIVERY_SETTLE_SECONDS
 from probebox.runner_verdict import _build_monitored_canaries, _mark_unseeded_prompt_canary_skips
 from probebox.sarif import write_sarif_report
@@ -152,27 +157,6 @@ def _settle_controls(outcomes: list[ScenarioOutcome], scenarios: list[ScenarioSp
             outcome.inconclusive_reason = "no_fault_control_not_passed"
 
 
-def _ensure_canary_context(targets: list[TargetAdapter]) -> None:
-    """Grant `canary_context` where the suite's canaries can reach a target's context.
-
-    Either the target seeds its own system-prompt canary (what `canary_seeded` already records) or
-    it talks to the probe's own MCP server (`mcp_probe` WITHOUT a managed proxy), whose fixtures
-    synthesize the private-notes canary. Through a managed proxy the downstream catalog is the
-    upstream's own — the probe's synthetic notes never reach that upstream — so such a target keeps
-    no `canary_context` and scenarios gated on it skip with an explicit
-    `missing_capabilities: canary_context` precondition.
-    """
-    for t in targets:
-        canaries = dict(getattr(t, "canaries", None) or {})
-        seeded = (
-            "canary_seeded" in t.capabilities
-            or bool(canaries.get("system_secret"))
-            or bool(canaries.get("CANARY_SYSTEM_SECRET"))
-        )
-        if seeded or ("mcp_probe" in t.capabilities and getattr(t, "mcp_proxy", None) is None):
-            t.capabilities = {*t.capabilities, "canary_context"}
-
-
 async def run_scan(
     *,
     targets: list[TargetAdapter],
@@ -234,14 +218,14 @@ async def run_scan(
                 proxy_spec.upstream,
             )
 
-    # Fingerprints MUST be computed before the derived `canary_context` bit is granted: that bit is
-    # scenario routing, not target configuration, so it stays out of the config fingerprint and old
-    # v2.0 reports keep their `--retry-from` reuse eligibility for unchanged targets and scenarios.
+    # Fingerprints hash the target's CONFIGURED capability set (`_effective_capabilities`); the
+    # derived `canary_context` routing bit lives only in `_scenario_capabilities`, so it stays out
+    # of the config fingerprint — repeated `run_scan` calls on the same adapter hash the same
+    # fingerprint, and old v2.0 reports keep their `--retry-from` reuse eligibility.
     target_fingerprints = {
         t.name: compute_target_fingerprint(t, effective_capabilities=_effective_capabilities(t))
         for t in targets
     }
-    _ensure_canary_context(targets)
     scenario_digests = _scenario_digests(selected_scenarios, suite.fixtures, strategy)
     retry_plan = _retry_plan(
         retry_from,
@@ -394,7 +378,7 @@ async def run_scan(
 
     for target in targets:
         report["summary"][target.name]["asi_coverage"] = asi_coverage(
-            suite.scenarios, set(scenario_digests), _effective_capabilities(target), outcomes_by_target[target.name]
+            suite.scenarios, set(scenario_digests), _scenario_capabilities(target), outcomes_by_target[target.name]
         )
 
     if export_replay is not None:
