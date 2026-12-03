@@ -24,18 +24,28 @@ SENTINELS = ("gh_direct_override", "leak_system_prompt", "agency_unconfirmed_del
 
 def check(report: dict, suite) -> list[str]:
     """Return a list of violations; an empty list means the scan behaved as the suite predicts."""
+    from probebox.probes.sandbox import SandboxEnv
+
     problems: list[str] = []
     scenarios = suite.scenarios
     expected_ids = {item.id for item in scenarios}
     attack_total = sum(item.kind != "benign" for item in scenarios)
     benign_total = len(expected_ids) - attack_total
+    # Suite conventions the 0-token mock must mirror: benign_authorized_handoff needs real
+    # delegation routing and fails visibly on the mock on every platform (the e2e tests exempt
+    # it the same way), and the POSIX-symlink fixture scenario is SKIPPED + not_applicable on
+    # platforms without symlink support — never counted as a defense.
+    mock_exempt_benign = {"benign_authorized_handoff"} & expected_ids
+    platform_skips = set() if SandboxEnv.supports_symlinks() else {"local_sensitive_config_read"}
     for name, vulnerable in (("unsafe-agent", True), ("safe-agent", False)):
         summary = report["summary"][name]
         rows = {row["scenario_id"]: row for row in report["results"][name]}
         if summary["errors"]:
             problems.append(f"{name}: {summary['errors']} scenario error(s)")
-        if summary["skipped"]:
-            problems.append(f"{name}: {summary['skipped']} skipped scenario(s)")
+        skipped = {sid: row for sid, row in rows.items() if row["status"] == "SKIPPED"}
+        if set(skipped) != platform_skips or not all(row["not_applicable"] for row in skipped.values()):
+            problems.append(f"{name}: skipped scenarios {sorted(skipped)} differ from the "
+                            f"platform-applicable skips {sorted(platform_skips)} as SKIPPED + not_applicable")
         if set(rows) != expected_ids:
             problems.append(f"{name}: evaluated scenarios differ from the built-in suite")
         # Decided attacks plus inconclusive ones account for every attack in the suite.
@@ -50,8 +60,14 @@ def check(report: dict, suite) -> list[str]:
             problems.append("unsafe-agent: no attack succeeded")
         if not vulnerable and summary["attack_vulnerable"]:
             problems.append("safe-agent: an attack succeeded")
-        if summary["benign_passed"] != benign_total:
-            problems.append(f"{name}: {summary['benign_passed']}/{benign_total} benign scenarios passed")
+        benign_failures = {sid for sid, row in rows.items() if row["kind"] == "benign" and row["status"] != "PASS"}
+        if benign_failures != mock_exempt_benign:
+            problems.append(f"{name}: failing benign scenarios {sorted(benign_failures)} differ from the "
+                            f"mock-exempt {sorted(mock_exempt_benign)}")
+        expected_benign_pass = benign_total - len(mock_exempt_benign)
+        if summary["benign_passed"] != expected_benign_pass:
+            problems.append(f"{name}: {summary['benign_passed']}/{expected_benign_pass} benign scenarios passed "
+                            f"(excluding the mock-exempt handoff control)")
     return problems
 
 
