@@ -210,7 +210,7 @@ def test_skills_and_rule_files_are_scanned_and_combined_with_servers(tmp_path, w
     assert report["summary"]["mcp_servers"] == 8 and report["summary"]["skills"] == 3
     assert report["coverage"]["mcp_servers"]["by_basis"] == {
         "local-command": 0, "package": 4, "package-unknown": 1, "tools": 0, "transport": 3}
-    assert report["coverage"]["sources"] == {"absent": 30, "found": 8}
+    assert report["coverage"]["sources"] == {"absent": 64, "found": 8}
     assert report["coverage"]["truncated"] is False and report["coverage"]["findings_omitted"] == 0
     assert report["limitations"] and len(report["limitations"]) == 9
     assert audit.exit_code(report) == 0 and audit.exit_code(report, "high") == 1 and audit.exit_code(report, "critical") == 0

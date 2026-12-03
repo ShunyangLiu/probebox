@@ -53,6 +53,7 @@ class Source:
     parser: str = ""  # Parser key for a configuration file.
     pattern: str = ""  # Suffix that makes a file in this directory an asset.
     depth: int = 1  # How far below a Skills directory a SKILL.md is searched for.
+    file_or_directory: bool = False
 
     @property
     def key(self) -> str:
@@ -67,12 +68,18 @@ def _claude_desktop() -> tuple[str, ...]:
     return (".config", "Claude", "claude_desktop_config.json")
 
 
-def _vscode_user() -> tuple[str, ...]:
+def _vscode_user(*parts: str) -> tuple[str, ...]:
     if sys.platform == "darwin":
-        return ("Library", "Application Support", "Code", "User", "mcp.json")
+        return ("Library", "Application Support", "Code", "User", *parts)
     if os.name == "nt":
-        return ("AppData", "Roaming", "Code", "User", "mcp.json")
-    return (".config", "Code", "User", "mcp.json")
+        return ("AppData", "Roaming", "Code", "User", *parts)
+    return (".config", "Code", "User", *parts)
+
+
+def _zed_user() -> tuple[str, ...]:
+    if os.name == "nt":
+        return ("AppData", "Roaming", "Zed", "settings.json")
+    return (".config", "zed", "settings.json")
 
 
 MCP_CONFIGS: tuple[Source, ...] = (
@@ -84,8 +91,21 @@ MCP_CONFIGS: tuple[Source, ...] = (
     Source("windsurf", "mcp_config", USER, (".codeium", "windsurf", "mcp_config.json"), "mcp-servers"),
     Source("windsurf", "mcp_config", PROJECT, (".windsurf", "mcp_config.json"), "mcp-servers"),
     Source("claude-desktop", "mcp_config", USER, _claude_desktop(), "mcp-servers"),
-    Source("vscode", "mcp_config", USER, _vscode_user(), "vscode-servers"),
+    Source("vscode", "mcp_config", USER, _vscode_user("mcp.json"), "vscode-servers"),
     Source("vscode", "mcp_config", PROJECT, (".vscode", "mcp.json"), "vscode-servers"),
+    Source("gemini-cli", "mcp_config", USER, (".gemini", "settings.json"), "mcp-servers"),
+    Source("gemini-cli", "mcp_config", PROJECT, (".gemini", "settings.json"), "mcp-servers"),
+    Source("cline", "mcp_config", USER, (".cline", "data", "settings", "cline_mcp_settings.json"), "mcp-servers"),
+    Source("roo-code", "mcp_config", USER, _vscode_user(
+        "globalStorage", "rooveterinaryinc.roo-cline", "settings", "mcp_settings.json"), "mcp-servers"),
+    Source("roo-code", "mcp_config", PROJECT, (".roo", "mcp.json"), "mcp-servers"),
+    Source("zed", "mcp_config", USER, _zed_user(), "zed-context-servers"),
+    Source("zed", "mcp_config", PROJECT, (".zed", "settings.json"), "zed-context-servers"),
+    Source("opencode", "mcp_config", USER, (".config", "opencode", "opencode.json"), "opencode-mcp"),
+    Source("opencode", "mcp_config", USER, (".config", "opencode", "opencode.jsonc"), "opencode-mcp"),
+    Source("opencode", "mcp_config", PROJECT, ("opencode.json",), "opencode-mcp"),
+    Source("opencode", "mcp_config", PROJECT, ("opencode.jsonc",), "opencode-mcp"),
+    Source("openclaw", "mcp_config", USER, (".openclaw", "openclaw.json"), "openclaw-mcp"),
 )
 
 SKILL_ROOTS: tuple[Source, ...] = (
@@ -103,6 +123,18 @@ SKILL_ROOTS: tuple[Source, ...] = (
     Source("windsurf", "skills", PROJECT, (".windsurf", "skills")),
     Source("vscode", "skills", USER, (".copilot", "skills")),
     Source("vscode", "skills", PROJECT, (".github", "skills")),
+    Source("gemini-cli", "skills", USER, (".gemini", "skills")),
+    Source("gemini-cli", "skills", PROJECT, (".gemini", "skills")),
+    Source("cline", "skills", USER, (".cline", "skills")),
+    Source("cline", "skills", PROJECT, (".cline", "skills")),
+    Source("roo-code", "skills", USER, (".roo", "skills")),
+    Source("roo-code", "skills", PROJECT, (".roo", "skills")),
+    Source("zed", "skills", USER, (".agents", "skills")),
+    Source("zed", "skills", PROJECT, (".agents", "skills")),
+    Source("opencode", "skills", USER, (".config", "opencode", "skills")),
+    Source("opencode", "skills", PROJECT, (".opencode", "skills")),
+    Source("openclaw", "skills", USER, (".openclaw", "skills")),
+    Source("openclaw", "skills", USER, (".openclaw", "workspace", "skills")),
 )
 
 RULE_FILES: tuple[Source, ...] = (
@@ -122,10 +154,20 @@ RULE_FILES: tuple[Source, ...] = (
     Source("windsurf", "rules", PROJECT, (".windsurfrules",)),
     Source("vscode", "rules", PROJECT, (".github", "copilot-instructions.md")),
     Source("vscode", "rules", PROJECT, (".github", "instructions"), pattern=".instructions.md"),
+    Source("gemini-cli", "rules", USER, (".gemini", "GEMINI.md")),
+    Source("gemini-cli", "rules", PROJECT, ("GEMINI.md",)),
+    Source("cline", "rules", USER, (".cline", "rules"), pattern=".md"),
+    Source("cline", "rules", PROJECT, (".clinerules",), pattern=".md", file_or_directory=True),
+    Source("cline", "rules", PROJECT, (".cline", "rules"), pattern=".md"),
+    Source("roo-code", "rules", USER, (".roo", "rules"), pattern=".md"),
+    Source("roo-code", "rules", PROJECT, (".roo", "rules"), pattern=".md"),
+    Source("zed", "rules", PROJECT, ("AGENTS.md",)),
+    Source("opencode", "rules", PROJECT, ("AGENTS.md",)),
+    Source("openclaw", "rules", USER, (".openclaw", "workspace", "AGENTS.md")),
 )
 
 SOURCES: tuple[Source, ...] = MCP_CONFIGS + SKILL_ROOTS + RULE_FILES
-CLIENTS: tuple[str, ...] = ("claude-code", "codex-cli", "cursor", "windsurf", "claude-desktop", "vscode")
+CLIENTS: tuple[str, ...] = tuple(dict.fromkeys(source.client for source in MCP_CONFIGS))
 
 
 class Rejected(Exception):

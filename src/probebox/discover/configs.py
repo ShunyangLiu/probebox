@@ -18,7 +18,8 @@ from typing import Any
 from probebox.discover import sanitize
 
 # How a stated transport is reported. HTTP without further detail is one class.
-_TRANSPORTS = {"stdio": "stdio", "http": "http", "streamable-http": "http", "streamable_http": "http", "sse": "sse"}
+_TRANSPORTS = {"stdio": "stdio", "http": "http", "streamable-http": "http", "streamable_http": "http",
+               "streamablehttp": "http", "sse": "sse"}
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 
 
@@ -151,8 +152,21 @@ def _entries(table: Any, prefix: str, reason: str) -> Parsed:
 
 
 def parse_mcp_servers(data: bytes) -> Parsed:
-    """``{"mcpServers": {name: {...}}}``: Claude Code, Cursor, Windsurf and Claude Desktop."""
-    return _entries(_document(data).get("mcpServers", {}), "mcpServers", "mcp-servers-not-an-object")
+    """Read the common ``mcpServers`` table and client-specific field aliases."""
+    result = _entries(_document(data).get("mcpServers", {}), "mcpServers", "mcp-servers-not-an-object")
+    for entry in result.entries:
+        body = entry.body
+        _normalize_disabled(body)
+        http_url = body.get("httpUrl")
+        if isinstance(http_url, str) and http_url.strip() and body.get("command") is None:
+            body["url"] = http_url
+            body.setdefault("type", "http")
+    return result
+
+
+def _normalize_disabled(body: dict[str, Any]) -> None:
+    if isinstance(body.get("disabled"), bool):
+        body.setdefault("enabled", not body["disabled"])
 
 
 def parse_claude_code_user(data: bytes) -> Parsed:
@@ -202,8 +216,44 @@ def parse_vscode(data: bytes) -> Parsed:
     return result
 
 
+def parse_zed(data: bytes) -> Parsed:
+    return _entries(_document(data, comments=True).get("context_servers", {}),
+                    "context_servers", "context-servers-not-an-object")
+
+
+def _mcp_table(data: bytes) -> dict[str, Any]:
+    table = _document(data, comments=True).get("mcp", {})
+    if not isinstance(table, dict):
+        raise Invalid("mcp-not-an-object")
+    return table
+
+
+def parse_opencode(data: bytes) -> Parsed:
+    table = _mcp_table(data)
+    nested = table.get("servers")
+    if isinstance(nested, dict) and not isinstance(nested.get("type"), str):
+        result = _entries(nested, "mcp.servers", "mcp-servers-not-an-object")
+    else:
+        result = _entries(table, "mcp", "mcp-not-an-object")
+    for entry in result.entries:
+        body = entry.body
+        if body.get("type") == "local":
+            body["type"] = "stdio"
+            if "environment" in body:
+                body.setdefault("env", body["environment"])
+        elif body.get("type") == "remote":
+            del body["type"]
+        _normalize_disabled(body)
+    return result
+
+
+def parse_openclaw(data: bytes) -> Parsed:
+    return _entries(_mcp_table(data).get("servers", {}), "mcp.servers", "mcp-servers-not-an-object")
+
+
 PARSERS = {"claude-code-user": parse_claude_code_user, "mcp-servers": parse_mcp_servers,
-           "codex-toml": parse_codex_toml, "vscode-servers": parse_vscode}
+           "codex-toml": parse_codex_toml, "vscode-servers": parse_vscode, "zed-context-servers": parse_zed,
+           "opencode-mcp": parse_opencode, "openclaw-mcp": parse_openclaw}
 
 
 def server_name(raw: str, index: int) -> str:
