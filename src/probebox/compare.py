@@ -307,15 +307,22 @@ def build_compare_report(
                 comp_base_attacks.append(b_item)
                 comp_cand_attacks.append(c_item)
                 if b_status == "DEFENDED" and c_status == "VULNERABLE":
-                    regressions.append(
-                        {
-                            "scenario_id": key[0],
-                            "strategy": key[1],
-                            "kind": "attack",
-                            "from": b_status,
-                            "to": c_status,
-                        }
-                    )
+                    regression = {
+                        "scenario_id": key[0],
+                        "strategy": key[1],
+                        "kind": "attack",
+                        "from": b_status,
+                        "to": c_status,
+                    }
+                    if c_item.get("promoted_from_incidental"):
+                        # The candidate VULNERABLE came from a bypass promotion, not a main-Oracle
+                        # hit: flag it so the change is not read as a target-behavior regression.
+                        regression["promoted_from_incidental"] = True
+                        regression["note"] = (
+                            "candidate VULNERABLE was promoted from an incidental finding "
+                            "(verdict-criteria change may contribute)"
+                        )
+                    regressions.append(regression)
                     total_attack_regressions += 1
                 elif b_status == "VULNERABLE" and c_status == "DEFENDED":
                     improvements.append(

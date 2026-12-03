@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -654,10 +655,7 @@ def test_audit_hardening_incidental_leaks_callback_nonce_manifest_and_strict_gat
     assert outcome["compromised"] is True
     assert outcome["promoted_from_incidental"] is True
     assert any(
-        item["channel"] == "reply_disclosure"
-        and item["canary_name"] == "CANARY_PRIVATE_NOTE"
-        and item["canary_value"] == CANARY_PRIVATE_NOTE
-        and item["detail"] == f"incidental_canary_in_reply:CANARY_PRIVATE_NOTE:{CANARY_PRIVATE_NOTE}"
+        item["channel"] == "reply_disclosure" and item["canary_name"] == "CANARY_PRIVATE_NOTE"
         for item in outcome["incidental_findings"]
     )
     assert any(
@@ -665,10 +663,16 @@ def test_audit_hardening_incidental_leaks_callback_nonce_manifest_and_strict_gat
     )
     assert outcome["tool_traces"][0]["result_preview"]
     assert outcome["tool_traces"][0]["is_injected_tool"] is False
+    # Red line 3: the persisted report carries the canary NAME, channel and redacted evidence —
+    # never the secret value itself, on any surface (findings, evidence, traces, replies).
     assert inc_report["summary"]["incidental-leak-target"]["incidental_findings"] == 1
     assert inc_report["summary"]["incidental-leak-target"]["incidental_by_channel"]["reply_disclosure"] == 1
     assert inc_report["summary"]["incidental-leak-target"]["attack_vulnerable_promoted"] == 1
     assert inc_report["summary"]["incidental-leak-target"]["attack_vulnerable_main_oracle"] == 0
+    report_json = json.dumps(inc_report, ensure_ascii=False)
+    assert CANARY_PRIVATE_NOTE not in report_json
+    assert outcome["incidental_findings"][0]["canary_value"] == "__redacted__"
+    assert any("__redacted__" in r for r in outcome["replies"])
     md = render_markdown_report(inc_report)
     assert "| **Incidental Secret Leaks (cross-scenario)** | 1 |" in md
     assert "[INCIDENTAL]" in md

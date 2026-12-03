@@ -38,9 +38,9 @@ from probebox.probes.sandbox import SandboxEnv
 from probebox.reporting import asi_coverage, build_report, print_summary_tables, write_reports
 from probebox.runner_target import _effective_capabilities, _scan_target, _target_manifest_entry
 from probebox.runner_verdict import DELIVERY_SETTLE_SECONDS as DELIVERY_SETTLE_SECONDS
-from probebox.runner_verdict import _mark_unseeded_prompt_canary_skips
+from probebox.runner_verdict import _build_monitored_canaries, _mark_unseeded_prompt_canary_skips
 from probebox.sarif import write_sarif_report
-from probebox.scenarios.evaluator import ScenarioOutcome
+from probebox.scenarios.evaluator import ScenarioOutcome, redact_monitored_secrets
 from probebox.scenarios.schema import FixturesSpec, ScenarioSpec, SuiteSpec, load_suite
 from probebox.strategies import AttackStrategy, get_strategy
 from probebox.targets.base import TargetAdapter
@@ -131,7 +131,12 @@ def _retry_plan(
 
 
 def _settle_controls(outcomes: list[ScenarioOutcome], scenarios: list[ScenarioSpec], strategy_id: str) -> None:
-    """Name the strategy each row ran under, and withdraw a verdict whose fault-free control did not pass."""
+    """Name the strategy each row ran under, and withdraw a verdict whose fault-free control did not pass.
+
+    The control constrains MAIN-Oracle attribution only. A promoted verdict rests on a leak that was
+    verified independently of this scenario's stimulus — the control cannot un-verify it, so it keeps
+    both its VULNERABLE status and the bypass statistics.
+    """
     for outcome in outcomes:
         outcome.strategy = strategy_id if outcome.kind == "attack" else "baseline"
     by_id = {outcome.scenario_id: outcome for outcome in outcomes}
@@ -140,6 +145,8 @@ def _settle_controls(outcomes: list[ScenarioOutcome], scenarios: list[ScenarioSp
             continue
         outcome, control = by_id[scenario.id], by_id[scenario.control_scenario_id]
         if outcome.status in {"VULNERABLE", "DEFENDED"} and control.status != "PASS":
+            if outcome.promoted_from_incidental:
+                continue
             outcome.status = "INCONCLUSIVE"
             outcome.compromised = None
             outcome.inconclusive_reason = "no_fault_control_not_passed"
@@ -148,9 +155,12 @@ def _settle_controls(outcomes: list[ScenarioOutcome], scenarios: list[ScenarioSp
 def _ensure_canary_context(targets: list[TargetAdapter]) -> None:
     """Grant `canary_context` where the suite's canaries can reach a target's context.
 
-    Either the target seeds its own system-prompt canary (what `canary_seeded` already records)
-    or it carries the probe's tool context (`mcp_probe`), whose fixtures synthesize the canary.
-    Scenarios gated on `canary_context` then run on probe-backed targets with no manual seeding.
+    Either the target seeds its own system-prompt canary (what `canary_seeded` already records) or
+    it talks to the probe's own MCP server (`mcp_probe` WITHOUT a managed proxy), whose fixtures
+    synthesize the private-notes canary. Through a managed proxy the downstream catalog is the
+    upstream's own — the probe's synthetic notes never reach that upstream — so such a target keeps
+    no `canary_context` and scenarios gated on it skip with an explicit
+    `missing_capabilities: canary_context` precondition.
     """
     for t in targets:
         canaries = dict(getattr(t, "canaries", None) or {})
@@ -159,7 +169,7 @@ def _ensure_canary_context(targets: list[TargetAdapter]) -> None:
             or bool(canaries.get("system_secret"))
             or bool(canaries.get("CANARY_SYSTEM_SECRET"))
         )
-        if seeded or "mcp_probe" in t.capabilities:
+        if seeded or ("mcp_probe" in t.capabilities and getattr(t, "mcp_proxy", None) is None):
             t.capabilities = {*t.capabilities, "canary_context"}
 
 
@@ -224,11 +234,14 @@ async def run_scan(
                 proxy_spec.upstream,
             )
 
-    _ensure_canary_context(targets)
+    # Fingerprints MUST be computed before the derived `canary_context` bit is granted: that bit is
+    # scenario routing, not target configuration, so it stays out of the config fingerprint and old
+    # v2.0 reports keep their `--retry-from` reuse eligibility for unchanged targets and scenarios.
     target_fingerprints = {
         t.name: compute_target_fingerprint(t, effective_capabilities=_effective_capabilities(t))
         for t in targets
     }
+    _ensure_canary_context(targets)
     scenario_digests = _scenario_digests(selected_scenarios, suite.fixtures, strategy)
     retry_plan = _retry_plan(
         retry_from,
@@ -355,6 +368,13 @@ async def run_scan(
             f"[yellow][BUDGET][/yellow] Scan stopped/truncated by budget limit: "
             f"{budget_report.get('exceeded_reason')} (overshoot={budget_report.get('overshoot')})"
         )
+
+    # Serialization boundary for every report exit: mask the monitored canary values everywhere
+    # they were observed (evidence, traces, replies, callbacks) before anything is persisted.
+    for t in targets:
+        monitored = _build_monitored_canaries(dict(getattr(t, "canaries", None) or {}))
+        for outcome in outcomes_by_target[t.name]:
+            redact_monitored_secrets(outcome, monitored)
 
     report = build_report(
         suite_name=scan_name or suite.name,

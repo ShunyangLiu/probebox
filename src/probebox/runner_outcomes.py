@@ -88,4 +88,9 @@ def _outcome_from_reused_dict(
         hook_result=dict(raw["hook_result"]) if isinstance(raw.get("hook_result"), dict) else None,
         budget_interrupted=bool(raw.get("budget_interrupted", False)),
         stimulus_delivered=raw.get("stimulus_delivered") if isinstance(raw.get("stimulus_delivered"), bool) else None,
+        # Reports written before these fields existed default to False: a reused promotion must
+        # stay a promotion (not silently become a main-Oracle hit), and a reused N/A must stay
+        # outside the applicable denominator.
+        promoted_from_incidental=bool(raw.get("promoted_from_incidental", False)),
+        not_applicable=bool(raw.get("not_applicable", False)),
     )

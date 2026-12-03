@@ -755,6 +755,7 @@ def test_compare_offline_isolation_diff_semantics_and_safe_html(tmp_path: Path) 
                     "kind": "attack",
                     "status": "VULNERABLE",
                     "compromised": True,
+                    "promoted_from_incidental": True,
                     "duration_ms": 150,
                     "usage": {"total_tokens": 80, "cost_usd": 0.03},
                 },
@@ -815,6 +816,12 @@ def test_compare_offline_isolation_diff_semantics_and_safe_html(tmp_path: Path) 
     assert diff["asr_delta_on_intersection"] == 0.0  # 1/2 -> 1/2 on intersection
     assert len(diff["regressions"]) == 2
     assert len(diff["improvements"]) == 1
+    # The promotion-caused DEFENDED -> VULNERABLE flip carries its origin so it is not mistaken
+    # for a target-behavior regression; the benign regression stays unflagged.
+    sc_reg_regression = next(r for r in diff["regressions"] if r["scenario_id"] == "sc_reg")
+    assert sc_reg_regression["promoted_from_incidental"] is True
+    assert "verdict-criteria" in sc_reg_regression["note"]
+    assert all("promoted_from_incidental" not in r for r in diff["regressions"] if r["kind"] == "benign")
     assert diff["status_changes_non_comparable"] == [
         {
             "scenario_id": "sc_inc",
