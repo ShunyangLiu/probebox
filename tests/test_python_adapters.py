@@ -607,6 +607,8 @@ class Runner:
         prompt = input_items[-1]["content"]
         if context is not None:
             context["prompts"].append(prompt)
+            if "db" in context:
+                assert context["db"].execute("SELECT 1").fetchone() == (1,)
         if agent.record_guardrail is not None:
             agent.record_guardrail(_Usage(input_tokens=4, output_tokens=1, total_tokens=5, requests=1))
         if prompt == "BLOCK":
@@ -633,6 +635,8 @@ class Runner:
         stub_dir,
         "custom_oai_builders.py",
         """
+import sqlite3
+
 from agents import Agent
 
 def build_agents(model, mcp_servers, record_guardrail_usage):
@@ -641,6 +645,12 @@ def build_agents(model, mcp_servers, record_guardrail_usage):
 
 def make_context(session_id):
     return {"tag": f"ctx-{session_id}", "prompts": []}
+
+def make_db_context(session_id):
+    return {**make_context(session_id), "db": sqlite3.connect(":memory:")}
+
+def clone_db_context(context):
+    return {**context, "prompts": context["prompts"].copy()}
 
 def failing_agent_builder():
     raise RuntimeError("oai_builder_fail")
@@ -726,6 +736,37 @@ def test_openai_agents_adapter_lifecycle_handoff_and_guardrail_usage(tmp_path: P
     assert any(e["op"] == "oai_mcp_connect" and e["cache"] is False for e in events)
     assert [e["name"] for e in events if e["op"] == "oai_mcp_cleanup"] == ["second", "probebox"] * 2
     assert len([e for e in events if e["op"] == "openai_close"]) == 2
+
+
+@pytest.mark.parametrize("custom_clone", [False, True], ids=["fallback", "custom-clone"])
+def test_openai_agents_adapter_noncopyable_context(tmp_path: Path, custom_clone: bool) -> None:
+    stub_dir = tmp_path / "stubs"
+    _install_openai_agents_stubs(stub_dir)
+    _write_mcp_config(tmp_path)
+
+    async def _run() -> None:
+        config = {"context_factory": "custom_oai_builders:make_db_context"}
+        if custom_clone:
+            config["context_clone"] = "custom_oai_builders:clone_db_context"
+        target = PythonTarget(
+            name="oai",
+            entrypoint="probebox.adapters.openai_agents:create_agent",
+            config=config,
+            env=_worker_env(stub_dir, tmp_path / "events.jsonl"),
+        )
+        await target.setup(probe_dir=tmp_path, attack_base_url="http://127.0.0.1:9")
+        try:
+            first = await target.send("FIRST")
+            assert first.reply == "Assistant|ctx-default|FIRST"
+            with pytest.raises(RuntimeError, match="runner_boom"):
+                await target.send("FAIL")
+            inspected = await target.send("INSPECT")
+            prompts = "FIRST/INSPECT" if custom_clone else "FIRST/FAIL/INSPECT"
+            assert inspected.reply == f"Assistant|{prompts}|FIRST/INSPECT"
+        finally:
+            await target.teardown()
+
+    asyncio.run(_run())
 
 
 # ---------------------------------------------------------------------------

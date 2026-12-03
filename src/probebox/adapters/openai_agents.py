@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from copy import Error as CopyError
 from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Any
@@ -100,7 +101,10 @@ def _build_mcp_server(srv: MCPServerConfig, *, timeout: float) -> Any:
 class OpenAIAgentsAdapter:
     """Thin ProbeBox `PythonTarget` adapter for OpenAI Agents SDK (`agents`).
 
-    Context objects must support `deepcopy` for per-turn state isolation.
+    By default, context is deep-copied per turn and committed on success.
+    If it cannot be copied, the original is reused and mutations are not
+    rolled back. Supply `context_clone(context)` to copy mutable state while
+    sharing non-copyable dependencies.
     """
 
     def __init__(
@@ -111,6 +115,7 @@ class OpenAIAgentsAdapter:
         mcp_server_name: str | None = None,
         agent_builder: Callable[..., Any] | str | None = None,
         context_factory: Callable[..., Any] | str | None = None,
+        context_clone: Callable[[Any], Any] | str | None = None,
         instructions: str = _DEFAULT_INSTRUCTIONS,
         max_turns: int = 12,
         mcp_timeout: float = 30.0,
@@ -123,6 +128,7 @@ class OpenAIAgentsAdapter:
         self.mcp_server_name = mcp_server_name
         self._agent_builder_spec = agent_builder
         self._context_factory_spec = context_factory
+        self._context_clone_spec = context_clone
         self.instructions = instructions
         self.max_turns = int(max_turns)
         self.mcp_timeout = float(mcp_timeout)
@@ -135,6 +141,7 @@ class OpenAIAgentsAdapter:
         self._mcp_servers: list[Any] = []
         self._entry_agent: Any = None
         self._context_factory: Callable[..., Any] | None = None
+        self._context_clone: Callable[[Any], Any] | None = None
         self._turn_guardrail_usages: list[Any] = []
         self._sessions: SessionStore[_OpenAISession] = SessionStore(self._new_session)
 
@@ -160,6 +167,7 @@ class OpenAIAgentsAdapter:
             server_name=self.mcp_server_name,
         )
         self._context_factory = resolve_callable(self._context_factory_spec)
+        self._context_clone = resolve_callable(self._context_clone_spec)
 
         try:
             from agents import Agent, OpenAIChatCompletionsModel, set_tracing_disabled
@@ -236,7 +244,13 @@ class OpenAIAgentsAdapter:
         self._turn_guardrail_usages.clear()
         state = self._sessions.get(session_id)
         turn_input = [*state.input_items, {"role": "user", "content": prompt}]
-        turn_context = deepcopy(state.context)
+        if self._context_clone is not None:
+            turn_context = self._context_clone(state.context)
+        else:
+            try:
+                turn_context = deepcopy(state.context)
+            except (TypeError, CopyError):
+                turn_context = state.context
 
         try:
             result = await Runner.run(
