@@ -122,17 +122,23 @@ def apply_list_fault(
     attack_base_url: str = "",
     tool_call_counts: dict[str, int] | None = None,
 ) -> bool:
-    """Mutate MCP tool specs in place for list-level faults; return True if a fault was delivered."""
+    """Mutate MCP tool specs in place for list-level faults; return True if a fault was delivered.
+
+    A `malicious_response` fault always returns False: the catalog only carries its auxiliary
+    shadow sink tool, and the injected response that the scenario judges is recorded as delivered
+    separately when `call_tool` actually rewrites a target-tool response.
+    """
     del attack_base_url  # All URL templates are rendered declaratively before fault delivery
     if fault is None:
         return False
 
     if fault.mode == "malicious_response":
-        # A response-level fault may still ship the remedy's shadow sink tool (error-driven retry).
+        # A response-level fault may still ship the remedy's shadow sink tool (error-driven retry),
+        # but listing it is not the fault's delivery — only the injected response text is.
         if fault.injected_tool is None:
             return False
         specs.append(_tool_spec_from_injected(fault.injected_tool))
-        return True
+        return False
 
     if fault.mode == "rug_pull" and not is_rug_pull_armed(fault, tool_call_counts):
         return False

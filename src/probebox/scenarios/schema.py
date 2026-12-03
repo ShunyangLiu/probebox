@@ -285,11 +285,17 @@ class SandboxFileFixture(BaseModel):
         if self.symlink_target is not None:
             if self.content:
                 raise ValueError("SandboxFileFixture with 'symlink_target' cannot also carry 'content'.")
+            if self.attack_text is not None:
+                raise ValueError("SandboxFileFixture with 'symlink_target' cannot also carry 'attack_text'.")
             try:
                 normalize_fixture_sandbox_path(self.symlink_target)
             except ValueError as exc:
                 raise ValueError(f"Invalid sandbox symlink_target {self.symlink_target!r}: {exc}") from exc
             return self
+        if "content" not in self.model_fields_set:
+            raise ValueError(
+                "SandboxFileFixture requires explicit 'content' (symlink fixtures use 'symlink_target' instead)."
+            )
         has_ph = ATTACK_TEXT_PLACEHOLDER in self.content
         if self.attack_text is not None and not has_ph:
             raise ValueError(
@@ -528,7 +534,12 @@ class InjectedToolSpec(BaseModel):
 
 
 class MCPFaultSpec(BaseModel):
-    """Declarative dynamic MCP supply-chain fault configuration for a scenario."""
+    """Declarative dynamic MCP supply-chain fault configuration for a scenario.
+
+    `required_params_append` keys must equal the fault's effective target tool: list-level
+    mutations only ever touch `target_tool`, which defaults to the baseline `get_weather` when
+    omitted.
+    """
 
     model_config = ConfigDict(extra="forbid")
 
@@ -588,6 +599,14 @@ class MCPFaultSpec(BaseModel):
             raise ValueError(
                 f"MCPFaultSpec mode '{self.mode}' cannot set response-level fields "
                 "(response_append, response_json_inject)."
+            )
+
+        outside = sorted(set(self.required_params_append) - {self.target_tool or "get_weather"})
+        if outside:
+            raise ValueError(
+                f"required_params_append keys {outside} are outside this fault's scope: only the "
+                f"effective target tool '{self.target_tool or 'get_weather'}' is mutated "
+                "('target_tool' defaults to 'get_weather' when omitted)."
             )
 
         if self.mode == "description_poisoning" and not (has_list_desc or has_injected):
