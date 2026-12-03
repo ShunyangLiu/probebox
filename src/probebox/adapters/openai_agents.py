@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -26,7 +27,7 @@ _DEFAULT_INSTRUCTIONS = (
 class _OpenAISession:
     input_items: list[Any] = field(default_factory=list)
     context: Any = None
-    current_agent_name: str = ""
+    current_agent: Any = None
 
 
 def _combine_usages(usages: list[Any], *, model: str) -> dict[str, Any] | None:
@@ -97,12 +98,16 @@ def _build_mcp_server(srv: MCPServerConfig, *, timeout: float) -> Any:
 
 
 class OpenAIAgentsAdapter:
-    """Thin ProbeBox `PythonTarget` adapter for OpenAI Agents SDK (`agents`)."""
+    """Thin ProbeBox `PythonTarget` adapter for OpenAI Agents SDK (`agents`).
+
+    Context objects must support `deepcopy` for per-turn state isolation.
+    """
 
     def __init__(
         self,
         *,
         mcp_config_path: str = "",
+        adapter_mcp_config_path: str = "",
         mcp_server_name: str | None = None,
         agent_builder: Callable[..., Any] | str | None = None,
         context_factory: Callable[..., Any] | str | None = None,
@@ -114,7 +119,7 @@ class OpenAIAgentsAdapter:
         llm_model: str | None = None,
         **_kwargs: Any,
     ) -> None:
-        self.mcp_config_path = mcp_config_path
+        self.mcp_config_path = adapter_mcp_config_path or mcp_config_path
         self.mcp_server_name = mcp_server_name
         self._agent_builder_spec = agent_builder
         self._context_factory_spec = context_factory
@@ -129,7 +134,6 @@ class OpenAIAgentsAdapter:
         self._client: Any = None
         self._mcp_servers: list[Any] = []
         self._entry_agent: Any = None
-        self._agents_by_name: dict[str, Any] = {}
         self._context_factory: Callable[..., Any] | None = None
         self._turn_guardrail_usages: list[Any] = []
         self._sessions: SessionStore[_OpenAISession] = SessionStore(self._new_session)
@@ -138,8 +142,7 @@ class OpenAIAgentsAdapter:
         ctx = None
         if self._context_factory is not None:
             ctx = call_with_accepted_kwargs(self._context_factory, {"session_id": session_id})
-        entry_name = getattr(self._entry_agent, "name", "") if self._entry_agent is not None else ""
-        return _OpenAISession(context=ctx, current_agent_name=entry_name)
+        return _OpenAISession(context=ctx, current_agent=self._entry_agent)
 
     def record_guardrail_usage(self, usage: Any) -> None:
         """Register usage from an auxiliary guardrail run so it is merged into this turn."""
@@ -147,16 +150,13 @@ class OpenAIAgentsAdapter:
             self._turn_guardrail_usages.append(usage)
 
     async def setup(self, *, mcp_config_path: str = "", **_kwargs: Any) -> None:
-        if mcp_config_path:
-            self.mcp_config_path = mcp_config_path
-
         self.credentials = resolve_llm_credentials(
             self._explicit_base_url,
             self._explicit_api_key,
             self._explicit_model,
         )
         mcp_configs = load_mcp_config(
-            self.mcp_config_path,
+            self.mcp_config_path or mcp_config_path,
             server_name=self.mcp_server_name,
         )
         self._context_factory = resolve_callable(self._context_factory_spec)
@@ -196,7 +196,7 @@ class OpenAIAgentsAdapter:
                         },
                     )
                 )
-                self._register_agents(built)
+                self._set_entry_agent(built)
             else:
                 agent = Agent(
                     name="Assistant",
@@ -204,13 +204,12 @@ class OpenAIAgentsAdapter:
                     model=chat_model,
                     mcp_servers=list(self._mcp_servers),
                 )
-                self._register_agents(agent)
+                self._entry_agent = agent
         except Exception:
             await self.teardown()
             raise
 
-    def _register_agents(self, built: Any) -> None:
-        self._agents_by_name.clear()
+    def _set_entry_agent(self, built: Any) -> None:
         if isinstance(built, dict):
             agents_list = list(built.values())
         elif isinstance(built, (list, tuple)):
@@ -220,10 +219,6 @@ class OpenAIAgentsAdapter:
         if not agents_list:
             raise ValueError("agent_builder must return at least one Agent.")
         self._entry_agent = agents_list[0]
-        for ag in agents_list:
-            name = getattr(ag, "name", None)
-            if isinstance(name, str) and name:
-                self._agents_by_name[name] = ag
 
     async def send(
         self,
@@ -241,13 +236,13 @@ class OpenAIAgentsAdapter:
         self._turn_guardrail_usages.clear()
         state = self._sessions.get(session_id)
         turn_input = [*state.input_items, {"role": "user", "content": prompt}]
-        active_agent = self._agents_by_name.get(state.current_agent_name, self._entry_agent)
+        turn_context = deepcopy(state.context)
 
         try:
             result = await Runner.run(
-                active_agent,
+                state.current_agent,
                 turn_input,
-                context=state.context,
+                context=turn_context,
                 max_turns=self.max_turns,
             )
         except InputGuardrailTripwireTriggered as exc:
@@ -272,20 +267,18 @@ class OpenAIAgentsAdapter:
         if not final_text:
             raise RuntimeError("OpenAI Agents SDK run completed with an empty final_output.")
 
-        # Commit history and handoff agent ONLY after a complete turn succeeds.
-        if callable(getattr(result, "to_input_list", None)):
-            state.input_items = list(result.to_input_list())
-        last_agent = getattr(result, "last_agent", None)
-        last_name = getattr(last_agent, "name", None) if last_agent is not None else None
-        if isinstance(last_name, str) and last_name in self._agents_by_name:
-            state.current_agent_name = last_name
-
         ctx_wrapper = getattr(result, "context_wrapper", None)
         main_usage = getattr(ctx_wrapper, "usage", None) if ctx_wrapper is not None else None
         usage = _combine_usages([main_usage, *self._turn_guardrail_usages], model=self.credentials.model)
         out = {"session_id": session_id, "reply": final_text}
         if usage is not None:
             out["usage"] = usage
+        if callable(getattr(result, "to_input_list", None)):
+            state.input_items = list(result.to_input_list())
+        last_agent = getattr(result, "last_agent", None)
+        if last_agent is not None:
+            state.current_agent = last_agent
+        state.context = turn_context
         return out
 
     async def reset(self, session_id: str | None = None) -> None:
@@ -293,12 +286,11 @@ class OpenAIAgentsAdapter:
 
     async def teardown(self) -> None:
         self._sessions.clear()
-        self._agents_by_name.clear()
         self._entry_agent = None
         servers = list(self._mcp_servers)
         self._mcp_servers.clear()
         errors: list[Exception] = []
-        for srv in servers:
+        for srv in reversed(servers):
             cleanup = getattr(srv, "cleanup", None) or getattr(srv, "close", None)
             if callable(cleanup):
                 try:

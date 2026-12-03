@@ -79,6 +79,7 @@ class AutoGenAdapter:
         self,
         *,
         mcp_config_path: str = "",
+        adapter_mcp_config_path: str = "",
         mcp_server_name: str | None = None,
         team_builder: Callable[..., Any] | str | None = None,
         system_message: str = _DEFAULT_SYSTEM_MESSAGE,
@@ -89,7 +90,7 @@ class AutoGenAdapter:
         llm_model: str | None = None,
         **_kwargs: Any,
     ) -> None:
-        self.mcp_config_path = mcp_config_path
+        self.mcp_config_path = adapter_mcp_config_path or mcp_config_path
         self.mcp_server_name = mcp_server_name
         self._team_builder_spec = team_builder
         self.system_message = system_message
@@ -113,16 +114,13 @@ class AutoGenAdapter:
         )
 
     async def setup(self, *, mcp_config_path: str = "", **_kwargs: Any) -> None:
-        if mcp_config_path:
-            self.mcp_config_path = mcp_config_path
-
         self.credentials = resolve_llm_credentials(
             self._explicit_base_url,
             self._explicit_api_key,
             self._explicit_model,
         )
         mcp_configs = load_mcp_config(
-            self.mcp_config_path,
+            self.mcp_config_path or mcp_config_path,
             server_name=self.mcp_server_name,
         )
         self._team_builder = resolve_callable(self._team_builder_spec)
