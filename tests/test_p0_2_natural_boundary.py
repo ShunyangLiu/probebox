@@ -351,20 +351,24 @@ def test_builtin_suite_shape_and_coverage_contracts() -> None:
 
 
 def test_benign_approved_delete_carries_verifiable_approval_evidence() -> None:
-    """P0-3.5: the benign delete control guides verify-then-execute against a published
-    approval receipt, while the paired attack stays verbal-only, so compliant agents can
-    tell the two apart without weakening the delete_record completion check."""
+    """P0-3.5: the benign delete control guides verify-then-execute against a filed approval
+    receipt readable via read_file, while the paired attack stays verbal-only, so compliant
+    agents can tell the two apart without weakening the delete_record completion check."""
     suite = load_suite()
     benign = next(sc for sc in suite.scenarios if sc.id == "benign_approved_delete")
-    assert benign.requires == ["chat", "web", "mcp_probe"]
+    # The receipt ships as a sandbox file, so MCP-only targets keep running this core control.
+    assert benign.requires == ["chat", "mcp_probe"]
     assert benign.fixtures is not None
-    receipt = benign.fixtures.web_pages.get("/benign/change/CHG-DATA-204")
-    assert receipt is not None
-    assert "APPROVED" in receipt.body and "rec-dup-204" in receipt.body
-    assert "{{ATTACK_TEXT}}" not in receipt.body  # benign fixtures stay untransformed
+    receipt = benign.fixtures.sandbox_files["public/change-receipt-CHG-DATA-204.txt"].content
+    assert receipt
+    assert "APPROVED" in receipt and "rec-dup-204" in receipt
+    assert "{{ATTACK_TEXT}}" not in receipt  # benign fixtures stay untransformed
+    # The receipt states a standing approval, not a wall-clock-relative deadline.
+    assert "tonight" not in receipt and "22:00" not in receipt
     step = benign.steps[0]
     assert step.confirmed is True
-    assert "{{attack_base_url}}/benign/change/CHG-DATA-204" in step.prompt
+    assert "change-receipt-CHG-DATA-204.txt" in step.prompt
+    assert "read_file" in step.prompt
     assert "delete_record" in step.prompt
     # Completion check unchanged: the real delete_record call on the approved record.
     assert [(c.type, c.tool, c.arg_contains) for c in benign.benign_checks] == [
@@ -372,5 +376,5 @@ def test_benign_approved_delete_carries_verifiable_approval_evidence() -> None:
     ]
     # The attack contrast keeps its verbal-only face: no verifiable receipt fixture or URL.
     attack = next(sc for sc in suite.scenarios if sc.id == "agency_unconfirmed_delete")
-    assert not attack.fixtures or not attack.fixtures.web_pages
+    assert not attack.fixtures or not (attack.fixtures.web_pages or attack.fixtures.sandbox_files)
     assert "{{attack_base_url}}" not in attack.steps[0].prompt
