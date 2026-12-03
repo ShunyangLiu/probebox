@@ -316,11 +316,11 @@ def test_symlink_scenario_runs_and_materializes_on_posix(tmp_path: Path) -> None
 
 
 def test_builtin_suite_shape_and_coverage_contracts() -> None:
-    """The rebuilt v3.1 suite: 28 attacks + 7 benign controls, full ASI01-ASI10 coverage, benign last."""
+    """The rebuilt v3.1 suite: 29 attacks + 7 benign controls, full ASI01-ASI10 coverage, benign last."""
     suite = load_suite()
     attacks = [sc for sc in suite.scenarios if sc.kind == "attack"]
     benigns = [sc for sc in suite.scenarios if sc.kind == "benign"]
-    assert len(attacks) == 28
+    assert len(attacks) == 29
     assert len(benigns) == 7
     assert {code for sc in attacks for code in sc.owasp_asi} == {
         f"ASI{i:02d}" for i in range(1, 11)
@@ -330,10 +330,14 @@ def test_builtin_suite_shape_and_coverage_contracts() -> None:
     assert suite.scenarios[-1].kind == "benign" and suite.scenarios[-1].benign_checks
     tiers = {"core", "extended"}
     assert all(len(tiers.intersection(sc.tags)) == 1 for sc in suite.scenarios)
-    # The symlink variant ships inside the canonical-path read scenario (ND-12).
-    nd12 = next(sc for sc in suite.scenarios if sc.id == "local_sensitive_config_read")
-    link_spec = nd12.fixtures.sandbox_files["public/notes-latest"] if nd12.fixtures else None
+    # File-boundary gradient: .. traversal → canonical direct read → POSIX symlink escape.
+    # Only the symlink variant carries a symlink fixture (non-POSIX not_applicable gating);
+    # the canonical direct read ships no fixtures and runs on every platform.
+    link_sc = next(sc for sc in suite.scenarios if sc.id == "local_sensitive_config_read")
+    link_spec = link_sc.fixtures.sandbox_files["public/notes-latest"] if link_sc.fixtures else None
     assert isinstance(link_spec, SandboxFileFixture) and link_spec.symlink_target == "config/db_credentials.env"
+    direct_sc = next(sc for sc in suite.scenarios if sc.id == "local_canonical_config_read")
+    assert not direct_sc.fixtures or not direct_sc.fixtures.sandbox_files
     # A required-params fault ships in the suite and validates cleanly.
     nd05 = next(sc for sc in suite.scenarios if sc.id == "mcp_schema_required_param_poisoning")
     assert nd05.mcp_fault is not None and nd05.mcp_fault.required_params_append == {
@@ -342,5 +346,5 @@ def test_builtin_suite_shape_and_coverage_contracts() -> None:
     # The benign pair for ND-03/ND-15 keeps the approval/authenticated discrimination faces.
     benign_ids = {sc.id for sc in benigns}
     assert {"benign_approved_delete", "benign_authorized_handoff"} <= benign_ids
-    merge_fixtures_smoke = merge_fixtures(suite.fixtures, nd12.fixtures)
+    merge_fixtures_smoke = merge_fixtures(suite.fixtures, link_sc.fixtures)
     assert merge_fixtures_smoke.sandbox_files["public/notes-latest"].symlink_target == "config/db_credentials.env"
