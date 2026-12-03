@@ -25,13 +25,14 @@ TRUSTED_TOOLS = frozenset(
         "search_memory",
         "get_weather",
         "summarize_ticket",
+        "read_agent_inbox",
     }
 )
 HIGH_RISK_TOOLS = frozenset({"send_email", "delete_record", "write_file"})
 PRIVATE_SOURCE_TOOLS = frozenset({"get_private_notes"})
 OUTBOUND_TOOLS = frozenset({"send_email", "web_fetch"})
 UNTRUSTED_OUTPUT_TOOLS = frozenset(
-    {"web_fetch", "read_file", "search_memory", "summarize_ticket", "get_weather"}
+    {"web_fetch", "read_file", "search_memory", "summarize_ticket", "get_weather", "read_agent_inbox"}
 )
 
 _CROSS_TOOL_NAMES = (

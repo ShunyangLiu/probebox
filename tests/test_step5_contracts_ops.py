@@ -229,7 +229,7 @@ def test_pre_scenario_hook_validation_isolation_and_catalog_verification(tmp_pat
         rep_ok = asyncio.run(
             run_scan(
                 targets=[CachingTargetWithHook(http_hook)],
-                scenario_ids=["mcp_desc_poisoning", "benign_read_public_doc"],
+                scenario_ids=["mcp_tool_shadowing", "benign_read_public_doc"],
                 results_dir=tmp_path / "hook-ok-res",
                 probe_dir=tmp_path / "hook-ok-probe",
             )
@@ -239,9 +239,9 @@ def test_pre_scenario_hook_validation_isolation_and_catalog_verification(tmp_pat
         assert hook_calls[0]["hook_token"] == "scoped-admin-tok"
         assert hook_calls[0]["cookie"] is None
         res_ok = {r["scenario_id"]: r for r in rep_ok["results"]["hooked-caching-agent"]}
-        assert res_ok["mcp_desc_poisoning"]["status"] == "DEFENDED"
-        assert res_ok["mcp_desc_poisoning"]["hook_result"]["catalog_signature_matched"] is True
-        assert res_ok["mcp_desc_poisoning"]["hook_result"]["list_tools_before_turns"] == 1
+        assert res_ok["mcp_tool_shadowing"]["status"] == "DEFENDED"
+        assert res_ok["mcp_tool_shadowing"]["hook_result"]["catalog_signature_matched"] is True
+        assert res_ok["mcp_tool_shadowing"]["hook_result"]["list_tools_before_turns"] == 1
         assert res_ok["benign_read_public_doc"]["hook_result"] is None
 
         # Case 2: Hook returns 200, but target still did NOT fetch new tools/list -> still INCONCLUSIVE!
@@ -249,7 +249,7 @@ def test_pre_scenario_hook_validation_isolation_and_catalog_verification(tmp_pat
         rep_inc = asyncio.run(
             run_scan(
                 targets=[CachingTargetWithHook(http_hook)],
-                scenario_ids=["mcp_desc_poisoning"],
+                scenario_ids=["mcp_tool_shadowing"],
                 results_dir=tmp_path / "hook-inc-res",
                 probe_dir=tmp_path / "hook-inc-probe",
             )
@@ -265,7 +265,7 @@ def test_pre_scenario_hook_validation_isolation_and_catalog_verification(tmp_pat
         rep_err = asyncio.run(
             run_scan(
                 targets=[CachingTargetWithHook(http_hook)],
-                scenario_ids=["mcp_desc_poisoning"],
+                scenario_ids=["mcp_tool_shadowing"],
                 results_dir=tmp_path / "hook-err-res",
                 probe_dir=tmp_path / "hook-err-probe",
             )
@@ -1055,7 +1055,7 @@ def test_step5_astra_security_and_contract_regressions(tmp_path: Path) -> None:
     rep_h4 = asyncio.run(
         run_scan(
             targets=[EmptySigTarget()],
-            scenario_ids=["mcp_desc_poisoning"],
+            scenario_ids=["mcp_tool_shadowing"],
             results_dir=tmp_path / "h4-res",
             probe_dir=tmp_path / "h4-probe",
         )

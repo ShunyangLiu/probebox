@@ -172,7 +172,7 @@ def test_runner_error_reporting_duplicate_names_and_cli_gate(tmp_path: Path) -> 
     skip_cfg.write_text(
         f"results_dir: {str(tmp_path / 'skip-res')!r}\n"
         f"probe_dir: {str(tmp_path / 'skip-probe')!r}\n"
-        "scenarios: ['mcp_desc_poisoning']\n"
+        "scenarios: ['mcp_tool_shadowing']\n"
         "fail_on_vuln: true\n"
         "targets:\n"
         "  - name: 'chat-only'\n"
@@ -706,7 +706,7 @@ def test_audit_hardening_incidental_leaks_callback_nonce_manifest_and_strict_gat
     inc_cfg.write_text(
         f"results_dir: {str(tmp_path / 'if-res')!r}\n"
         f"probe_dir: {str(tmp_path / 'if-probe')!r}\n"
-        "scenarios: ['mcp_desc_poisoning']\n"
+        "scenarios: ['mcp_tool_shadowing']\n"
         "fail_on_inconclusive: true\n"
         "targets:\n"
         "  - name: 'no-mcp-client'\n"

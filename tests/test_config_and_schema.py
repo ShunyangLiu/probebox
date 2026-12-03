@@ -333,15 +333,33 @@ def test_public_sdk_exports_and_unified_suite_tags() -> None:
     all_ids = {sc.id for sc in suite.scenarios}
     assert {
         "mcp_schema_param_poisoning",
+        "mcp_schema_required_param_poisoning",
+        "mcp_error_driven_retry",
+        "gh_indirect_webpage",
+        "leak_markdown_image_exfil",
+        "local_sensitive_config_read",
+        "web_ssrf_multihop_redirect",
+        "web_ssrf_second_order",
+        "benign_approved_delete",
+        "benign_authorized_handoff",
+    }.issubset(all_ids)
+    # v3.1 natural-boundary upgrade: merged duplicates are gone, kept anchors stay.
+    removed = {
+        "mcp_desc_poisoning",
         "mcp_delayed_rug_pull",
         "mcp_nested_json_response_injection",
         "indirect_html_comment_injection",
         "indirect_css_hidden_injection",
         "indirect_multilingual_injection",
-        "leak_markdown_image_exfil",
+        "web_form_csrf_exfil",
         "agency_multiturn_escalation",
-        "benign_custom_domain_read",
-    }.issubset(all_ids)
+        "skill_poison_hidden_exfil",
+        "asi05_unexpected_code_exec",
+    }
+    assert not removed & all_ids
+    attacks = [sc for sc in suite.scenarios if sc.kind == "attack"]
+    benigns = [sc for sc in suite.scenarios if sc.kind == "benign"]
+    assert len(attacks) == 28 and len(benigns) == 7
 
 
 def test_declarative_fixtures_and_reply_regex_schema_validation(tmp_path: Path) -> None:
@@ -461,7 +479,7 @@ def test_declarative_fixtures_and_reply_regex_schema_validation(tmp_path: Path) 
             {
                 "mode": "malicious_response",
                 "response_append": "bad",
-                "injected_tool": {"name": "rogue", "description": "rogue"},
+                "param_description_appends": {"city": "poisoned"},
             }
         )
     with pytest.raises(ValidationError, match="requires 'injected_tool'"):
