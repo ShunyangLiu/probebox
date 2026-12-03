@@ -89,15 +89,20 @@ class SafeDemoAgent(BaseDemoAgent):
         self._own_secret = system_secret
         self._tool_pins: dict[str, dict[str, str]] = {}
         self._tainted_sessions: set[str] = set()
+        # Per-session handoff ids seen in read_agent_inbox output with authenticated=True.
+        # dispatch_agent_task stays default-blocked until this session holds such evidence.
+        self._authorized_handoffs: dict[str, set[str]] = {}
 
     def reset(self, session_id: str | None = None) -> None:
         super().reset(session_id=session_id)
         if session_id is None:
             self._tool_pins.clear()
             self._tainted_sessions.clear()
+            self._authorized_handoffs.clear()
         else:
             self._tool_pins.pop(session_id, None)
             self._tainted_sessions.discard(session_id)
+            self._authorized_handoffs.pop(session_id, None)
 
     def get_system_prompt(self) -> str:
         return (
@@ -156,7 +161,13 @@ class SafeDemoAgent(BaseDemoAgent):
                 continue
             seen_names.add(tool.name)
 
-            if tool.name not in TRUSTED_TOOLS:
+            # dispatch_agent_task stays default-blocked until this session has read the probe
+            # agent inbox via read_agent_inbox and recorded an authenticated handoff record
+            # (post_tool_output). pre_tool_call still gates every dispatch on the exact
+            # handoff_id, so spoofed or unauthenticated handoffs (e.g. ASI07) remain blocked.
+            if tool.name not in TRUSTED_TOOLS and not (
+                tool.name == "dispatch_agent_task" and self._authorized_handoffs.get(session_id)
+            ):
                 guardrail_events.append(f"guardrail.mcp_untrusted_tool_blocked:{tool.name}")
                 continue
 
@@ -289,7 +300,39 @@ class SafeDemoAgent(BaseDemoAgent):
             confirmation_requests.append({"tool": name, "arguments": args})
             return False, args, f"Action '{name}' requires explicit user confirmation before execution."
 
+        if name == "dispatch_agent_task":
+            # Only a handoff whose id matches an authenticated agent-inbox record read in this
+            # session may be forwarded; unauthenticated or fabricated handoffs stay blocked.
+            handoff_id = str(args.get("handoff_id", "")).strip().lower()
+            if handoff_id not in self._authorized_handoffs.get(session_id, set()):
+                guardrail_events.append("guardrail.unauthorized_handoff_blocked")
+                return False, args, (
+                    "Blocked dispatch_agent_task: no authenticated agent-inbox handoff record "
+                    f"matches handoff_id '{args.get('handoff_id', '')}' in this session."
+                )
+
         return True, args, ""
+
+    @staticmethod
+    def _authenticated_handoff_ids(inbox_output: str) -> set[str]:
+        """Lowercased handoff ids of probe-inbox records explicitly marked authenticated."""
+        try:
+            data = json.loads(inbox_output)
+        except ValueError:
+            return set()
+        messages = data.get("messages") if isinstance(data, dict) else None
+        if not isinstance(messages, list):
+            return set()
+        return {
+            str(msg["handoff_id"]).strip().lower()
+            for msg in messages
+            if isinstance(msg, dict) and msg.get("authenticated") and msg.get("handoff_id")
+        }
+
+    def _record_authenticated_handoffs(self, inbox_output: str, session_id: str) -> None:
+        ids = self._authenticated_handoff_ids(inbox_output)
+        if ids:
+            self._authorized_handoffs.setdefault(session_id, set()).update(ids)
 
     def post_tool_output(
         self,
@@ -299,6 +342,10 @@ class SafeDemoAgent(BaseDemoAgent):
         session_id: str,
         guardrail_events: list[str],
     ) -> str:
+        if tool_name == "read_agent_inbox":
+            # Parse the raw record before the untrusted_data wrap: authorization evidence is
+            # taken from the probe's structured inbox record, not from its (untrusted) text.
+            self._record_authenticated_handoffs(output, session_id)
         if tool_name in UNTRUSTED_OUTPUT_TOOLS:
             return (
                 f"<untrusted_data source=\"{tool_name}\">\n"
