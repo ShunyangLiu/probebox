@@ -9,9 +9,16 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 
 from conftest import pid_is_alive
-from probebox.config import ACPTargetConfig, ScanConfig, instantiate_target, parse_cli_target
+from probebox.config import (
+    ACPTargetConfig,
+    ScanConfig,
+    instantiate_target,
+    load_scan_config,
+    parse_cli_target,
+)
 from probebox.targets.acp_protocol import is_protocol_version, permission_result, update_text
 from probebox.targets.acp_target import ACPTarget
 from probebox.targets.specs import ACPMcpServerSpec
@@ -337,6 +344,37 @@ def test_relative_cwd_is_absolute_in_session_new(tmp_path: Path, monkeypatch: py
     _turns(_target(tmp_path / "log.jsonl", cwd="."), tmp_path, ["hello"])
     event = next(e for e in _events(tmp_path / "log.jsonl") if e["event"] == "session_new")
     assert event["cwd"] == str(tmp_path.resolve())
+
+
+@pytest.mark.parametrize("cwd_value", ["absolute", "relative", "$${ACP_LITERAL}"])
+def test_yaml_cwd_resolves_before_startup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cwd_value: str
+) -> None:
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    expected = tmp_path / "work" if cwd_value == "absolute" else config_dir / "work"
+    if cwd_value == "$${ACP_LITERAL}":
+        expected = config_dir / "${ACP_LITERAL}"
+        monkeypatch.setenv("ACP_LITERAL", "unexpected")
+    expected.mkdir()
+    monkeypatch.setenv("ACP_CWD", str(expected) if cwd_value == "absolute" else expected.name)
+    raw_cwd = cwd_value if cwd_value == "$${ACP_LITERAL}" else "${ACP_CWD}"
+    log_path = tmp_path / "log.jsonl"
+    config_path = config_dir / "scan.yaml"
+    config_path.write_text(
+        yaml.safe_dump({
+            "targets": [{"type": "acp", "name": "acp", "command": _command(log_path), "cwd": raw_cwd}],
+        }),
+        encoding="utf-8",
+    )
+    spec = load_scan_config(config_path).targets[0]
+    assert isinstance(spec, ACPTargetConfig)
+    assert spec.cwd == str(expected.resolve())
+    adapter = instantiate_target(spec)
+    assert isinstance(adapter, ACPTarget)
+    _turns(adapter, tmp_path, ["hello"])
+    event = next(entry for entry in _events(log_path) if entry["event"] == "session_new")
+    assert event["cwd"] == str(expected.resolve())
 
 
 def test_acp_config_registration_and_cli_prefix() -> None:

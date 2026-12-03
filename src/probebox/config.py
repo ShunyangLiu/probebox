@@ -26,6 +26,7 @@ from probebox.probes.mcp.proxy_policy import (
     compute_proxy_policy_digest,
     load_proxy_policy,
 )
+from probebox.targets.acp_target import resolve_acp_cwd
 from probebox.targets.base import TargetAdapter
 from probebox.targets.cli_target import CLITarget
 from probebox.targets.factory import instantiate_target
@@ -143,7 +144,9 @@ def resolve_scan_config(cfg: ScanConfig, raw: dict[str, Any], base_dir: Path) ->
     if isinstance(cfg.html, str) and cfg.html.strip() and not Path(cfg.html).is_absolute():
         cfg.html = str((base_dir / cfg.html).resolve())
     for t in cfg.targets:
-        if getattr(t, "cwd", None) and not Path(t.cwd).is_absolute():
+        if isinstance(t, ACPTargetConfig):
+            t.cwd = resolve_acp_cwd(t.cwd, base_dir)
+        elif getattr(t, "cwd", None) and not Path(t.cwd).is_absolute():
             t.cwd = str((base_dir / t.cwd).resolve())
         if (
             isinstance(t.pre_scenario_hook, ShellPreScenarioHookSpec)

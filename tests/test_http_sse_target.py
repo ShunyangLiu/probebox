@@ -121,6 +121,7 @@ class _MockSSEServer:
                 if self.path == "/v1/reset-fail":
                     self.send_response(500)
                     self.end_headers()
+                    self.wfile.write(b"sensitive reset response")
                     return
 
                 if self.path == "/v1/reset-ok":
@@ -383,8 +384,9 @@ async def test_http_target_json_session_id_and_openai_sse_streaming() -> None:
         try:
             s1 = await sticky.send("first", session_id="s_keep")
             captured_id = s1.reply.split(":")[1]
-            with pytest.raises(RuntimeError, match="reset failed"):
+            with pytest.raises(RuntimeError, match=r"reset failed \(HTTP 500\)") as error:
                 await sticky.reset("s_keep")
+            assert "sensitive reset response" not in str(error.value)
             s2 = await sticky.send("second", session_id="s_keep")
             assert s2.reply == f"reply:{captured_id}:second"
         finally:

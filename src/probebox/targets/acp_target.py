@@ -53,6 +53,22 @@ _CLEANUP_TIMEOUT = 8.0  # to stop a cancelled turn before the caller's cancellat
 _DEFAULT_SESSION = "default"
 
 
+class _ResolvedACPCwd(str):
+    """An absolute cwd whose environment placeholders have already been expanded."""
+
+
+def resolve_acp_cwd(cwd: str | None, base_dir: Path | None = None) -> str | None:
+    if not cwd or isinstance(cwd, _ResolvedACPCwd):
+        return cwd or None
+    expanded = expand_env(cwd)
+    if not expanded:
+        return None
+    path = Path(expanded)
+    if base_dir is not None and not path.is_absolute():
+        path = base_dir / path
+    return _ResolvedACPCwd(path.resolve())
+
+
 class ACPTarget(TargetAdapter):
     """Drive an ACP agent process over stdio for the whole scan."""
 
@@ -74,10 +90,7 @@ class ACPTarget(TargetAdapter):
         self.command = expand_command_env(command, missing=self._missing_command_env)
         if not self.command or not self.command[0]:
             raise ValueError(f"ACP target '{name}' requires a non-empty 'command' executable.")
-        expanded_cwd = expand_env(cwd) if cwd else ""
-        # ACP's `session/new` requires an absolute working directory; resolve it once here so the
-        # subprocess and the session agree, even when the adapter is built without a scan config.
-        self.cwd = str(Path(expanded_cwd).resolve()) if expanded_cwd else None
+        self.cwd = resolve_acp_cwd(cwd)
         self.env = expand_env(dict(env or {}))
         self.timeout = timeout
         self.permission_policy = permission_policy
