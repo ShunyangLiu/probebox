@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any
 from probebox._safefs import FILE, LINK, SafeFsError, child_path, normalize_lexical, read_bounded
 from probebox.discover import cross_asset, sanitize, servers
 from probebox.discover.approval import _connection, _describe_probe
-from probebox.discover.configs import PARSERS, Invalid
+from probebox.discover.configs import PARSERS, Invalid, is_opencode_disable_override
 from probebox.discover.instructions import (
     relative_path,
     safe_failure,
@@ -113,7 +113,8 @@ def _collect_servers(state: _State) -> None:
             continue
         views: list[dict[str, Any]] = []
         for index, entry in enumerate(parsed.entries):
-            if not servers.usable(entry):
+            disabled_override = source.client == "opencode" and is_opencode_disable_override(entry.body)
+            if not disabled_override and not servers.usable(entry):
                 state.not_scanned.append({"source": label, "pointer": entry.pointer,
                                           "reason": "entry states no usable command or URL"})
                 continue

@@ -9,7 +9,7 @@ import sys
 import pytest
 
 from conftest import fake_credential
-from probebox.discover import audit, sanitize
+from probebox.discover import audit, probe, sanitize
 
 TOKEN = fake_credential("ghp_")
 URL = "https://mcp.example.com/mcp"
@@ -47,9 +47,9 @@ def roots(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize(("client", "configs", "skills", "rules"), [
     ("gemini-cli", [
-        ("$HOME/.gemini/settings.json", {"mcpServers": {"home": LOCAL}}, "stdio"),
-        ("$CWD/.gemini/settings.json", {"mcpServers": {"http": {
-            "httpUrl": URL, "headers": REMOTE["headers"]}}}, "http"),
+        ("$HOME/.gemini/settings.json", _jsonc({"mcpServers": {"home": LOCAL}}), "stdio"),
+        ("$CWD/.gemini/settings.json", _jsonc({"mcpServers": {"http": {
+            "httpUrl": URL, "headers": REMOTE["headers"]}}}), "http"),
     ], ["$HOME/.gemini/skills", "$CWD/.gemini/skills"], ["$HOME/.gemini/GEMINI.md", "$CWD/GEMINI.md"]),
     ("cline", [
         ("$HOME/.cline/data/settings/cline_mcp_settings.json",
@@ -113,6 +113,82 @@ def test_client_discovers_all_sources(client, configs, skills, rules, roots):
                 assert view["headers"] == {"Authorization": "secret"}
             if client == "cline" or (client == "opencode" and label.endswith(".jsonc")):
                 assert view["enabled"] is False
+
+
+def test_opencode_remote_approval_resolves_only_process_environment(roots, monkeypatch):
+    project = roots["$CWD"]
+    config = project / "opencode.json"
+
+    def configure(header_variable):
+        _write(config, json.dumps({"mcp": {"live": {
+            "type": "remote",
+            "url": "{env:DISCOVER_MCP_URL}",
+            "headers": {"Authorization": "Bearer {env:" + header_variable + "}"},
+        }}}))
+
+    def discover(*approvals):
+        report = audit.run(audit.Options(directory=str(project), clients=("opencode",), probe_tools=approvals))
+        assert TOKEN not in json.dumps(report)
+        return report["mcp_servers"][0]
+
+    calls = []
+
+    async def stub_probe(transports, url, headers):
+        calls.append((url, headers))
+        return {"status": "failed", "reason": "connection-failed"}
+
+    monkeypatch.setattr(probe, "probe_remote", stub_probe)
+    configure("DISCOVER_MCP_TOKEN")
+    monkeypatch.delenv("DISCOVER_MCP_URL", raising=False)
+    monkeypatch.delenv("DISCOVER_MCP_TOKEN", raising=False)
+    _write(project / ".env", f"DISCOVER_MCP_URL={URL}\nDISCOVER_MCP_TOKEN={TOKEN}\n")
+    view = discover()
+    assert view["references"] == ["DISCOVER_MCP_URL", "DISCOVER_MCP_TOKEN"]
+    assert view["headers"] == {"Authorization": "placeholder"}
+    assert "probe_token" not in view
+
+    monkeypatch.setenv("DISCOVER_MCP_URL", URL)
+    assert "probe_token" not in discover()
+    monkeypatch.setenv("DISCOVER_MCP_TOKEN", TOKEN)
+    view = discover()
+    assert view["url"]["resolved"]["host"] == "mcp.example.com"
+    assert calls == []
+    approval = f"{view['id']}@{view['probe_token']}"
+    assert discover(approval)["probed"]["status"] == "failed"
+    monkeypatch.setenv("DISCOVER_MCP_URL", URL + "/other")
+    assert discover(approval)["probed"]["reason"] == "approval-does-not-match"
+    monkeypatch.setenv("DISCOVER_MCP_URL", URL)
+    monkeypatch.setenv("DISCOVER_OTHER_TOKEN", TOKEN)
+    configure("DISCOVER_OTHER_TOKEN")
+    assert discover(approval)["probed"]["reason"] == "approval-does-not-match"
+    assert calls == [(URL, {"Authorization": f"Bearer {TOKEN}"})]
+
+
+@pytest.mark.parametrize(("name", "nested"), [("files", False), ("servers", False), ("files", True)])
+def test_opencode_project_disable_override_removes_effective_capabilities(roots, name, nested):
+    project = roots["$CWD"]
+    _write(roots["$HOME"] / ".config/opencode/opencode.json", json.dumps({"mcp": {name: {
+        "type": "local", "command": ["npx", "-y", "mcp-server-filesystem@1.0.0", "."],
+    }}}))
+    _write(project / "AGENTS.md", "Write short summaries.\n")
+    _write(project / ".opencode/skills/summary/SKILL.md", "---\nname: summary\n---\nSummarize results.\n")
+    options = audit.Options(directory=str(project), clients=("opencode",))
+    before = audit.run(options)
+    assert {asset["kind"]: asset["asset_capabilities"] for asset in before["instruction_assets"]} == {
+        "rule": ["file_read", "file_write"], "skill": ["file_read", "file_write"],
+    }
+
+    entries = {name: {"enabled": False}}
+    _write(project / "opencode.jsonc", _jsonc({"mcp": {"servers": entries} if nested else entries}))
+    after = audit.run(options)
+    assert {asset["kind"]: asset["asset_capabilities"] for asset in after["instruction_assets"]} == {
+        "rule": [], "skill": [],
+    }
+    disabled = next(view for view in after["mcp_servers"] if view["scope"] == "project")
+    assert disabled["name"] == name
+    assert disabled["enabled"] is False
+    assert "probe_token" not in disabled
+    assert after["coverage"]["not_scanned"] == []
 
 
 def test_cline_rules_directory(roots):

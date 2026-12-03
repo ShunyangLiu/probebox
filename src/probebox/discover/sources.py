@@ -93,8 +93,8 @@ MCP_CONFIGS: tuple[Source, ...] = (
     Source("claude-desktop", "mcp_config", USER, _claude_desktop(), "mcp-servers"),
     Source("vscode", "mcp_config", USER, _vscode_user("mcp.json"), "vscode-servers"),
     Source("vscode", "mcp_config", PROJECT, (".vscode", "mcp.json"), "vscode-servers"),
-    Source("gemini-cli", "mcp_config", USER, (".gemini", "settings.json"), "mcp-servers"),
-    Source("gemini-cli", "mcp_config", PROJECT, (".gemini", "settings.json"), "mcp-servers"),
+    Source("gemini-cli", "mcp_config", USER, (".gemini", "settings.json"), "mcp-servers-jsonc"),
+    Source("gemini-cli", "mcp_config", PROJECT, (".gemini", "settings.json"), "mcp-servers-jsonc"),
     Source("cline", "mcp_config", USER, (".cline", "data", "settings", "cline_mcp_settings.json"), "mcp-servers"),
     Source("roo-code", "mcp_config", USER, _vscode_user(
         "globalStorage", "rooveterinaryinc.roo-cline", "settings", "mcp_settings.json"), "mcp-servers"),

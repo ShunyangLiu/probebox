@@ -13,6 +13,7 @@ import re
 import tomllib
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Any
 
 from probebox.discover import sanitize
@@ -21,6 +22,7 @@ from probebox.discover import sanitize
 _TRANSPORTS = {"stdio": "stdio", "http": "http", "streamable-http": "http", "streamable_http": "http",
                "streamablehttp": "http", "sse": "sse"}
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
+_OPENCODE_ENV = re.compile(r"(?<!\$)\{env:([A-Za-z_][A-Za-z0-9_]*)\}")
 
 
 class Invalid(Exception):
@@ -151,9 +153,10 @@ def _entries(table: Any, prefix: str, reason: str) -> Parsed:
     return result
 
 
-def parse_mcp_servers(data: bytes) -> Parsed:
+def parse_mcp_servers(data: bytes, *, comments: bool = False) -> Parsed:
     """Read the common ``mcpServers`` table and client-specific field aliases."""
-    result = _entries(_document(data).get("mcpServers", {}), "mcpServers", "mcp-servers-not-an-object")
+    result = _entries(_document(data, comments=comments).get("mcpServers", {}),
+                      "mcpServers", "mcp-servers-not-an-object")
     for entry in result.entries:
         body = entry.body
         _normalize_disabled(body)
@@ -228,10 +231,15 @@ def _mcp_table(data: bytes) -> dict[str, Any]:
     return table
 
 
+def is_opencode_disable_override(body: dict[str, Any]) -> bool:
+    return len(body) == 1 and body.get("enabled") is False
+
+
 def parse_opencode(data: bytes) -> Parsed:
     table = _mcp_table(data)
     nested = table.get("servers")
-    if isinstance(nested, dict) and not isinstance(nested.get("type"), str):
+    if (isinstance(nested, dict) and not isinstance(nested.get("type"), str)
+            and not is_opencode_disable_override(nested)):
         result = _entries(nested, "mcp.servers", "mcp-servers-not-an-object")
     else:
         result = _entries(table, "mcp", "mcp-not-an-object")
@@ -244,6 +252,14 @@ def parse_opencode(data: bytes) -> Parsed:
         elif body.get("type") == "remote":
             del body["type"]
         _normalize_disabled(body)
+        if isinstance(body.get("url"), str):
+            body["url"] = _OPENCODE_ENV.sub(r"${\1}", body["url"])
+        for field_name in ("headers", "env"):
+            values = body.get(field_name)
+            if isinstance(values, dict):
+                for key, value in values.items():
+                    if isinstance(value, str):
+                        values[key] = _OPENCODE_ENV.sub(r"${\1}", value)
     return result
 
 
@@ -252,6 +268,7 @@ def parse_openclaw(data: bytes) -> Parsed:
 
 
 PARSERS = {"claude-code-user": parse_claude_code_user, "mcp-servers": parse_mcp_servers,
+           "mcp-servers-jsonc": partial(parse_mcp_servers, comments=True),
            "codex-toml": parse_codex_toml, "vscode-servers": parse_vscode, "zed-context-servers": parse_zed,
            "opencode-mcp": parse_opencode, "openclaw-mcp": parse_openclaw}
 
