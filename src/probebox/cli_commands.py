@@ -288,14 +288,47 @@ def _cmd_discover(args: argparse.Namespace) -> None:
         raise SystemExit(code)
 
 
+def _cmd_check_target(args: argparse.Namespace) -> None:
+    from probebox.check_target import run
+
+    try:
+        timeout = float(args.timeout)
+    except ValueError:
+        timeout = float("nan")
+    report = asyncio.run(run(
+        config=args.config, targets=args.target, check_mcp=args.check_mcp,
+        allow_launch=args.allow_launch, timeout=timeout,
+    ))
+    if args.json:
+        print(json.dumps(report))
+    else:
+        for target in report["targets"]:
+            print(f"Target {target['index']} ({target['type'] or 'unknown'})")
+            for layer in ("l1", "l2", "l3"):
+                step = target[layer]
+                print(f"  {layer.upper()} {step['status']}: {step['reason']}")
+        if report["error"]:
+            print(report["error"], file=sys.stderr)
+    if report["exit_code"]:
+        raise SystemExit(report["exit_code"])
+
+
 def _cmd_init(args: argparse.Namespace) -> None:
     """Write a configuration to review. Nothing discovered is ever copied into it."""
+    if args.list_presets:
+        from probebox.presets import PRESETS
+
+        for name, preset in PRESETS.items():
+            print(f"{name}\t{preset.target['type']}\t{preset.parameters}")
+        return
+
     from probebox.init_config import Options, generate
 
     try:
         result = generate(Options(
-            output=Path(args.output), targets=tuple(args.target), name=args.name,
-            capabilities=_csv(args.capabilities), tags=tuple(args.tag), results_dir=args.results_dir,
+            output=Path(args.output), targets=tuple(args.target), name=args.name, preset=args.preset,
+            capabilities=_csv(args.capabilities) if args.capabilities is not None else None,
+            tags=tuple(args.tag), results_dir=args.results_dir,
             probe_dir=args.probe_dir, fail_on_vuln=not args.no_fail_on_vuln,
             fail_on_incidental=args.fail_on_incidental, model=args.model,
             proxy_upstream=args.mcp_proxy_upstream, proxy_transport=args.mcp_proxy_transport,
@@ -305,5 +338,8 @@ def _cmd_init(args: argparse.Namespace) -> None:
     except (ValueError, OSError) as error:
         _fail(error)
     written = str(result.scan_config) + (f" and {result.policy}" if result.policy else "")
+    if args.preset is not None:
+        print(f"Wrote {written}. REVIEW BEFORE RUNNING: review the connection settings and required environment variables.")
+        return
     print(f"Wrote {written}. REVIEW BEFORE RUNNING: nothing discovered on this machine was copied into these "
           "files, and no command, hook or credential was generated.")
