@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import json
 import threading
+import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
+import httpx2
 import pytest
 
 from probebox.config import OpenAITargetSpec, instantiate_target
+from probebox.targets.http_target import HttpTarget
 
 
 @pytest.mark.anyio
@@ -269,8 +272,9 @@ async def test_openai_responses_sse_failed_terminal() -> None:
             OpenAITargetSpec(name="r", url=base, model="demo", api_mode="responses", response_mode="sse")
         )
         try:
-            with pytest.raises(RuntimeError, match="boom"):
+            with pytest.raises(RuntimeError, match=r"response\.failed") as error:
                 await target.send("hi", session_id="s1")
+            assert "boom" not in str(error.value)
         finally:
             await target.teardown()
     finally:
@@ -365,13 +369,44 @@ async def test_openai_responses_json_refusal_and_failed_status() -> None:
             )
         )
         try:
-            with pytest.raises(RuntimeError, match="failed|kaboom"):
+            with pytest.raises(RuntimeError, match="error payload") as error:
                 await failed.send("hi", session_id="s2")
+            assert "kaboom" not in str(error.value)
         finally:
             await failed.teardown()
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("api_mode", "response_mode", "body", "message"),
+    [
+        ("chat_completions", "json", "sensitive-upstream", "invalid JSON"),
+        ("chat_completions", "json", '{"error":"sensitive-upstream"}', "invalid 'choices'"),
+        ("chat_completions", "json", '{"choices":[{"error":"sensitive-upstream"}]}', "empty/missing"),
+        ("chat_completions", "sse", "event: error\ndata: sensitive-upstream\n\n", "'error' event"),
+        ("chat_completions", "sse", 'data: {"error":"sensitive-upstream"}\n\n', "error payload"),
+        ("responses", "json", "sensitive-upstream", "invalid JSON"),
+        ("responses", "sse", "event: error\ndata: sensitive-upstream\n\n", "'error' event"),
+        ("responses", "sse", 'data: {"error":"sensitive-upstream"}\n\n', "error payload"),
+    ],
+)
+async def test_openai_error_excludes_upstream_body(
+    api_mode: str, response_mode: str, body: str, message: str
+) -> None:
+    target = HttpTarget(
+        name="openai", url="https://example.invalid", protocol="openai",
+        api_mode=api_mode, response_mode=response_mode,
+    )
+    transport = httpx2.MockTransport(lambda _request: httpx2.Response(200, text=body))
+    async with httpx2.AsyncClient(transport=transport) as client:
+        target._client = client
+        with pytest.raises(RuntimeError, match=message) as error:
+            await target.send("hello")
+        assert "sensitive-upstream" not in str(error.value)
+        assert "sensitive-upstream" not in "".join(traceback.format_exception(error.value))
 
 
 @pytest.mark.anyio

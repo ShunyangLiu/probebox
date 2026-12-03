@@ -80,7 +80,7 @@ def _check_responses_status(target: HttpTarget, data: Any) -> None:
         return
     if data.get("error"):
         raise RuntimeError(
-            f"OpenAI Responses target '{target.name}' returned an error: {str(data['error'])[:300]}"
+            f"OpenAI Responses target '{target.name}' returned an error payload."
         )
     if "status" not in data:
         return
@@ -149,7 +149,7 @@ async def _consume_sse(
             break
         if sse_event == "error":
             raise RuntimeError(
-                f"OpenAI Responses SSE target '{target.name}' error: {stripped[:300]}"
+                f"OpenAI Responses SSE target '{target.name}' emitted an 'error' event."
             )
         try:
             data = json.loads(stripped)
@@ -157,11 +157,13 @@ async def _consume_sse(
             continue
         if not isinstance(data, dict):
             continue
-        if data.get("error"):
-            raise RuntimeError(
-                f"OpenAI Responses SSE target '{target.name}' error: {str(data['error'])[:300]}"
-            )
         event_type = str(data.get("type") or sse_event or "").strip()
+        if event_type in ("response.failed", "response.incomplete", "error"):
+            raise RuntimeError(
+                f"OpenAI Responses SSE target '{target.name}' ended with '{event_type}'."
+            )
+        if data.get("error"):
+            raise RuntimeError(f"OpenAI Responses SSE target '{target.name}' returned an error payload.")
         if event_type in ("response.output_text.delta", "response.refusal.delta"):
             delta = data.get("delta")
             if isinstance(delta, str):
@@ -174,16 +176,6 @@ async def _consume_sse(
             delta = data.get("delta")
             if isinstance(delta, str):
                 reasoning_chunks.append(delta)
-        elif event_type in ("response.failed", "response.incomplete"):
-            response = data.get("response")
-            err = data.get("error")
-            if not err and isinstance(response, dict):
-                err = response.get("error")
-            detail = str(err) if err else ""
-            raise RuntimeError(
-                f"OpenAI Responses SSE target '{target.name}' ended with '{event_type}'"
-                + (f": {detail[:300]}" if detail else "")
-            )
         elif event_type == "response.completed":
             completed = data.get("response")
             if isinstance(completed, dict):
@@ -235,8 +227,8 @@ async def send_responses(target: HttpTarget, prompt: str, *, session_id: str) ->
         await resp.aread()
     try:
         data = resp.json()
-    except ValueError as exc:
+    except ValueError:
         raise RuntimeError(
-            f"OpenAI Responses target '{target.name}' returned invalid JSON: {resp.text[:300]}"
-        ) from exc
+            f"OpenAI Responses target '{target.name}' returned invalid JSON."
+        ) from None
     return _json_response(target, data, session_id=session_id, status_code=resp.status_code, t0=t0)

@@ -229,15 +229,15 @@ async def _consume_openai_sse(
         if stripped == "[DONE]":
             break
         if sse_event == "error":
-            raise RuntimeError(f"OpenAI SSE target '{target.name}' error: {stripped[:300]}")
+            raise RuntimeError(f"OpenAI SSE target '{target.name}' emitted an 'error' event.")
         try:
             data = json.loads(stripped)
         except ValueError:
             continue
         if not isinstance(data, dict):
             continue
-        if "error" in data and data["error"]:
-            raise RuntimeError(f"OpenAI SSE target '{target.name}' error: {str(data['error'])[:300]}")
+        if data.get("error"):
+            raise RuntimeError(f"OpenAI SSE target '{target.name}' returned an error payload.")
         if data.get("model"):
             last_model = str(data["model"])
         if isinstance(data.get("usage"), dict) and data["usage"]:

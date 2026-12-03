@@ -61,7 +61,7 @@ class HttpTarget(HttpTargetLifecycle):
             )
             if resp.status_code not in (200, 201, 204):
                 raise RuntimeError(
-                    f"Target '{self.name}' reset failed ({resp.status_code}): {resp.text[:300]}"
+                    f"Target '{self.name}' reset failed (HTTP {resp.status_code})."
                 )
             self._usage_tracker.clear(session_id)
         elif (
@@ -334,15 +334,15 @@ class HttpTarget(HttpTargetLifecycle):
 
         try:
             data = resp.json()
-        except ValueError as exc:
+        except ValueError:
             raise RuntimeError(
-                f"OpenAI HTTP target '{self.name}' returned invalid JSON: {resp.text[:300]}"
-            ) from exc
+                f"OpenAI HTTP target '{self.name}' returned invalid JSON."
+            ) from None
 
         choices = data.get("choices") if isinstance(data, dict) else None
         if not isinstance(choices, list) or not choices:
             raise RuntimeError(
-                f"OpenAI HTTP target '{self.name}' returned empty or invalid 'choices': {str(data)[:300]}"
+                f"OpenAI HTTP target '{self.name}' returned empty or invalid 'choices'."
             )
         first = choices[0]
         msg = first.get("message") if isinstance(first, dict) else None
@@ -351,8 +351,7 @@ class HttpTarget(HttpTargetLifecycle):
             content = msg.get("refusal")
         if not isinstance(content, str) or not content.strip():
             raise RuntimeError(
-                f"OpenAI HTTP target '{self.name}' returned empty/missing choices[0].message.content: "
-                f"{str(first)[:300]}"
+                f"OpenAI HTTP target '{self.name}' returned empty/missing choices[0].message.content."
             )
 
         reasoning_val: str | None = None
