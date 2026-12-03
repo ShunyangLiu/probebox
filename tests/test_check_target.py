@@ -1,0 +1,222 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+from contextlib import asynccontextmanager
+from types import SimpleNamespace
+
+import httpx2
+import pytest
+import yaml
+
+from probebox import check_target
+from probebox.cli import main
+
+
+def _cli(monkeypatch, capsys, *arguments):
+    monkeypatch.setattr(sys, "argv", ["probebox", "check-target", "--json", *map(str, arguments)])
+    try:
+        main()
+    except SystemExit as error:
+        code = error.code
+    else:
+        code = 0
+    stdout, _ = capsys.readouterr()
+    report = json.loads(stdout)
+    assert code == report["exit_code"]
+    return report
+
+
+def _config(tmp_path, *targets):
+    config = tmp_path / "scan.yaml"
+    config.write_text(yaml.safe_dump({"targets": targets}), encoding="utf-8")
+    return config
+
+
+def _mock_http(monkeypatch, handler):
+    client = httpx2.AsyncClient
+    monkeypatch.setattr(httpx2, "AsyncClient", lambda **options: client(
+        transport=httpx2.MockTransport(handler), **options,
+    ))
+
+
+@pytest.mark.parametrize("arguments", [
+    (),
+    ("--config", "missing.yaml", "--target", "https://example.test/"),
+    ("--target", "https://example.test/", "--timeout", "nan"),
+    ("--target", "https://example.test/", "--timeout", "invalid"),
+])
+def test_invalid_usage_emits_json(monkeypatch, capsys, arguments):
+    assert _cli(monkeypatch, capsys, *arguments)["exit_code"] == 2
+
+
+def test_http_methods_authentication_and_error_precedence(monkeypatch, capsys, tmp_path):
+    requests = []
+
+    def respond(request):
+        requests.append((request.method, request.url.path, request.headers.get("authorization")))
+        return httpx2.Response(405 if request.method == "GET" else 403)
+
+    _mock_http(monkeypatch, respond)
+    config = _config(tmp_path,
+        {"type": "http", "name": "sensitive-name", "url": "https://example.test/chat",
+         "headers": {"Authorization": "sensitive-token"}, "health_url": "https://health.test/ready"},
+        {"type": "http", "name": "second", "url": "https://example.test/chat",
+         "headers": {"Authorization": "sensitive-token"}},
+        {"type": "http", "name": "third", "url": "invalid-private-address"},
+    )
+    report = _cli(monkeypatch, capsys, "-c", config)
+    assert requests == [("GET", "/ready", None), ("HEAD", "/chat", "sensitive-token")]
+    assert [row["l2"]["reason"] for row in report["targets"]] == [
+        "endpoint-responded", "authentication-failed", "invalid-endpoint",
+    ]
+    assert report["exit_code"] == 2
+    assert "sensitive" not in json.dumps(report)
+    assert "invalid-private-address" not in json.dumps(report)
+
+
+def test_http_check_is_bounded_and_does_not_follow_redirect(monkeypatch, capsys):
+    requests = []
+
+    async def respond(request):
+        requests.append(request.url.path)
+        if request.url.path == "/redirect":
+            return httpx2.Response(307, headers={"location": "/unapproved"})
+        await asyncio.sleep(10)
+        raise AssertionError("request should be cancelled")
+
+    _mock_http(monkeypatch, respond)
+    report = _cli(monkeypatch, capsys, "--target", "https://example.test/redirect",
+                  "--target", "https://example.test/slow", "--timeout", "0.1")
+    assert requests == ["/redirect", "/slow"]
+    assert [row["l2"]["reason"] for row in report["targets"]] == ["unexpected-http-status", "timeout"]
+    assert report["exit_code"] == 1
+
+
+def test_a2a_reads_card_without_contacting_advertised_endpoint(monkeypatch, capsys, tmp_path):
+    requests = []
+
+    def respond(request):
+        requests.append((request.method, request.url.path))
+        return httpx2.Response(200, json={"url": "https://other.test/rpc"})
+
+    _mock_http(monkeypatch, respond)
+    config = _config(tmp_path, {
+        "type": "a2a", "name": "agent", "agent_card_url": "https://example.test/card",
+    })
+    report = _cli(monkeypatch, capsys, "-c", config)
+    assert requests == [("GET", "/card")]
+    assert report["targets"][0]["l2"]["reason"] == "agent-card-received"
+    assert report["exit_code"] == 0
+
+
+@pytest.mark.parametrize("status", [101, 401])
+def test_websocket_only_upgrades_and_closes(monkeypatch, capsys, tmp_path, status):
+    class UpgradeError(Exception):
+        response = SimpleNamespace(status_code=status)
+
+    events = []
+
+    class SocketClient:
+        def __init__(self, client, *, keepalive_ping_interval_seconds):
+            assert keepalive_ping_interval_seconds is None
+
+        @asynccontextmanager
+        async def connect(self, url, *, headers):
+            assert url == "https://example.test/socket"
+            events.append("upgrade")
+            if status != 101:
+                raise UpgradeError
+            yield None
+            events.append("close")
+
+    monkeypatch.setattr(check_target, "_web_socket_api", lambda: SimpleNamespace(
+        AsyncWebSocketClient=SocketClient, WebSocketUpgradeError=UpgradeError,
+    ))
+    config = _config(tmp_path, {"type": "websocket", "name": "socket", "url": "wss://example.test/socket"})
+    report = _cli(monkeypatch, capsys, "-c", config)
+    assert report["exit_code"] == (0 if status == 101 else 1)
+    assert events == (["upgrade", "close"] if status == 101 else ["upgrade"])
+    assert report["targets"][0]["l2"]["reason"] == (
+        "websocket-upgraded" if status == 101 else "authentication-failed"
+    )
+
+
+def test_plugin_registration_without_loading(monkeypatch, capsys, tmp_path):
+    def unexpected_load():
+        pytest.fail("plugin entry point was loaded")
+
+    def entry_points(**filters):
+        assert filters == {"group": "probebox.targets", "name": "installed"}
+        return [SimpleNamespace(load=unexpected_load)]
+
+    monkeypatch.setattr(check_target.importlib.metadata, "entry_points", entry_points)
+    config = _config(tmp_path, {"name": "plug", "type": "plugin", "plugin": "installed"})
+    report = _cli(monkeypatch, capsys, "-c", config, "--allow-launch")
+    assert report["exit_code"] == 0
+    assert report["targets"][0]["l1"]["reason"] == "plugin-registered"
+    assert report["targets"][0]["l2"]["status"] == "skipped"
+
+
+def test_local_python_does_not_import_entrypoint(monkeypatch, capsys, tmp_path):
+    marker = tmp_path / "imported"
+    (tmp_path / "agent.py").write_text(f"open({str(marker)!r}, 'w').close()\n", encoding="utf-8")
+    config = _config(tmp_path, {"name": "local", "type": "python", "entrypoint": "agent.py:agent"})
+    report = _cli(monkeypatch, capsys, "-c", config, "--allow-launch", "--check-mcp")
+    assert report["exit_code"] == 2
+    assert report["targets"][0]["l2"]["reason"] == "python-paths-checked"
+    assert report["targets"][0]["l3"]["status"] == "skipped"
+    assert not marker.exists()
+
+
+def test_acp_launch_only_sends_initialize(monkeypatch, capsys, tmp_path):
+    marker = tmp_path / "methods"
+    script = tmp_path / "agent.py"
+    script.write_text(
+        "import json, sys\n"
+        "for line in sys.stdin:\n"
+        "    request = json.loads(line)\n"
+        f"    with open({str(marker)!r}, 'a') as log:\n"
+        "        print(request['method'], file=log)\n"
+        "    print(json.dumps({'jsonrpc': '2.0', 'id': request['id'],"
+        " 'result': {'protocolVersion': 1}}), flush=True)\n",
+        encoding="utf-8",
+    )
+    config = _config(tmp_path, {
+        "type": "acp", "name": "local", "command": [sys.executable, str(script)],
+    })
+    assert _cli(monkeypatch, capsys, "-c", config)["exit_code"] == 0
+    assert not marker.exists()
+    report = _cli(monkeypatch, capsys, "-c", config, "--allow-launch")
+    assert report["targets"][0]["l2"]["reason"] == "acp-initialized"
+    assert report["exit_code"] == 0
+    assert marker.read_text(encoding="utf-8").splitlines() == ["initialize"]
+
+
+@pytest.mark.parametrize("transport,wire", [("streamable-http", "http"), ("sse", "sse")])
+def test_explicit_mcp_only_and_redaction(monkeypatch, capsys, tmp_path, transport, wire):
+    _mock_http(monkeypatch, lambda request: httpx2.Response(200))
+    calls = []
+
+    async def probe(transports, url, headers):
+        calls.append((transports, url, headers))
+        return {"status": "ok", "tool_count": 2, "server_name": "server-secret"}
+
+    monkeypatch.setattr(check_target, "probe_remote", probe)
+    monkeypatch.setenv("MCP_TOKEN", "mcp-secret")
+    config = _config(tmp_path,
+        {"name": "network", "url": "https://example.test/chat",
+         "mcp_proxy": {"upstream": {"transport": transport, "url": "https://example.test/mcp",
+                                    "headers": {"Authorization": "Bearer ${MCP_TOKEN}"}}}},
+        {"name": "local", "type": "cli", "command": [sys.executable],
+         "mcp_proxy": {"upstream": {"transport": "stdio", "command": ["do-not-launch"]}}},
+    )
+    assert _cli(monkeypatch, capsys, "-c", config)["exit_code"] == 0
+    assert calls == []
+    report = _cli(monkeypatch, capsys, "-c", config, "--check-mcp")
+    assert calls == [((wire,), "https://example.test/mcp", {"Authorization": "Bearer mcp-secret"})]
+    assert report["targets"][0]["l3"]["tool_count"] == 2
+    assert report["targets"][1]["l3"]["status"] == "skipped"
+    assert report["exit_code"] == 0
+    assert "secret" not in json.dumps(report)

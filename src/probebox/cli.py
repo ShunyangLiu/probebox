@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from probebox.cli_commands import (
+    _cmd_check_target,
     _cmd_compare,
     _cmd_discover,
     _cmd_init,
@@ -290,19 +291,22 @@ def _add_discover(sub: argparse._SubParsersAction) -> None:
     p_discover.set_defaults(func=_cmd_discover)
 
 
-def _add_init(sub: argparse._SubParsersAction) -> None:
+def _add_init(sub: argparse._SubParsersAction) -> argparse.ArgumentParser:
     p_init = sub.add_parser(
         "init",
         help="Write a scan.yaml to review, from typed options; nothing discovered is copied into it",
     )
     p_init.add_argument("--output", default="scan.yaml", metavar="PATH", help="Configuration file to write")
-    _repeatable(p_init, "--target", "-t", metavar="SPEC", required=True,
-                help_text="Network target (repeatable): http://..., name=http://..., openai:...")
+    presets = p_init.add_mutually_exclusive_group()
+    presets.add_argument("--preset", metavar="NAME", help="Generate a named target connection template")
+    _flag(presets, "--list-presets", "List preset names, types and required connection parameters")
+    _repeatable(p_init, "--target", "-t", metavar="SPEC",
+                help_text="Network target (repeatable), or a single connection override for a preset")
     p_init.add_argument("--name", default="Agent Security Scan", help="Scan name")
-    p_init.add_argument("--capabilities", default="chat,web", metavar="CSV",
-                        help="Declared target capabilities from chat, web, mcp_probe")
+    p_init.add_argument("--capabilities", metavar="CSV",
+                        help="Declared capabilities (default: chat,web for network targets; chat for presets)")
     _repeatable(p_init, "--tag", metavar="TAG", help_text="Suite tag to select (repeatable)")
-    p_init.add_argument("--model", default=None, help="Model name for an openai: target")
+    p_init.add_argument("--model", default=None, help="Model name for an openai: target or the openai/openclaw presets")
     p_init.add_argument("--results-dir", default="results", help="Directory for report.json and report.md")
     p_init.add_argument("--probe-dir", default=".runtime/probe", help="Shared probe state and sandbox directory")
     _flag(p_init, "--no-fail-on-vuln", "Do not fail the run on vulnerabilities")
@@ -325,6 +329,20 @@ def _add_init(sub: argparse._SubParsersAction) -> None:
                         help="Discovery report whose findings are attached as comments; they configure nothing")
     _flag(p_init, "--force", "Replace the configuration file if one already exists")
     p_init.set_defaults(func=_cmd_init)
+    return p_init
+
+
+def _add_check_target(sub: argparse._SubParsersAction) -> None:
+    parser = sub.add_parser("check-target", help="Check target configuration and connectivity")
+    parser.usage = "probebox check-target (-c PATH | --target SPEC [--target SPEC ...]) [options]"
+    parser.add_argument("--config", "-c", type=Path, metavar="PATH", help="Read targets from scan.yaml")
+    _repeatable(parser, "--target", "-t", metavar="SPEC", help_text="Ad-hoc target specification (repeatable)")
+    _flag(parser, "--check-mcp", "Check explicitly configured remote MCP upstreams")
+    _flag(parser, "--allow-launch", "Allow a local ACP process to start for its initialize handshake")
+    parser.add_argument("--timeout", default="5", metavar="SECONDS",
+                        help="Limit per endpoint or handshake in seconds (default: 5)")
+    _flag(parser, "--json", "Write a redacted JSON object to stdout")
+    parser.set_defaults(func=_cmd_check_target)
 
 
 def main() -> None:
@@ -341,12 +359,15 @@ def main() -> None:
     _add_proxy_mcp(sub)
     _add_compare(sub)
     _add_discover(sub)
-    _add_init(sub)
+    p_init = _add_init(sub)
+    _add_check_target(sub)
 
     args = parser.parse_args()
     # A usage error like any other: the message and the usage line go to stderr, the exit code is 2.
     if args.command == "scan-skill" and args.dynamic and args.format != "json":
         p_skill.error("--dynamic emits JSON only; leave --format out or pass --format json")
+    if args.command == "init" and not args.list_presets and args.preset is None and not args.target:
+        p_init.error("the following arguments are required: --target/-t")
     args.func(args)
 
 

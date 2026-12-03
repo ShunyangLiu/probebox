@@ -10,6 +10,7 @@ Complete reference for the `probebox` command-line interface, declarative `scan.
 |---|---|---|
 | `probebox discover` | — | Read-only discovery of local MCP servers, Skills and rule files; see [discover-and-init.md](discover-and-init.md) |
 | `probebox init` | — | Write a `scan.yaml` to review from typed options; see [discover-and-init.md](discover-and-init.md) |
+| `probebox check-target` | — | Validate target configuration and check connectivity and protocol handshakes |
 | `probebox scan` | `probebox run` | Run security & benign utility scenarios against one or more external AI agents |
 | `probebox scan-skill` | — | Audit one Skill offline, or with `--dynamic` in an isolated container |
 | `probebox probe-mcp` | — | Run the standalone MCP stdio Probe Server (mountable by any external MCP-capable agent) |
@@ -77,6 +78,24 @@ Use `--target` (`-t`) to scan external agents without writing a YAML file. Pass 
 All formats accept an optional `name=` prefix (e.g. `staging=openai:https://...`).
 
 ---
+
+### `probebox init --preset`
+
+Run `probebox init --list-presets` to see each preset's name, adapter type, and required connection parameters. Run `probebox init --preset dify` to write a `scan.yaml` with Dify's request and response fields. Review the generated file and supply the listed environment variables before running `probebox check-target -c scan.yaml`. `init` writes placeholders such as `${DIFY_APP_API_KEY}` without reading their values or contacting the target.
+
+With a preset, `--target` can override one connection and optionally its name. Use `--target staging=https://agent.example.test/chat` for HTTP, a card URL for A2A, `ws://` or `wss://` for WebSocket, or a `cli:`, `acp:`, or `python:` spec for local targets. The preset keeps its protocol fields. Overriding the OpenClaw endpoint removes the default health URL. `--model` sets the model for `openai` or `openclaw`. Presets declare `chat` by default, and `--capabilities` overrides that list. Plain `init` still requires one or more network targets.
+
+Preset generation adds an MCP proxy only when `--mcp-proxy-upstream` is supplied. A newly generated policy uses `audit_readonly` with `allowed_tools: []` unless `--allow-tool` is supplied. The ACP preset sets `permission_policy: deny`.
+
+### `probebox check-target`
+
+Use `probebox check-target -c scan.yaml --json` to check the targets in a configuration. For ad-hoc inputs, use one or more `--target SPEC` arguments in place of `--config`. `--timeout SECONDS` defaults to 5 seconds per endpoint or handshake.
+
+- **L1** validates configuration and constructs built-in adapters. For plugins, it checks the installed entry-point registration.
+- **L2** uses HTTP GET for `health_url` and A2A `agent_card_url`, HEAD for other HTTP endpoints, and a WebSocket upgrade for WebSocket targets. HTTP 401 and 403 indicate an authentication failure. HTTP 405 confirms that an HTTP endpoint responded. Local targets receive executable and path checks. `--allow-launch` additionally permits the ACP `initialize` handshake and process cleanup.
+- **L3** runs with `--check-mcp`. It initializes each explicitly configured remote MCP proxy upstream over Streamable HTTP or SSE and lists its tools. Missing upstreams and stdio upstreams are skipped.
+
+The checks use no prompts, lifecycle setup, reset commands, or hooks. JSON rows identify targets by configuration order and type, with fixed reasons that exclude configured names, addresses, and credentials.
 
 ## 4. `probebox probe-mcp` Options
 
@@ -179,6 +198,7 @@ Every command uses the same four codes. `3` exists for `scan` only.
 | `scan` | No gate tripped | A vulnerability, or an incidental leak at or above `--fail-on-incidental` | A gate on errors, zero coverage, `INCONCLUSIVE` or benign failure | Cut short by the budget |
 | `discover` | Finished. Clues do not fail the run | Only with `--fail-on <level>`: a finding at or above that severity | The request cannot be carried out, or a file could not be written | — |
 | `init` | The file was written and read back as meant | — | Invalid options, the file exists (without `--force`), or the written file failed its read-back check | — |
+| `check-target` | Requested checks passed | Connectivity, authentication, or handshake failure | Usage, configuration, or construction error, or `--check-mcp` with no remote upstream to check. Takes precedence over exit `1` | — |
 | `scan-skill` (offline) | The audit finished, with or without clues | — | The artifact could not be read safely or is not a Skill | — |
 | `scan-skill --dynamic` | Never on a finished audit | `CONFIRMED_SPECIFIC_VIOLATION` | `INCONCLUSIVE`, or the audit could not complete | — |
 | `compare` | Reports compared | A regression, with `--fail-on-regression` or `--fail-on-benign-regression` | A report could not be read | — |
