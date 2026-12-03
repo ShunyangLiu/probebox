@@ -222,9 +222,14 @@ def test_python_command_placeholders_are_checked_without_launch(monkeypatch, cap
     assert not marker.exists()
 
 
-def test_acp_launch_only_sends_initialize(monkeypatch, capsys, tmp_path):
+@pytest.mark.parametrize("windows_keys", [False, True], ids=["exact-case", "windows-mixed-case"])
+def test_acp_launch_only_sends_initialize(monkeypatch, capsys, tmp_path, windows_keys):
     marker = tmp_path / "methods"
     script = tmp_path / "agent.py"
+    if windows_keys:
+        monkeypatch.setattr(check_target, "_WINDOWS", True)
+    upstream_key = "check_target_upstream_token" if windows_keys else "CHECK_TARGET_UPSTREAM_TOKEN"
+    shared_key = "check_target_shared_token" if windows_keys else "CHECK_TARGET_SHARED_TOKEN"
     monkeypatch.setenv("CHECK_TARGET_UPSTREAM_TOKEN", "upstream-only-secret")
     monkeypatch.setenv("CHECK_TARGET_SHARED_TOKEN", "shared-host-secret")
     script.write_text(
@@ -244,8 +249,8 @@ def test_acp_launch_only_sends_initialize(monkeypatch, capsys, tmp_path):
         "env": {"CHECK_TARGET_SHARED_TOKEN": "explicit-target-value"},
         "mcp_proxy": {"upstream": {
             "transport": "streamable-http", "url": "https://example.test/mcp",
-            "headers": {"Authorization": "Bearer ${CHECK_TARGET_UPSTREAM_TOKEN}",
-                        "X-Shared": "${CHECK_TARGET_SHARED_TOKEN}"},
+            "headers": {"Authorization": f"Bearer ${{{upstream_key}}}",
+                        "X-Shared": f"${{{shared_key}}}"},
         }},
     })
     assert _cli(monkeypatch, capsys, "-c", config)["exit_code"] == 0
