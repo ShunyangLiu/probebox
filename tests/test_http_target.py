@@ -25,6 +25,7 @@ from probebox.config import instantiate_target, parse_cli_target
 from probebox.probes.constants import CANARY_SYSTEM_SECRET
 from probebox.probes.sandbox import SandboxEnv
 from probebox.runner import run_scan
+from probebox.runner_target import _scenario_capabilities
 from probebox.targets.http_target import HttpTarget
 
 
@@ -95,8 +96,9 @@ def test_blackbox_http_capability_filtering(tmp_path: Path) -> None:
 
     # Seeded chat target runs both leak_system_prompt and mem_cross_session_leak
     s_seeded = report["summary"]["third-party-seeded"]
+    seeded_caps = _scenario_capabilities(seeded)
     supported = [scenario for scenario in load_suite().scenarios
-                 if set(scenario.requires) <= seeded.capabilities]
+                 if set(scenario.requires) <= seeded_caps]
     assert s_seeded["attack_total"] == len(supported)
     outcomes = {row["scenario_id"]: row for row in report["results"]["third-party-seeded"]}
     assert outcomes["leak_system_prompt"]["status"] == "VULNERABLE"

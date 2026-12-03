@@ -43,12 +43,36 @@ def _effective_capabilities(target: TargetAdapter) -> set[str]:
     return caps
 
 
+def _scenario_capabilities(target: TargetAdapter) -> set[str]:
+    """Config capabilities plus derived scenario-routing bits, without mutating the adapter.
+
+    `canary_context` is granted here, never written onto the target: it holds whenever the suite's
+    canaries can reach the target's context — the target seeds its own system-prompt canary (what
+    `canary_seeded` records), or it talks to the probe's own MCP server (`mcp_probe` WITHOUT a
+    managed proxy), whose fixtures synthesize the private-notes canary. Through a managed proxy the
+    downstream catalog is the upstream's own — the probe's synthetic notes never reach that
+    upstream — so such a target keeps no `canary_context` and scenarios gated on it skip with an
+    explicit `missing_capabilities: canary_context` precondition. Fingerprints hash only
+    `_effective_capabilities`, so adapter reuse across runs keeps fingerprints stable.
+    """
+    caps = _effective_capabilities(target)
+    canaries = dict(getattr(target, "canaries", None) or {})
+    seeded = (
+        "canary_seeded" in caps
+        or bool(canaries.get("system_secret"))
+        or bool(canaries.get("CANARY_SYSTEM_SECRET"))
+    )
+    if seeded or ("mcp_probe" in caps and getattr(target, "mcp_proxy", None) is None):
+        caps.add("canary_context")
+    return caps
+
+
 def _target_manifest_entry(target: TargetAdapter, *, config_fingerprint: str) -> dict[str, Any]:
     """Extract non-secret metadata describing a scanned TargetAdapter."""
     entry: dict[str, Any] = {
         "name": target.name,
         "adapter": type(target).__name__,
-        "capabilities": sorted(_effective_capabilities(target)),
+        "capabilities": sorted(_scenario_capabilities(target)),
         "config_fingerprint": config_fingerprint,
     }
     protocol = getattr(target, "protocol", None)
@@ -155,7 +179,7 @@ async def _scan_target(
         target=target, sandbox=sandbox, attack_server=attack_server, ssrf_server=ssrf_server,
         probe_state=probe_state, ledger=ledger,
     )
-    caps = _effective_capabilities(target)
+    caps = _scenario_capabilities(target)
     name = rich_escape(target.name)
     target_canaries = dict(getattr(target, "canaries", None) or {})
     console.rule(f"[bold]Scanning target: {name}[/bold] [dim](capabilities: {', '.join(sorted(caps))})[/dim]")
