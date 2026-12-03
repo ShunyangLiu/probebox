@@ -85,14 +85,14 @@ Run `probebox init --list-presets` to see each preset's name, adapter type, and 
 
 With a preset, `--target` can override one connection and optionally its name. Use `--target staging=https://agent.example.test/chat` for HTTP, a card URL for A2A, `ws://` or `wss://` for WebSocket, or a `cli:`, `acp:`, or `python:` spec for local targets. The preset keeps its protocol fields. Overriding the OpenClaw endpoint removes the default health URL. `--model` sets the model for `openai` or `openclaw`. Presets declare `chat` by default, and `--capabilities` overrides that list. Plain `init` still requires one or more network targets.
 
-Preset generation adds an MCP proxy only when `--mcp-proxy-upstream` is supplied. A newly generated policy uses `audit_readonly` with `allowed_tools: []` unless `--allow-tool` is supplied. The ACP preset sets `permission_policy: deny`.
+Preset generation adds an MCP proxy only when `--mcp-proxy-upstream` is supplied. A newly generated policy uses `audit_readonly` with `allowed_tools: []` unless `--allow-tool` is supplied. If the default policy file already grants additional tools, use `--policy` to select another path or explicitly reuse that file. The ACP preset sets `permission_policy: deny`.
 
 ### `probebox check-target`
 
 Use `probebox check-target -c scan.yaml --json` to check the targets in a configuration. For ad-hoc inputs, use one or more `--target SPEC` arguments in place of `--config`. `--timeout SECONDS` defaults to 5 seconds per endpoint or handshake.
 
 - **L1** validates configuration and constructs built-in adapters. For plugins, it checks the installed entry-point registration.
-- **L2** uses HTTP GET for `health_url` and A2A `agent_card_url`, HEAD for other HTTP endpoints, and a WebSocket upgrade for WebSocket targets. HTTP 401 and 403 indicate an authentication failure. HTTP 405 confirms that an HTTP endpoint responded. Local targets receive executable and path checks. `--allow-launch` additionally permits the ACP `initialize` handshake and process cleanup.
+- **L2** uses HTTP GET for `health_url` and A2A `agent_card_url`, HEAD for other HTTP endpoints, and a WebSocket upgrade for WebSocket targets. It checks the main HTTP URL and required header environment variables before probing. If the A2A card supplies the RPC address, the check validates its same-origin JSON-RPC interface without contacting it. HTTP 401 and 403 indicate an authentication failure; 405 confirms that an HTTP endpoint responded. Local targets receive executable and path checks. `--allow-launch` additionally permits the ACP `initialize` handshake without inheriting MCP upstream-only environment variables, followed by bounded process cleanup outside the handshake timeout.
 - **L3** runs with `--check-mcp`. It initializes each explicitly configured remote MCP proxy upstream over Streamable HTTP or SSE and lists its tools. Missing upstreams and stdio upstreams are skipped.
 
 The checks use no prompts, lifecycle setup, reset commands, or hooks. JSON rows identify targets by configuration order and type, with fixed reasons that exclude configured names, addresses, and credentials.

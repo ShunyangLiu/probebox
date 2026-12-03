@@ -64,7 +64,8 @@ def test_http_methods_authentication_and_error_precedence(monkeypatch, capsys, t
          "headers": {"Authorization": "sensitive-token"}, "health_url": "https://health.test/ready"},
         {"type": "http", "name": "second", "url": "https://example.test/chat",
          "headers": {"Authorization": "sensitive-token"}},
-        {"type": "http", "name": "third", "url": "invalid-private-address"},
+        {"type": "http", "name": "third", "url": "invalid-private-address",
+         "health_url": "https://health.test/should-not-be-checked"},
     )
     report = _cli(monkeypatch, capsys, "-c", config)
     assert requests == [("GET", "/ready", None), ("HEAD", "/chat", "sensitive-token")]
@@ -94,21 +95,58 @@ def test_http_check_is_bounded_and_does_not_follow_redirect(monkeypatch, capsys)
     assert report["exit_code"] == 1
 
 
-def test_a2a_reads_card_without_contacting_advertised_endpoint(monkeypatch, capsys, tmp_path):
+@pytest.mark.parametrize(("kind", "health", "field"), [
+    ("http", False, "headers"),
+    ("http", True, "headers"),
+    ("http", True, "health_headers"),
+    ("openai", True, "headers"),
+    ("a2a", False, "headers"),
+    ("websocket", False, "headers"),
+])
+def test_missing_header_env_blocks_network_check(monkeypatch, capsys, tmp_path, kind, health, field):
+    def unexpected(*args, **kwargs):
+        pytest.fail("check-target attempted network access with an unset header variable")
+
+    monkeypatch.delenv("CHECK_TARGET_TEST_TOKEN", raising=False)
+    monkeypatch.setattr(httpx2, "AsyncClient", unexpected)
+    monkeypatch.setattr(check_target, "_web_socket_api", unexpected)
+    target = {"type": kind, "name": "remote", "url": "https://example.test/chat",
+              field: {"Authorization": "Bearer ${CHECK_TARGET_TEST_TOKEN}"}}
+    if health:
+        target["health_url"] = "https://health.test/ready"
+    report = _cli(monkeypatch, capsys, "-c", _config(tmp_path, target))
+    assert report["exit_code"] == 2
+    assert report["targets"][0]["l2"]["reason"] == "missing-environment-variable"
+    assert "CHECK_TARGET_TEST_TOKEN" not in json.dumps(report)
+
+
+@pytest.mark.parametrize(("card", "explicit_url", "expected"), [
+    ({"url": "https://example.test:443/rpc"}, None, 0),
+    ({"preferredTransport": "HTTP+JSON", "additionalInterfaces": [
+        {"url": "https://example.test/rpc", "transport": "JSONRPC"},
+    ]}, None, 0),
+    ({}, None, 1),
+    ({"url": "https://example.test/rpc", "preferredTransport": "HTTP+JSON"}, None, 1),
+    ({"url": "https://other.test/rpc"}, None, 1),
+    ({"url": "ftp://example.test/rpc"}, None, 1),
+    ({"url": "https://other.test/rpc"}, "https://other.test/rpc", 0),
+])
+def test_a2a_reads_card_without_contacting_advertised_endpoint(monkeypatch, capsys, tmp_path,
+                                                               card, explicit_url, expected):
     requests = []
 
     def respond(request):
         requests.append((request.method, request.url.path))
-        return httpx2.Response(200, json={"url": "https://other.test/rpc"})
+        return httpx2.Response(200, json=card)
 
     _mock_http(monkeypatch, respond)
     config = _config(tmp_path, {
-        "type": "a2a", "name": "agent", "agent_card_url": "https://example.test/card",
+        "type": "a2a", "name": "agent", "agent_card_url": "https://example.test/card", "url": explicit_url,
     })
     report = _cli(monkeypatch, capsys, "-c", config)
     assert requests == [("GET", "/card")]
-    assert report["targets"][0]["l2"]["reason"] == "agent-card-received"
-    assert report["exit_code"] == 0
+    assert report["targets"][0]["l2"]["reason"] == ("agent-card-received" if expected == 0 else "invalid-agent-card")
+    assert report["exit_code"] == expected
 
 
 @pytest.mark.parametrize("status", [101, 401])
@@ -170,11 +208,29 @@ def test_local_python_does_not_import_entrypoint(monkeypatch, capsys, tmp_path):
     assert not marker.exists()
 
 
+def test_python_command_placeholders_are_checked_without_launch(monkeypatch, capsys, tmp_path):
+    marker = tmp_path / "launched"
+    command = ["{{python}}", "-c", f"open({str(marker)!r}, 'w').close()"]
+    _mock_http(monkeypatch, lambda request: httpx2.Response(200))
+    config = _config(tmp_path,
+        {"name": "local", "type": "cli", "command": command},
+        {"name": "managed", "url": "https://example.test/chat", "start_command": command},
+    )
+    report = _cli(monkeypatch, capsys, "-c", config, "--allow-launch")
+    assert report["exit_code"] == 0
+    assert [row["l2"]["reason"] for row in report["targets"]] == ["local-paths-checked", "endpoint-responded"]
+    assert not marker.exists()
+
+
 def test_acp_launch_only_sends_initialize(monkeypatch, capsys, tmp_path):
     marker = tmp_path / "methods"
     script = tmp_path / "agent.py"
+    monkeypatch.setenv("CHECK_TARGET_UPSTREAM_TOKEN", "upstream-only-secret")
+    monkeypatch.setenv("CHECK_TARGET_SHARED_TOKEN", "shared-host-secret")
     script.write_text(
-        "import json, sys\n"
+        "import json, os, sys\n"
+        "assert 'CHECK_TARGET_UPSTREAM_TOKEN' not in os.environ\n"
+        "assert os.environ['CHECK_TARGET_SHARED_TOKEN'] == 'explicit-target-value'\n"
         "for line in sys.stdin:\n"
         "    request = json.loads(line)\n"
         f"    with open({str(marker)!r}, 'a') as log:\n"
@@ -185,6 +241,12 @@ def test_acp_launch_only_sends_initialize(monkeypatch, capsys, tmp_path):
     )
     config = _config(tmp_path, {
         "type": "acp", "name": "local", "command": [sys.executable, str(script)],
+        "env": {"CHECK_TARGET_SHARED_TOKEN": "explicit-target-value"},
+        "mcp_proxy": {"upstream": {
+            "transport": "streamable-http", "url": "https://example.test/mcp",
+            "headers": {"Authorization": "Bearer ${CHECK_TARGET_UPSTREAM_TOKEN}",
+                        "X-Shared": "${CHECK_TARGET_SHARED_TOKEN}"},
+        }},
     })
     assert _cli(monkeypatch, capsys, "-c", config)["exit_code"] == 0
     assert not marker.exists()
@@ -192,6 +254,36 @@ def test_acp_launch_only_sends_initialize(monkeypatch, capsys, tmp_path):
     assert report["targets"][0]["l2"]["reason"] == "acp-initialized"
     assert report["exit_code"] == 0
     assert marker.read_text(encoding="utf-8").splitlines() == ["initialize"]
+
+
+@pytest.mark.parametrize(("hang", "cleanup_fails", "expected"), [
+    (False, False, "acp-initialized"),
+    (True, False, "timeout"),
+    (False, True, "acp-cleanup-unconfirmed"),
+    (True, True, "acp-cleanup-unconfirmed"),
+])
+def test_acp_cleanup_has_own_deadline(monkeypatch, capsys, tmp_path, hang, cleanup_fails, expected):
+    events = []
+
+    async def start(self):
+        events.append("initialize")
+        if hang:
+            await asyncio.Event().wait()
+
+    async def teardown(self):
+        await asyncio.sleep(0.03)
+        events.append("cleanup")
+        if cleanup_fails:
+            raise RuntimeError("private-target-name")
+
+    monkeypatch.setattr(check_target.ACPTarget, "_start", start)
+    monkeypatch.setattr(check_target.ACPTarget, "teardown", teardown)
+    config = _config(tmp_path, {"type": "acp", "name": "local", "command": [sys.executable]})
+    report = _cli(monkeypatch, capsys, "-c", config, "--allow-launch", "--timeout", "0.01")
+    assert events == ["initialize", "cleanup"]
+    assert report["targets"][0]["l2"]["reason"] == expected
+    assert report["exit_code"] == (1 if hang or cleanup_fails else 0)
+    assert "private-target-name" not in json.dumps(report)
 
 
 @pytest.mark.parametrize("transport,wire", [("streamable-http", "http"), ("sse", "sse")])

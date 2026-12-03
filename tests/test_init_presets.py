@@ -99,6 +99,26 @@ def test_model_override_and_explicit_proxy(init_cli, tmp_path):
     assert default["request_template"]["model"] == "openclaw/default"
 
 
+def test_preset_cannot_implicitly_reuse_extra_tool_permissions(init_cli, capsys, tmp_path):
+    policy_path = tmp_path / "proxy-policy.yaml"
+    policy = "mode: audit_readonly\nallowed_tools:\n  - name: read\n  - name: other\n"
+    policy_path.write_text(policy, encoding="utf-8")
+    arguments = ("--preset", "dify", "--mcp-proxy-upstream", "https://mcp.fixture.test/mcp")
+    for requested in ((), ("--allow-tool", "read")):
+        with pytest.raises(SystemExit, match="2"):
+            init_cli(*arguments, *requested, "--force")
+        assert "--policy" in capsys.readouterr().err
+        assert not (tmp_path / "scan.yaml").exists()
+        assert policy_path.read_text(encoding="utf-8") == policy
+
+    init_cli(*arguments, "--allow-tool", "read", "--allow-tool", "other", "--output", "matching.yaml")
+    assert (tmp_path / "matching.yaml").is_file()
+    init_cli(*arguments, "--policy", "proxy-policy.yaml")
+    target, = load_scan_config(tmp_path / "scan.yaml").targets
+    assert {rule.name for rule in target.mcp_proxy.resolved_policy().allowed_tools} == {"read", "other"}
+    assert policy_path.read_text(encoding="utf-8") == policy
+
+
 @pytest.mark.parametrize(("arguments", "message"), [
     ((), "--target"),
     (("--preset", "unknown"), "--list-presets"),
