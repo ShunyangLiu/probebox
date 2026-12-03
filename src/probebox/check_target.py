@@ -27,10 +27,11 @@ from probebox.config import (
     parse_cli_target,
 )
 from probebox.discover.probe import probe_remote, quiet
-from probebox.probes.mcp.proxy_policy import UpstreamServerSpec
+from probebox.probes.mcp.proxy_policy import UpstreamServerSpec, referenced_upstream_env_vars
+from probebox.targets.a2a_protocol import card_jsonrpc_endpoint, origin
 from probebox.targets.a2a_target import A2ATarget
 from probebox.targets.acp_target import ACPTarget
-from probebox.targets.base import TargetAdapter, expand_command_env, expand_env
+from probebox.targets.base import TargetAdapter, expand_command_env, expand_env, replace_placeholders_once
 from probebox.targets.cli_target import CLITarget
 from probebox.targets.http_target import HttpTarget
 from probebox.targets.plugin_target import ENTRY_POINT_GROUP
@@ -61,6 +62,23 @@ def _require_env(missing: list[str]) -> None:
         raise InvalidCheck("missing-environment-variable")
 
 
+def _check_header_env(*headers: dict[str, str] | None) -> None:
+    missing: list[str] = []
+    expand_env(list(headers), missing=missing)
+    _require_env(missing)
+
+
+def _card_has_same_origin_endpoint(card: dict[str, Any], url: str) -> bool:
+    endpoint = card_jsonrpc_endpoint(card)
+    if endpoint is None:
+        return False
+    try:
+        endpoint_origin = origin(httpx2.URL(endpoint))
+        return endpoint_origin is not None and endpoint_origin == origin(httpx2.URL(url))
+    except (httpx2.InvalidURL, ValueError):
+        return False
+
+
 def _http_status(status: int, *, reachable: bool) -> dict[str, Any]:
     if status in (401, 403):
         return _step("failed", "authentication-failed", http_status=status)
@@ -71,6 +89,7 @@ def _http_status(status: int, *, reachable: bool) -> dict[str, Any]:
 
 async def _check_http(
     url: str, headers: dict[str, str], *, method: str, agent_card: bool = False,
+    require_card_endpoint: bool = False,
 ) -> dict[str, Any]:
     _endpoint(url, ("http", "https"))
     async with httpx2.AsyncClient(
@@ -88,7 +107,7 @@ async def _check_http(
             card = json.loads(body)
         except (ValueError, RecursionError):
             card = None
-        if not isinstance(card, dict):
+        if not isinstance(card, dict) or (require_card_endpoint and not _card_has_same_origin_endpoint(card, url)):
             return _step("failed", "invalid-agent-card")
         return _step("ok", "agent-card-received", http_status=200)
 
@@ -129,6 +148,10 @@ def _check_executable(executable: str, cwd: Path, env: dict[str, str]) -> None:
         raise InvalidCheck("executable-not-found")
 
 
+def _python_command_executable(command: list[str]) -> str:
+    return replace_placeholders_once(command[0], {"{{python}}": sys.executable}) if command else ""
+
+
 def _check_python(target: PythonTarget, spec: PythonTargetSpec) -> dict[str, Any]:
     cwd = _cwd(target.cwd)
     missing: list[str] = []
@@ -147,40 +170,42 @@ def _check_python(target: PythonTarget, spec: PythonTargetSpec) -> dict[str, Any
     return _step("ok", "python-interpreter-checked-module-unverified")
 
 
-async def _check_endpoint(
-    target: TargetAdapter | None, spec: TargetSpec, *, allow_launch: bool,
-) -> dict[str, Any]:
+async def _check_endpoint(target: TargetAdapter | None, spec: TargetSpec) -> dict[str, Any]:
     if isinstance(target, HttpTarget):
         _require_env(target._missing_url_env + target._missing_health_url_env)
+        _check_header_env(spec.headers, spec.health_headers if target.health_url else None)
         cwd = _cwd(target.cwd)
         if target.start_command is not None:
             missing: list[str] = []
             command = expand_command_env(target.start_command, missing=missing)
             _require_env(missing)
-            _check_executable(command[0] if command else "", cwd, target.env)
+            _check_executable(_python_command_executable(command), cwd, target.env)
         if target.health_url:
+            _endpoint(target.url, ("http", "https"))
             return await _check_http(
                 target.health_url, target._headers_for(target.health_url, target.health_headers), method="GET",
             )
         return await _check_http(target.url, target.headers, method="HEAD")
     if isinstance(target, A2ATarget):
         _require_env(target._missing_url_env + target._missing_card_env)
+        _check_header_env(spec.headers)
         if target.agent_card_url is not None:
-            return await _check_http(target.agent_card_url, target.headers, method="GET", agent_card=True)
+            if target.url:
+                _endpoint(target.url, ("http", "https"))
+            return await _check_http(
+                target.agent_card_url, target.headers, method="GET", agent_card=True,
+                require_card_endpoint=not target.url,
+            )
         return await _check_http(target.url or "", target.headers, method="HEAD")
     if isinstance(target, WebSocketTarget):
+        _check_header_env(spec.headers)
         return await _check_ws(target)
     if isinstance(target, PythonTarget) and isinstance(spec, PythonTargetSpec):
         return _check_python(target, spec)
     if isinstance(target, (CLITarget, ACPTarget)):
         _require_env(target._missing_command_env)
-        _check_executable(target.command[0] if target.command else "", _cwd(target.cwd), target.env)
-        if isinstance(target, ACPTarget) and allow_launch:
-            try:
-                await target._start()
-            finally:
-                await target.teardown()
-            return _step("ok", "acp-initialized")
+        executable = _python_command_executable(target.command) if isinstance(target, CLITarget) else target.command[0]
+        _check_executable(executable, _cwd(target.cwd), target.env)
         return _step("ok", "local-paths-checked")
     return _step("skipped", "plugin-registration-only")
 
@@ -216,6 +241,25 @@ async def _bounded(check: Awaitable[dict[str, Any]], timeout: float) -> dict[str
         return _step("error", "invalid-endpoint-or-path")
     except Exception:
         return _step("failed", "connection-or-handshake-failed")
+
+
+async def _check_acp_handshake(target: ACPTarget, timeout: float) -> dict[str, Any]:
+    if target.mcp_proxy is not None:
+        upstream_only = referenced_upstream_env_vars(target.mcp_proxy.upstream) - target.env.keys()
+        target.scrub_env_vars = (target.scrub_env_vars or set()) | upstream_only
+
+    async def initialize() -> dict[str, Any]:
+        await target._start()
+        return _step("ok", "acp-initialized")
+
+    try:
+        result = await _bounded(initialize(), timeout)
+    finally:
+        try:
+            await target.teardown()
+        except Exception:
+            result = _step("failed", "acp-cleanup-unconfirmed")
+    return result
 
 
 async def run(
@@ -269,7 +313,9 @@ async def run(
                 row["l1"] = _step("error", reason)
                 exit_code = 2
                 continue
-            row["l2"] = await _bounded(_check_endpoint(target, spec, allow_launch=allow_launch), timeout)
+            row["l2"] = await _bounded(_check_endpoint(target, spec), timeout)
+            if allow_launch and isinstance(target, ACPTarget) and row["l2"]["status"] == "ok":
+                row["l2"] = await _check_acp_handshake(target, timeout)
             if check_mcp:
                 upstream = spec.mcp_proxy.upstream if spec.mcp_proxy else None
                 if upstream is None or upstream.transport == "stdio":

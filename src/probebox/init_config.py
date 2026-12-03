@@ -330,7 +330,11 @@ def _check_existing(options: Options, path: Path) -> None:
         raise InitError(f"the existing policy '{path.name}' is in mode '{existing.mode}'; init only wraps an "
                         "upstream with audit_readonly")
     allowed = {rule.name for rule in existing.allowed_tools}
-    missing = [tool.strip() for tool in options.allow_tools if tool.strip() not in allowed]
+    requested = [tool.strip() for tool in options.allow_tools]
+    if options.preset is not None and options.policy is None and allowed.difference(requested):
+        raise InitError(f"the existing default policy '{path.name}' allows tools not requested with --allow-tool; "
+                        "use --policy to choose another path or explicitly reuse this policy")
+    missing = [tool for tool in requested if tool not in allowed]
     if missing:
         raise InitError(f"the existing policy '{path.name}' is kept as it is, and does not allow "
                         f"{', '.join(missing)}, given with --allow-tool; edit the policy yourself if that is "
