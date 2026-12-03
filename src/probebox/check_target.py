@@ -38,6 +38,8 @@ from probebox.targets.plugin_target import ENTRY_POINT_GROUP
 from probebox.targets.python_target import PythonTarget
 from probebox.targets.ws_target import WebSocketTarget, _socket_url, _web_socket_api
 
+_WINDOWS = os.name == "nt"
+
 
 class InvalidCheck(ValueError):
     """A configuration problem described by a fixed, publishable reason."""
@@ -245,8 +247,10 @@ async def _bounded(check: Awaitable[dict[str, Any]], timeout: float) -> dict[str
 
 async def _check_acp_handshake(target: ACPTarget, timeout: float) -> dict[str, Any]:
     if target.mcp_proxy is not None:
-        upstream_only = referenced_upstream_env_vars(target.mcp_proxy.upstream) - target.env.keys()
-        target.scrub_env_vars = (target.scrub_env_vars or set()) | upstream_only
+        upstream_keys = referenced_upstream_env_vars(target.mcp_proxy.upstream)
+        if _WINDOWS:
+            upstream_keys = {key.upper() for key in upstream_keys}
+        target.scrub_env_vars = (target.scrub_env_vars or set()) | upstream_keys
 
     async def initialize() -> dict[str, Any]:
         await target._start()
