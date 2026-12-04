@@ -9,7 +9,7 @@ import sys
 import pytest
 
 from conftest import fake_credential
-from probebox.discover import audit, collect, probe, sanitize, sources
+from probebox.discover import audit, collect, probe, render, sanitize, sources
 
 TOKEN = fake_credential("ghp_")
 URL = "https://mcp.example.com/mcp"
@@ -204,8 +204,26 @@ def test_shared_instruction_paths_are_scanned_once_and_combined_per_client(roots
     assert set(assets) == {f"$CWD/{skill}", "$CWD/AGENTS.md"}
     assert report["summary"]["skills"] == report["summary"]["rule_files"] == 1
     assert report["coverage"]["instruction_assets"]["text_files_scanned"] == 2
-    assert all("_placements" not in asset for asset in assets.values())
-    assert all(asset["asset_capabilities"] == ["file_read", "file_write", "network"] for asset in assets.values())
+    for asset in assets.values():
+        assert "_placements" not in asset
+        assert asset["client"] == "codex-cli"
+        assert asset["asset_capabilities"] == ["file_read", "file_write"]
+        expected_placements = [
+            {"client": "codex-cli", "scope": "project", "root": "$CWD", "capabilities": ["file_read", "file_write"]},
+            {"client": "zed", "scope": "project", "root": "$CWD", "capabilities": ["network"]},
+        ]
+        if asset["kind"] == "skill":
+            expected_placements.append(
+                {"client": "antigravity", "scope": "project", "root": "$CWD", "capabilities": ["network"]})
+        else:
+            expected_placements.append(
+                {"client": "opencode", "scope": "project", "root": "$CWD", "capabilities": []})
+        assert asset["placements"] == expected_placements
+
+    for output in (render.render_markdown(report), render.render_html(report)):
+        asset_table = output.split("Instruction assets", 1)[1].split("Findings", 1)[0]
+        assert "zed (project, $CWD): network" in asset_table
+        assert "antigravity (project, $CWD): network" in asset_table
 
     cross = [item for item in report["findings"] if item["source"] == "cross_asset"]
     expected = {
@@ -220,6 +238,23 @@ def test_shared_instruction_paths_are_scanned_once_and_combined_per_client(roots
                     if client != "antigravity" or asset["kind"] == "skill"
                 }
     assert len(cross) == len({item["finding_id"] for item in cross}) == 5
+
+    zed_only = audit.run(audit.Options(directory=str(project), clients=("zed",)))
+    zed_ids = {
+        item["metadata"]["asset_kind"]: item["finding_id"]
+        for item in cross if item["metadata"]["client"] == "zed"
+    }
+    assert zed_ids == {
+        item["metadata"]["asset_kind"]: item["finding_id"]
+        for item in zed_only["findings"] if item["source"] == "cross_asset"
+    }
+    for snapshot in (report, zed_only):
+        results = render.discover_sarif(snapshot)["runs"][0]["results"]
+        assert {
+            result["properties"]["detail"]["asset_kind"]: result["partialFingerprints"]["probebox/v1"]
+            for result in results
+            if result["properties"]["source"] == "cross_asset" and result["properties"]["detail"]["client"] == "zed"
+        } == zed_ids
 
 
 def test_opencode_remote_approval_resolves_only_process_environment(roots, monkeypatch):
