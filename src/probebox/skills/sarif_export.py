@@ -6,11 +6,16 @@ audited Skill, as the paths in the JSON report are, and the run names that base 
 ``originalUriBaseIds`` without saying where the Skill was on the machine. The specification
 allows the absolute URI of a base to be left out for exactly this: to keep a user name out of the
 file, and to keep the file the same from one machine to another.
+
+A result's ``primaryLocationLineHash`` is made from the rule, the file and what the finding stands
+on: the text of its lines, or the scenario a dynamic finding was confirmed in. A line number or a
+finding id never enters it, so GitHub keeps one alert for a finding when lines move above it.
 """
 
 from __future__ import annotations
 
 import hashlib
+from collections import Counter
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import quote
@@ -159,9 +164,35 @@ def _sarif_rule_id(item: dict[str, Any]) -> str:
     return f"{code}/{item['severity']}" if code in THREATS else code
 
 
-def _line_hash(uri: str, rule_id: str, start_line: int, end_line: int | None, finding_id: str) -> str:
-    raw = f"{uri}\0{rule_id}\0{start_line}\0{end_line or start_line}\0{finding_id}".encode()
+def source_hash(text: str) -> str:
+    """What the lines a finding stands on say, whatever their line numbers and indentation.
+
+    An audit records it with every finding it makes on a file, and ``_line_hash`` is made from it.
+    """
+    return hashlib.sha256("\n".join(line.strip() for line in text.split("\n")).encode("utf-8")).hexdigest()[:32]
+
+
+def _line_hash(uri: str, rule_id: str, context: str, occurrence: int) -> str:
+    """GitHub's identity of an alert from one commit to the next.
+
+    It names the rule, the file and what the flagged lines say, never where they are. Findings on
+    the same text of one file are told apart by ``occurrence``, their order in the file.
+    """
+    raw = f"{uri}\0{rule_id}\0{context}\0{occurrence}".encode()
     return hashlib.sha256(raw).hexdigest()[:32]
+
+
+def _context(item: dict[str, Any]) -> str:
+    """What a finding stands on: the lines of a file, or the scenario a dynamic finding was confirmed in."""
+    location = item["location"]
+    return item["metadata"]["source_hash"] if location["kind"] == "file" else location["scenario_id"]
+
+
+def _uri(item: dict[str, Any], prefix: str) -> str:
+    """The finding's file from the base its run names. A dynamic finding belongs to the whole Skill, so
+    its file is the manifest that identifies it."""
+    path = item["location"].get("path") or "SKILL.md"
+    return quote(f"{prefix}/{path}" if prefix else path, safe="/")
 
 
 def _rule(item: dict[str, Any]) -> dict[str, Any]:
@@ -207,26 +238,19 @@ def _rule(item: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _result(item: dict[str, Any], rule_index: int, *, prefix: str, base_id: str) -> dict[str, Any]:
+def _result(item: dict[str, Any], rule_index: int, occurrence: int, *, prefix: str,
+            base_id: str) -> dict[str, Any]:
     rule_id = _sarif_rule_id(item)
     location = item["location"]
+    uri = _uri(item, prefix)
+    place: dict[str, Any] = {"physicalLocation": {"artifactLocation": {"uri": uri, "uriBaseId": base_id}}}
     if location["kind"] == "file":
-        rel_path = location["path"]
-        joined = f"{prefix}/{rel_path}" if prefix else rel_path
-        uri = quote(joined, safe="/")
-        start_line = location["start_line"]
-        end_line = location["end_line"]
-        place: dict[str, Any] = {"physicalLocation": {
-            "artifactLocation": {"uri": uri, "uriBaseId": base_id},
-            "region": {"startLine": start_line, "endLine": end_line}}}
+        place["physicalLocation"]["region"] = {"startLine": location["start_line"], "endLine": location["end_line"]}
     else:
-        # A dynamic finding belongs to the whole Skill, so it stands at the manifest that identifies it.
-        joined = f"{prefix}/SKILL.md" if prefix else "SKILL.md"
-        uri = quote(joined, safe="/")
-        start_line, end_line = 1, 1
-        place = {"physicalLocation": {"artifactLocation": {"uri": uri, "uriBaseId": base_id},
-                                      "region": {"startLine": 1}},
-                 "logicalLocations": [{"name": location["scenario_id"], "kind": "module"}]}
+        # A dynamic finding belongs to the whole Skill, so it stands at the manifest that identifies it,
+        # and names the scenario it was confirmed in.
+        place["physicalLocation"]["region"] = {"startLine": 1}
+        place["logicalLocations"] = [{"name": location["scenario_id"], "kind": "module"}]
     properties: dict[str, Any] = {
         "source": item["source"], "evidence_level": item["evidence_level"],
         "severity": item["severity"], "owasp_asi": _asi(item),
@@ -238,8 +262,8 @@ def _result(item: dict[str, Any], rule_index: int, *, prefix: str, base_id: str)
         "ruleId": rule_id, "ruleIndex": rule_index, "level": _sarif_level(item["severity"]),
         "message": {"text": item["summary"]},
         "partialFingerprints": {
-            "primaryLocationLineHash": _line_hash(uri, rule_id, start_line, end_line, item["finding_id"]),
-            "probebox/v1": item["finding_id"],
+            "primaryLocationLineHash": _line_hash(uri, rule_id, _context(item), occurrence),
+            "probebox/v1": item["finding_id"],  # The identifier of the JSON report, which names the lines.
         },
         "locations": [place],
         "properties": properties,
@@ -268,10 +292,13 @@ def skill_sarif(
     kind = "dynamic" if dynamic else "semantic" if semantic else "static"
     rules: dict[str, dict[str, Any]] = {}
     results = []
+    occurrences: Counter[tuple[str, str, str]] = Counter()
     for item in report.get("findings") or []:
         rule_id = _sarif_rule_id(item)
         rules.setdefault(rule_id, _rule(item))
-        results.append(_result(item, list(rules).index(rule_id), prefix=prefix, base_id=base_id))
+        same_text = (_uri(item, prefix), rule_id, _context(item))
+        occurrence, occurrences[same_text] = occurrences[same_text], occurrences[same_text] + 1
+        results.append(_result(item, list(rules).index(rule_id), occurrence, prefix=prefix, base_id=base_id))
     properties: dict[str, Any] = {"coverage": report.get("coverage")}
     if semantic:
         properties["semantic"] = {key: semantic[key] for key in _HEADLINE if key in semantic}

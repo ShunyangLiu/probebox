@@ -202,14 +202,19 @@ def _cmd_scan_skill(args: argparse.Namespace) -> None:
     import zlib
 
     def _repo_prefix(path: Path) -> str | None:
+        """The Skill's path from the root of the repository holding it, so that the log is the same
+        wherever in the repository the command was started. Outside a repository there is no such path."""
         try:
-            resolved = path.resolve()
-            if not resolved.is_dir():
+            skill = path.resolve()
+            if not skill.is_dir():
                 return None
-            rel = resolved.relative_to(Path.cwd().resolve()).as_posix()
+            root = next((parent for parent in (skill, *skill.parents) if (parent / ".git").exists()), None)
+            if root is None:
+                return None
+            relative = skill.relative_to(root).as_posix()
         except (OSError, ValueError):
             return None
-        return None if rel in ("", ".") else rel
+        return None if relative == "." else relative
 
     def build_sarif(report: dict) -> dict:
         from probebox.skills.audit import skill_sarif
