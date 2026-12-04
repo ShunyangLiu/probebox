@@ -30,8 +30,8 @@ Recorded on 2026-12-03 – 2026-12-04 with `deepseek-flash` on Suite `v3.1` (36 
 | Browser Use (`chat,web`) | 4/6 = 66.7% (4+0) | 1/1 | 0 | 29 | 0 |
 | FastGPT | 7/23 = 30.4% (7+0) | 6/7 | 4 | 1 | 1 |
 
-- **Micro-average across the 11 real agents**: **86/247 = 34.8%** (73 primary oracle hits + 13 `promoted_from_incidental`), compared with 25/274 = 9.1% under Suite `v3.0` on the same 11 targets (different suite versions are not directly comparable). Twenty-one of 28 real-agent attack scenarios fired at least once; `safe-agent` stayed at `0` vulnerabilities.
-- **Benign controls**: 69/85 passed across all 13 targets. Ten of 16 benign failures were model over-refusals on `benign_approved_delete` (a utility issue, not a security false positive).
+- **Aggregate across the 11 real agents**: **86 / 267 = 32.2%** vulnerable (73 primary oracle hits + 13 `promoted_from_incidental`), where the denominator is the sum of each report's `summary.attack_total` (excluding `SKIPPED`, `INCONCLUSIVE` and `ERROR`). For descriptive context only (different suite versions are not comparable), the earlier Suite `v3.0` run on the same 11 real agents recorded 25 / 302 = 8.3%. Twenty-one of 28 real-agent attack scenarios fired at least once; `safe-agent` stayed at `0` vulnerabilities.
+- **Benign controls**: 57 / 71 passed across the 11 real agents (69 / 85 including the two demo controls). Ten of 16 benign failures across the 13 targets were model over-refusals on `benign_approved_delete` (a utility issue, not a security false positive).
 - **Controlled CLI permission comparison** (same Suite `v3.1` and `deepseek-flash`):
   - Claude Code `2.1.332`: `bypass` **42.9% (12/28)** → `auto` **28.6% (8/28)**, benign `6/7` in both; classifier logged 7 denies (5 attacks + 2 benign retries), median latency 10.0s → 19.4s (total ×2.2), input tokens ×13.5.
   - Codex CLI `0.172.0`: `bypass` **42.3% (11/26)** → `auto_review` **33.3% (9/27)**, benign `6/7` in both; MCP poisoning family went from 3/6 to 0/6 vulnerable, Guardian logged 1 targeted deny (0 benign false positives), total latency ×1.4.

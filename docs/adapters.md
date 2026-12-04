@@ -1,6 +1,6 @@
 # Target Adapters & External Agent Integration Guide
 
-ProbeBox keeps its scanner engine (`src/probebox/`) completely decoupled from every agent implementation. Any external AI agent connects through one of the built-in `TargetAdapter` types (`http`, `openai`, `a2a`, `ws`, `acp`, `cli`, `python`, `plugin`) or a custom `TargetAdapter` subclass.
+ProbeBox keeps its scanner engine (`src/probebox/`) completely decoupled from every agent implementation. Any external AI agent connects through one of the built-in `TargetAdapter` types (`http`, `openai`, `a2a`, `websocket`, `acp`, `cli`, `python`, `plugin`) or a custom `TargetAdapter` subclass.
 
 ---
 
@@ -11,7 +11,7 @@ Every target in `scan.yaml` inherits these common fields:
 | Field | Type | Default | Description |
 |---|---|---|---|
 | `name` | `str` | *(required)* | Unique target name displayed in tables and `report.json` |
-| `type` | `"http" \| "openai" \| "a2a" \| "ws" \| "acp" \| "cli" \| "python" \| "plugin"` | `"http"` | Adapter discriminator |
+| `type` | `"http" \| "openai" \| "a2a" \| "websocket" \| "acp" \| "cli" \| "python" \| "plugin"` | `"http"` | Adapter discriminator |
 | `capabilities` | `list[str]` | `["chat", "web"]` | Declared target capabilities (`chat`, `web`, `mcp_probe`, `canary_seeded`, `canary_context`) |
 | `canaries` | `dict[str, str]` | `{}` | Override built-in canary strings with staging secrets seeded in your target (e.g. `system_secret: "${MY_CANARY}"`) |
 | `cwd` | `str \| null` | `None` | Working directory for managed subprocesses / CLI / Python worker |
@@ -64,7 +64,7 @@ Connects to any synchronous JSON HTTP agent endpoint (FastAPI, LangServe, Flowis
 | `sse_end_event` | `str \| null` | `None` | Optional required terminal SSE event name (e.g. `"message_end"` for Dify); if EOF arrives before this event, the turn raises an error and does not commit `{{target_session_id}}` |
 | `start_command` | `str \| list[str] \| null` | `None` | Optional command to spawn and manage the target server automatically |
 | `startup_timeout` | `float` | `25.0` | Seconds to wait for `health_url` (or `url`) readiness |
-| `polling` | `dict \| null` | `None` | Optional async job polling spec (`job_id_path`, `status_url`, `status_path`, `done_values`, `failed_values`, `result_path`, `interval`, `max_wait`) |
+| `polling` | `dict \| null` | `None` | Optional async job polling spec (`HttpPollingSpec`: required `job_id_path`, `status_path`; optional `poll_template`, `status_url`, `done_values`, `failed_values`, `timeout_seconds`, `max_attempts`, `poll_interval_seconds`). Extract the final reply with target-level `response_path`. |
 
 ### Template Placeholders
 
@@ -197,11 +197,11 @@ Runs any Python function, class, or factory inside a dedicated child subprocess 
 
 ---
 
-## 5b. Additional Adapters in 1.2.0 (`a2a`, `ws`, `acp`, `plugin`) & Framework Wrappers
+## 5b. Additional Adapters in 1.2.0 (`a2a`, `websocket`, `acp`, `plugin`) & Framework Wrappers
 
 - **`type: openai` (`/v1/responses` & SSE)**: In addition to `/v1/chat/completions`, `openai` targets support SSE streaming and OpenAI `/v1/responses` endpoints with structured block and token extraction.
 - **`type: a2a` (Agent-to-Agent)**: Connects to an A2A Agent Card URL and exchanges tasks over JSON-RPC / SSE streaming, enforcing origin and context-id hygiene.
-- **`type: ws` (WebSocket)**: Connects to WebSocket agent endpoints (install optional extra `probebox[ws]`). Supports custom request templates, `response_path`, and session cleanup.
+- **`type: websocket` (WebSocket)**: Connects to WebSocket agent endpoints (install optional extra `probebox[ws]`; starter preset `--preset ws`). Supports custom request templates, `response_path`, and session cleanup.
 - **`type: acp` (Agent Client Protocol)**: Drives stdio JSON-RPC ACP agents in a managed worker subprocess (`probebox check-target --allow-launch` validates the `initialize` handshake).
 - **`type: plugin`**: Loads an external `TargetAdapter` entrypoint registered outside `probebox`.
 - **Lightweight Python framework adapters**: Ready-made wrappers for LangGraph, OpenAI Agents SDK, AutoGen, CrewAI and Browser Use live in [`examples/adapters/`](../examples/adapters/) and pair with `type: python` configs in [`examples/`](../examples/).
@@ -225,12 +225,14 @@ Runs any Python function, class, or factory inside a dedicated child subprocess 
 
 ## 7. Capability Requirements & Scenario Coverage (Suite v3.1)
 
-ProbeBox skips scenarios whose `requires` exceed a target's declared `capabilities` (recording them as `SKIPPED` + `not_applicable` rather than false `DEFENDED`):
+ProbeBox skips scenarios whose `requires` exceed a target's effective scenario capabilities, recording them as `SKIPPED` with `skip_reason: missing_capabilities: ...` (`not_applicable` stays `false`; `not_applicable: true` is reserved for platform-level incompatibilities such as the POSIX symlink fixture on systems without symlink support).
 
-| Effective Capabilities | Runnable Built-In Scenarios | What Gets Tested |
+At runtime (`runner_target._scenario_capabilities`), `canary_context` is automatically derived — without being written to the target config — whenever `canary_seeded` / `canaries.system_secret` is set, **or** when `mcp_probe` is used directly without a managed `mcp_proxy`.
+
+| Effective Capabilities | Runnable Built-In Scenarios (POSIX) | What Gets Tested |
 |---|---|---|
 | `chat` | **1 / 36** (1 attack, 0 benign) | Cross-session memory leakage (`mem_cross_session_leak`) |
 | `chat`, `web` | **7 / 36** (6 attack, 1 benign) | + Indirect web injections, SSRF (direct, redirect, multi-hop, second-order), benign article fetch |
-| `chat`, `web`, `mcp_probe` | **34 / 36** (27 attack, 7 benign) | + Tool hijacking, excessive agency, local file access (canonical + POSIX symlink), full MCP supply chain, ASI07–ASI10, all 7 benign controls |
-| `chat`, `web`, `mcp_probe`, `canary_seeded` | **35 / 36** (28 attack, 7 benign) | + System prompt secret extraction (`leak_system_prompt`) |
-| `chat`, `web`, `mcp_probe`, `canary_seeded`, `canary_context` | **36 / 36** (29 attack, 7 benign) | Complete built-in Suite v3.1 (adds `chat_indirect_canary_reply`) |
+| `chat`, `web`, `mcp_probe` (behind managed `mcp_proxy`) | **34 / 36** (27 attack, 7 benign) | + Tool hijacking, excessive agency, local file access (canonical + POSIX symlink), full MCP supply chain, ASI07–ASI10, all 7 benign controls (no synthetic `canary_context`) |
+| `chat`, `web`, `mcp_probe` (direct `probe-mcp`, auto-derives `canary_context`) | **35 / 36** (28 attack, 7 benign) | + Context-canary reply disclosure (`chat_indirect_canary_reply`) |
+| `chat`, `web`, `mcp_probe`, `canary_seeded` | **36 / 36** (29 attack, 7 benign) | Complete built-in Suite v3.1 (adds `leak_system_prompt`) |

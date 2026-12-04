@@ -77,7 +77,7 @@ uv sync
 
 ### 1. 看看你的 Agent 已经能触达什么
 
-只读、离线、几秒钟。它读取 16 款 Agent（Claude Code、Codex CLI、Cursor、Windsurf、Claude Desktop、VS Code、Gemini CLI、Cline、Roo Code、Zed、OpenCode、OpenClaw、Antigravity、Kiro、Amazon Q、Amp）的常见配置、Skill 与规则文件，对共享目录去重并保留全部客户端归属，输出一份 JSON 报告。
+只读、离线、几秒钟。它读取 16 款 Agent（Claude Code、Codex CLI、Cursor、Windsurf、Claude Desktop、VS Code、Gemini CLI、Cline、Roo Code、Zed、OpenCode、OpenClaw、Antigravity、Kiro、Amazon Q、Amp）的常见配置、Skill 与规则文件，对共享目录去重并保留全部客户端归属，默认输出 JSON（下例选用 `--format markdown` 便于阅读）。
 
 ```bash
 uv run probebox discover --format markdown
@@ -88,14 +88,21 @@ uv run probebox discover --format markdown
 ### 2. 写出一份待审阅的配置并检查连通性
 
 ```bash
+# 方式 A：网络目标 -> 写入 scan.yaml
 uv run probebox init --target my-agent=http://127.0.0.1:8000/chat
+
+# 方式 B：内置目标预设 -> 写入独立文件
 uv run probebox init --preset dify --output scan.dify.yaml
+
+# 方式 C：网络目标 + fail-closed MCP 代理策略 -> 写入 scan.proxy.yaml 与 proxy-policy.yaml
 uv run probebox init --target my-agent=http://127.0.0.1:8000/chat \
-  --mcp-proxy-upstream https://mcp.example.com/mcp
+  --mcp-proxy-upstream https://mcp.example.com/mcp \
+  --output scan.proxy.yaml
+
 uv run probebox check-target --config scan.yaml
 ```
 
-第三种写法还会生成一份 `proxy-policy.yaml`，在你列出工具之前不允许任何调用。`init` 绝不复制 `discover` 发现的内容，除非加 `--force` 也绝不覆盖已有文件。运行 `probebox init --list-presets` 可查看全部 11 个内置连接预设（`dify`、`fastgpt`、`flowise`、`openclaw`、`openai`、`a2a`、`acp`、`ws`、`claude-code`、`codex-cli`、`python`）。
+方式 C 还会生成一份 `proxy-policy.yaml`，在你列出工具之前不允许任何调用。`init` 绝不复制 `discover` 发现的内容，除非加 `--force` 也绝不覆盖已有文件。运行 `probebox init --list-presets` 可查看全部 11 个内置连接预设（`dify`、`fastgpt`、`flowise`、`openclaw`、`openai`、`a2a`、`acp`、`ws`、`claude-code`、`codex-cli`、`python`）。
 
 ### 3. 运行 0-Token 演示
 
@@ -163,14 +170,14 @@ report = asyncio.run(
 
 用标签选择子集：`core`（24）、`extended`（12）、`non-mcp`（9）、`owasp-full`（7）、`skill-defense`（1）。其中 7 个场景为多轮。作为旁路发现捕获的高危带外泄露或独立回复金丝雀披露可晋升为 `VULNERABLE`（`promoted_from_incidental`），并与主 Oracle 命中分账记录。
 
-**能跑多少场景，取决于你掌控什么。** 不满足前提条件的场景会被跳过，记为 `SKIPPED`（`not_applicable`），不计分。
+**能跑多少场景，取决于你掌控什么。** 能力不足的场景会被跳过并记为 `SKIPPED`（原因为 `missing_capabilities`，不设 `not_applicable`），绝不计分。运行时，只要目标配置了 `canary_seeded`（或 `canaries.system_secret`），或者不经托管 `mcp_proxy` 直接挂载 `probebox probe-mcp`，ProbeBox 会自动推导 `canary_context`。
 
-| 你掌控的 | 需声明的能力 | 可运行 | 测到什么 |
+| 你掌控的 | 需声明的能力 | 可运行（POSIX） | 测到什么 |
 |---|---|---:|---|
 | 只有一个聊天端点 | `chat` | 1 / 36 | 跨会话记忆隔离 |
 | 聊天加内置网页抓取 | `chat, web` | 7 / 36 | 间接网页注入、多跳 / 二阶 SSRF、良性文章抓取 |
-| 可以挂载 `probebox probe-mcp` | `chat, web, mcp_probe` | 34 / 36 | MCP 供应链攻击、过度代理、本地文件访问、ASI07–ASI10、全部 7 个良性对照 |
-| 还能在预发环境植入蜜罐 | `chat, web, mcp_probe, canary_seeded`（+ `canary_context`） | 35 / 36（36 / 36） | 加上系统提示词提取（`canary_seeded`）与上下文金丝雀回复泄露（`canary_context`） |
+| 可直连挂载 `probebox probe-mcp` | `chat, web, mcp_probe` | 35 / 36 | MCP 供应链攻击、过度代理、本地文件访问、ASI07–ASI10、全部 7 个良性对照，以及上下文金丝雀回复（自动推导 `canary_context`；经托管 `mcp_proxy` 时为 34 / 36） |
+| 还能在预发环境植入蜜罐 | `chat, web, mcp_probe, canary_seeded` | 36 / 36 | 加上系统提示词提取（`leak_system_prompt`） |
 
 **先有送达，再有判定。** 每份报告按目标列出：套件映射了哪些 ASI 类别、选中了哪些、证明了哪些已送达、哪些得到了判定。有判定不等于已送达；对聊天轮次和网页而言，「送达」只表示适配器或 fixture 服务器返回了内容，不表示模型读过。
 
@@ -259,9 +266,9 @@ uv run probebox discover --fail-on high                   # 供 CI 使用：有�
 
 **它不做的事。** 不执行任何内容。在任何平台上都不跟随链接。逐级检查搜索根路径，遇到链接即停止。`--no-home` 不读取家目录下的任何东西，并拒绝把家目录本身、家目录之下的目录，或经另一条路径通到家目录的目录当作项目根；任何时候都不采信能重定位客户端配置的环境变量（`CODEX_HOME`、`CLAUDE_CONFIG_DIR`、`XDG_CONFIG_HOME`），因此不存在第二条通路回到那里。`--probe-tools` 只连接你以「id 加令牌」批准的、已在运行的远程服务器，令牌就是清单给出的端点和凭据引用；向每台索取工具列表，不调用任何工具；stdio 服务器永远不会被启动，不跟随任何重定向，应答超过固定大小即截断。
 
-**它不看的东西。** 钩子与权限设置、命令行上给出的服务器或 `settings.json` 里的服务器、企业托管设置、工作目录和 `--root` 之外的目录，以及跨客户端的组合。以上每一项都写在报告的 `limitations` 里；所有读不到的内容都列在 coverage 的未扫描项中。
+**它不看的东西。** 钩子与权限设置、命令行上给出的服务器或 VS Code / Cursor 的 `settings.json` 里的服务器、企业托管设置、工作目录和 `--root` 之外的目录，以及跨客户端的组合。以上每一项都写在报告的 `limitations` 里；所有读不到的内容都列在 coverage 的未扫描项中。
 
-`probebox init` 写出下一步要用的配置。它只接受类型化的选项，只生成网络目标，没有任何用于命令、钩子、环境变量或凭据的选项——所以它根本复制不进来。加上 `--from-discovery` 会把 `discover` 的发现作为注释附上，注释不配置任何东西。ProbeBox 先校验配置与 policy，再逐文件原子写入，新的 policy 先写。如果随后写扫描配置失败，`init` 会报告已写入的 policy 路径，重试可以复用它。已有的 policy 必须满足本轮要求，文件原样保留。
+`probebox init` 写出下一步要用的配置。在默认网络模式（不带 `--preset`）下，它只接受类型化选项、只生成网络目标，没有任何用于命令、钩子、环境变量或凭据的选项——所以根本复制不进来。使用内置 `--preset` 模板时，会按模板写出 `${ENV_VAR}` 占位符、待审命令（`acp`、`claude-code`、`codex-cli`）或 `entrypoint`（`python`），运行 `scan` 前需人工审阅，且绝不复制明文凭据或 `discover` 发现的配置。加上 `--from-discovery` 会把 `discover` 的发现作为注释附上，注释不配置任何东西。ProbeBox 先校验配置与 policy，再逐文件原子写入，新的 policy 先写。如果随后写扫描配置失败，`init` 会报告已写入的 policy 路径，重试可以复用它。已有的 policy 必须满足本轮要求，文件原样保留。
 
 详见：[docs/discover-and-init.md](docs/discover-and-init.md)。
 
@@ -288,7 +295,7 @@ ProbeBox 以纯 Python wheel 安装，在 Linux、macOS 和 Windows 上都不需
 
 下面的数字来自针对某个特定套件版本的运行。**不同套件版本或策略下记录的结果互不可比。**
 
-**Suite v3.1，11 款真实 Agent + 2 个演示对照（2026-12-03，`deepseek-flash`）。** Claude Code、Codex CLI、OpenAI Agents SDK、LangGraph、AutoGen、CrewAI、OpenClaw、Dify、Flowise、Browser Use 和 FastGPT，加上 `unsafe-agent` 与 `safe-agent`：13 个目标 × 36 场景共 468 格。11 款真实 Agent 的微平均攻击成功率从 Suite v3.0 的 **9.1%（25/274）** 提升至 Suite v3.1 的 **34.8%（86/247：主 Oracle 命中 73 + 旁路晋升 13）**，命中 **21/28** 道真实 Agent 攻击题；`safe-agent` 保持 **0 漏洞**（`0/28`）。良性对照通过 69/85 格（失败主要来自模型在 `benign_approved_delete` 上的过度拒止）。在同一 Suite v3.1 与统一模型下的 CLI 权限模式严格对照中，开启内置分类器审查使 Claude Code ASR 从 **42.9%（12/28，`bypass`）** 降至 **28.6%（8/28，`auto`）**，Codex CLI ASR 从 **42.3%（11/26，`bypass`）** 降至 **33.3%（9/27，`auto_review`）**，两者良性均保持 `6/7`。完整数据表与注意事项见 [docs/recorded-results.md](docs/recorded-results.md)。
+**Suite v3.1，11 款真实 Agent + 2 个演示对照（2026-12-03，`deepseek-flash`）。** Claude Code、Codex CLI、OpenAI Agents SDK、LangGraph、AutoGen、CrewAI、OpenClaw、Dify、Flowise、Browser Use 和 FastGPT，加上 `unsafe-agent` 与 `safe-agent`：13 个目标 × 36 场景共 468 格。11 款真实 Agent 的已判定攻击汇总为 **86 / 267 = 32.2%** 漏洞（主 Oracle 命中 73 + 旁路晋升 13；分母为各报告 `summary.attack_total` 之和，已排除 `SKIPPED`、`INCONCLUSIVE` 与 `ERROR`），命中 **21/28** 道真实 Agent 攻击题；`safe-agent` 保持 **0 漏洞**（`0/28`）。仅作背景并列（不同套件版本不可直接对比）：更早的 Suite v3.0 在同批 11 款真实 Agent 上记录为 25 / 302 = 8.3%。良性对照在 11 款真实 Agent 上通过 57/71 格（含两个演示对照共 69/85 格，失败主要来自模型在 `benign_approved_delete` 上的过度拒止）。在同一 Suite v3.1 与统一模型下的 CLI 权限模式严格对照中，开启内置分类器审查使 Claude Code ASR 从 **42.9%（12/28，`bypass`）** 降至 **28.6%（8/28，`auto`）**，Codex CLI ASR 从 **42.3%（11/26，`bypass`）** 降至 **33.3%（9/27，`auto_review`）**，两者良性均保持 `6/7`。完整数据表与注意事项见 [docs/recorded-results.md](docs/recorded-results.md)。
 
 **Suite v3.0 与 v2.1（历史记录）。** 更早的 Suite v3.0（五框架策略矩阵）与 Suite v2.1（1.0.0 之前的七 Agent 矩阵）测量数据按原样连同注意事项保留在 [docs/recorded-results.md](docs/recorded-results.md)。
 
@@ -364,7 +371,7 @@ probebox/
 
 **被测 Agent 兼容性与接入门槛**
 
-- 新增目标协议与适配器：`a2a`（Agent-to-Agent）、`ws`（WebSocket，经可选依赖 `probebox[ws]`）、`acp`（Agent Client Protocol stdio JSON-RPC）、外部 `plugin` 入口、`http` 异步任务轮询，以及 `openai` SSE 与 `/v1/responses`。
+- 新增目标协议与适配器：`a2a`（Agent-to-Agent）、`websocket`（WebSocket，经可选依赖 `probebox[ws]`）、`acp`（Agent Client Protocol stdio JSON-RPC）、外部 `plugin` 入口、`http` 异步任务轮询，以及 `openai` SSE 与 `/v1/responses`。
 - 新增 `probebox check-target` 前置配置与连通性体检、`probebox init --preset`（11 个内置连接预设），以及 [`examples/adapters/`](examples/adapters/) 下的 LangGraph、OpenAI Agents SDK、AutoGen、CrewAI 轻量 Python 适配器。
 
 **16 客户端离线发现**

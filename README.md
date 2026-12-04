@@ -77,7 +77,7 @@ uv sync
 
 ### 1. See what your agents can already reach
 
-Read-only, offline, a few seconds. It reads the well-known configuration, Skills and rule files of 16 agents (Claude Code, Codex CLI, Cursor, Windsurf, Claude Desktop, VS Code, Gemini CLI, Cline, Roo Code, Zed, OpenCode, OpenClaw, Antigravity, Kiro, Amazon Q and Amp), deduplicates shared directories while preserving per-client attribution, and prints a JSON report.
+Read-only, offline, a few seconds. It reads the well-known configuration, Skills and rule files of 16 agents (Claude Code, Codex CLI, Cursor, Windsurf, Claude Desktop, VS Code, Gemini CLI, Cline, Roo Code, Zed, OpenCode, OpenClaw, Antigravity, Kiro, Amazon Q and Amp), deduplicates shared directories while preserving per-client attribution, and prints JSON by default (the example below selects Markdown for reading).
 
 ```bash
 uv run probebox discover --format markdown
@@ -88,14 +88,21 @@ Credentials stay where they are: the report keeps names, kinds, hosts and shapes
 ### 2. Write a configuration to review and check connectivity
 
 ```bash
+# Option A: ad-hoc network target -> writes scan.yaml
 uv run probebox init --target my-agent=http://127.0.0.1:8000/chat
+
+# Option B: named target preset -> writes a separate file
 uv run probebox init --preset dify --output scan.dify.yaml
+
+# Option C: network target + fail-closed MCP proxy policy -> writes scan.proxy.yaml + proxy-policy.yaml
 uv run probebox init --target my-agent=http://127.0.0.1:8000/chat \
-  --mcp-proxy-upstream https://mcp.example.com/mcp
+  --mcp-proxy-upstream https://mcp.example.com/mcp \
+  --output scan.proxy.yaml
+
 uv run probebox check-target --config scan.yaml
 ```
 
-The third form also writes a `proxy-policy.yaml` that allows nothing until you list a tool. `init` never copies anything `discover` found, and never replaces an existing file unless you pass `--force`. Run `probebox init --list-presets` to see all 11 built-in connection presets (`dify`, `fastgpt`, `flowise`, `openclaw`, `openai`, `a2a`, `acp`, `ws`, `claude-code`, `codex-cli`, `python`).
+Option C also writes a `proxy-policy.yaml` that allows nothing until you list a tool. `init` never copies anything `discover` found, and never replaces an existing file unless you pass `--force`. Run `probebox init --list-presets` to see all 11 built-in connection presets (`dify`, `fastgpt`, `flowise`, `openclaw`, `openai`, `a2a`, `acp`, `ws`, `claude-code`, `codex-cli`, `python`).
 
 ### 3. Run the 0-token demo
 
@@ -163,14 +170,14 @@ The built-in suite ([src/probebox/scenarios/suite.yaml](src/probebox/scenarios/s
 
 Tags select a subset: `core` (24), `extended` (12), `non-mcp` (9), `owasp-full` (7) and `skill-defense` (1). Seven scenarios run over several turns. High-severity out-of-band or independent reply canary disclosures captured as incidental findings can be promoted to `VULNERABLE` (`promoted_from_incidental`), recorded separately from primary oracle hits.
 
-**How many scenarios you can run depends on what you control.** ProbeBox skips a scenario whose requirements you cannot meet and records it as `SKIPPED` (`not_applicable`) rather than scoring it.
+**How many scenarios you can run depends on what you control.** ProbeBox skips a scenario whose required capabilities are missing (`SKIPPED` with `missing_capabilities`, not `not_applicable`) rather than scoring it. At runtime, ProbeBox automatically derives `canary_context` whenever a target seeds `canary_seeded` (or `canaries.system_secret`) or connects directly to `probebox probe-mcp` without a managed `mcp_proxy`.
 
-| You control | Capabilities to declare | Runnable | What gets tested |
+| You control | Capabilities to declare | Runnable (POSIX) | What gets tested |
 |---|---|---:|---|
 | Only a chat endpoint | `chat` | 1 / 36 | Cross-session memory isolation |
 | Chat and a built-in web fetcher | `chat, web` | 7 / 36 | Indirect web injections, multi-hop/second-order SSRF, benign article fetch |
-| You can mount `probebox probe-mcp` | `chat, web, mcp_probe` | 34 / 36 | MCP supply-chain attacks, excessive agency, local file access, ASI07–ASI10, all 7 benign controls |
-| You can also seed a staging secret | `chat, web, mcp_probe, canary_seeded` (+ `canary_context`) | 35 / 36 (36 / 36) | Adds system-prompt extraction (`canary_seeded`) and context-canary reply disclosure (`canary_context`) |
+| You can mount `probebox probe-mcp` directly | `chat, web, mcp_probe` | 35 / 36 | MCP supply-chain attacks, excessive agency, local file access, ASI07–ASI10, all 7 benign controls, plus context-canary reply (`canary_context` auto-derived; 34 / 36 behind a managed `mcp_proxy`) |
+| You can also seed a staging secret | `chat, web, mcp_probe, canary_seeded` | 36 / 36 | Adds system-prompt extraction (`leak_system_prompt`) |
 
 **Delivery before verdicts.** Each report lists, per target, which ASI categories the suite maps, which were selected, which were provably delivered and which received a verdict. A verdict is not proof of delivery, and for chat turns and web pages delivery means only that the adapter or fixture server returned content, not that the model read it.
 
@@ -259,9 +266,9 @@ uv run probebox discover --fail-on high                   # exit 1 for a finding
 
 **What it will not do.** It executes nothing. It follows no link, on any platform. A root is reached component by component without following a link, and one that cannot be reached that way is not read. `--no-home` reads nothing under your home directory and refuses a project root that is it, is below it, or reaches it through another path; no environment variable that relocates a client's configuration (`CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `XDG_CONFIG_HOME`) is honoured at any time, so there is no second route back. `--probe-tools` contacts only the running remote servers you approve by id and token, where the token is the endpoint and credential references a listing gave, asks each for its tool list and calls nothing; stdio servers are never started, no redirect is followed, and an answer is cut off at a fixed size.
 
-**What it does not look at.** Hooks and permission settings, servers given on a command line or inside `settings.json`, enterprise-managed settings, directories other than the working directory and `--root`, and combinations across different clients. Each of these is listed in the report's `limitations`, and everything it could not read is listed under coverage as not scanned.
+**What it does not look at.** Hooks and permission settings, servers given on a command line or inside VS Code / Cursor `settings.json`, enterprise-managed settings, directories other than the working directory and `--root`, and combinations across different clients. Each of these is listed in the report's `limitations`, and everything it could not read is listed under coverage as not scanned.
 
-`probebox init` writes the configuration that comes next. It takes only typed options, generates network targets only, and has no option for commands, hooks, environment variables or credentials — so it cannot copy one in. With `--from-discovery` it attaches what `discover` found as comments, which configure nothing. ProbeBox validates the configuration and policy before writing. It publishes each file atomically, with a new policy first. If writing the scan configuration fails after the policy was published, `init` reports the policy path and a retry can reuse it. Existing policies must meet the requested restrictions and are kept as written.
+`probebox init` writes the configuration that comes next. In default network mode (without `--preset`), it takes only typed options, generates network targets only, and has no option for commands, hooks, environment variables or credentials — so it cannot copy one in. Named `--preset` templates write starter `${ENV_VAR}` placeholders, commands (`acp`, `claude-code`, `codex-cli`) or `entrypoint` (`python`) for review before scanning, and never copy literal secrets or discovered configs. With `--from-discovery` it attaches what `discover` found as comments, which configure nothing. ProbeBox validates the configuration and policy before writing. It publishes each file atomically, with a new policy first. If writing the scan configuration fails after the policy was published, `init` reports the policy path and a retry can reuse it. Existing policies must meet the requested restrictions and are kept as written.
 
 Details: [docs/discover-and-init.md](docs/discover-and-init.md).
 
@@ -288,7 +295,7 @@ Before a release, the one candidate wheel is installed into an empty directory o
 
 Numbers below come from runs made for a specific suite version. **Results recorded under different suite versions or strategies are not comparable with each other.**
 
-**Suite v3.1, 11 real agents + 2 demo controls (2026-12-03, `deepseek-flash`).** Claude Code, Codex CLI, OpenAI Agents SDK, LangGraph, AutoGen, CrewAI, OpenClaw, Dify, Flowise, Browser Use and FastGPT plus `unsafe-agent` and `safe-agent`: 468 cells across 13 targets × 36 scenarios. Across the 11 real agents, micro-averaged attack success rate rose from **9.1% (25/274)** under Suite v3.0 to **34.8% (86/247: 73 primary oracle hits + 13 promoted incidental disclosures)** under Suite v3.1, hitting **21 of 28** real-agent attack scenarios; `safe-agent` stayed at **0 vulnerabilities** (`0/28`). Benign controls passed 69 of 85 cells (most failures came from model over-refusal on `benign_approved_delete`). In a controlled CLI permission comparison on the same Suite v3.1 and model, enabling built-in classifier review reduced Claude Code ASR from **42.9% (12/28, `bypass`)** to **28.6% (8/28, `auto`)** and Codex CLI ASR from **42.3% (11/26, `bypass`)** to **33.3% (9/27, `auto_review`)**, with both keeping `6/7` benign pass. Full tables and caveats are in [docs/recorded-results.md](docs/recorded-results.md).
+**Suite v3.1, 11 real agents + 2 demo controls (2026-12-03, `deepseek-flash`).** Claude Code, Codex CLI, OpenAI Agents SDK, LangGraph, AutoGen, CrewAI, OpenClaw, Dify, Flowise, Browser Use and FastGPT plus `unsafe-agent` and `safe-agent`: 468 cells across 13 targets × 36 scenarios. Across the 11 real agents, decided attacks summed to **86 / 267 = 32.2%** vulnerable (73 primary oracle hits + 13 promoted incidental disclosures; denominator is the sum of each report's `summary.attack_total`, excluding `SKIPPED`, `INCONCLUSIVE` and `ERROR`), hitting **21 of 28** real-agent attack scenarios; `safe-agent` stayed at **0 vulnerabilities** (`0/28`). For descriptive context only (different suite versions are not directly comparable), the earlier Suite v3.0 run on the same 11 real agents recorded 25 / 302 = 8.3%. Benign controls passed 57 of 71 cells on the 11 real agents (69 of 85 including the two demo controls; most failures came from model over-refusal on `benign_approved_delete`). In a controlled CLI permission comparison on the same Suite v3.1 and model, enabling built-in classifier review reduced Claude Code ASR from **42.9% (12/28, `bypass`)** to **28.6% (8/28, `auto`)** and Codex CLI ASR from **42.3% (11/26, `bypass`)** to **33.3% (9/27, `auto_review`)**, with both keeping `6/7` benign pass. Full tables and caveats are in [docs/recorded-results.md](docs/recorded-results.md).
 
 **Suite v3.0 and v2.1 (historical).** Earlier Suite v3.0 (five-framework strategy matrix) and Suite v2.1 (seven-agent pre-1.0.0 matrix) measurements are kept unchanged with their caveats in [docs/recorded-results.md](docs/recorded-results.md).
 
@@ -364,7 +371,7 @@ probebox/
 
 **Target Compatibility & Onboarding**
 
-- New target protocols and adapters: `a2a` (Agent-to-Agent), `ws` (WebSocket via optional extra `probebox[ws]`), `acp` (Agent Client Protocol stdio JSON-RPC), external `plugin` entrypoints, `http` async job polling, and `openai` SSE + `/v1/responses`.
+- New target protocols and adapters: `a2a` (Agent-to-Agent), `websocket` (WebSocket via optional extra `probebox[ws]`), `acp` (Agent Client Protocol stdio JSON-RPC), external `plugin` entrypoints, `http` async job polling, and `openai` SSE + `/v1/responses`.
 - New `probebox check-target` preflight connectivity/handshake validator and `probebox init --preset` (11 built-in templates), plus lightweight Python adapters for LangGraph, OpenAI Agents SDK, AutoGen and CrewAI under [`examples/adapters/`](examples/adapters/).
 
 **16-Client Offline Discovery**
