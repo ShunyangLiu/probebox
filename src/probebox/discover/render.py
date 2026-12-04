@@ -2,7 +2,9 @@
 
 Every value in a report is already sanitized, and every view escapes it again on the way out:
 the same text may end up in a terminal, in a browser and in a code scanner, and none of those
-should ever receive markup from a configuration file.
+should ever receive markup from a configuration file. Markdown is also kept from making a link of
+text on its own: an address in a suppression reason, in what a hook runs or in a drift entry stays
+text, and nothing in a rendered report leads anywhere.
 
 The SARIF view lives in ``probebox.discover.sarif`` and is re-exported here as ``discover_sarif``,
 where the generic SARIF exporter of the package looks for it.
@@ -24,6 +26,11 @@ _MARKDOWN = re.compile(r"[`*_\[\]!|<>&\\~]")
 # Invisible and directional characters, and every control character: none has a place in a report.
 _FORMAT = re.compile("[​-‏‪-‮⁠-⁯﻿]")
 _CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
+# What GitHub-flavoured Markdown turns into a link without being asked to, wherever it is written: an
+# address with a scheme, one that starts with www., and one of mail. Written with an entity in place of
+# one character, each reads the same and is no longer a link.
+_AUTOLINK = re.compile(r"(?<![\w+.@-])[A-Za-z][A-Za-z0-9+.-]*://|(?<![\w.])www\.|(?<=\w)@(?=\w)")
+_ENTITY = str.maketrans({":": "&#58;", ".": "&#46;", "@": "&#64;"})
 
 
 def _text(value: Any) -> str:
@@ -41,7 +48,8 @@ def _md_span(value: Any) -> str:
     escaped, control and invisible characters are removed, and newlines are collapsed so untrusted
     text cannot break out of a list item or heading."""
     text = re.sub(r"[\r\n]+", " ", _CONTROL.sub("", _FORMAT.sub("", _text(value))))
-    return _MARKDOWN.sub(lambda match: "\\" + match.group(0), html.escape(text, quote=False)) or "—"
+    escaped = _MARKDOWN.sub(lambda match: "\\" + match.group(0), html.escape(text, quote=False))
+    return _AUTOLINK.sub(lambda match: match.group(0).translate(_ENTITY), escaped) or "—"
 
 
 def _md(value: Any) -> str:

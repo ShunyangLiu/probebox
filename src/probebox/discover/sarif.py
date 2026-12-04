@@ -3,15 +3,21 @@
 Every value in a report is already sanitized, and this view escapes it again on the way out, as
 the other views do. A result's location is a URI relative to the search root it is under, named
 by ``uriBaseId``; the run declares each base it uses in ``originalUriBaseIds``, so no URI carries
-a ``$HOME/...`` label as if it were a path. With a baseline, each result says how it stands
-against it (``baselineState``), and a finding that has disappeared since is reported as ``absent``.
-A suppressed finding is reported with its ``suppressions``, not left out.
+a ``$HOME/...`` label as if it were a path. A directory the operator named is a real file URI. A
+root whose absolute path the report keeps to itself, the user's home directory and the system
+directories, is declared by its description alone, as SARIF allows for exactly this purpose. A
+file below the working directory that was scanned is named by its path below it with no base at
+all, which is what a code scanner resolves against the root of the repository it analyses.
+
+With a baseline, every result says how it stands against it (``baselineState``): a suppressed
+finding was still found in this run, so it has its state and its ``suppressions`` together, and a
+finding that has disappeared since is reported once, as ``absent``.
 """
 
 from __future__ import annotations
 
-import re
 from collections import Counter
+from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
@@ -19,13 +25,13 @@ from probebox.discover import cross_asset, hooks, servers
 
 _ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3}
 _SAFE = "/-._~"
-# The label of a root as a report shows it, and what to call the base it stands for.
+# The label of a root as a report shows it, the id of the base it stands for, and what to call it.
+# The working directory has no base of its own: its files are named by their path below it.
 _ROOTS = {"$HOME": ("HOME", "the user's home directory"),
-          "$CWD": ("CWD", "the working directory that was scanned"),
+          "$CWD": ("", "the working directory that was scanned"),
           "$SYSTEM": ("SYSTEM", "the system-managed directories")}
-# The three states a result has against a baseline. SARIF has none for a finding whose identity
-# stayed and whose content changed: it is new to the baseline as far as a consumer is concerned.
-_STATES = {"added": "new", "updated": "new"}
+# How the report names a change of a finding against the baseline, and how SARIF names the same state.
+_STATES = {"added": "new", "updated": "updated"}
 
 
 def _text(value: Any) -> str:
@@ -43,7 +49,8 @@ def _sorted(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def _bases(report: dict[str, Any]) -> dict[str, tuple[str, str]]:
-    """Every root label of the report as a base: its label as written, and the id of the base."""
+    """Every root label of the report as a base: the label as written, the id of the base and what
+    to call it."""
     bases: dict[str, tuple[str, str]] = {}
     extra = 0
     for root in (report.get("scope") or {}).get("roots") or []:
@@ -57,25 +64,31 @@ def _bases(report: dict[str, Any]) -> dict[str, tuple[str, str]]:
     return bases
 
 
-def _base_uri(label: str) -> str:
-    """The URI of a base: a label as a relative URI, a directory the operator named as a file URI."""
-    if label.startswith("/") or re.match(r"[A-Za-z]:/", label):
-        return "file://" + ("" if label.startswith("/") else "/") + quote(label, safe=_SAFE + "/") + "/"
-    return quote(label, safe=_SAFE + "/") + "/"
+def _base(label: str, description: str) -> dict[str, Any]:
+    """The entry of one base in ``originalUriBaseIds``. A root the report shows by a label declares
+    what it is and states no URI, which SARIF allows so that an absolute path need not be revealed;
+    anything else is a directory the operator named, and is a file URI as the standard library
+    writes one for this platform, ``file:///C:/...`` on Windows included."""
+    if label in _ROOTS:
+        return {"description": {"text": description}}
+    return {"uri": Path(label).as_uri() + "/", "description": {"text": description}}
 
 
 def _artifact(label: str, bases: dict[str, tuple[str, str]], used: set[str]) -> dict[str, str]:
-    """Where a finding points: a URI below the base of its root. The longest matching root wins, so
-    a directory given with ``--root`` inside another root is named before the larger one."""
+    """Where a finding points: its path below the root it is under. The longest matching root wins,
+    so a directory given with ``--root`` inside another root is named before the larger one. Under
+    the working directory that was scanned the path names the file in the repository and needs no
+    base; under any other root it is relative to that root's base."""
+    label = label.replace("\\", "/")
     for prefix in sorted(bases, key=len, reverse=True):
         base_id = bases[prefix][0]
-        if label == prefix:
-            used.add(base_id)
-            return {"uri": ".", "uriBaseId": base_id}
-        if label.startswith(prefix + "/"):
-            used.add(base_id)
-            return {"uri": quote(label[len(prefix) + 1:].replace("\\", "/"), safe=_SAFE), "uriBaseId": base_id}
-    return {"uri": quote(label.replace("\\", "/"), safe=_SAFE)}  # A label that is under no root.
+        if label == prefix or label.startswith(prefix + "/"):
+            location = {"uri": quote(label[len(prefix):].lstrip("/"), safe=_SAFE) or "."}
+            if base_id:
+                used.add(base_id)
+                location["uriBaseId"] = base_id
+            return location
+    return {"uri": quote(label, safe=_SAFE)}  # A label that is under no root.
 
 
 def _rule(rule_id: str, item: dict[str, Any]) -> dict[str, Any]:
@@ -138,11 +151,9 @@ def _result(item: dict[str, Any], bases: dict[str, tuple[str, str]], used: set[s
 
 
 def _absent(removed: dict[str, Any], bases: dict[str, tuple[str, str]], used: set[str],
-            rules: dict[str, dict[str, Any]]) -> dict[str, Any] | None:
+            rules: dict[str, dict[str, Any]]) -> dict[str, Any]:
     """A finding the baseline held and this run did not produce, so that a consumer of the log can
     tell it from one that was never there."""
-    if not removed.get("rule_id"):
-        return None  # The baseline was cut short and no longer says what the finding was.
     item = {"rule_id": removed["rule_id"], "severity": removed.get("severity"), "finding_id": removed["finding_id"],
             "location": {"kind": "config", "path": removed.get("path")}, "metadata": {}}
     return {**_result(item, bases, used, rules, "absent"), "level": "none",
@@ -150,8 +161,8 @@ def _absent(removed: dict[str, Any], bases: dict[str, tuple[str, str]], used: se
 
 
 def discover_sarif(report: dict[str, Any]) -> dict[str, Any]:
-    """A discovery report as a SARIF 2.1.0 log: one result per finding it holds, plus one per
-    suppressed finding and one per finding the baseline held and this run did not. The run's
+    """A discovery report as a SARIF 2.1.0 log: one result per finding this run produced, a
+    suppressed one included, and one per finding the baseline held and this run did not. The run's
     properties say how many findings were produced in all, which a gate goes by."""
     from probebox import __version__
     from probebox.sarif import PROBEBOX_REPO_URL, SARIF_SCHEMA_URL, SARIF_VERSION
@@ -160,21 +171,19 @@ def discover_sarif(report: dict[str, Any]) -> dict[str, Any]:
     used: set[str] = set()
     rules: dict[str, dict[str, Any]] = {}
     findings = _sorted(report.get("findings") or [])
-    results: list[dict[str, Any]] = []
+    produced = findings + _sorted(report.get("suppressed") or [])
     drift = report.get("drift") if isinstance(report.get("drift"), dict) else None
-    if drift is None:
-        results += [_result(item, bases, used, rules, None) for item in findings]
-    else:
-        compared = drift.get("findings") or {}
-        states = {ident: _STATES[change]
-                  for change in ("added", "updated") for ident in compared.get(change) or ()}
-        results += [_result(item, bases, used, rules, states.get(str(item.get("finding_id")), "unchanged"))
-                    for item in findings]
-        results += [item for removed in compared.get("removed") or ()
-                    if (item := _absent(removed, bases, used, rules)) is not None]
-    results += [_result(item, bases, used, rules, None) for item in _sorted(report.get("suppressed") or [])]
+    compared = (drift or {}).get("findings") or {}
+    # With a baseline, every result carries its state, a suppressed finding's among them: SARIF has
+    # the state on all results of a run or on none, and the drift already counts a suppressed finding
+    # as found in this run, so it is not reported absent as well.
+    states = {ident: _STATES[change] for change in ("added", "updated") for ident in compared.get(change) or ()}
+    results = [_result(item, bases, used, rules,
+                       states.get(str(item.get("finding_id")), "unchanged") if drift is not None else None)
+               for item in produced]
+    results += [_absent(removed, bases, used, rules) for removed in compared.get("removed") or ()]
 
-    original = {base_id: {"uri": _base_uri(label), "description": {"text": bases[label][1]}}
+    original = {base_id: _base(label, bases[label][1])
                 for label in bases if (base_id := bases[label][0]) in used}
     every = (report.get("summary") or {}).get("findings_by_severity") or {}
     counts = Counter(item.get("severity") for item in findings)

@@ -273,12 +273,13 @@ def _add_discover(sub: argparse._SubParsersAction) -> None:
                           "claude-desktop, vscode, gemini-cli, cline, roo-code, zed, opencode, openclaw, "
                           "antigravity, kiro, amazon-q, amp, github-copilot)")
     _flag(p_discover, "--no-home",
-          "Read nothing under the home directory, and refuse any project root that is it, below it, or reaches it "
-          "through a link")
+          "Read nothing under the home directory, and refuse any project root, --baseline or --suppress-file file "
+          "that is it, below it, or reaches it through a link")
     _flag(p_discover, "--no-system",
           "Do not read machine-wide system-managed policies, MCP configs, or hooks")
     _flag(p_discover, "--no-extensions",
-          "Do not inspect IDE extension manifests, plugin stores, or VS Code User/settings.json mcp.servers")
+          "Do not read what installed extensions, plugins and powers add: no extension manifest, plugin store, "
+          "VS Code User/settings.json mcp.servers, or Skill kept in a plugin store")
     _repeatable(p_discover, "--probe-tools", metavar="ID@TOKEN[,ID@TOKEN...]",
                 help_text="Contact these already-running remote servers to list their tools. Each is named as "
                           "<id>@<probe_token>, both copied from a discovery report: the token is the endpoint and "

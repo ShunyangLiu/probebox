@@ -1,31 +1,52 @@
 """Drift against an earlier discovery report, and suppressions that can be accounted for.
 
-Both files are read offline, within a size limit, and nothing in them is executed. A suppressed
-finding is never deleted: it moves to the report's ``suppressed`` list with what suppressed it
-and the reason that was given, it is left out of what ``--fail-on`` counts, and it is written to
-SARIF as an accepted suppression. Drift is what differs between this run and the baseline:
-servers, Skills and rule files, hooks and findings that were added, removed or changed.
+Both files are read offline, within a size limit, and nothing in them is executed. Each is also
+where its text enters the report, so it is judged there, once: what a baseline carries into the
+new report (ids, rule ids, severities, locations, field names, the time it was generated) has to be
+written as a report writes it or the baseline is refused, and what a suppression states for display
+(its id and its reason) is kept only as plain text. A path pattern keeps its raw form to match on.
+
+A suppressed finding is never deleted: it moves to the report's ``suppressed`` list with what
+suppressed it and the reason that was given, it is left out of what ``--fail-on`` counts, and it
+is written to SARIF as an accepted suppression. Drift is what differs between this run and the
+baseline: servers, Skills and rule files, hooks and findings that were added, removed or changed.
+A finding counts as found whether it is active or suppressed, so suppressing one is not drift.
 """
 
 from __future__ import annotations
 
 import fnmatch
 import json
+import re
 from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, get_args
 
 import yaml
 
 from probebox._safefs import SafeFsError, read_bounded
-from probebox.discover import sanitize
+from probebox.contracts import SeverityLevel
+from probebox.discover import hooks, sanitize
+from probebox.discover.catalog import CWD_LABEL, HOME_LABEL, SYSTEM_LABEL
 
 MAX_BASELINE_BYTES = 16 * 1024 * 1024
 MAX_SUPPRESS_BYTES = 1024 * 1024
 MAX_LISTED = 500  # Ids of one kind and kind of change that the drift section lists.
 MAX_REASON = 200
+MAX_TEXT = 512  # Characters of an id or a location label the baseline may carry into this report.
+_ID_SEPARATORS = re.compile(r"[/:.\[\]#]")  # What separates the names an id is written from.
+_ROOT_LABELS = frozenset({HOME_LABEL, CWD_LABEL, SYSTEM_LABEL})
+_DRIVE = re.compile(r"[A-Za-z]:\Z")
+_FINDING_ID = re.compile(r"[0-9a-f]{32,64}\Z")
+# What a report writes in place of a name or an event that is not plain.
+_STAND_INS = (re.compile(r"<name-[0-9a-f]{12}>\Z"), re.compile(re.escape(sanitize.REDACTED) + r"\Z"))
+# A word of a sentence. A reason is prose: a word with any other character in it, of an address, an
+# assignment or a reference, is withheld.
+_PROSE = re.compile(r"[\w.,;:!()\[\]'\"’\-–—/]+\Z")
+_WILDCARDS = re.compile(r"([*?\[\]])")
+_LEVELS = get_args(SeverityLevel)
 # What a server's description holds that one run to the next may differ in without the server changing.
 _VOLATILE = frozenset({"probe_token", "probe_transports", "probed", "tools", "shared_clients"})
 
@@ -68,24 +89,95 @@ class SuppressionRule:
         return self.finding_id is not None or self.rule_id is not None
 
     def audit_record(self) -> dict[str, Any]:
-        """What the report says about a suppression: what matched, why, and until when."""
+        """What the report says about a suppression: what matched, why, and until when. The rule, the
+        finding and the client are shown as they matched; a path pattern matched as written, and is
+        shown as a report shows a path."""
         record: dict[str, Any] = {"origin": self.origin, "reason": self.reason}
         for key, name in (("ident", "id"), ("rule_id", "rule_id"), ("finding_id", "finding_id"), ("client", "client"),
                           ("path", "path")):
             if (value := getattr(self, key)) not in (None, ""):
-                record[name] = value
+                record[name] = _shown_path(value) if key == "path" else value
         if self.expires is not None:
             record["expires"] = self.expires.isoformat()
         return record
 
 
+def _shown_path(pattern: str) -> str:
+    """A path pattern as the report shows it: the names that stand in it as a report shows a path
+    component, its root label and its wildcards as themselves. The pattern itself is what matches on."""
+    def shown(part: str) -> str:
+        return "".join(piece if piece in ("", "*", "?", "[", "]") else sanitize.component(piece)
+                       for piece in _WILDCARDS.split(part))
+
+    root, _, below = pattern.replace("\\", "/").partition("/")
+    kept = root in _ROOT_LABELS or _DRIVE.fullmatch(root)  # A root's label, as a report writes it.
+    return "/".join([root if kept or not root else shown(root), *map(shown, below.split("/"))])
+
+
 def _reason(raw: Any, where: str) -> str:
-    """A reason as one line of plain text, a credential-shaped word withheld: it is written into
-    every export of the report. Judged word by word: a sentence is not a credential for being long."""
+    """A reason as one line of plain text: it is written into every export of the report. A reason is
+    prose, so a word is kept when it is written like a word; one shaped like a credential, with a
+    character of an address or an assignment in it, or written as the value of a credential-named
+    word or header, is withheld."""
     if not isinstance(raw, str) or not raw.strip():
         raise BaselineError(f"{where} must state a reason")
-    words = "".join(char if char.isprintable() else " " for char in raw).split()
-    return " ".join(sanitize.REDACTED if sanitize.secret_like(word) else word for word in words)[:MAX_REASON].rstrip()
+    text = hooks._INLINE_CREDENTIAL.sub(sanitize.REDACTED, "".join(char if char.isprintable() else " " for char in raw))
+    return " ".join(sanitize.REDACTED if sanitize.secret_like(word) or not _PROSE.fullmatch(word) else word
+                    for word in text.split())[:MAX_REASON].rstrip()
+
+
+def _shown_name(piece: str) -> bool:
+    """Whether ``piece`` is a name as a report shows one: itself when it is plain, as
+    ``sanitize.component`` judges a name, or the stand-in a report writes in its place."""
+    return any(stand_in.fullmatch(piece) for stand_in in _STAND_INS) or sanitize.component(piece) == piece
+
+
+def _named(value: Any) -> bool:
+    """Whether ``value`` is written only from names as a report shows them, joined by what joins
+    them in an id or a rule id."""
+    return (isinstance(value, str) and 0 < len(value) <= MAX_TEXT and value == value.strip()
+            and all(_shown_name(piece) for piece in _ID_SEPARATORS.split(value) if piece))
+
+
+def _label(value: Any) -> bool:
+    """Whether ``value`` is a location label as a report writes it: a root's label, or the path of a
+    root the operator named, over names as a report shows them."""
+    if not isinstance(value, str) or not 0 < len(value) <= MAX_TEXT:
+        return False
+    root, _, below = value.replace("\\", "/").partition("/")
+    if root and root not in _ROOT_LABELS and not _DRIVE.fullmatch(root):
+        below = value.replace("\\", "/")  # A root the operator named: each part of it is a name like any other.
+    return all(_shown_name(piece) for piece in below.split("/") if piece)
+
+
+def _shaped(document: dict[str, Any], name: str) -> None:
+    """Refuse a baseline from which this run would repeat anything not written as a report writes it:
+    the ids of what it lists and the names of their fields, the id, rule, severity and location of the
+    findings it holds, active or suppressed, and the time it was generated."""
+    def unshaped(where: str) -> BaselineError:
+        return BaselineError(f"--baseline is not shaped like a ProbeBox discovery report ({where}): {name}")
+
+    if document.get("generated_at") is not None:
+        try:
+            datetime.fromisoformat(document["generated_at"])
+        except (TypeError, ValueError):
+            raise unshaped("generated_at") from None
+    for key, kind in (("hooks", list), ("suppressed", list), ("coverage", dict)):
+        if document.get(key) is not None and not isinstance(document[key], kind):
+            raise unshaped(key)
+    for key in ("mcp_servers", "instruction_assets", "hooks"):
+        for index, item in enumerate(document.get(key) or []):
+            if not isinstance(item, dict) or not _named(item.get("id")) or not all(
+                    sanitize.variable_name(field) == field for field in item):
+                raise unshaped(f"{key}[{index}]")
+    for key in ("findings", "suppressed"):
+        for index, item in enumerate(document.get(key) or []):
+            location = (item.get("location") if isinstance(item, dict) else None) or {}
+            if (not isinstance(item, dict) or not _FINDING_ID.fullmatch(str(item.get("finding_id") or ""))
+                    or not _named(item.get("rule_id")) or item.get("severity") not in (None, *_LEVELS)
+                    or not isinstance(location, dict)
+                    or location.get("path") is not None and not _label(location["path"])):
+                raise unshaped(f"{key}[{index}]")
 
 
 def _read(path: Path, limit: int, option: str) -> str:
@@ -104,7 +196,8 @@ def _read(path: Path, limit: int, option: str) -> str:
 
 
 def load_baseline(path: Path) -> dict[str, Any]:
-    """An earlier ``discover_audit`` report, as written by ``--output``."""
+    """An earlier ``discover_audit`` report, as written by ``--output``. One that is not shaped like a
+    report ProbeBox wrote is refused rather than read: nothing of it is repeated into a new report."""
     text = _read(path, MAX_BASELINE_BYTES, "--baseline")  # Its own refusals are not a JSON problem.
     try:
         document = json.loads(text)
@@ -113,6 +206,7 @@ def load_baseline(path: Path) -> dict[str, Any]:
     if not isinstance(document, dict) or document.get("report_type") != "discover_audit" or not all(
             isinstance(document.get(key), list) for key in ("mcp_servers", "instruction_assets", "findings")):
         raise BaselineError(f"--baseline is not a ProbeBox discovery report: {path.name}")
+    _shaped(document, path.name)
     return document
 
 
@@ -143,6 +237,9 @@ def _entry(item: Any, index: int) -> SuppressionRule:
         if value is not None and not isinstance(value, str):
             raise BaselineError(f"{where}: {key} must be a string")
         fields[key] = value.strip() or None if isinstance(value, str) else None
+    # The id is written next to every finding it suppresses, so it is a plain name or the file is refused.
+    if fields["id"] and sanitize.variable_name(fields["id"]) != fields["id"]:
+        raise BaselineError(f"{where}: id must be a plain name of letters, digits, '.', '-' or '_'")
     if not (fields["rule_id"] or fields["finding_id"]):
         raise BaselineError(f"{where} names neither a rule_id nor a finding_id")
     return SuppressionRule("suppress-file", _reason(item.get("reason"), where), fields["rule_id"],
@@ -227,14 +324,23 @@ def _findings(before: dict[str, dict[str, Any]], after: dict[str, dict[str, Any]
 
 
 def _hook(hook: dict[str, Any]) -> dict[str, Any]:
+    """A hook by everything but its id, its fingerprint of the definition as written included: a
+    command that changed where the sanitized view shows nothing of it still differs."""
     return {key: value for key, value in hook.items() if key != "id"}
+
+
+def _produced(report: dict[str, Any]) -> list[dict[str, Any]]:
+    """Every finding a report produced, active or suppressed: a suppression is accounted for apart
+    from drift, so a finding that was suppressed since the baseline was still found."""
+    return [*(report.get("findings") or []), *(report.get("suppressed") or [])]
 
 
 def compute_drift(current: dict[str, Any], baseline: dict[str, Any]) -> dict[str, Any]:
     """What differs between this run and ``baseline``: nothing is fetched or opened to find out.
 
-    Findings are compared as the reports hold them. When either report omitted some for their
-    number, ``findings_truncated`` says so, since the comparison then cannot be whole.
+    Findings are compared as the reports hold them, suppressed ones among them. When either report
+    omitted some for their number, ``findings_truncated`` says so, since the comparison then cannot
+    be whole.
     """
     sections = {
         "servers": _diff(_indexed(baseline.get("mcp_servers") or [], "id"),
@@ -242,8 +348,8 @@ def compute_drift(current: dict[str, Any], baseline: dict[str, Any]) -> dict[str
         "assets": _diff(_indexed(baseline.get("instruction_assets") or [], "id"),
                         _indexed(current.get("instruction_assets") or [], "id"), _asset),
         "hooks": _diff(_indexed(baseline.get("hooks") or [], "id"), _indexed(current.get("hooks") or [], "id"), _hook),
-        "findings": _findings(_indexed(baseline.get("findings") or [], "finding_id"),
-                              _indexed(current.get("findings") or [], "finding_id")),
+        "findings": _findings(_indexed(_produced(baseline), "finding_id"),
+                              _indexed(_produced(current), "finding_id")),
     }
     total = sum(len(items) + section.get(f"{name}_omitted", 0)
                 for section in sections.values() for name, items in section.items() if isinstance(items, list))

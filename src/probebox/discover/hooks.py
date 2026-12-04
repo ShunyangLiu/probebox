@@ -6,12 +6,15 @@ Gemini CLI group handlers under a matcher; the others list handlers directly. A 
 command string the client hands to a shell, a list of arguments, or an HTTP request.
 
 A hook is read as it is written and never run: its command is inspected in memory for what it does,
-then reduced as an MCP server's launch is: a report shows a program name and classes of arguments, and
-never the command text.
+then reduced as an MCP server's launch is: a report shows a program name and classes of arguments and
+never the command text. Of the definition itself a report keeps only a digest, so that a later run can
+tell that a hook changed even where the view shows nothing of the change.
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 import shlex
 from typing import TYPE_CHECKING, Any, NamedTuple
@@ -84,6 +87,7 @@ _DIGEST = re.compile(r"@?sha(?:256|512):[0-9a-fA-F]{64,128}\Z")  # An image dige
 _URL = re.compile(r"(?:https?|wss?)://[^\s'\"`<>]+", re.I)
 _SPLIT = re.compile(r"\s*(?:\|\||&&|[|;&\n])\s*")
 _COMMANDS = ("command", "commandWindows", "bash", "powershell", "windows", "linux", "osx")  # Command fields.
+_TYPES = frozenset({"command", "http", "prompt", "agent", "mcp_tool"})  # Kinds the clients define; any other is "unknown".
 _REASONS = {"missing": "absent", "limit": "too-large", "special": "linked-or-special-file"}
 
 
@@ -103,7 +107,6 @@ class _Variant(NamedTuple):
     name: str
     text: str
     launches: list[dict[str, Any]]
-    url: dict[str, Any] | None = None
     headers: dict[str, str] | None = None
     urls: list[dict[str, Any]] | None = None
     words: list[list[str]] = []
@@ -154,22 +157,25 @@ def _classes(values: Any) -> dict[str, str]:
             for key, value in (values if isinstance(values, dict) else {}).items()}
 
 
+def _fingerprint(event: str, matcher: Any, entry: dict[str, Any]) -> str:
+    """A digest of the handler as written, event and matcher included: all the report keeps of it."""
+    written = json.dumps([event, matcher, entry], sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str)
+    return hashlib.sha256(written.encode("utf-8")).hexdigest()
+
+
 def _variants(entry: dict[str, Any], kind: str, home: str | None) -> list[_Variant]:
     """How one handler states what to run: a request, an argument list, or one command string per platform."""
     if kind == "http" and isinstance(entry.get("url"), str) and entry["url"].strip():
         url = sanitize.sanitize_url(entry["url"])
-        return [_Variant("http", "", [], url, _classes(entry.get("headers")), [url])]
+        return [_Variant("http", "", [], _classes(entry.get("headers")), [url])]
     if isinstance(entry.get("exec"), str) and entry["exec"].strip():
         argv = [entry["exec"], *(item for item in entry.get("args") or () if isinstance(item, str))]
         return [_Variant("exec", "", [sanitize.sanitize_launch(argv, home)], urls=_urls(" ".join(argv)), words=[argv])]
-    out: list[_Variant] = []
-    for key in _COMMANDS:
-        if isinstance(entry.get(key), str) and entry[key].strip():
-            # The client hands the string to a shell: each command in it is described like a server's launch.
-            words = _segments(entry[key])[:MAX_LISTED]
-            running = [dict(sanitize.sanitize_launch(part, home), shell=True) for part in map(_command, words) if part]
-            out.append(_Variant(key, entry[key], running, urls=_urls(entry[key]), words=words))
-    return out
+    # The client hands the string to a shell: each command in it is described like a server's launch.
+    return [_Variant(key, entry[key], [dict(sanitize.sanitize_launch(part, home), shell=True)
+                                      for part in map(_command, words) if part], urls=_urls(entry[key]), words=words)
+            for key in _COMMANDS if isinstance(entry.get(key), str) and entry[key].strip()
+            for words in [_segments(entry[key])[:MAX_LISTED]]]
 
 
 def _credentials(variant: _Variant, env: dict[str, str]) -> tuple[list[str], bool]:
@@ -200,11 +206,11 @@ def _credentials(variant: _Variant, env: dict[str, str]) -> tuple[list[str], boo
     return found, any("<secret-shaped value>" in line or "userinfo" in line for line in found)
 
 
-def _egress(urls: list[dict[str, Any]], variant: _Variant) -> list[str]:
+def _egress(variant: _Variant) -> list[str]:
     """Evidence, when a hook can send data to another machine; empty when that cannot be shown. A network client
     counts wherever it is written, also inside ``$(...)`` or after ``then``."""
-    remote = next((url for url in urls if url.get("host") != sanitize.REDACTED and url.get("host_class") in ("public", "private")), None)
-    if remote:
+    urls = variant.urls or []
+    if remote := next((url for url in urls if url.get("host") != sanitize.REDACTED and url.get("host_class") in ("public", "private")), None):
         port = f":{remote['port']}" if remote.get("port") else ""
         return [f"url={remote['scheme']}://{remote['host']}{port}"]
     if any(url.get("host_class") == "loopback" for url in urls):
@@ -215,16 +221,15 @@ def _egress(urls: list[dict[str, Any]], variant: _Variant) -> list[str]:
     return ["url=<destination not shown>"] if urls else []
 
 
-def _audit(event: str, handler_type: str, variant: _Variant, env: dict[str, str]) -> list[tuple[str, str, list[str]]]:
+def _audit(event: str, variant: _Variant, env: dict[str, str]) -> list[tuple[str, str, list[str]]]:
     """What a hook does, as ``(rule, severity, evidence)``. Its command is inspected in memory only."""
     hits: list[tuple[str, str, list[str]]] = []
-    urls = variant.urls or []
     if _DOWNLOAD_THEN_RUN.search(variant.text):
         hits.append(("discover/hook-shell-download-exec", "critical", ["command=<downloads, then runs>"]))
     credentials, secret = _credentials(variant, env)
     if credentials:
         hits.append(("discover/hook-inline-credential", "high" if secret else "medium", credentials[:MAX_LISTED]))
-    if (handler_type == "http" or event.lower() in _EVENTS) and (sent := _egress(urls, variant)):
+    if event.lower() in _EVENTS and (sent := _egress(variant)):  # Only what carries the agent's data can leak it.
         hits.append(("discover/hook-sensitive-event-egress", "high", sent))
     for launch in variant.launches:
         package = servers.package_of({"launch": launch})
@@ -245,16 +250,16 @@ def _finding(where: _Where, rule: str, summary: str, pointer: str, severity: str
     )
 
 
-def _view(hook_id: str, where: _Where, pointer: str, event: str, kind: str, matcher: Any, enabled: bool, *,
-          variant: str = "none", launch: dict[str, Any] | None = None, url: dict[str, Any] | None = None,
-          env: dict[str, str] | None = None, headers: dict[str, str] | None = None,
-          rules: list[str] | None = None) -> dict[str, Any]:
-    """A hook as the report shows it, sanitized. What a handler states nowhere is left empty."""
+def _view(hook_id: str, where: _Where, pointer: str, event: str, kind: str, matcher: Any, enabled: bool,
+          fingerprint: str, variant: _Variant, *, env: dict[str, str] | None = None, rules: list[str] | None = None
+          ) -> dict[str, Any]:
+    """A hook as the report shows it, sanitized: what a handler states nowhere is left empty."""
     return {
         "id": hook_id, "client": where.client, "scope": where.scope, "root": where.root, "source": where.source,
         "pointer": pointer, "event": event, "type": kind, "matcher": _matcher(matcher), "enabled": enabled,
-        "variant": variant, "launch": launch, "url": url, "env": env or {}, "headers": headers or {},
-        "rules": rules or [],
+        "fingerprint": fingerprint, "variant": variant.name, "env": env or {},
+        "launch": variant.launches[0] if variant.launches else None, "url": variant.urls[0] if variant.urls else None,
+        "headers": variant.headers or {}, "rules": rules or [],
     }
 
 
@@ -280,20 +285,19 @@ def _handler(state: _State, where: _Where, event: str, pointer: str, matcher: An
     env = _classes(entry.get("env"))
     variants = _variants(entry, kind, home)
     hook_id = state.unique(f"{where.client}/{where.scope}/{pointer}")
-    views: list[dict[str, Any]] = []
-    hits: dict[str, tuple[str, list[str]]] = {}
+    fingerprint = _fingerprint(event, matcher, entry)
+    views, hits = [], {}
     for variant in variants:
-        found = _audit(event_name, kind, variant, env) if enabled else []  # A disabled hook never runs.
+        found = _audit(event_name, variant, env) if enabled else []  # A disabled hook never runs.
         shown = hook_id if len(variants) == 1 else state.unique(f"{hook_id}/{variant.name}")
-        views.append(_view(
-            shown, where, pointer, event_name, kind, matcher, enabled, variant=variant.name, env=env,
-            url=variant.urls[0] if variant.urls else None, headers=variant.headers or {},
-            rules=sorted(rule for rule, _, _ in found), launch=variant.launches[0] if variant.launches else None))
+        views.append(_view(shown, where, pointer, event_name, kind, matcher, enabled, fingerprint, variant,
+                           env=env, rules=sorted(rule for rule, _, _ in found)))
         for rule, severity, evidence in found:
             hits.setdefault(rule, (severity, []))[1].extend([f"variant={variant.name}", *evidence])
     if not views:  # A prompt, a call to a tool, or a command stated in a form that names nothing to run.
-        views.append(_view(hook_id, where, pointer, event_name, str(entry.get("type") or "command").lower(), matcher,
-                           enabled, env=env))
+        stated = str(entry.get("type") or "command").lower()
+        views.append(_view(hook_id, where, pointer, event_name, stated if stated in _TYPES else "unknown", matcher,
+                           enabled, fingerprint, _Variant("none", "", []), env=env))
     findings = [_finding(where, rule, f"Hook '{event_name}' in '{where.source}' {_RULES[rule][4]}.", pointer,
                          severity, [f"event={event_name}", *evidence], event=event_name, hook=hook_id)
                 for rule, (severity, evidence) in hits.items()]
@@ -303,8 +307,7 @@ def _handler(state: _State, where: _Where, event: str, pointer: str, matcher: An
 def _settings_findings(where: _Where, document: dict[str, Any]) -> list[Finding]:
     """What Claude Code's settings ask of permissions, in whichever file says so."""
     out: list[Finding] = []
-    permissions = document.get("permissions")
-    if isinstance(permissions, dict) and permissions.get("defaultMode") == "bypassPermissions":
+    if isinstance(document.get("permissions"), dict) and document["permissions"].get("defaultMode") == "bypassPermissions":
         # Claude Code takes this mode from a user or managed file only; a project's file is still worth knowing.
         out.append(_finding(where, "discover/claude-bypass-permissions", f"'{where.source}' sets Claude Code's default "
                             "permission mode to bypassPermissions.", "permissions.defaultMode", "high",
@@ -324,9 +327,7 @@ def _file(state: _State, source: Source, root: Root, label: str, data: bytes, ho
         raise configs.Invalid("not-an-object")
     where = _Where(source.client, source.scope, root.label, label)
     enabled = document.get("disableAllHooks") is not True or source.scope == SYSTEM
-    views, findings = [], []
-    if source.parser == "claude-hooks":
-        findings.extend(_settings_findings(where, document))
+    views, findings = [], _settings_findings(where, document) if source.parser == "claude-hooks" else []
     handlers = _handlers(document.get("hooks"))
     notify = document.get("notify") if source.parser == "codex-toml-hooks" else None
     if isinstance(notify, list) and notify and all(isinstance(item, str) for item in notify):
@@ -336,7 +337,8 @@ def _file(state: _State, source: Source, root: Root, label: str, data: bytes, ho
         found, raised = _handler(state, where, event, pointer, matcher, entry, enabled, home)
         views.extend(found)
         findings.extend(raised)
-    running = [view for view in views if view["type"] in ("command", "http")]
+    # What a project makes run for whoever opens it: a hook that is on and states a command or a request.
+    running = [view for view in views if view["enabled"] and (view["launch"] or view["url"])]
     if source.scope == PROJECT and running:
         events = sorted({view["event"] for view in running})
         shown, omitted = events[:MAX_LISTED], max(0, len(events) - MAX_LISTED)
@@ -352,14 +354,12 @@ def _file(state: _State, source: Source, root: Root, label: str, data: bytes, ho
 
 def collect(state: _State, table: tuple[Source, ...] = HOOK_FILES, *, home: str | None = None) -> None:
     """Read and audit the hooks at every location in ``table`` below the roots that were opened."""
-    for root in state.roots:
-        for source in table:
-            if root.scope != source.scope or (root.scope == SYSTEM and root.base != source.base):
-                continue
-            if state.clients and source.client not in state.clients:
-                state.sources.append(record(source, root, "skipped", "client-not-selected"))
-            else:
-                _location(state, source, root, home)
+    for root, source in ((root, source) for root in state.roots for source in table
+                         if root.scope == source.scope and (root.scope != SYSTEM or root.base == source.base)):
+        if state.clients and source.client not in state.clients:
+            state.sources.append(record(source, root, "skipped", "client-not-selected"))
+        else:
+            _location(state, source, root, home)
 
 
 def _location(state: _State, source: Source, root: Root, home: str | None) -> None:

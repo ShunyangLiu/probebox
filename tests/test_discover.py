@@ -424,7 +424,7 @@ def test_clients_and_extra_roots_narrow_or_widen_the_search(tmp_path, world):
     report = audit.run(audit.Options(directory=str(project), clients=("cursor",), roots=(str(other),)))
     assert set(_servers(report)) == {"figma"}
     skipped = {record["path"] for record in report["sources"] if record["status"] == "skipped"}
-    assert "$HOME/.claude.json" in skipped and "$CWD/.codex/config.toml" not in skipped
+    assert "$HOME/.claude.json" in skipped and "$CWD/.claude.json" not in skipped  # A user's file is not a project's.
     assert _servers(report)["figma"]["root"] == str(other) and _servers(report)["figma"]["project"] is None
     with pytest.raises(audit.DiscoveryError, match="unknown client"):
         audit.run(audit.Options(directory=str(project), clients=("claude",)))

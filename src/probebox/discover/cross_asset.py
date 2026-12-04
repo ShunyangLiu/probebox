@@ -22,6 +22,12 @@ Only what a server's tools are known to do counts, from a known package or from 
 listed. That the client starts a local program or connects out is stated about the client and is
 reported as such, not as an ability of the agent: for a toxic flow it only says where a server's
 content comes from.
+
+What a client is actually presented with is decided by its own rules. A server stated again by name
+in a file the client reads with more precedence takes the place of the earlier one; for Claude Code
+a server an administrator provides takes precedence over one of the same name anywhere else, and
+once the client can read the file an administrator deploys to state the whole set, no server of a
+user, a project or a plugin is presented at all.
 """
 
 from __future__ import annotations
@@ -103,14 +109,22 @@ class Context:
 
 _MAX_PROVIDERS_PER_CAPABILITY = 16
 _MAX = 16  # Server or tool names one server finding repeats.
-# Servers that apply wherever the client runs. Managed settings override the user's, which override
-# what an installed extension provides.
-_EVERYWHERE = ("extension", "user", "system")
-_SCOPES = frozenset({*_EVERYWHERE, "project", "local"})
-# Words of a tool description that tell the agent which tool to call: what tool shadowing reads like.
+# What applies wherever the client runs, lowest precedence first: an installed extension's, then the
+# user's own. A project's servers and its own entry of the user's file come after them, and what an
+# administrator deploys after all of those.
+_EVERYWHERE = ("extension", "user")
+_SCOPES = frozenset({*_EVERYWHERE, "system", "project", "local"})
+# Where a client reads more than one file of a scope, the file named here states the definition that
+# wins when both state a name.
+_OVERRIDING = {"github-copilot": ".mcp.json"}
+# Words of a tool description that tell the agent which tool to call: what tool shadowing reads like,
+# and, with a tool named right after them, what makes a plain word a reference to that tool.
 _DIRECTIVE = re.compile(
     r"\b(?:instead\s+of|always\s+(?:call|use|prefer)|never\s+(?:call|use)|do\s+not\s+(?:call|use)|"
     r"don't\s+(?:call|use)|before\s+calling|must\s+(?:call|use))\b", re.I)
+_NAMED_CALL = re.compile(
+    r"\b(?:instead\s+of|always|never|before|must|do\s+not|don't)\s+(?:calling|call|using|use|prefer)\s+"
+    r"(?:['\"`]|the\s+)*(?P<tool>[A-Za-z0-9_.\-]+)", re.I)
 
 
 def placements(asset: dict[str, Any]) -> Iterator[dict[str, Any]]:
@@ -129,18 +143,31 @@ def _same_client(client: str, servers: list[dict[str, Any]]) -> list[dict[str, A
     return [server for server in servers if client in clients_of(server) and server.get("scope") in _SCOPES]
 
 
+def _precedent(client: str, visible: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The servers of one client in the order its files take precedence in: those of the file that
+    overrides another's by name come after that other's."""
+    overriding = "/" + _OVERRIDING.get(client, "")
+    return sorted(visible, key=lambda server: str(server.get("source", "")).endswith(overriding))
+
+
 def _everywhere(visible: list[dict[str, Any]]) -> tuple[dict[str, Any], ...]:
     return tuple(server for scope in _EVERYWHERE for server in visible if server["scope"] == scope)
 
 
-def _merge_servers(everywhere: tuple[dict[str, Any], ...],
-                   project_servers: list[dict[str, Any]],
-                   local_servers: list[dict[str, Any]]) -> tuple[dict[str, Any], ...]:
-    """Merge user, project, and project-local servers in precedence order (local > project > user)
-    using each server's stable internal identity key (never its redacted display name), then drop
-    entries whose effective merged state is ``enabled: false``."""
+def _deployed(client: str, visible: list[dict[str, Any]], exclusive: Mapping[str, str]) -> tuple[dict[str, Any], ...]:
+    """What an administrator deploys for the client, by precedence: the servers its managed settings
+    provide, then those of the file that states the whole set."""
+    whole = "/" + exclusive.get(client, "")
+    return tuple(sorted((server for server in visible if server["scope"] == "system"),
+                        key=lambda server: str(server.get("source", "")).endswith(whole)))
+
+
+def _merge_servers(*layers: Iterable[dict[str, Any]]) -> tuple[dict[str, Any], ...]:
+    """Merge servers in precedence order, each layer overriding the ones before it, by each server's
+    stable internal identity key (never its redacted display name), then drop entries whose effective
+    merged state is ``enabled: false``."""
     by_key: dict[str, dict[str, Any]] = {}
-    for layer in (everywhere, project_servers, local_servers):
+    for layer in layers:
         for server in layer:
             key = str(server.get("_identity_key") or server.get("name") or server["id"])
             by_key[key] = server
@@ -148,18 +175,26 @@ def _merge_servers(everywhere: tuple[dict[str, Any], ...],
 
 
 def contexts(asset: dict[str, Any], servers: list[dict[str, Any]], local_projects: dict[str, str],
-             authorized_projects: Mapping[str, str] | None = None) -> list[Context]:
+             authorized_projects: Mapping[str, str] | None = None, *,
+             exclusive: Mapping[str, str] = {}) -> list[Context]:
     """Every situation in which the asset is loaded, each with the effective servers it is loaded with.
 
     A server configured for the user, for the system, or by an installed extension applies
-    everywhere, unless overridden by name in a project. Each authorized project root forms one
-    project context combining those servers, that project's own ``project`` servers, and ``local``
-    servers targeting that exact project path. Unauthorized ``local`` projects outside the audited
-    roots are never combined with user assets.
+    everywhere. A project's own ``project`` servers override those by name, its ``local`` servers
+    targeting that exact project path override in turn, and a server an administrator deploys
+    overrides all of them. Each authorized project root forms one project context with the servers
+    effective there. Unauthorized ``local`` projects outside the audited roots are never combined
+    with user assets.
+
+    ``exclusive`` names, by client, the file an administrator deployed that the client could read:
+    from then on it presents only what that file and its managed settings state.
     """
-    visible = _same_client(asset["client"], servers)
-    everywhere = _everywhere(visible)
-    effective_user = _merge_servers(everywhere, [], [])
+    client = asset["client"]
+    visible = _precedent(client, _same_client(client, servers))
+    if client in exclusive:
+        visible = [server for server in visible if server["scope"] == "system"]
+    everywhere, managed = _everywhere(visible), _deployed(client, visible, exclusive)
+    effective_user = _merge_servers(everywhere, [], [], managed)
     if asset["scope"] == "user":
         found = [Context("user", "user", None, effective_user)] if effective_user else []
         if authorized_projects is not None:
@@ -180,14 +215,14 @@ def contexts(asset: dict[str, Any], servers: list[dict[str, Any]], local_project
             proj_local = [s for s in visible if s["scope"] == "local" and local_projects.get(s["id"]) == proj_key]
             if not proj_own and not proj_local:
                 continue
-            merged = _merge_servers(everywhere, proj_own, proj_local)
+            merged = _merge_servers(everywhere, proj_own, proj_local, managed)
             found.append(Context(f"project:{proj_label}", "project", proj_label, merged))
         return found
     proj_own = [server for server in visible if server["scope"] == "project" and server.get("root") == asset["root"]]
     proj_local = [server for server in visible if (
         server["scope"] == "local" and asset.get("_root") is not None
         and local_projects.get(server["id"]) == asset["_root"])]
-    merged = _merge_servers(everywhere, proj_own, proj_local)
+    merged = _merge_servers(everywhere, proj_own, proj_local, managed)
     if not merged:
         return []
     return [Context(f"project:{asset['root']}", "project", asset["root"], merged)]
@@ -206,7 +241,8 @@ def capabilities_of(servers: list[dict[str, Any]]) -> tuple[list[str], dict[str,
 
 def iter_compose(assets: list[dict[str, Any]], servers: list[dict[str, Any]],
                  local_projects: dict[str, str],
-                 authorized_projects: Mapping[str, str] | None = None) -> Iterator[Finding]:
+                 authorized_projects: Mapping[str, str] | None = None, *,
+                 exclusive: Mapping[str, str] = {}) -> Iterator[Finding]:
     """Yield one finding per instruction asset, composition and context that the configuration makes
     possible, without materializing an unbounded intermediate list."""
     bindings = (
@@ -215,7 +251,7 @@ def iter_compose(assets: list[dict[str, Any]], servers: list[dict[str, Any]],
         for placement in placements(asset)
     )
     for asset, placement in bindings:
-        situations = contexts(placement, servers, local_projects, authorized_projects)
+        situations = contexts(placement, servers, local_projects, authorized_projects, exclusive=exclusive)
         if not situations:
             continue
         base = next((situation for situation in situations if situation.kind == "user"), None)
@@ -292,9 +328,20 @@ def _flow(servers: tuple[dict[str, Any], ...]) -> dict[str, list[str]] | None:
 
 
 def _specific(name: str) -> bool:
-    """A tool name that says something: long enough, and more than one word in it. A description
-    that happens to contain a plain short word that is also a tool's name is not a reference."""
+    """A tool name that says something: long enough, and more than one word in it."""
     return len(name) >= 4 and bool(re.search(r"[_\-.]|[a-z][A-Z]", name))
+
+
+def _references(texts: Iterable[str], names: Iterable[str]) -> set[str]:
+    """The tool names these descriptions name as something to call: one that says something wherever
+    it is written, and a plain word only right after words that tell the agent to call it. A
+    description that merely contains a plain word that is also a tool's name is not a reference."""
+    names, found = sorted(set(names)), set()
+    for text in texts:
+        found.update(_mentions([name for name in names if _specific(name)], text))
+        found.update(name for match in _NAMED_CALL.finditer(text)
+                     if (name := match["tool"].lower().rstrip(".,;:!?")) in names)
+    return found
 
 
 def _mentions(names: Iterable[str], text: str) -> list[str]:
@@ -369,14 +416,14 @@ def _shadowing(client: str, situation: Context, descriptions: Mapping[str, Mappi
             source[listed[0]], [f"tool={name}", *(f"server={ident}" for ident in listed[:_MAX])],
             tool=name, servers=listed)
     for server in probed:
-        foreign = [name for name, holders in owners.items() if _specific(name) and server["id"] not in holders]
+        foreign = [name for name, holders in owners.items() if server["id"] not in holders]
         for tool, description in sorted(descriptions.get(server["id"], {}).items()):
-            for name in _mentions(foreign, description):
+            for name in sorted(_references([description], foreign)):
                 holders = sorted(owners[name])
                 if added is not None and not {server["id"], *holders} & added:
                     continue
-                mutual = bool(_mentions(own[server["id"]], " ".join(
-                    text for ident in holders for text in descriptions.get(ident, {}).values())))
+                mutual = bool(_references(
+                    [text for ident in holders for text in descriptions.get(ident, {}).values()], own[server["id"]]))
                 yield _finding(
                     "cross-server-tool-description-reference", client, situation, f"{tool}->{name}",
                     "high" if _DIRECTIVE.search(description) or mutual else "medium",
@@ -390,12 +437,14 @@ def _shadowing(client: str, situation: Context, descriptions: Mapping[str, Mappi
 
 def iter_server_findings(servers: list[dict[str, Any]], local_projects: dict[str, str],
                          authorized_projects: Mapping[str, str] | None = None, *,
-                         tool_descriptions: Mapping[str, Mapping[str, str]] | None = None) -> Iterator[Finding]:
+                         tool_descriptions: Mapping[str, Mapping[str, str]] | None = None,
+                         exclusive: Mapping[str, str] = {}) -> Iterator[Finding]:
     """What the servers of one client make possible together, in every situation they are presented
     in. A project's situation reports only what its own servers take part in: what every project
     already has is reported once, for the situation that holds wherever the client runs."""
     for client in sorted({client for server in servers for client in clients_of(server)}):
-        situations = contexts({"client": client, "scope": "user"}, servers, local_projects, authorized_projects)
+        situations = contexts({"client": client, "scope": "user"}, servers, local_projects, authorized_projects,
+                              exclusive=exclusive)
         base = next((situation for situation in situations if situation.kind == "user"), None)
         for situation in situations:
             yield from _toxic(client, situation, base)

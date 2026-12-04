@@ -124,10 +124,11 @@ MCP_CONFIGS: tuple[Source, ...] = (
     Source("amazon-q", "mcp_config", PROJECT, (".amazonq", "mcp.json"), "mcp-servers"),
     Source("amp", "mcp_config", USER, _amp_settings(), "amp-mcp"),
     Source("amp", "mcp_config", PROJECT, (".amp", "settings.json"), "amp-mcp"),
-    # The workspace-root file is the one Claude Code reads as well: each client reports it as its own.
     Source("github-copilot", "mcp_config", USER, (".copilot", "mcp-config.json"), "copilot-mcp"),
-    Source("github-copilot", "mcp_config", PROJECT, (".mcp.json",), "copilot-mcp"),
-    Source("github-copilot", "mcp_config", PROJECT, (".github", "mcp.json"), "copilot-mcp"),
+    # Copilot CLI reads the two files of a project with the workspace-root one first: when both state a
+    # name, that one wins. It is also the file Claude Code reads: each client reports it as its own.
+    Source("github-copilot", "mcp_config", PROJECT, (".github", "mcp.json"), "copilot-project-mcp"),
+    Source("github-copilot", "mcp_config", PROJECT, (".mcp.json",), "copilot-project-mcp"),
 )
 
 SKILL_ROOTS: tuple[Source, ...] = (
@@ -210,7 +211,8 @@ RULE_FILES: tuple[Source, ...] = (
 # Windsurf, GitHub Copilot (in VS Code and its CLI) and Gemini CLI. Every client keys hooks by
 # event name, so ``*-hooks`` share one reader and differ only in the format of the file:
 # ``claude-hooks`` is strict JSON that also carries permission settings, ``copilot-hooks`` and
-# ``gemini-hooks`` allow comments, and ``codex-toml-hooks`` is the ``config.toml`` of Codex.
+# ``gemini-hooks`` allow comments, and ``codex-toml-hooks`` is the ``config.toml`` of Codex, where
+# it also states hooks inline at every layer.
 HOOK_FILES: tuple[Source, ...] = (
     Source("claude-code", "hooks", USER, (".claude", "settings.json"), "claude-hooks"),
     Source("claude-code", "hooks", PROJECT, (".claude", "settings.json"), "claude-hooks"),
@@ -218,6 +220,7 @@ HOOK_FILES: tuple[Source, ...] = (
     Source("codex-cli", "hooks", USER, (".codex", "hooks.json"), "codex-hooks"),
     Source("codex-cli", "hooks", PROJECT, (".codex", "hooks.json"), "codex-hooks"),
     Source("codex-cli", "hooks", USER, (".codex", "config.toml"), "codex-toml-hooks"),
+    Source("codex-cli", "hooks", PROJECT, (".codex", "config.toml"), "codex-toml-hooks"),
     Source("cursor", "hooks", USER, (".cursor", "hooks.json"), "cursor-hooks"),
     Source("cursor", "hooks", PROJECT, (".cursor", "hooks.json"), "cursor-hooks"),
     Source("windsurf", "hooks", USER, (".codeium", "windsurf", "hooks.json"), "windsurf-hooks"),
@@ -268,6 +271,7 @@ _MANAGED_FILES: tuple[tuple[str, str, str, str, str, str], ...] = (
     ("claude-code", "hooks", "managed-settings.d", "claude-hooks", ".json", ""),
     ("codex-cli", "mcp_config", "managed_config.toml", "codex-toml", "", "windows"),
     ("codex-cli", "hooks", "hooks.json", "codex-hooks", "", ""),
+    ("codex-cli", "hooks", "managed_config.toml", "codex-toml-hooks", "", "windows"),
     ("cursor", "hooks", "hooks.json", "cursor-hooks", "", ""),
     ("windsurf", "hooks", "hooks.json", "windsurf-hooks", "", ""),
     ("github-copilot", "hooks", "policy.d", "copilot-hooks", ".json", ""),
@@ -286,6 +290,10 @@ def system_sources(platform_name: str | None = None) -> tuple[Source, ...]:
             sources.append(Source(client, kind, SYSTEM, (*directory.split("/"), name), parser, suffix, base=base))
     return tuple(sources)
 
+
+# The file that makes a client load only what an administrator deploys, by client: the servers the
+# file states and those its managed settings provide, and no server of a user, a project or a plugin.
+EXCLUSIVE_MCP = {"claude-code": "managed-mcp.json"}
 
 SYSTEM_SOURCES: tuple[Source, ...] = system_sources()
 SOURCES: tuple[Source, ...] = MCP_CONFIGS + SKILL_ROOTS + RULE_FILES

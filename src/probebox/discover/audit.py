@@ -2,8 +2,9 @@
 implies, and what was not looked at.
 
 Nothing discovered is executed. With ``--no-home`` nothing below the user's home directory is
-read, with ``--no-system`` nothing from the directories an administrator deploys to, and with
-``--no-extensions`` nothing that installed extensions and plugins add. No environment variable
+read, the files ``--baseline`` and ``--suppress-file`` name included, with ``--no-system`` nothing
+from the directories an administrator deploys to, and with ``--no-extensions`` nothing that
+installed extensions and plugins add. No environment variable
 that moves a client's configuration elsewhere is honoured at any time, so there is no second
 route back to the home directory.
 
@@ -136,6 +137,8 @@ class _State:
     ids: set[str] = field(default_factory=set)
     incomplete: bool = False  # Budget or size limit prevented evaluating some input.
     findings_truncated: bool = False  # Every finding was counted, but display list hit MAX_FINDINGS.
+    no_extensions: bool = False  # With it, the Skills a plugin store keeps are not looked for either.
+    exclusive: dict[str, str] = field(default_factory=dict)  # Client -> the file that states all of its servers.
 
     @property
     def authorized_projects(self) -> dict[str, str]:
@@ -190,23 +193,23 @@ def run(options: Options) -> dict[str, Any]:
     if options.fail_on_drift and not options.baseline:
         raise DiscoveryError("--fail-on-drift requires --baseline PATH")
     approved = _approvals(options.probe_tools)
+    home_path = sanitize.home_of()  # Looked at even when withheld: a root or a named file must not lead back to it.
+    home = None if options.no_home else home_path
+    earlier = _named_file(options.baseline, "--baseline", options, home_path) if options.baseline else None
+    named = _named_file(options.suppress_file, "--suppress-file", options, home_path) if options.suppress_file else None
     try:
-        baseline_doc = baseline.load_baseline(Path(options.baseline)) if options.baseline else None
-        suppression_rules = baseline.load_suppressions(
-            options.ignore_rules, Path(options.suppress_file) if options.suppress_file else None,
-        )
+        baseline_doc = baseline.load_baseline(earlier) if earlier is not None else None
+        suppression_rules = baseline.load_suppressions(options.ignore_rules, named)
     except baseline.BaselineError as error:
         raise DiscoveryError(str(error)) from None
 
-    home_path = sanitize.home_of()  # Looked at even when withheld: a root must not lead back to it.
-    home = None if options.no_home else home_path
     projects = _project_roots(options, home_path)
     home_status, home_root = _home_root(home)
     system_status, sys_roots = _system_roots(options, home_path)
     roots = ([home_root] if home_root else []) + sys_roots + projects
     state = _State(
         home_status, frozenset(options.clients), roots,
-        system_status=system_status, suppression_rules=suppression_rules,
+        system_status=system_status, suppression_rules=suppression_rules, no_extensions=options.no_extensions,
     )
     started = datetime.now(UTC)
     _collect_servers(state, MCP_CONFIGS)
@@ -214,6 +217,11 @@ def run(options: Options) -> dict[str, Any]:
         _withheld(state, catalog.SYSTEM_SOURCES, "system-disabled")
     else:
         _collect_servers(state, tuple(s for s in catalog.SYSTEM_SOURCES if s.kind == "mcp_config"))
+        # An administrator's file that states a client's whole set of servers counts from the moment the
+        # client can read it, with servers in it or without: nothing else of the client's is presented.
+        state.exclusive = {client: name for client, name in catalog.EXCLUSIVE_MCP.items() if any(
+            item["client"] == client and item["status"] == "found" and item["path"].endswith("/" + name)
+            for item in state.sources)}
     extensions.collect_extensions(state, add_servers, disabled=options.no_extensions)
     if approved:  # After every server is known, and before anything is judged.
         asyncio.run(_probe(state, approved))
@@ -225,12 +233,13 @@ def run(options: Options) -> dict[str, Any]:
     state.add_findings(
         item.model_dump(exclude_none=True)
         for item in cross_asset.iter_compose(state.assets, state.servers, state.local_projects,
-                                             state.authorized_projects))
+                                             state.authorized_projects, exclusive=state.exclusive))
     state.add_findings(
         item.model_dump(exclude_none=True)
         for item in cross_asset.iter_server_findings(state.servers, state.local_projects,
                                                      state.authorized_projects,
-                                                     tool_descriptions=state.tool_descriptions))
+                                                     tool_descriptions=state.tool_descriptions,
+                                                     exclusive=state.exclusive))
     state.tool_descriptions.clear()
     for asset in state.assets:
         asset.pop("_root", None)
@@ -287,6 +296,24 @@ def _approvals(raw: tuple[str, ...]) -> dict[str, str]:
 def _identity_of(path: str | None) -> tuple[int, int] | None:
     """Get HOME's directory identity without visiting its contents."""
     return None if path is None else path_identity(path)
+
+
+def _named_file(raw: str, option: str, options: Options, home_path: str | None) -> Path:
+    """A file the operator named with ``option``, after the check ``--no-home`` makes of every path
+    it is given: the file is reached without following a link, and is refused when it is the home
+    directory, below it, or reached through a link on the way, since that could lead back into it."""
+    path = Path(os.path.abspath(os.path.expanduser(raw)))
+    if options.no_home:
+        try:
+            open_root(Root(option, str(path.parent), PROJECT, exclude=_identity_of(home_path)))
+        except Rejected as error:
+            if error.reason == "home-withheld":
+                raise DiscoveryError(f"--no-home refuses a file that is the home directory or below it: "
+                                     f"{option} '{raw}'. It is the user's own file.") from None
+            if error.reason == "link":
+                raise DiscoveryError(f"--no-home refuses a file reached through a link: {option} '{raw}'. "
+                                     "A file is reached without following a link; give its plain path.") from None
+    return path
 
 
 def _project_roots(options: Options, home: str | None) -> list[Root]:
