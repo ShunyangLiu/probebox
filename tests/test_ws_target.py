@@ -114,6 +114,21 @@ def _install_fake_transport(
     return contexts
 
 
+def _install_fake_api(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Stand in for `httpx2.websockets`, which only the optional `ws` extra provides.
+
+    No socket is ever opened here: building the HTTP client fails before that point.
+    """
+    monkeypatch.setattr(
+        ws_target,
+        "_web_socket_api",
+        lambda: SimpleNamespace(
+            AsyncWebSocketClient=lambda _client, **_kwargs: None,
+            HTTPXWSException=_FakeWsException,
+        ),
+    )
+
+
 def _target(**overrides: Any) -> WebSocketTarget:
     options: dict[str, Any] = {"name": "ws", "url": "ws://127.0.0.1:9/ws"}
     options.update(overrides)
@@ -263,6 +278,7 @@ def test_connection_setup_failure_leaves_no_session_behind(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     target = _target(response_path="reply")
+    _install_fake_api(monkeypatch)
 
     def broken_client() -> Any:
         raise RuntimeError("no transport")
