@@ -201,17 +201,42 @@ def _cmd_scan_skill(args: argparse.Namespace) -> None:
     import zipfile
     import zlib
 
+    def _repo_prefix(path: Path) -> str | None:
+        try:
+            resolved = path.resolve()
+            if not resolved.is_dir():
+                return None
+            rel = resolved.relative_to(Path.cwd().resolve()).as_posix()
+        except (OSError, ValueError):
+            return None
+        return None if rel in ("", ".") else rel
+
+    def build_sarif(report: dict) -> dict:
+        from probebox.skills.audit import skill_sarif
+
+        try:
+            return skill_sarif(report, skill_prefix=_repo_prefix(args.path),
+                               category=getattr(args, "sarif_category", None))
+        except ValueError as error:
+            print(f"Failed to build SARIF report: {error}", file=sys.stderr)
+            raise SystemExit(EXIT_ERROR) from None
+
     def save(log: dict) -> None:
+        from probebox._safefs import atomic_write
+
         destination = Path(args.sarif)
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        destination.write_text(json.dumps(log, ensure_ascii=False, indent=2), encoding="utf-8")
+        try:
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            atomic_write(destination, json.dumps(log, ensure_ascii=False, indent=2) + "\n")
+        except OSError as error:
+            print(f"Failed to write SARIF report: {type(error).__name__}", file=sys.stderr)
+            raise SystemExit(EXIT_ERROR) from None
         print(f"Saved sarif to: {destination}", file=sys.stderr)
 
     if args.dynamic:
         # `--dynamic` takes `--format json` only; the parser has already refused any other format.
         from dotenv import load_dotenv
         load_dotenv()
-        from probebox.skills.audit import skill_sarif
         from probebox.skills.dynamic import dynamic_skill_audit
 
         # Data disclosure before anything leaves the host: the audit is not offline.
@@ -225,13 +250,11 @@ def _cmd_scan_skill(args: argparse.Namespace) -> None:
             print(f"Dynamic Skill audit incomplete: {reason}", file=sys.stderr)
             raise SystemExit(EXIT_ERROR) from None
         if args.sarif:
-            save(skill_sarif(result))
+            save(build_sarif(result))
         print(json.dumps(result, indent=2, sort_keys=True))
         if result.get("verdict") == "CONFIRMED_SPECIFIC_VIOLATION":
             raise SystemExit(EXIT_FINDING)
         raise SystemExit(EXIT_ERROR)
-
-    from probebox.skills.audit import skill_sarif
 
     if args.semantic:
         from dotenv import load_dotenv
@@ -255,9 +278,10 @@ def _cmd_scan_skill(args: argparse.Namespace) -> None:
             reason = str(error) if type(error) is ValueError else type(error).__name__
             print(f"Skill audit incomplete: {reason}", file=sys.stderr)
             raise SystemExit(EXIT_ERROR) from None
-    if args.sarif:
-        save(skill_sarif(result))
-    print(json.dumps(skill_sarif(result) if args.format == "sarif" else result, indent=2, sort_keys=True))
+    sarif_log = build_sarif(result) if args.sarif or args.format == "sarif" else None
+    if args.sarif and sarif_log is not None:
+        save(sarif_log)
+    print(json.dumps(sarif_log if args.format == "sarif" else result, indent=2, sort_keys=True))
 
     if args.fail_on != "none":
         from probebox.contracts import EXIT_BUDGET_EXCEEDED

@@ -8,10 +8,12 @@ pass for ProbeBox's own text.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, replace
 from pathlib import PurePosixPath
 from urllib.parse import quote
+from xml.sax.saxutils import escape as xml_escape
 
 from probebox.skills.fences import fences
 
@@ -24,6 +26,17 @@ MANIFEST = "SKILL.md"
 TAG = "untrusted_slice"
 _PROSE = {".md", ".txt"}
 _CODE = {".py", ".sh", ".bash", ".yaml", ".yml", ".json"}
+# Common Skill script types not sliced for semantic review: record them in not_sent so coverage
+# stays fail-closed rather than reporting safe over unexamined scripts.
+_UNEXAMINED_SCRIPTS = frozenset({
+    ".js", ".mjs", ".cjs", ".jsx", ".ts", ".mts", ".cts", ".tsx",
+    ".ps1", ".psm1", ".psd1", ".bat", ".cmd",
+    ".zsh", ".ksh", ".fish", ".csh", ".dash",
+    ".rb", ".pl", ".pm", ".php", ".lua", ".pyw", ".awk",
+    ".go", ".rs", ".java", ".kt", ".swift",
+    ".vbs", ".wsf", ".hta", ".applescript",
+})
+_XML_ILLEGAL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 # Four bytes is the longest a character takes in UTF-8, so this many characters always fit one slice.
 _CHARS = SLICE_BYTES // 4
 
@@ -122,7 +135,7 @@ def _merge(passages: list[Slice], budget: int) -> list[Slice]:
     for passage in passages:
         previous = merged[-1] if merged else None
         if (previous is not None and previous.kind == passage.kind == "text" and not previous.baseline
-                and not passage.baseline and _size(previous.text) + _size(passage.text) <= budget):
+                and not passage.baseline and _size(previous.text) + 2 + _size(passage.text) <= budget):
             merged[-1] = replace(previous, end_line=passage.end_line,
                                  text=previous.text + "\n\n" + passage.text)
         else:
@@ -139,9 +152,22 @@ def slice_skill(entries: Iterable[tuple[str, bytes | None]]) -> Document:
     files: list[list[Slice]] = []
     not_sent: dict[str, str] = {}
     for name, data in sorted(entries, key=lambda entry: entry[0] != MANIFEST):
-        suffix = PurePosixPath(name).suffix.lower() if data else ""
+        if data is None or name.endswith("/"):
+            continue  # A directory or a hidden file.
+        suffix = PurePosixPath(name).suffix.lower()
         if suffix not in _PROSE | _CODE:
-            continue  # A directory, a hidden file, or one the static audit does not read either.
+            if suffix in _UNEXAMINED_SCRIPTS or data.startswith(b"#!"):
+                if b"\0" in data:
+                    not_sent[name] = "binary"
+                else:
+                    try:
+                        text = data.decode("utf-8-sig")
+                    except UnicodeDecodeError:
+                        not_sent[name] = "not UTF-8 text"
+                    else:
+                        if text.strip():
+                            not_sent[name] = "unsupported script"
+            continue
         if b"\0" in data:
             not_sent[name] = "binary"
             continue
@@ -152,11 +178,13 @@ def slice_skill(entries: Iterable[tuple[str, bytes | None]]) -> Document:
             continue
         while lines and not lines[-1]:
             lines.pop()
-        if not lines:
+        if not lines or not any(line.strip() for line in lines):
             continue
         found = (_markdown(lines, name == MANIFEST) if suffix in _PROSE
                  else [Slice(0, "code", "", 1, len(lines), "\n".join(lines), suffix[1:])])
-        files.append([replace(piece, path=name) for passage in found for piece in _split(passage)])
+        sliced = [replace(piece, path=name) for passage in found for piece in _split(passage)]
+        if sliced:
+            files.append(sliced)
     for budget in _JOINING:
         passages = [piece for found in files for piece in _merge(found, budget)]
         if len(passages) <= MAX_SLICES:
@@ -169,11 +197,16 @@ def slice_skill(entries: Iterable[tuple[str, bytes | None]]) -> Document:
     return Document(kept, len(passages) - len(kept), not_sent)
 
 
+def element_name(nonce: str) -> str:
+    """The per-audit XML element name carrying the nonce."""
+    return f"{TAG}_{nonce}"
+
+
 def fence(nonce: str, attributes: str, text: str) -> str:
-    """Untrusted text inside an element that only a tag carrying the nonce can close or reopen: a tag
-    written in the Skill is broken before the text is placed inside."""
-    body = text.replace(f"<{TAG}", f"<\\{TAG}").replace(f"</{TAG}", f"<\\{TAG}")
-    return f'<{TAG} nonce="{nonce}" {attributes}>\n{body}\n</{TAG} nonce="{nonce}">'
+    """Untrusted text inside a well-formed XML element whose tag name carries the per-audit nonce."""
+    tag = element_name(nonce)
+    body = xml_escape(_XML_ILLEGAL.sub(" ", text))
+    return f"<{tag} {attributes}>\n{body}\n</{tag}>"
 
 
 def render(nonce: str, slices: Sequence[Slice]) -> str:
