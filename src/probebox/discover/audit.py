@@ -2,8 +2,10 @@
 implies, and what was not looked at.
 
 Nothing discovered is executed. With ``--no-home`` nothing below the user's home directory is
-read, and no environment variable that moves a client's configuration elsewhere is honoured at
-any time, so there is no second route back to it.
+read, with ``--no-system`` nothing from the directories an administrator deploys to, and with
+``--no-extensions`` nothing that installed extensions and plugins add. No environment variable
+that moves a client's configuration elsewhere is honoured at any time, so there is no second
+route back to the home directory.
 
 Every root is reached by walking to it from the top of its file system without following a
 link, and is refused when it is the home directory, below it, or reached through it. Paths that
@@ -22,27 +24,35 @@ from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 from probebox import __version__
 from probebox._safefs import display_path, is_link, path_identity
 from probebox.contracts import EXIT_BUDGET_EXCEEDED, REPORT_SCHEMA_VERSION
-from probebox.discover import cross_asset, probe, sanitize, servers
+from probebox.discover import baseline, catalog, cross_asset, extensions, hooks, probe, sanitize, servers
 from probebox.discover.approval import _TRANSPORTS, _headers_problem, _resolved, _url_problem, approval_token
-from probebox.discover.collect import OUTSIDE_ROOTS as OUTSIDE_ROOTS
-from probebox.discover.collect import _collect_instructions, _collect_servers
-from probebox.discover.collect import reason_of as reason_of
-from probebox.discover.sources import (
+from probebox.discover.catalog import (
     CLIENTS,
     CWD_LABEL,
     HOME_LABEL,
+    MCP_CONFIGS,
     PROJECT,
+    SYSTEM,
+    SYSTEM_LABEL,
     USER,
+    Source,
+)
+from probebox.discover.collect import OUTSIDE_ROOTS as OUTSIDE_ROOTS
+from probebox.discover.collect import _collect_instructions, _collect_servers, add_servers
+from probebox.discover.collect import reason_of as reason_of
+from probebox.discover.sources import (
     Rejected,
     Root,
     inside,
     locate,
     open_root,
+    record,
     split_path,
     withered,
 )
@@ -58,18 +68,21 @@ LIMITATIONS = (
     "A capability comes from the name of a known server package, or from tool names of a server that was probed; "
     "a server outside the package table is counted as a gap, never as harmless. That the client starts a local "
     "program or connects out is stated about the client, and is not counted as a capability of the agent.",
-    "Only servers of the same client are combined with an instruction file, and only those presented together in "
-    "one situation: a server kept for one project is never combined with a server kept for another.",
-    "Hook definitions, permission settings and other non-MCP options in client settings files are not analyzed.",
+    "Only servers of the same client are combined with an instruction file or with each other, and only those "
+    "presented together in one situation: a server kept for one project is never combined with a server kept for "
+    "another.",
+    "A hook is judged by the command as it is written: whether it fetches and runs, carries a credential, can send "
+    "the event's data out, or runs an unpinned package. The script a hook calls is not read. An extension, plugin "
+    "or power is known by the manifest that lists it and by the .mcp.json it carries; its code is not read.",
     "Locations are well-known defaults. No environment variable that moves a client's configuration is honoured "
-    "(CODEX_HOME, CLAUDE_CONFIG_DIR, XDG_CONFIG_HOME and the like), nor enterprise-managed settings, nor servers "
-    "given on a command line or inside VS Code and Cursor settings.json.",
+    "(CODEX_HOME, CLAUDE_CONFIG_DIR, XDG_CONFIG_HOME and the like), nor servers passed only on a command line, "
+    "nor policies delivered only through MDM or the Windows registry.",
     "Project assets are read from the working directory and from --root only; parent directories are not searched.",
     "A root is reached without following a link, and a root that cannot be reached that way is not read.",
     "Remote servers are contacted only with --probe-tools, each approved by the endpoint it names, and only over "
     "HTTP; stdio servers are never started and no tool is called. No redirect is followed. For the older SSE "
     "transport the server names where messages are posted, which must be on the approved origin. A probed "
-    "server's tool descriptions are not recorded.",
+    "server's tool descriptions are compared in memory with the tool names of other servers and never recorded.",
     "A file that cannot be read without following a link, or that is not in the expected format, is reported as "
     "not scanned. It is not counted as safe.",
 )
@@ -81,9 +94,15 @@ class Options:
 
     clients: tuple[str, ...] = ()  # Empty: every known client.
     no_home: bool = False
+    no_system: bool = False
+    no_extensions: bool = False
     roots: tuple[str, ...] = ()  # Extra project roots, as typed.
     directory: str | None = None  # The working directory to scan; the current one by default.
     probe_tools: tuple[str, ...] = ()  # Remote servers the operator approves contacting, as id@token.
+    baseline: str | None = None  # Historical discover_audit JSON for offline drift detection.
+    fail_on_drift: bool = False
+    ignore_rules: tuple[str, ...] = ()  # Repeatable rule IDs to suppress auditably.
+    suppress_file: str | None = None  # YAML/JSON file with auditable suppression rules.
 
 
 class DiscoveryError(ValueError):
@@ -95,15 +114,22 @@ class _State:
     home_status: str  # "read", "withheld" (--no-home) or "unavailable".
     clients: frozenset[str]
     roots: list[Root]
+    system_status: str = "withheld"  # "read", "withheld" (--no-system) or "unavailable".
     sources: list[dict[str, Any]] = field(default_factory=list)
     servers: list[dict[str, Any]] = field(default_factory=list)
+    hooks: list[dict[str, Any]] = field(default_factory=list)
     connections: dict[str, dict[str, Any]] = field(default_factory=dict)  # Never reported.
+    tool_descriptions: dict[str, dict[str, str]] = field(default_factory=dict)  # In-memory only; never reported.
     local_projects: dict[str, str] = field(default_factory=dict)  # Server id -> its project's path, as written.
     projects: dict[str, str] = field(default_factory=dict)  # Such a path -> the label it is reported under.
     assets: list[dict[str, Any]] = field(default_factory=list)
     instruction_paths: dict[tuple[str, str], dict[str, Any]] = field(default_factory=dict)
+    mcp_config_paths: dict[str, list[dict[str, Any]]] = field(default_factory=dict)  # Path -> first client's servers.
+    suppression_rules: list[baseline.SuppressionRule] = field(default_factory=list)
+    suppressed: list[dict[str, Any]] = field(default_factory=list)
+    suppressed_total: int = 0
     kept: dict[str, list[dict[str, Any]]] = field(default_factory=lambda: {level: [] for level in LEVELS})
-    totals: Counter = field(default_factory=Counter)  # Every finding produced, by severity.
+    totals: Counter = field(default_factory=Counter)  # Every active finding produced, by severity.
     by_source: Counter = field(default_factory=Counter)  # The same, by source.
     not_scanned: list[dict[str, str]] = field(default_factory=list)
     rules: dict = field(default_factory=dict)
@@ -116,11 +142,16 @@ class _State:
         return {root.key: root.label for root in self.roots if root.scope == PROJECT and root.problem is None}
 
     def add_findings(self, items: Iterable[dict[str, Any]]) -> None:
-        """Count every finding, and keep the most severe ones when there are more than a report
-        holds. Streams items incrementally so callers never need to materialize an unbounded list.
-        Dropping a lower-severity finding from display never changes the counts a gate decides on."""
+        """Count every active finding (moving suppressed ones to ``suppressed`` with audit metadata)
+        and keep the most severe ones when there are more than a report holds."""
         held = sum(len(bucket) for bucket in self.kept.values())
+        today = baseline.today() if self.suppression_rules else None
         for item in items:
+            if today is not None and (rule := baseline.match_suppression(item, self.suppression_rules, today=today)):
+                self.suppressed_total += 1
+                if len(self.suppressed) < MAX_FINDINGS:
+                    self.suppressed.append({**item, "suppression": rule.audit_record()})
+                continue
             level = item["severity"]
             self.totals[level] += 1
             self.by_source[item["source"]] += 1
@@ -135,7 +166,7 @@ class _State:
                         break
 
     def omitted(self) -> int:
-        """How many of the findings produced the report does not hold."""
+        """How many of the active findings produced the report does not hold."""
         return sum(self.totals.values()) - sum(len(items) for items in self.kept.values())
 
     @property
@@ -156,28 +187,69 @@ def run(options: Options) -> dict[str, Any]:
     unknown = sorted(set(options.clients) - set(CLIENTS))
     if unknown:
         raise DiscoveryError("unknown client(s): " + ", ".join(unknown) + "; known: " + ", ".join(CLIENTS))
+    if options.fail_on_drift and not options.baseline:
+        raise DiscoveryError("--fail-on-drift requires --baseline PATH")
     approved = _approvals(options.probe_tools)
+    try:
+        baseline_doc = baseline.load_baseline(Path(options.baseline)) if options.baseline else None
+        suppression_rules = baseline.load_suppressions(
+            options.ignore_rules, Path(options.suppress_file) if options.suppress_file else None,
+        )
+    except baseline.BaselineError as error:
+        raise DiscoveryError(str(error)) from None
+
     home_path = sanitize.home_of()  # Looked at even when withheld: a root must not lead back to it.
     home = None if options.no_home else home_path
     projects = _project_roots(options, home_path)
     home_status, home_root = _home_root(home)
-    state = _State(home_status, frozenset(options.clients), ([home_root] if home_root else []) + projects)
+    system_status, sys_roots = _system_roots(options, home_path)
+    roots = ([home_root] if home_root else []) + sys_roots + projects
+    state = _State(
+        home_status, frozenset(options.clients), roots,
+        system_status=system_status, suppression_rules=suppression_rules,
+    )
     started = datetime.now(UTC)
-    _collect_servers(state)
-    if approved:
+    _collect_servers(state, MCP_CONFIGS)
+    if options.no_system:
+        _withheld(state, catalog.SYSTEM_SOURCES, "system-disabled")
+    else:
+        _collect_servers(state, tuple(s for s in catalog.SYSTEM_SOURCES if s.kind == "mcp_config"))
+    extensions.collect_extensions(state, add_servers, disabled=options.no_extensions)
+    if approved:  # After every server is known, and before anything is judged.
         asyncio.run(_probe(state, approved))
+    hooks.collect(state, catalog.HOOK_FILES, home=home)
+    if not options.no_system:
+        hooks.collect(state, tuple(s for s in catalog.SYSTEM_SOURCES if s.kind == "hooks"), home=home)
     state.rules = load_rules()
     _collect_instructions(state)
     state.add_findings(
         item.model_dump(exclude_none=True)
         for item in cross_asset.iter_compose(state.assets, state.servers, state.local_projects,
                                              state.authorized_projects))
+    state.add_findings(
+        item.model_dump(exclude_none=True)
+        for item in cross_asset.iter_server_findings(state.servers, state.local_projects,
+                                                     state.authorized_projects,
+                                                     tool_descriptions=state.tool_descriptions))
+    state.tool_descriptions.clear()
     for asset in state.assets:
         asset.pop("_root", None)
         asset.pop("_placements", None)
     for server in state.servers:
         server.pop("_identity_key", None)
-    return _report(state, options, list(approved), started)
+    report = _report(state, options, list(approved), started)
+    if baseline_doc is not None:
+        report["drift"] = baseline.compute_drift(report, baseline_doc)
+        report["summary"]["drift_changes"] = report["drift"]["total_changes"]
+    return report
+
+
+def _withheld(state: _State, table: tuple[Source, ...], reason: str) -> None:
+    """Say, for every location that was switched off, that it was not looked for and why."""
+    for source in table:
+        wanted = not state.clients or source.client in state.clients
+        state.sources.append(record(source, Root(SYSTEM_LABEL, "", SYSTEM, base=source.base), "skipped",
+                                   reason if wanted else "client-not-selected"))
 
 
 def _approvals(raw: tuple[str, ...]) -> dict[str, str]:
@@ -304,6 +376,24 @@ def _home_root(home: str | None) -> tuple[str, Root | None]:
         return "unavailable", withered(Root(HOME_LABEL, home, USER), error.reason)
 
 
+def _system_roots(options: Options, home_path: str | None) -> tuple[str, list[Root]]:
+    """Fixed system-managed root directories for the current platform, unless ``--no-system``."""
+    if options.no_system:
+        return "withheld", []
+    exclude = _identity_of(home_path) if options.no_home else None
+    roots: list[Root] = []
+    any_read = False
+    for base_key, base_path in catalog.SYSTEM_BASES.items():
+        label = f"{SYSTEM_LABEL}/{base_key}"
+        candidate = Root(label, base_path, SYSTEM, exclude=exclude, base=base_key)
+        try:
+            roots.append(locate(candidate))
+            any_read = True
+        except Rejected as error:
+            roots.append(withered(candidate, error.reason))
+    return ("read" if any_read else "unavailable"), roots
+
+
 async def _probe(state: _State, approved: dict[str, str]) -> None:
     known = {view["id"]: view for view in state.servers}
     missing = [name for name in approved if name not in known]
@@ -332,7 +422,13 @@ async def _probe(state: _State, approved: dict[str, str]) -> None:
             # The configuration or the environment changed since the approval was given.
             view["probed"] = {"status": "refused", "reason": "approval-does-not-match"}
             continue
-        result = await probe.probe_remote(transports, url, headers)
+        # Tool descriptions are kept for this run only, to compare with other servers' tool names.
+        descriptions: dict[str, str] = {}
+        context = probe._description_sink.set(descriptions)
+        try:
+            result = await probe.probe_remote(transports, url, headers)
+        finally:
+            probe._description_sink.reset(context)
         view["probed"] = {key: result.get(key) for key in (
             "status", "reason", "server_name", "server_version", "protocol_version", "tool_count", "truncated",
             "budget_exhausted")}
@@ -341,6 +437,7 @@ async def _probe(state: _State, approved: dict[str, str]) -> None:
             state.incomplete = True
         if result["status"] != "ok":
             continue
+        state.tool_descriptions[view["id"]] = dict(descriptions)
         view["tools"] = result["tools"]
         basis = dict(view.get("capability_basis") or {})
         for capability, reason in result["capability_basis"].items():
@@ -364,20 +461,29 @@ def _report(state: _State, options: Options, approved: list[str], started: datet
         "scope": {
             "no_home": options.no_home,
             "home": state.home_status,
+            "no_system": options.no_system,
+            "system": state.system_status,
+            "no_extensions": options.no_extensions,
             "roots": [root.label for root in state.roots],
             "clients": sorted(state.clients) if state.clients else list(CLIENTS),
             "probe_tools": approved,
         },
         "sources": state.sources,
         "mcp_servers": state.servers,
+        "hooks": state.hooks,
         "instruction_assets": assets,
         "findings": state.findings,
+        "suppressed": state.suppressed,
+        "drift": None,
         "summary": {
             "mcp_servers": len(state.servers),
+            "hooks": len(state.hooks),
             "skills": sum(asset["kind"] == "skill" for asset in assets),
             "rule_files": sum(asset["kind"] == "rule" for asset in assets),
-            # Every finding produced, whether or not the report still holds it.
+            # Every active (unsuppressed) finding produced, whether or not the report still holds it.
             "findings": sum(state.totals.values()),
+            "suppressed_findings": state.suppressed_total,
+            "drift_changes": 0,
             "findings_by_severity": {level: state.totals[level] for level in LEVELS},
             "findings_by_source": dict(sorted(state.by_source.items())),
         },
@@ -411,20 +517,25 @@ def _report(state: _State, options: Options, approved: list[str], started: datet
     }
 
 
-def exit_code(report: dict[str, Any], fail_on: str = "none") -> int:
-    """0 unless a finding is at or above ``fail_on``, which makes it 1 as for every other command.
+def exit_code(report: dict[str, Any], fail_on: str = "none", *, fail_on_drift: bool = False) -> int:
+    """0 unless a finding is at or above ``fail_on`` or, with ``fail_on_drift``, this run differs from
+    its baseline; either makes it 1, as for every other command.
 
-    The count is of every finding produced, not only of those the report holds. When none reached
-    the level and a budget limit left part of the input unexamined (``coverage.incomplete``), the
-    answer is INCOMPLETE (3) rather than 0: what was left unexamined might have held one. Display
-    truncation alone (``findings_truncated`` without ``incomplete``) still evaluated and counted
-    every finding, so it exits 0 when no finding reached ``fail_on``.
+    The count is of every finding produced that was not suppressed, not only of those the report
+    holds. When neither gate has anything and a budget limit left part of the input unexamined
+    (``coverage.incomplete``), the answer is INCOMPLETE (3) rather than 0: what was left
+    unexamined might have held one. Display truncation alone (``findings_truncated`` without
+    ``incomplete``) still evaluated and counted every finding, so it exits 0 then. Without either
+    gate there is nothing to tell, and the report says what was left out.
     """
-    if fail_on == "none":
-        return 0
-    floor = SEVERITY_RANK[fail_on]
-    if any(count for level, count in report["summary"]["findings_by_severity"].items()
-           if SEVERITY_RANK[level] >= floor):
+    if fail_on_drift and (report.get("drift") or {}).get("has_drift"):
         return 1
+    if fail_on != "none":
+        floor = SEVERITY_RANK[fail_on]
+        if any(count for level, count in report["summary"]["findings_by_severity"].items()
+               if SEVERITY_RANK[level] >= floor):
+            return 1
+    if fail_on == "none" and not fail_on_drift:
+        return 0
     coverage = report["coverage"]
     return INCOMPLETE if coverage.get("incomplete", coverage.get("truncated", False)) else 0

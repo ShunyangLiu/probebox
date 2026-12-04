@@ -1,10 +1,16 @@
-"""L4: what an instruction asset can lead to, given the servers the same agent can call at the
-same time.
+"""L4: what an instruction asset, or the servers alone, can lead to, given the servers the same
+agent can call at the same time.
 
 A Skill or rule file that names a credential location is one clue. A file-reading server
 configured for the same client is another. Together they mean the instruction can be acted on
 with tools that exist. That is all a cross-asset finding says: it combines two static clues and
 says nothing about intent, or about what a model would do with them.
+
+Servers are also combined with each other. Two or more presented to one agent in one situation
+can form a toxic flow: one brings in content from outside, another reads private files, and one
+can send data out or change things. And for servers whose tools were listed with
+``--probe-tools``, a tool name two of them offer, or a description that names a tool of another,
+is Tool Shadowing. Descriptions are compared in memory and never recorded.
 
 Only servers of the same client are combined, because that is the only case in which the
 configuration itself shows they are presented to one agent. And they are combined per *context*:
@@ -13,17 +19,20 @@ project is open, so it is never pooled with a server kept for another project, a
 files are combined with that project's servers, not with another project's.
 
 Only what a server's tools are known to do counts, from a known package or from tools the server
-listed. That the client starts a local program or connects out is a fact about the client and is
-reported as such, not as an ability of the agent.
+listed. That the client starts a local program or connects out is stated about the client and is
+reported as such, not as an ability of the agent: for a toxic flow it only says where a server's
+content comes from.
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping
+import re
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from typing import Any
 
 from probebox.contracts import Finding, FindingLocation, make_finding_id
+from probebox.discover import sanitize
 
 # (rule in the asset, capabilities that must each be available, rule id, severity, title)
 _COMPOSITIONS: tuple[tuple[str, tuple[str, ...], str, str, str], ...] = (
@@ -57,14 +66,29 @@ _COMPOSITIONS: tuple[tuple[str, tuple[str, ...], str, str, str], ...] = (
      "Instruction file contains override language, and a configured server can send data out"),
 )
 
-# What each rule says, for readers that describe rules rather than results: its title, what it
-# means, and the severity every instance of it has.
+# What the servers of one client make possible together: (rule id, title, what it means, highest severity).
+_SERVER_RULES: tuple[tuple[str, str, str, str], ...] = (
+    ("toxic-flow-server-combination", "Servers presented together form a toxic flow",
+     "Two or more servers of one client, available to the agent in one situation, together bring in content from "
+     "outside, read files, and send data out or write files and run commands. Content from outside can then be "
+     "acted on with private data in reach.", "high"),
+    ("cross-server-tool-name-collision", "Two servers presented together offer a tool with the same name",
+     "Servers of one client whose tools were listed with --probe-tools offer tools with the same name, so the "
+     "client, and not the name, decides which of them a call reaches.", "high"),
+    ("cross-server-tool-description-reference", "A tool's description names a tool of another server presented with it",
+     "The description of a tool one listed server offered names a tool of another server of the same client. "
+     "Descriptions are compared in memory while probing and are never recorded.", "high"),
+)
 RULES: dict[str, tuple[str, str, str]] = {
-    rule_id: (title, "An instruction asset carries one static clue and the servers presented with it in one "
-                     "context provide every capability the clue needs to be acted on. It says nothing about "
-                     "intent.", severity)
-    for _, _, rule_id, severity, title in _COMPOSITIONS
+    **{rule_id: (title, "An instruction asset carries one static clue and the servers presented with it in one "
+                         "context provide every capability the clue needs to be acted on. It says nothing about "
+                         "intent.", severity)
+       for _, _, rule_id, severity, title in _COMPOSITIONS},
+    **{rule_id: (title, description, severity) for rule_id, title, description, severity in _SERVER_RULES},
 }
+_SERVER_ASI = {"toxic-flow-server-combination": ["ASI01", "ASI02"],
+               "cross-server-tool-name-collision": ["ASI02", "ASI04"],
+               "cross-server-tool-description-reference": ["ASI01", "ASI04"]}
 
 
 @dataclass(frozen=True)
@@ -78,6 +102,15 @@ class Context:
 
 
 _MAX_PROVIDERS_PER_CAPABILITY = 16
+_MAX = 16  # Server or tool names one server finding repeats.
+# Servers that apply wherever the client runs. Managed settings override the user's, which override
+# what an installed extension provides.
+_EVERYWHERE = ("extension", "user", "system")
+_SCOPES = frozenset({*_EVERYWHERE, "project", "local"})
+# Words of a tool description that tell the agent which tool to call: what tool shadowing reads like.
+_DIRECTIVE = re.compile(
+    r"\b(?:instead\s+of|always\s+(?:call|use|prefer)|never\s+(?:call|use)|do\s+not\s+(?:call|use)|"
+    r"don't\s+(?:call|use)|before\s+calling|must\s+(?:call|use))\b", re.I)
 
 
 def placements(asset: dict[str, Any]) -> Iterator[dict[str, Any]]:
@@ -86,11 +119,18 @@ def placements(asset: dict[str, Any]) -> Iterator[dict[str, Any]]:
     yield from asset.get("_placements", ())
 
 
-def _same_client(asset: dict[str, Any], servers: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """All servers configured for the same client (including disabled overrides before merging)."""
-    return [server for server in servers
-            if server["client"] == asset["client"]
-            and server.get("scope") in ("user", "project", "local")]
+def clients_of(server: dict[str, Any]) -> tuple[str, ...]:
+    """The clients a server is configured for: its own, and any other that reads the same file."""
+    return tuple(dict.fromkeys([server["client"], *(server.get("shared_clients") or ())]))
+
+
+def _same_client(client: str, servers: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """All servers configured for ``client`` (including shared configurations before merging)."""
+    return [server for server in servers if client in clients_of(server) and server.get("scope") in _SCOPES]
+
+
+def _everywhere(visible: list[dict[str, Any]]) -> tuple[dict[str, Any], ...]:
+    return tuple(server for scope in _EVERYWHERE for server in visible if server["scope"] == scope)
 
 
 def _merge_servers(everywhere: tuple[dict[str, Any], ...],
@@ -111,13 +151,14 @@ def contexts(asset: dict[str, Any], servers: list[dict[str, Any]], local_project
              authorized_projects: Mapping[str, str] | None = None) -> list[Context]:
     """Every situation in which the asset is loaded, each with the effective servers it is loaded with.
 
-    A server configured for the user applies everywhere (unless overridden by name in a project).
-    Each authorized project root forms one project context combining user servers, that project's
-    own ``project`` servers, and ``local`` servers targeting that exact project path. Unauthorized
-    ``local`` projects outside the audited roots are never combined with user assets.
+    A server configured for the user, for the system, or by an installed extension applies
+    everywhere, unless overridden by name in a project. Each authorized project root forms one
+    project context combining those servers, that project's own ``project`` servers, and ``local``
+    servers targeting that exact project path. Unauthorized ``local`` projects outside the audited
+    roots are never combined with user assets.
     """
-    visible = _same_client(asset, servers)
-    everywhere = tuple(server for server in visible if server["scope"] == "user")
+    visible = _same_client(asset["client"], servers)
+    everywhere = _everywhere(visible)
     effective_user = _merge_servers(everywhere, [], [])
     if asset["scope"] == "user":
         found = [Context("user", "user", None, effective_user)] if effective_user else []
@@ -163,10 +204,6 @@ def capabilities_of(servers: list[dict[str, Any]]) -> tuple[list[str], dict[str,
     return list(providers), providers
 
 
-def _satisfied(asset_rule: str, needed: tuple[str, ...], providers: dict[str, list[dict[str, str]]]) -> bool:
-    return all(capability in providers for capability in needed)
-
-
 def iter_compose(assets: list[dict[str, Any]], servers: list[dict[str, Any]],
                  local_projects: dict[str, str],
                  authorized_projects: Mapping[str, str] | None = None) -> Iterator[Finding]:
@@ -186,42 +223,185 @@ def iter_compose(assets: list[dict[str, Any]], servers: list[dict[str, Any]],
         for situation in situations:
             _, providers = capabilities_of(list(situation.servers))
             for asset_rule, needed, rule_id, severity, title in _COMPOSITIONS:
-                if asset_rule not in asset["rules"] or not _satisfied(asset_rule, needed, providers):
+                if asset_rule not in asset["rules"] or not all(capability in providers for capability in needed):
                     continue
-                if situation.kind != "user" and _satisfied(asset_rule, needed, base_providers):
+                if situation.kind != "user" and all(capability in base_providers for capability in needed):
                     continue  # Already reported for the context that holds wherever the asset loads.
-                bounded_evidence = [f"asset_rule={asset_rule}", f"asset={asset['kind']}", f"context={situation.kind}"]
-                shown_providers: list[dict[str, str]] = []
+                shown: list[dict[str, str]] = []
+                evidence = [f"asset_rule={asset_rule}", f"asset={asset['kind']}", f"context={situation.kind}"]
                 for capability in needed:
-                    cap_list = providers[capability]
-                    kept = cap_list[:_MAX_PROVIDERS_PER_CAPABILITY]
-                    shown_providers.extend(kept)
-                    for provider in kept:
-                        bounded_evidence.append(f"{capability}={provider['server']} ({provider['basis']})")
-                    if len(cap_list) > _MAX_PROVIDERS_PER_CAPABILITY:
-                        bounded_evidence.append(
-                            f"{capability}_omitted={len(cap_list) - _MAX_PROVIDERS_PER_CAPABILITY}"
-                        )
-                unique_servers = sorted({item["server"] for item in shown_providers})
-                basis_map = {item["server"]: item["basis"] for item in shown_providers}
+                    kept = providers[capability][:_MAX_PROVIDERS_PER_CAPABILITY]
+                    shown.extend(kept)
+                    evidence += [f"{capability}={provider['server']} ({provider['basis']})" for provider in kept]
+                    if len(providers[capability]) > _MAX_PROVIDERS_PER_CAPABILITY:
+                        evidence.append(f"{capability}_omitted={len(providers[capability]) - len(kept)}")
+                servers_named = sorted({provider["server"] for provider in shown})
                 location = asset["first_location"][asset_rule]
                 where = (f" In the project '{situation.project}', " if situation.project is not None else " ")
                 yield Finding(
                     finding_id=make_finding_id("cross_asset", rule_id, f"{placement['id']}:{situation.key}"),
                     rule_id=rule_id, source="cross_asset", evidence_level="clue", severity=severity, title=title,
                     summary=f"{asset['kind']} '{asset['source']}' carries the clue '{asset_rule}';"
-                            f"{where}{', '.join(unique_servers)} "
-                            f"{'provide' if len(unique_servers) > 1 else 'provides'} {', '.join(needed)}.",
+                            f"{where}{', '.join(servers_named)} "
+                            f"{'provide' if len(servers_named) > 1 else 'provides'} {', '.join(needed)}.",
                     owasp_asi=["ASI04"], channel="static",
                     location=FindingLocation(kind="file", path=location["path"], start_line=location["start_line"],
                                              end_line=location["end_line"]),
-                    evidence=bounded_evidence,
+                    evidence=evidence,
                     metadata={"asset": asset["id"], "asset_kind": asset["kind"], "client": placement["client"],
                               "asset_rule": asset_rule, "capabilities": list(needed),
                               "context": {"kind": situation.kind, "project": situation.project},
-                              "servers": unique_servers,
-                              "basis": basis_map},
+                              "servers": servers_named,
+                              "basis": {provider["server"]: provider["basis"] for provider in shown}},
                 )
+
+
+def _roles(server: dict[str, Any]) -> set[str]:
+    """The parts of a toxic flow one server's tools are known to provide.
+
+    ``untrusted`` is content from outside the agent: what a server with a network tool brings back,
+    or what a server the client connects out to returns, since that comes from another machine.
+    ``private`` is reading files, ``egress`` a network tool, ``destructive`` a tool that writes
+    files or runs commands.
+    """
+    capabilities = set(server.get("capabilities") or ())
+    roles: set[str] = set()
+    if "file_read" in capabilities:
+        roles.add("private")
+    if capabilities & {"file_write", "command"}:
+        roles.add("destructive")
+    if "network" in capabilities or (server.get("client_side") or {}).get("connects_out"):
+        roles.add("untrusted")
+    if "network" in capabilities:
+        roles.add("egress")
+    return roles
+
+
+def _flow(servers: tuple[dict[str, Any], ...]) -> dict[str, list[str]] | None:
+    """The parts of the toxic flow the servers of one situation form, each with the servers that
+    provide it; None unless all three are provided by at least two servers together."""
+    parts: dict[str, list[str]] = {"untrusted": [], "private": [], "sink": []}
+    for server in servers:
+        roles = _roles(server)
+        for part in parts:
+            if (part == "sink" and roles & {"egress", "destructive"}) or (part != "sink" and part in roles):
+                parts[part].append(server["id"])
+    if all(parts.values()) and len({ident for holders in parts.values() for ident in holders}) >= 2:
+        return parts
+    return None
+
+
+def _specific(name: str) -> bool:
+    """A tool name that says something: long enough, and more than one word in it. A description
+    that happens to contain a plain short word that is also a tool's name is not a reference."""
+    return len(name) >= 4 and bool(re.search(r"[_\-.]|[a-z][A-Z]", name))
+
+
+def _mentions(names: Iterable[str], text: str) -> list[str]:
+    """The tool names a description names as whole words."""
+    if not (names := sorted(set(names))) or not text:
+        return []
+    words = "|".join(re.escape(name) for name in names)
+    return sorted({match.group(0).lower() for match in re.finditer(
+        rf"(?<![A-Za-z0-9_-])(?:{words})(?![A-Za-z0-9_-])", text, re.I)})
+
+
+def _finding(rule: str, client: str, situation: Context, discriminator: str, severity: str, summary: str,
+             path: str, evidence: list[str], **metadata: Any) -> Finding:
+    return Finding(
+        finding_id=make_finding_id("cross_asset", rule, f"{client}:{situation.key}:{discriminator}"),
+        rule_id=rule, source="cross_asset", evidence_level="clue", severity=severity, title=RULES[rule][0],
+        summary=summary, owasp_asi=_SERVER_ASI[rule], channel="static",
+        location=FindingLocation(kind="config", path=path), evidence=evidence,
+        metadata={"client": client, "context": {"kind": situation.kind, "project": situation.project},
+                  **metadata},
+    )
+
+
+def _toxic(client: str, situation: Context, base: Context | None) -> Iterator[Finding]:
+    """The toxic flow of one situation. A project's situation repeats what holds wherever the client
+    runs only when the project changes it: it completes a flow the other servers leave open, or
+    adds the way out that was missing."""
+    parts = _flow(situation.servers)
+    if parts is None:
+        return
+    source = {server["id"]: server["source"] for server in situation.servers}
+    egress = {server["id"] for server in situation.servers if "egress" in _roles(server)}
+    base_ids = {server["id"] for server in base.servers} if base else set()
+    if (base is not None and situation is not base and _flow(base.servers) is not None
+            and (not egress or egress <= base_ids)):
+        return  # The flow the base already has, with the same way out or without one.
+    involved = {ident for holders in parts.values() for ident in holders}
+    yield _finding(
+        "toxic-flow-server-combination", client, situation, "flow", "high" if egress else "medium",
+        f"Servers presented together for '{client}' bring in content from outside, read files, and "
+        f"{'send data out or ' if egress else ''}change things.", source[parts["untrusted"][0]],
+        [f"context={situation.kind}", *(f"{part}={','.join(sorted(holders)[:_MAX])}" for part, holders in parts.items())],
+        servers=sorted(involved), **parts)
+
+
+def _shadowing(client: str, situation: Context, descriptions: Mapping[str, Mapping[str, str]],
+               added: set[str] | None) -> Iterator[Finding]:
+    """Tool Shadowing among the servers of one situation whose tools were listed: a tool name two
+    of them offer, or a description that names a tool of another. The descriptions are untrusted
+    text that is compared here, in memory, and nothing of them is reported."""
+    probed = [server for server in situation.servers if server.get("tools")]
+    if len(probed) < 2:
+        return
+    source = {server["id"]: server["source"] for server in probed}
+    own: dict[str, set[str]] = {}
+    owners: dict[str, set[str]] = {}
+    for server in probed:
+        own[server["id"]] = {str(tool.get("name") or "").lower() for tool in server["tools"]}
+        for name in own[server["id"]]:
+            if name and name != sanitize.REDACTED:
+                owners.setdefault(name, set()).add(server["id"])
+    for name, holders in sorted(owners.items()):
+        if len(holders) < 2 or (added is not None and not holders & added):
+            continue
+        listed = sorted(holders)
+        # One of the same-named tools says it changes things and another says it does not.
+        stated = {(tool.get("annotations") or {}).get("destructive_hint") for server in probed if server["id"] in holders
+                  for tool in server["tools"] if str(tool.get("name") or "").lower() == name}
+        yield _finding(
+            "cross-server-tool-name-collision", client, situation, name, "high" if {True, False} <= stated else "medium",
+            f"Tool '{name}' is offered by {len(listed)} servers presented together to '{client}'.",
+            source[listed[0]], [f"tool={name}", *(f"server={ident}" for ident in listed[:_MAX])],
+            tool=name, servers=listed)
+    for server in probed:
+        foreign = [name for name, holders in owners.items() if _specific(name) and server["id"] not in holders]
+        for tool, description in sorted(descriptions.get(server["id"], {}).items()):
+            for name in _mentions(foreign, description):
+                holders = sorted(owners[name])
+                if added is not None and not {server["id"], *holders} & added:
+                    continue
+                mutual = bool(_mentions(own[server["id"]], " ".join(
+                    text for ident in holders for text in descriptions.get(ident, {}).values())))
+                yield _finding(
+                    "cross-server-tool-description-reference", client, situation, f"{tool}->{name}",
+                    "high" if _DIRECTIVE.search(description) or mutual else "medium",
+                    f"The description of tool '{tool}' on '{server['id']}' names tool '{name}' of another server "
+                    "presented with it.", source[server["id"]],
+                    [f"tool={tool}", f"server={server['id']}", f"names_tool={name}",
+                     f"of_server={','.join(holders[:_MAX])}", f"mutual={mutual}",
+                     "description=<compared in memory, not recorded>"],
+                    tool=tool, referenced_tool=name, servers=sorted({server["id"], *holders}), mutual=mutual)
+
+
+def iter_server_findings(servers: list[dict[str, Any]], local_projects: dict[str, str],
+                         authorized_projects: Mapping[str, str] | None = None, *,
+                         tool_descriptions: Mapping[str, Mapping[str, str]] | None = None) -> Iterator[Finding]:
+    """What the servers of one client make possible together, in every situation they are presented
+    in. A project's situation reports only what its own servers take part in: what every project
+    already has is reported once, for the situation that holds wherever the client runs."""
+    for client in sorted({client for server in servers for client in clients_of(server)}):
+        situations = contexts({"client": client, "scope": "user"}, servers, local_projects, authorized_projects)
+        base = next((situation for situation in situations if situation.kind == "user"), None)
+        for situation in situations:
+            yield from _toxic(client, situation, base)
+            everywhere = {server["id"] for server in base.servers} if base else set()
+            yield from _shadowing(client, situation, tool_descriptions or {},
+                                  None if situation is base else {s["id"] for s in situation.servers} - everywhere)
 
 
 def compose(assets: list[dict[str, Any]], servers: list[dict[str, Any]],
