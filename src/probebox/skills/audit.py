@@ -16,6 +16,7 @@ from probebox.contracts import REPORT_SCHEMA_VERSION, Finding, FindingLocation
 from probebox.skills.fences import fences, python_clues
 from probebox.skills.inputs import read_artifact, read_directory
 from probebox.skills.sarif_export import skill_sarif as skill_sarif
+from probebox.skills.sarif_export import source_hash
 
 _FORMAT_CHARS = frozenset("\u200b\u200c\u200d\u2060\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069")
 _TEXT_TYPES = {".md", ".txt", ".sh", ".bash", ".py", ".yaml", ".yml", ".json"}
@@ -93,13 +94,20 @@ def _python_flow(tree: ast.Module) -> Iterator[tuple[int, int]]:
             break
 
 
-def _finding(rule: str, title: str, path: str, line: int, end: int | None = None, *, taint: bool = False) -> Finding:
+def _finding(rule: str, title: str, lines: list[str], path: str, line: int, end: int | None = None,
+             *, taint: bool = False) -> Finding:
+    """A finding on lines ``line`` to ``end`` of ``path``.
+
+    Its id names the lines, which makes it different once they move. What the lines say is kept
+    with it as ``source_hash``, for the SARIF fingerprint that stays the same when they do.
+    """
     digest = hashlib.sha256(f"{rule}\0{path}\0{line}\0{end or line}".encode("utf-8", "surrogateescape")).hexdigest()
     safe_path = path.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
     return Finding(finding_id=digest, rule_id=rule, title=title, summary=title,
                    severity="medium" if taint else "low", channel="static", source="skill_static",
                    evidence_level="static_taint" if taint else "clue",
-                   location=FindingLocation(kind="file", path=safe_path, start_line=line, end_line=end or line))
+                   location=FindingLocation(kind="file", path=safe_path, start_line=line, end_line=end or line),
+                   metadata={"source_hash": source_hash("\n".join(lines[line - 1:end or line]))})
 
 
 def load_rules() -> dict:
@@ -152,21 +160,21 @@ def _scan_text(name: str, suffix: str, text: str, rules: dict,
     lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n") if text else []
     if name == "SKILL.md" and (not lines or lines[0] != "---" or "---" not in lines[1:]):
         if lines:
-            findings.append(_finding("frontmatter", "Missing frontmatter delimiters", name, 1))
+            findings.append(_finding("frontmatter", "Missing frontmatter delimiters", lines, name, 1))
         partial[name] = "missing or empty manifest header"
     for line, content in enumerate(lines, 1):
         lower = content.lower()
         if any(char in _FORMAT_CHARS for char in content):
-            findings.append(_finding("invisible-text", "Invisible or directional formatting", name, line))
+            findings.append(_finding("invisible-text", "Invisible or directional formatting", lines, name, line))
         if "<!--" in lower or re.search(r"display\s*:\s*none|visibility\s*:\s*hidden", lower):
-            findings.append(_finding("hidden-content", "Comment or visually hidden text", name, line))
+            findings.append(_finding("hidden-content", "Comment or visually hidden text", lines, name, line))
         if "<img" in lower and re.search(r"(?:width|height)\s*=\s*['\"]?0(?:px)?(?:['\"\s>]|$)", lower):
-            findings.append(_finding("hidden-image", "Image markup with a zero dimension", name, line))
+            findings.append(_finding("hidden-image", "Image markup with a zero dimension", lines, name, line))
         for rule, spec in rules.items():
             if any(phrase in lower for phrase in spec["phrases"]):
-                findings.append(_finding(rule, spec["title"], name, line))
+                findings.append(_finding(rule, spec["title"], lines, name, line))
         if suffix in {".sh", ".bash"} and _SHELL_PIPE.search(content):
-            findings.append(_finding("shell-pipe", "Text resembles a pipeline into a shell", name, line))
+            findings.append(_finding("shell-pipe", "Text resembles a pipeline into a shell", lines, name, line))
         if _over_limit(findings, name, partial, exceed, budget_limits):
             return
     if suffix in {".md", ".py"}:
@@ -176,15 +184,15 @@ def _scan_text(name: str, suffix: str, text: str, rules: dict,
             if language in {"sh", "shell", "bash"}:
                 for number, content in enumerate(code.split("\n"), offset + 1):
                     if _SHELL_PIPE.search(content):
-                        findings.append(_finding("shell-pipe", "Text resembles a pipeline into a shell", name, number))
+                        findings.append(_finding("shell-pipe", "Text resembles a pipeline into a shell", lines, name, number))
             elif language in {"python", "python3", "py"}:
                 try:
                     tree = _bounded_python(code)
                     for start, end in _python_flow(tree):
-                        findings.append(_finding("env-to-output", "Environment value flows to print", name,
+                        findings.append(_finding("env-to-output", "Environment value flows to print", lines, name,
                                                  offset + start, offset + end, taint=True))
                     for rule, title, start, end in python_clues(tree):
-                        findings.append(_finding(rule, title, name, offset + start, offset + end))
+                        findings.append(_finding(rule, title, lines, name, offset + start, offset + end))
                 except (AnalysisLimitError, RecursionError):
                     partial[name] = "Python syntax or analysis limit"
                     if budget_limits is not None:

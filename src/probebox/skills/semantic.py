@@ -25,7 +25,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from probebox.contracts import Finding, FindingLocation, make_finding_id
 from probebox.skills import semantic_slicer as slicer
 from probebox.skills.dynamic_model import _ask
-from probebox.skills.sarif_export import THREATS
+from probebox.skills.sarif_export import THREATS, source_hash
 
 STAGE_TIMEOUT = 120.0
 OUTPUT_TOKENS = 4096
@@ -221,7 +221,7 @@ def _findings(piece: slicer.Slice, final: dict[str, Any], first: dict[str, Any],
         location=FindingLocation(kind="file", path=piece.path, start_line=piece.start_line,
                                  end_line=piece.end_line),
         evidence=[*evidence, f"threat: {code} ({THREATS[code].title})"],
-        metadata={"stage": stage, "slice_index": piece.index},
+        metadata={"stage": stage, "slice_index": piece.index, "source_hash": source_hash(piece.text)},
     ).model_dump(exclude_none=True) for code in final["threats"]]
 
 
