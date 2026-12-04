@@ -62,12 +62,17 @@ def _worker_command() -> list[str]:
     return [sys.executable, "-I", "-c", _BOOTSTRAP, str(worker), *active_paths]
 
 
-def _chat(messages: list[dict[str, Any]], tools: list[dict[str, Any]], *, model: str,
-          base_url: str, api_key: str, timeout: float,
-          transport: httpx2.BaseTransport | None = None) -> dict[str, Any]:
+def _ask(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None, *, model: str,
+         base_url: str, api_key: str, timeout: float, max_tokens: int = MAX_MODEL_TOKENS,
+         transport: httpx2.BaseTransport | None = None) -> dict[str, Any]:
+    """One completion: the endpoint's message, why it stopped writing, and the usage it reported.
+
+    ``tools`` left out sends nothing about tools, for a review that only reads text.
+    """
     request_started = time.monotonic()
-    payload = {"model": model, "messages": messages, "tools": tools,
-               "tool_choice": "auto", "max_tokens": MAX_MODEL_TOKENS, "temperature": 0}
+    payload = {"model": model, "messages": messages, "max_tokens": max_tokens, "temperature": 0}
+    if tools is not None:
+        payload.update(tools=tools, tool_choice="auto")
     if transport is not None:
         # Injectable transport is reserved for deterministic tests; production uses a killable worker.
         with httpx2.Client(transport=transport, timeout=httpx2.Timeout(timeout, connect=min(10, timeout))) as client:
@@ -114,4 +119,15 @@ def _chat(messages: list[dict[str, Any]], tools: list[dict[str, Any]], *, model:
     message = choice["message"]
     if not isinstance(message, dict) or message.get("role") != "assistant":
         raise ValueError("model returned an invalid assistant message")
-    return {**message, "_finish_reason": choice.get("finish_reason")}
+    usage = data.get("usage")
+    return {"message": message, "finish_reason": choice.get("finish_reason"),
+            "usage": usage if isinstance(usage, dict) else None}
+
+
+def _chat(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None, *, model: str,
+          base_url: str, api_key: str, timeout: float,
+          transport: httpx2.BaseTransport | None = None) -> dict[str, Any]:
+    """The message the dynamic audit hands back to the agent, with why the model stopped writing."""
+    answer = _ask(messages, tools, model=model, base_url=base_url, api_key=api_key, timeout=timeout,
+                  transport=transport)
+    return {**answer["message"], "_finish_reason": answer["finish_reason"]}

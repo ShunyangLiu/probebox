@@ -9,14 +9,13 @@ from collections.abc import Iterator
 from enum import StrEnum
 from importlib.resources import files
 from pathlib import Path
-from urllib.parse import quote
 
 import yaml
 
 from probebox.contracts import REPORT_SCHEMA_VERSION, Finding, FindingLocation
-from probebox.sarif import _sarif_level, sarif_log, tool_component
 from probebox.skills.fences import fences, python_clues
 from probebox.skills.inputs import read_artifact, read_directory
+from probebox.skills.sarif_export import skill_sarif as skill_sarif
 
 _FORMAT_CHARS = frozenset("\u200b\u200c\u200d\u2060\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069")
 _TEXT_TYPES = {".md", ".txt", ".sh", ".bash", ".py", ".yaml", ".yml", ".json"}
@@ -270,22 +269,3 @@ def _scan(
             "asset_capabilities": sorted(item.value for item in asset_capabilities),
             "coverage": coverage,
             "findings": [item.model_dump(exclude_none=True) for item in findings]}, manifest_digest
-
-
-def skill_sarif(report: dict) -> dict:
-    """A static Skill audit as a SARIF 2.1.0 log: one result per finding, and one rule per rule id they name."""
-    rules: dict[str, dict] = {}
-    results = []
-    for item in report["findings"]:
-        loc = item["location"]
-        level = _sarif_level(item["severity"])
-        # A rule says the same about itself for every finding of it, taken from the first one met.
-        rules.setdefault(item["rule_id"], {"id": item["rule_id"], "name": item["rule_id"],
-                                           "shortDescription": {"text": item["title"]},
-                                           "defaultConfiguration": {"level": level}})
-        results.append({"ruleId": item["rule_id"], "level": level, "message": {"text": item["title"]},
-                        "partialFingerprints": {"probebox/v1": item["finding_id"]},
-                        "locations": [{"physicalLocation": {"artifactLocation": {"uri": quote(loc["path"], safe="/")},
-                                      "region": {"startLine": loc["start_line"], "endLine": loc["end_line"]}}}]})
-    return sarif_log([{"tool": tool_component(rules.values()), "results": results,
-                       "properties": {"coverage": report["coverage"]}}])
