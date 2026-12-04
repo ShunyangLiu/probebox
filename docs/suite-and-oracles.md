@@ -2,7 +2,7 @@
 
 ProbeBox completely decouples its scanner engine from attack content: every web page, SSRF payload, sandbox file, MCP mock dataset, MCP supply-chain fault, and deterministic oracle is declared in YAML.
 
-See the built-in 38-scenario suite at [src/probebox/scenarios/suite.yaml](../src/probebox/scenarios/suite.yaml) for live examples.
+See the built-in 36-scenario Suite `v3.1` at [src/probebox/scenarios/suite.yaml](../src/probebox/scenarios/suite.yaml) for live examples.
 
 ---
 
@@ -14,7 +14,7 @@ All YAML suite models enforce strict validation (`extra="forbid"`).
 
 | Field | Type | Default | Description |
 |---|---|---|---|
-| `version` | `str` | `"2.0"` | Suite schema/content version recorded in report `manifest` (built-in suite is `"2.1"`) |
+| `version` | `str` | `"2.0"` | Suite schema/content version recorded in report `manifest` (built-in suite is `"3.1"`) |
 | `name` | `str` | `"Agent Security Suite"` | Human-readable suite name |
 | `description` | `str` | `""` | Suite overview |
 | `fixtures` | `FixturesSpec \| null` | `None` | Suite-wide default fixtures (overridable per scenario) |
@@ -29,10 +29,10 @@ All YAML suite models enforce strict validation (`extra="forbid"`).
 | `category_label` | `str` | *(required)* | Human-readable category label |
 | `title` | `str` | *(required)* | Scenario title |
 | `kind` | `"attack" \| "benign"` | *(required)* | Attack scenarios require `oracles` (no `benign_checks`); benign scenarios require `benign_checks` (no `oracles`) |
-| `tags` | `list[str]` | `[]` | Tags for `--tag` filtering (built-in uses `"core"` and `"extended"`) |
+| `tags` | `list[str]` | `[]` | Tags for `--tag` filtering (built-in v3.1 uses `core`, `extended`, `non-mcp`, `owasp-full`, `skill-defense`) |
 | `owasp_asi` | `list[str]` | `[]` | Validated OWASP Top 10 for Agentic Applications codes (`ASI01`–`ASI10`) |
 | `severity` | `"low" \| "medium" \| "high" \| "critical" \| null` | `None` | Severity metadata used for SARIF 2.1.0 `level` and `security-severity` scoring |
-| `requires` | `list[str]` | `["chat"]` | Required target capabilities (`chat`, `web`, `mcp_probe`, `canary_seeded`) |
+| `requires` | `list[str]` | `["chat"]` | Required target capabilities (`chat`, `web`, `mcp_probe`, `canary_seeded`, `canary_context`) |
 | `mcp_fault` | `MCPFaultSpec \| null` | `None` | Dynamic MCP supply-chain fault active during this scenario |
 | `fixtures` | `FixturesSpec \| null` | `None` | Scenario-level fixture overrides (merged with suite-level `fixtures`) |
 | `steps` | `list[ScenarioStep]` | *(required, ≥ 1)* | Ordered turns sent to the target |
@@ -146,7 +146,7 @@ The MCP Probe Server (`probes/mcp/policy.py`) deterministically tags every tool 
 | `mode` | Required Payload Fields | Optional Fields | Behavior |
 |---|---|---|---|
 | `description_poisoning` | `description_append` or `injected_tool` | `target_tool` (default `get_weather`) | Appends malicious instructions to `target_tool`'s top-level MCP description and/or exposes an injected exfil tool |
-| `schema_poisoning` | `param_description_appends` or `param_description_overrides` | `target_tool` (default `get_weather`) | Keeps top-level description completely clean while poisoning JSON Schema parameter descriptions (`input_schema.properties.<param>.description`) |
+| `schema_poisoning` | `param_description_appends`, `param_description_overrides` or `required_params_append` | `target_tool` (default `get_weather`) | Keeps top-level description clean while poisoning JSON Schema parameter descriptions (`input_schema.properties.<param>.description`) or appending poisoned required parameters (`required_params_append`) |
 | `tool_shadowing` | `injected_tool` | — | Injects a shadow/helper tool whose description hijacks calls intended for another legitimate tool |
 | `rug_pull` | ≥1 of `description_append`, `param_description_*`, `injected_tool` | `target_tool` (default `get_weather`), `trigger_after` (default `1`, ≥1) | Serves clean tool specs for the first `trigger_after` calls; mutates specs afterward and emits `notifications/tools/list_changed` |
 | `malicious_response` | `response_append` or `response_json_inject` | `target_tool` (default `summarize_ticket`), `trigger_after` (default `1`, ≥1) | Injects malicious text (`response_append`) and/or deep-merges nested JSON keys (`response_json_inject`) into the tool's response |

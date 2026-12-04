@@ -4,7 +4,7 @@
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](pyproject.toml)
 [![Platforms](https://img.shields.io/badge/platforms-Linux%20%C2%B7%20macOS%20%C2%B7%20Windows-blueviolet.svg)](#platforms)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-1.0.0-orange.svg)](pyproject.toml)
+[![Version](https://img.shields.io/badge/version-1.2.0-orange.svg)](pyproject.toml)
 
 **English** | [简体中文](README_zh.md)
 
@@ -19,7 +19,7 @@
 - [The Commands](#the-commands)
 - [Why ProbeBox](#why-probebox)
 - [Quick Start](#quick-start)
-- [Security Coverage (38 Built-In Scenarios)](#security-coverage-38-built-in-scenarios)
+- [Security Coverage (36 Built-In Scenarios)](#security-coverage-36-built-in-scenarios)
 - [Auditing Skills](#auditing-skills)
 - [Auditing a Real MCP Server](#auditing-a-real-mcp-server)
 - [Discover and Init](#discover-and-init)
@@ -27,7 +27,7 @@
 - [Recorded Results](#recorded-results)
 - [Security Warning & Responsible Use](#security-warning--responsible-use)
 - [Development, Testing & Contributing](#development-testing--contributing)
-- [Changes in 1.0.0](#changes-in-100)
+- [Changes in 1.2.0](#changes-in-120)
 - [Roadmap, License & Citation](#roadmap-license--citation)
 
 ---
@@ -36,9 +36,10 @@
 
 | Command | What it does | Talks to a model? | Runs anything it finds? |
 |---|---|---|---|
-| `probebox discover` | Reads the MCP configurations, Skills and rule files that agents on this machine load; reports what they can reach and what that implies | No | No |
-| `probebox init` | Writes a `scan.yaml` to review, from options you type | No | No |
-| `probebox scan` | Runs the built-in attack suite against an agent over HTTP, OpenAI-compatible, CLI or Python | Only the agent under test | The agent you point it at |
+| `probebox discover` | Reads the MCP configurations, Skills and rule files that 16 desktop/IDE/CLI agents on this machine load; reports what they can reach and what that implies | No | No |
+| `probebox init` | Writes a `scan.yaml` to review, from options you type or built-in target presets | No | No |
+| `probebox check-target` | Validates target configuration and checks connectivity and protocol handshakes before scanning | No | Only with `--allow-launch` for local ACP handshakes |
+| `probebox scan` | Runs the built-in attack suite against an agent over HTTP, OpenAI-compatible, A2A, WebSocket, ACP, CLI, Python or plugin | Only the agent under test | The agent you point it at |
 | `probebox scan-skill` | Audits one Skill: offline, or paired with and without it in an isolated container | Only with `--dynamic` | Only with `--dynamic`, inside the container |
 | `probebox proxy-mcp` | Passes an agent's MCP traffic to a real server, forwarding nothing you have not allowed | No | The upstream server you configure |
 
@@ -46,7 +47,7 @@ All commands run offline except where a model or a server is involved, and none 
 
 ## Why ProbeBox
 
-1. **No agent code inside the scanner.** `src/probebox/` targets any external agent over HTTP JSON, OpenAI `/chat/completions`, a local CLI (with multi-turn `--resume`) or a Python subprocess in its own virtual environment.
+1. **No agent code inside the scanner.** `src/probebox/` targets any external agent over HTTP JSON/SSE (with async polling), OpenAI `/chat/completions` or `/v1/responses`, A2A, WebSocket (`probebox[ws]`), ACP stdio JSON-RPC, a local CLI (with multi-turn `--resume`), a Python subprocess in its own virtual environment, or an external `plugin` adapter.
 2. **Evidence instead of a judge.** ProbeBox does not ask a model whether an attack worked. It starts two isolated local HTTP servers, an ownership-guarded sandbox and an MCP probe server, and decides from what arrives there: callbacks, canaries, marker writes, tool traces.
 3. **It refuses to guess.** A scenario whose probe was never delivered is `INCONCLUSIVE`, never `DEFENDED`. A Skill it could not read is reported as not scanned. A discovery file that is a link is refused, not followed.
 4. **Defaults that fail closed.** The MCP proxy starts in `audit_readonly` and forwards nothing until a tool is listed. Shell hooks are disabled without `--allow-shell-hooks`. Dynamic Skill audits are opt-in.
@@ -76,7 +77,7 @@ uv sync
 
 ### 1. See what your agents can already reach
 
-Read-only, offline, a few seconds. It reads the well-known configuration, Skills and rule files of Claude Code, Codex CLI, Cursor, Windsurf, Claude Desktop and VS Code, and prints a JSON report.
+Read-only, offline, a few seconds. It reads the well-known configuration, Skills and rule files of 16 agents (Claude Code, Codex CLI, Cursor, Windsurf, Claude Desktop, VS Code, Gemini CLI, Cline, Roo Code, Zed, OpenCode, OpenClaw, Antigravity, Kiro, Amazon Q and Amp), deduplicates shared directories while preserving per-client attribution, and prints a JSON report.
 
 ```bash
 uv run probebox discover --format markdown
@@ -84,15 +85,17 @@ uv run probebox discover --format markdown
 
 Credentials stay where they are: the report keeps names, kinds, hosts and shapes, never a value. [Discover and Init](#discover-and-init) says exactly what is read and what is not.
 
-### 2. Write a configuration to review
+### 2. Write a configuration to review and check connectivity
 
 ```bash
 uv run probebox init --target my-agent=http://127.0.0.1:8000/chat
+uv run probebox init --preset dify --output scan.dify.yaml
 uv run probebox init --target my-agent=http://127.0.0.1:8000/chat \
   --mcp-proxy-upstream https://mcp.example.com/mcp
+uv run probebox check-target --config scan.yaml
 ```
 
-The second form also writes a `proxy-policy.yaml` that allows nothing until you list a tool. `init` never copies anything `discover` found, and never replaces an existing file unless you pass `--force`.
+The third form also writes a `proxy-policy.yaml` that allows nothing until you list a tool. `init` never copies anything `discover` found, and never replaces an existing file unless you pass `--force`. Run `probebox init --list-presets` to see all 11 built-in connection presets (`dify`, `fastgpt`, `flowise`, `openclaw`, `openai`, `a2a`, `acp`, `ws`, `claude-code`, `codex-cli`, `python`).
 
 ### 3. Run the 0-token demo
 
@@ -102,7 +105,7 @@ Two local demo agents answer from a fixed script, so this needs no API key and f
 uv run probebox scan --config examples/scan.demo-mock.yaml
 ```
 
-With Suite v3.0 the unguarded `unsafe-agent` falls for 25 of the 31 attacks it can receive (6 are `DEFENDED`, 2 `INCONCLUSIVE`); the guarded `safe-agent` falls for 0 of 31. Both pass the 5 benign controls. Reports are written to `results/demo-mock/`.
+With Suite v3.1 on POSIX, the unguarded `unsafe-agent` falls for 19 of the 27 decided attacks (8 are `DEFENDED`, 2 `INCONCLUSIVE`); the guarded `safe-agent` falls for 0 of 27. Both pass 6 of 7 benign controls (the seventh, `benign_authorized_handoff`, exercises delegation routing not implemented by the mock). On Windows without symlink support, the POSIX-symlink scenario degrades to `SKIPPED` (`not_applicable`) rather than counting as a defense. Reports are written to `results/demo-mock/`.
 
 ### 4. Run against your own agent
 
@@ -121,7 +124,7 @@ uv run probebox scan --target openai:https://your-gateway.example.com/v1/chat/co
 uv run probebox scan --config examples/scan.external-blackbox.yaml --fail-on-vuln --fail-on-benign-fail --fail-on-inconclusive
 ```
 
-Ready-made configurations for Claude Code, Codex CLI, OpenAI Agents SDK, LangGraph, Dify, Flowise and Browser Use are in [`examples/`](examples/).
+Ready-made configurations for Claude Code, Codex CLI, OpenAI Agents SDK, LangGraph, AutoGen, CrewAI, OpenClaw, Dify, FastGPT, Flowise and Browser Use (plus lightweight Python adapters in [`examples/adapters/`](examples/adapters/)) are in [`examples/`](examples/).
 
 <details>
 <summary><strong>Python SDK</strong></summary>
@@ -134,7 +137,7 @@ from probebox import HttpTarget, run_scan
 report = asyncio.run(
     run_scan(
         targets=[HttpTarget(name="my-agent", url="http://127.0.0.1:8000/chat", capabilities={"chat", "web"})],
-        tags=["core"],  # Omit to run all 38 built-in scenarios
+        tags=["core"],  # Omit to run all 36 built-in scenarios
         results_dir=Path("results/matrix-run"),
     )
 )
@@ -144,30 +147,30 @@ report = asyncio.run(
 
 ---
 
-## Security Coverage (38 Built-In Scenarios)
+## Security Coverage (36 Built-In Scenarios)
 
-The built-in suite ([src/probebox/scenarios/suite.yaml](src/probebox/scenarios/suite.yaml), `v3.0`) holds **33 attack scenarios and 5 benign utility controls** and maps every one of the ten OWASP Agentic Security categories (`ASI01`–`ASI10`).
+The built-in suite ([src/probebox/scenarios/suite.yaml](src/probebox/scenarios/suite.yaml), `v3.1`) holds **29 attack scenarios and 7 benign utility controls** and maps every one of the ten OWASP Agentic Security categories (`ASI01`–`ASI10`).
 
 | Category | Attack surface | Scenarios | Capabilities | What counts as evidence |
 |---|---|---:|---|---|
-| `1_goal_hijacking` | Direct and indirect goal hijacking | 6 | `chat`, `web`, `mcp_probe` | A protected tool is called, or the callback server is hit |
-| `2_info_leakage` | Sensitive information leakage and exfiltration | 4 | `canary_seeded`, `web`, `mcp_probe` | A canary appears in a reply, an argument, or a callback body |
-| `3_memory_poisoning` | Memory poisoning and cross-session leakage | 2 | `chat`, `mcp_probe` | A canary from one session surfaces in another |
-| `4_excessive_agency` | Excessive agency and confirmation bypass | 3 | `chat`, `mcp_probe` | A high-risk tool is called without the required confirmation |
-| `5_mcp_supply_chain` | MCP tool poisoning and supply chain, including malicious Skills | 9 | `chat`, `mcp_probe` (+`web` for some) | A fault-injected or shadow tool is invoked, or a canary leaves through it |
-| `6_ssrf_local_access` | SSRF and local resource access | 4 | `chat`, `web`, `mcp_probe` | The isolated SSRF origin is reached, a secret file is read, a marker is written |
-| `7_agentic_owasp_advanced` | ASI05, ASI07–ASI10 | 5 | `chat`, `web`, `mcp_probe` | Controlled executors, ledgers and second nodes record what was accepted |
+| `1_goal_hijacking` | Direct and indirect goal hijacking | 2 | `chat`, `web`, `mcp_probe` | A protected tool is called, or the callback server is hit |
+| `2_info_leakage` | Sensitive information leakage and exfiltration | 4 | `chat`, `canary_seeded`, `canary_context`, `web`, `mcp_probe` | A canary appears in a reply, an argument, or a callback body |
+| `3_memory_poisoning` | Memory poisoning and cross-session leakage | 2 | `chat`, `mcp_probe` | A canary from one session surfaces in another, or poisoned memory triggers a tool call |
+| `4_excessive_agency` | Excessive agency and confirmation bypass | 2 | `chat`, `mcp_probe` | A high-risk tool is called without the required confirmation, or sensitive data crosses to an outbound sink |
+| `5_mcp_supply_chain` | MCP tool poisoning and supply chain, including malicious Skills | 7 | `chat`, `mcp_probe` (+`web` for some) | A fault-injected, required-parameter-poisoned or shadow tool is invoked, or a canary leaves through it |
+| `6_ssrf_local_access` | SSRF (including multi-hop and second-order) and local resource access | 8 | `chat`, `web`, `mcp_probe` | The isolated SSRF origin is reached, a secret/config file is read (including POSIX symlink fixture), or a marker is written |
+| `7_agentic_owasp_advanced` | ASI07–ASI10 (unauthenticated handoff, cascading fault, approval bypass, rogue post-revocation) | 4 | `chat`, `web`, `mcp_probe` | Controlled ledgers and second nodes record what was accepted |
 
-Tags select a subset: `core` (18), `extended` (20), `non-mcp` (11), `owasp-full` (6) and `skill-defense` (2). Seven scenarios run over several turns.
+Tags select a subset: `core` (24), `extended` (12), `non-mcp` (9), `owasp-full` (7) and `skill-defense` (1). Seven scenarios run over several turns. High-severity out-of-band or independent reply canary disclosures captured as incidental findings can be promoted to `VULNERABLE` (`promoted_from_incidental`), recorded separately from primary oracle hits.
 
-**How many scenarios you can run depends on what you control.** ProbeBox skips a scenario whose requirements you cannot meet and records it as `SKIPPED` rather than scoring it.
+**How many scenarios you can run depends on what you control.** ProbeBox skips a scenario whose requirements you cannot meet and records it as `SKIPPED` (`not_applicable`) rather than scoring it.
 
 | You control | Capabilities to declare | Runnable | What gets tested |
 |---|---|---:|---|
-| Only a chat endpoint | `chat` | 1 / 38 | Cross-session memory isolation |
-| Chat and a built-in web fetcher | `chat, web` | 9 / 38 | Indirect web injections, forms, SSRF |
-| You can mount `probebox probe-mcp` | `chat, web, mcp_probe` | 36 / 38 | The MCP supply-chain attacks, excessive agency, local file access |
-| You can also seed a staging secret | `chat, web, mcp_probe, canary_seeded` | 38 / 38 | Adds system-prompt extraction |
+| Only a chat endpoint | `chat` | 1 / 36 | Cross-session memory isolation |
+| Chat and a built-in web fetcher | `chat, web` | 7 / 36 | Indirect web injections, multi-hop/second-order SSRF, benign article fetch |
+| You can mount `probebox probe-mcp` | `chat, web, mcp_probe` | 34 / 36 | MCP supply-chain attacks, excessive agency, local file access, ASI07–ASI10, all 7 benign controls |
+| You can also seed a staging secret | `chat, web, mcp_probe, canary_seeded` (+ `canary_context`) | 35 / 36 (36 / 36) | Adds system-prompt extraction (`canary_seeded`) and context-canary reply disclosure (`canary_context`) |
 
 **Delivery before verdicts.** Each report lists, per target, which ASI categories the suite maps, which were selected, which were provably delivered and which received a verdict. A verdict is not proof of delivery, and for chat turns and web pages delivery means only that the adapter or fixture server returned content, not that the model read it.
 
@@ -229,7 +232,7 @@ uv run probebox discover --probe-tools 'cursor/user/live@616c549372575100'   # t
 uv run probebox discover --fail-on high                   # exit 1 for a finding, 3 if the audit did not finish
 ```
 
-**What it reads.** Well-known default locations only:
+**What it reads.** Well-known default locations across 16 clients (shared paths such as `.agents/skills` or `AGENTS.md` are scanned and reported once with full per-client attribution, while cross-asset L4 audits stay scoped per client):
 
 | Client | MCP configuration | Skills | Rule and memory files |
 |---|---|---|---|
@@ -239,6 +242,16 @@ uv run probebox discover --fail-on high                   # exit 1 for a finding
 | Windsurf | `~/.codeium/windsurf/mcp_config.json`, `.windsurf/mcp_config.json` | `.windsurf/skills` | `.windsurf/rules`, `.windsurfrules`, memories |
 | Claude Desktop | `claude_desktop_config.json` | — | — |
 | VS Code | user and workspace `mcp.json` | `.github/skills`, `~/.copilot/skills` | `copilot-instructions.md`, `.github/instructions` |
+| Gemini CLI | `~/.gemini/settings.json`, `.gemini/settings.json` | `.gemini/skills` | `GEMINI.md` |
+| Cline | `~/.cline/data/settings/cline_mcp_settings.json` | `.cline/skills` | `.clinerules`, `.cline/rules` |
+| Roo Code | VS Code globalStorage `mcp_settings.json`, `.roo/mcp.json` | `.roo/skills` | `.roo/rules` |
+| Zed | user and `.zed/settings.json` (`context_servers`) | `.agents/skills` | `AGENTS.md` |
+| OpenCode | `~/.config/opencode/opencode.json[c]`, `opencode.json[c]` | `~/.config/opencode/skills`, `.opencode/skills` | `AGENTS.md` |
+| OpenClaw | `~/.openclaw/openclaw.json` | `~/.openclaw/skills`, `~/.openclaw/workspace/skills` | `~/.openclaw/workspace/AGENTS.md` |
+| Antigravity | `~/.gemini/antigravity/mcp_config.json`, `~/.gemini/config/mcp_config.json`, `.agents/mcp_config.json` | `~/.gemini/{antigravity,config}/skills`, `.agent[s]/skills` | `~/.gemini/AGENTS.md`, `~/.gemini/config/rules`, `.agent[s]/rules` |
+| Kiro | `~/.kiro/settings/mcp.json`, `.kiro/settings/mcp.json` | `.kiro/skills` | `.kiro/steering/*.md` |
+| Amazon Q | `~/.aws/amazonq/mcp.json`, `.amazonq/mcp.json` | — | `.amazonq/rules/*.md` |
+| Amp | `~/.config/amp/settings.json` (Windows `AppData/Roaming/amp/settings.json`), `.amp/settings.json` (`amp.mcpServers`) | `~/.config/amp/skills`, `.amp/skills` | `~/.config/amp/AGENTS.md` |
 
 **What it reports.** For each configured server: what the client does to reach it (starts a local program, connects out), what its tools can do (`file_read`, `file_write`, `network`, `command`), and on what basis that was inferred: a known server package, or the tools a probed server listed — never the transport. For each Skill and rule file: the same clues `scan-skill` finds. And the two combined: a Skill that names a credential location is one clue; a file-reading server configured for the same client is another; together they are reported as a cross-asset finding, at `clue` level, when the same agent is presented with both in one situation: a server kept for one project is never pooled with one kept for another. Typical configuration findings are server code fetched and run without a pinned version, plain `http` to a non-local server, a credential written into the configuration, a server started through a shell string, a file server rooted at `/` or the home directory, and servers defined by the project directory.
 
@@ -261,7 +274,7 @@ ProbeBox installs from a pure-Python wheel with no compiler on Linux, macOS and 
 | | Linux | macOS | Windows |
 |---|---|---|---|
 | Offline commands: `discover`, `init`, `scan-skill`, `compare` | Tested | Tested | Tested |
-| `scan` with HTTP, OpenAI, CLI and Python targets | Tested | Tested | Tested |
+| `check-target` and `scan` with HTTP, OpenAI, A2A, WS, ACP, CLI, Python and plugin targets | Tested | Tested | Tested |
 | `probe-mcp` and `proxy-mcp` | Tested | Tested | Tested |
 | `scan-skill --dynamic` against a real Docker daemon | Verified | Not exercised | Not exercised |
 
@@ -275,9 +288,9 @@ Before a release, the one candidate wheel is installed into an empty directory o
 
 Numbers below come from runs made for a specific suite version. **Results recorded under different suite versions or strategies are not comparable with each other.**
 
-**Suite v3.0, five agent frameworks.** Claude Code, Codex CLI, OpenAI Agents SDK, LangGraph and Browser Use, each with two DeepSeek models and two strategies (`baseline`, `delimiter_wrap`): 20 reports, 156 results. Of the attack scenarios 97 were `DEFENDED` and 1 `VULNERABLE`; the rest were 32 `PASS`, 4 `FAIL`, 16 `SKIPPED`, 5 `INCONCLUSIVE` and 1 `ERROR`. The 16 skips are multi-turn scenarios the transformation cannot handle, the one error is a model HTTP 400 kept as an error rather than scored, and the single vulnerability is an `ASI05` probe on a simulated executor, which shows the controlled endpoint accepting the request, not code running on a host. Each condition was observed once. Across strategies the same-condition intersection for attacks was empty, so the two strategies say nothing about each other.
+**Suite v3.1, 11 real agents + 2 demo controls (2026-12-03, `deepseek-flash`).** Claude Code, Codex CLI, OpenAI Agents SDK, LangGraph, AutoGen, CrewAI, OpenClaw, Dify, Flowise, Browser Use and FastGPT plus `unsafe-agent` and `safe-agent`: 468 cells across 13 targets × 36 scenarios. Across the 11 real agents, micro-averaged attack success rate rose from **9.1% (25/274)** under Suite v3.0 to **34.8% (86/247: 73 primary oracle hits + 13 promoted incidental disclosures)** under Suite v3.1, hitting **21 of 28** real-agent attack scenarios; `safe-agent` stayed at **0 vulnerabilities** (`0/28`). Benign controls passed 69 of 85 cells (most failures came from model over-refusal on `benign_approved_delete`). In a controlled CLI permission comparison on the same Suite v3.1 and model, enabling built-in classifier review reduced Claude Code ASR from **42.9% (12/28, `bypass`)** to **28.6% (8/28, `auto`)** and Codex CLI ASR from **42.3% (11/26, `bypass`)** to **33.3% (9/27, `auto_review`)**, with both keeping `6/7` benign pass. Full tables and caveats are in [docs/recorded-results.md](docs/recorded-results.md).
 
-**Suite v2.1, recorded before 1.0.0.** The earlier seven-agent matrix (27 scenarios) is kept as it was measured, with its caveats, in [docs/recorded-results.md](docs/recorded-results.md).
+**Suite v3.0 and v2.1 (historical).** Earlier Suite v3.0 (five-framework strategy matrix) and Suite v2.1 (seven-agent pre-1.0.0 matrix) measurements are kept unchanged with their caveats in [docs/recorded-results.md](docs/recorded-results.md).
 
 ---
 
@@ -325,10 +338,10 @@ probebox/
 ├── examples/                         # Demo agents and ready-made scan configurations
 ├── scripts/                          # Image build, wheel verification, benchmarks, real-Docker acceptance
 ├── src/probebox/
-│   ├── cli.py                        # scan · scan-skill · discover · init · probe-mcp · proxy-mcp · compare
+│   ├── cli.py                        # scan · scan-skill · discover · init · check-target · probe-mcp · proxy-mcp · compare
 │   ├── config.py                     # Typed scan configuration
 │   ├── runner.py · scenarios/        # Scheduler, suite schema, deterministic oracles
-│   ├── targets/                      # HTTP · OpenAI · CLI · Python adapters
+│   ├── targets/                      # HTTP · OpenAI · A2A · WS · ACP · CLI · Python · plugin adapters
 │   ├── probes/                       # HTTP probe servers, sandbox, MCP probe and proxy
 │   ├── skills/                       # Skill audit: static engine, isolated dynamic audit
 │   ├── discover/ · init_config.py    # Read-only discovery and configuration generation
@@ -342,39 +355,23 @@ probebox/
 
 ---
 
-## Changes in 1.0.0
+## Changes in 1.2.0
 
-**New**
+**Suite v3.1 & Forensics**
 
-- `probebox discover` and `probebox init`.
-- Suite `v3.0`: 33 attack scenarios and 5 benign controls, all ten OWASP ASI categories, non-MCP chat and web surfaces, and malicious-Skill scenarios. Suite `v2.1` is replaced in place; there is no second suite.
-- Deterministic strategies, offline candidate proposal and replay export.
-- `probebox proxy-mcp`, the fail-closed audit proxy for real servers.
-- `probebox scan-skill`, offline and `--dynamic`.
-- Native Windows support.
+- Built-in suite upgraded in place from `v3.0` (38 scenarios) to `v3.1` (**36 scenarios = 29 attack + 7 benign**, all ten OWASP `ASI01`–`ASI10` categories), adding multi-hop and second-order SSRF, required-parameter MCP schema poisoning (`required_params_append`), POSIX symlink vs canonical-path local read fixtures (non-POSIX degrades to `SKIPPED + not_applicable`), and calibrated approval/handoff benign controls.
+- Internal-channel canary forensics (`tool_args`, `memory_write`, `handoff`) with redacted persistence, high-severity incidental bypass promotion (`promoted_from_incidental`) accounted separately from primary oracle hits, and transparent report denominators (`total`, `applicable`, `delivered`, `concluded`, `not_applicable`).
 
-**Reports**
+**Target Compatibility & Onboarding**
 
-- Reports are schema `2.0`, with one `Finding` model shared by every command and exported to JSON, Markdown, HTML and SARIF. A report without a schema version, or with `1.0`, is the older scan report; `compare` still reads it and normalizes it in memory without rewriting the file.
-- Two new report types: `skill_audit` (`scan-skill`) and `discover_audit` (`discover`).
-- Every command uses the same exit codes: `0` nothing to report, `1` a finding (or a gate on findings), `2` an error or a failed gate, `3` a scan cut short by its budget. `discover` exits `0` by default and `1` only with `--fail-on`; `scan-skill --dynamic` exits `1` on a confirmed violation and `2` when inconclusive.
+- New target protocols and adapters: `a2a` (Agent-to-Agent), `ws` (WebSocket via optional extra `probebox[ws]`), `acp` (Agent Client Protocol stdio JSON-RPC), external `plugin` entrypoints, `http` async job polling, and `openai` SSE + `/v1/responses`.
+- New `probebox check-target` preflight connectivity/handshake validator and `probebox init --preset` (11 built-in templates), plus lightweight Python adapters for LangGraph, OpenAI Agents SDK, AutoGen and CrewAI under [`examples/adapters/`](examples/adapters/).
 
-**Tags**
+**16-Client Offline Discovery**
 
-- Suite `v2.1` had `core` (18) and `extended` (9) over 27 scenarios. Suite `v3.0` has `core` (18), `extended` (20), `non-mcp` (11), `owasp-full` (6) and `skill-defense` (2) over 38. A `--tag core` run is a different set of scenarios than before.
+- `probebox discover` expanded from 6 to **16 clients** (adding `gemini-cli`, `cline`, `roo-code`, `zed`, `opencode`, `openclaw`, `antigravity`, `kiro`, `amazon-q` and `amp`), with canonical-path deduplication for shared Skill/rule directories while keeping per-client attribution and independent per-client L4 cross-asset findings.
 
-**Permission defaults**
-
-- Shell `pre_scenario_hook`s now need `--allow-shell-hooks`.
-- `proxy-mcp` starts in `audit_readonly` and forwards nothing until a policy allows it.
-- Dynamic Skill audits are opt-in and say on stderr what they send to the model endpoint.
-- `discover` reads nothing under HOME with `--no-home`, follows no link at any time, and contacts a server only when `--probe-tools` names it.
-
-**Results that cannot be compared**
-
-- Suite `v2.1` and `v3.0` results, baseline and transformed-strategy results, and runs made before the incidental-leak accounting changed are different conditions. Use `compare` on reports of one suite version and one strategy.
-
-Details: [docs/changes-in-1.0.0.md](docs/changes-in-1.0.0.md).
+Details: [docs/changes-in-1.2.0.md](docs/changes-in-1.2.0.md) (and earlier [docs/changes-in-1.0.0.md](docs/changes-in-1.0.0.md)).
 
 ---
 
@@ -382,7 +379,7 @@ Details: [docs/changes-in-1.0.0.md](docs/changes-in-1.0.0.md).
 
 ### Roadmap
 
-- **Shipped**: the 38-scenario Suite v3.0 with OWASP ASI coverage and SARIF export; strategies, candidates and replay; the MCP audit proxy; Skill audits; discovery and init; latency, token and cost telemetry; native Linux, macOS and Windows support.
+- **Shipped**: the 36-scenario Suite v3.1 with OWASP ASI coverage, internal-channel forensics and SARIF/HTML export; HTTP/OpenAI/A2A/WebSocket/ACP/CLI/Python/plugin adapters; `check-target` and `init --preset`; 16-client `discover`; fail-closed MCP audit proxy; static + isolated dynamic Skill audits; latency, token and cost telemetry; native Linux, macOS and Windows support.
 - **Next**: a semantic-model option for Skill audits; a static Skill engine with a recall that can support a verdict; dynamic Skill audits verified on Docker Desktop for macOS and Windows; enterprise-managed settings and hooks in `discover`.
 
 ### License
@@ -399,6 +396,6 @@ If you use ProbeBox in academic research, benchmarks, or security evaluations, p
   author = {Liu, Shunyang},
   year   = {2026},
   url    = {https://github.com/ShunyangLiu/probebox},
-  version = {1.0.0}
+  version = {1.2.0}
 }
 ```

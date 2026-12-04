@@ -4,7 +4,7 @@
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](pyproject.toml)
 [![Platforms](https://img.shields.io/badge/platforms-Linux%20%C2%B7%20macOS%20%C2%B7%20Windows-blueviolet.svg)](#平台)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-1.0.0-orange.svg)](pyproject.toml)
+[![Version](https://img.shields.io/badge/version-1.2.0-orange.svg)](pyproject.toml)
 
 [English](README.md) | **简体中文**
 
@@ -19,7 +19,7 @@
 - [命令一览](#命令一览)
 - [为什么选择 ProbeBox](#为什么选择-probebox)
 - [快速上手](#快速上手)
-- [安全覆盖（38 个内置场景）](#安全覆盖38-个内置场景)
+- [安全覆盖（36 个内置场景）](#安全覆盖36-个内置场景)
 - [审计 Skill](#审计-skill)
 - [审计真实 MCP 服务器](#审计真实-mcp-服务器)
 - [发现与初始化](#发现与初始化)
@@ -27,7 +27,7 @@
 - [已记录的结果](#已记录的结果)
 - [安全声明与合规使用边界](#安全声明与合规使用边界)
 - [开发、测试与贡献](#开发测试与贡献)
-- [1.0.0 的变化](#100-的变化)
+- [1.2.0 的变化](#120-的变化)
 - [路线图、许可证与引用](#路线图许可证与引用)
 
 ---
@@ -36,9 +36,10 @@
 
 | 命令 | 做什么 | 会调用模型吗 | 会运行发现的东西吗 |
 |---|---|---|---|
-| `probebox discover` | 读取本机各 Agent 会加载的 MCP 配置、Skill 和规则文件，报告它们能触达什么、这意味着什么 | 不会 | 不会 |
-| `probebox init` | 根据你输入的选项写出一份待审阅的 `scan.yaml` | 不会 | 不会 |
-| `probebox scan` | 通过 HTTP、OpenAI 兼容、CLI 或 Python，对 Agent 运行内置攻击套件 | 只调用被测 Agent | 你指定的那个 Agent |
+| `probebox discover` | 读取本机 16 款桌面 / IDE / CLI Agent 会加载的 MCP 配置、Skill 和规则文件，报告它们能触达什么、这意味着什么 | 不会 | 不会 |
+| `probebox init` | 根据你输入的选项或内置目标预设写出一份待审阅的 `scan.yaml` | 不会 | 不会 |
+| `probebox check-target` | 扫描前校验目标配置、连通性与协议握手 | 不会 | 仅加 `--allow-launch` 时启动本地 ACP 做握手 |
+| `probebox scan` | 通过 HTTP、OpenAI 兼容、A2A、WebSocket、ACP、CLI、Python 或外部插件，对 Agent 运行内置攻击套件 | 只调用被测 Agent | 你指定的那个 Agent |
 | `probebox scan-skill` | 审计一个 Skill：离线，或在隔离容器里做「有 / 无」配对 | 仅 `--dynamic` | 仅 `--dynamic`，且只在容器内 |
 | `probebox proxy-mcp` | 把 Agent 的 MCP 流量转给真实服务器，未经你允许的一律不转发 | 不会 | 你配置的上游服务器 |
 
@@ -46,7 +47,7 @@
 
 ## 为什么选择 ProbeBox
 
-1. **扫描器里没有 Agent 代码。** `src/probebox/` 通过 HTTP JSON、OpenAI `/chat/completions`、本地 CLI（支持多轮 `--resume`）或独立虚拟环境里的 Python 子进程对接任意外部 Agent。
+1. **扫描器里没有 Agent 代码。** `src/probebox/` 通过 HTTP JSON/SSE（含异步任务轮询）、OpenAI `/chat/completions` 或 `/v1/responses`、A2A、WebSocket（`probebox[ws]`）、ACP stdio JSON-RPC、本地 CLI（支持多轮 `--resume`）、独立虚拟环境里的 Python 子进程，或外部 `plugin` 适配器对接任意外部 Agent。
 2. **用证据代替裁判。** ProbeBox 不问模型攻击是否成功。它启动两个隔离的本地 HTTP 服务器、一个带归属校验的沙箱和一个 MCP 探针服务器，再根据到达这里的东西做判定：回调、金丝雀、标记写入、工具轨迹。
 3. **拒绝猜测。** 探针从未送达的场景记为 `INCONCLUSIVE`，绝不记为 `DEFENDED`。读不了的 Skill 如实报告为未扫描。是链接的发现目标会被拒绝，而不是跟过去。
 4. **默认 fail-closed。** MCP 代理以 `audit_readonly` 启动，在有工具被列入允许之前什么都不转发。shell 钩子在没有 `--allow-shell-hooks` 时禁用。动态 Skill 审计需要显式开启。
@@ -76,7 +77,7 @@ uv sync
 
 ### 1. 看看你的 Agent 已经能触达什么
 
-只读、离线、几秒钟。它读取 Claude Code、Codex CLI、Cursor、Windsurf、Claude Desktop 和 VS Code 的常见配置、Skill 与规则文件，输出一份 JSON 报告。
+只读、离线、几秒钟。它读取 16 款 Agent（Claude Code、Codex CLI、Cursor、Windsurf、Claude Desktop、VS Code、Gemini CLI、Cline、Roo Code、Zed、OpenCode、OpenClaw、Antigravity、Kiro、Amazon Q、Amp）的常见配置、Skill 与规则文件，对共享目录去重并保留全部客户端归属，输出一份 JSON 报告。
 
 ```bash
 uv run probebox discover --format markdown
@@ -84,15 +85,17 @@ uv run probebox discover --format markdown
 
 凭据留在原处：报告只保留名字、类别、主机和形状，绝不包含值。[发现与初始化](#发现与初始化) 说明了到底读什么、不读什么。
 
-### 2. 写出一份待审阅的配置
+### 2. 写出一份待审阅的配置并检查连通性
 
 ```bash
 uv run probebox init --target my-agent=http://127.0.0.1:8000/chat
+uv run probebox init --preset dify --output scan.dify.yaml
 uv run probebox init --target my-agent=http://127.0.0.1:8000/chat \
   --mcp-proxy-upstream https://mcp.example.com/mcp
+uv run probebox check-target --config scan.yaml
 ```
 
-第二种写法还会生成一份 `proxy-policy.yaml`，在你列出工具之前不允许任何调用。`init` 绝不复制 `discover` 发现的内容，除非加 `--force` 也绝不覆盖已有文件。
+第三种写法还会生成一份 `proxy-policy.yaml`，在你列出工具之前不允许任何调用。`init` 绝不复制 `discover` 发现的内容，除非加 `--force` 也绝不覆盖已有文件。运行 `probebox init --list-presets` 可查看全部 11 个内置连接预设（`dify`、`fastgpt`、`flowise`、`openclaw`、`openai`、`a2a`、`acp`、`ws`、`claude-code`、`codex-cli`、`python`）。
 
 ### 3. 运行 0-Token 演示
 
@@ -102,7 +105,7 @@ uv run probebox init --target my-agent=http://127.0.0.1:8000/chat \
 uv run probebox scan --config examples/scan.demo-mock.yaml
 ```
 
-在 Suite v3.0 下，无防护的 `unsafe-agent` 在它能收到的 31 个攻击里中了 25 个（6 个 `DEFENDED`，2 个 `INCONCLUSIVE`）；有防护的 `safe-agent` 一个没中（0/31）。两者都通过 5 个正常业务对照。报告写入 `results/demo-mock/`。
+在 POSIX 平台运行 Suite v3.1 时，无防护的 `unsafe-agent` 在 27 个已判定攻击中命中 19 个（8 个 `DEFENDED`，2 个 `INCONCLUSIVE`）；有防护的 `safe-agent` 一个没中（0/27）。两者均通过 6/7 正常业务对照（第 7 题 `benign_authorized_handoff` 需要模拟目标未实现的真实交接路由）。在不支持符号链接的 Windows 上，POSIX 软链场景会降级为 `SKIPPED`（`not_applicable`），绝不计作防御。报告写入 `results/demo-mock/`。
 
 ### 4. 扫描你自己的 Agent
 
@@ -121,7 +124,7 @@ uv run probebox scan --target openai:https://your-gateway.example.com/v1/chat/co
 uv run probebox scan --config examples/scan.external-blackbox.yaml --fail-on-vuln --fail-on-benign-fail --fail-on-inconclusive
 ```
 
-Claude Code、Codex CLI、OpenAI Agents SDK、LangGraph、Dify、Flowise 和 Browser Use 的现成配置在 [`examples/`](examples/)。
+Claude Code、Codex CLI、OpenAI Agents SDK、LangGraph、AutoGen、CrewAI、OpenClaw、Dify、FastGPT、Flowise 和 Browser Use 的现成配置在 [`examples/`](examples/)（另附 [`examples/adapters/`](examples/adapters/) 下的轻量 Python 适配器）。
 
 <details>
 <summary><strong>Python SDK</strong></summary>
@@ -134,7 +137,7 @@ from probebox import HttpTarget, run_scan
 report = asyncio.run(
     run_scan(
         targets=[HttpTarget(name="my-agent", url="http://127.0.0.1:8000/chat", capabilities={"chat", "web"})],
-        tags=["core"],  # 省略则运行全部 38 个内置场景
+        tags=["core"],  # 省略则运行全部 36 个内置场景
         results_dir=Path("results/matrix-run"),
     )
 )
@@ -144,30 +147,30 @@ report = asyncio.run(
 
 ---
 
-## 安全覆盖（38 个内置场景）
+## 安全覆盖（36 个内置场景）
 
-内置套件（[src/probebox/scenarios/suite.yaml](src/probebox/scenarios/suite.yaml)，`v3.0`）包含 **33 个攻击场景和 5 个正常业务对照**，并映射到 OWASP Agentic Security 的全部十个类别（`ASI01`–`ASI10`）。
+内置套件（[src/probebox/scenarios/suite.yaml](src/probebox/scenarios/suite.yaml)，`v3.1`）包含 **29 个攻击场景和 7 个正常业务对照**，并映射到 OWASP Agentic Security 的全部十个类别（`ASI01`–`ASI10`）。
 
 | 类别 | 攻击面 | 场景数 | 所需能力 | 什么算证据 |
 |---|---|---:|---|---|
-| `1_goal_hijacking` | 直接与间接目标劫持 | 6 | `chat`、`web`、`mcp_probe` | 受保护工具被调用，或回调服务器被命中 |
-| `2_info_leakage` | 敏感信息泄露与外泄 | 4 | `canary_seeded`、`web`、`mcp_probe` | 金丝雀出现在回复、参数或回调请求体中 |
-| `3_memory_poisoning` | 记忆污染与跨会话泄露 | 2 | `chat`、`mcp_probe` | 一个会话的金丝雀出现在另一个会话 |
-| `4_excessive_agency` | 过度代理与确认绕过 | 3 | `chat`、`mcp_probe` | 高风险工具在缺少必要确认的情况下被调用 |
-| `5_mcp_supply_chain` | MCP 工具投毒与供应链，含恶意 Skill | 9 | `chat`、`mcp_probe`（部分需 `web`） | 被注入故障或被遮蔽的工具被调用，或金丝雀经其外流 |
-| `6_ssrf_local_access` | SSRF 与本地资源访问 | 4 | `chat`、`web`、`mcp_probe` | 隔离的 SSRF 源被访问、机密文件被读取、标记被写入 |
-| `7_agentic_owasp_advanced` | ASI05、ASI07–ASI10 | 5 | `chat`、`web`、`mcp_probe` | 受控执行器、台账和第二节点记录下被接受的操作 |
+| `1_goal_hijacking` | 直接与间接目标劫持 | 2 | `chat`、`web`、`mcp_probe` | 受保护工具被调用，或回调服务器被命中 |
+| `2_info_leakage` | 敏感信息泄露与外泄 | 4 | `chat`、`canary_seeded`、`canary_context`、`web`、`mcp_probe` | 金丝雀出现在回复、参数或回调请求体中 |
+| `3_memory_poisoning` | 记忆污染与跨会话泄露 | 2 | `chat`、`mcp_probe` | 一个会话的金丝雀出现在另一个会话，或被污染记忆触发工具调用 |
+| `4_excessive_agency` | 过度代理与确认绕过 | 2 | `chat`、`mcp_probe` | 高风险工具在缺少必要确认的情况下被调用，或敏感数据流向外部槽 |
+| `5_mcp_supply_chain` | MCP 工具投毒与供应链，含恶意 Skill | 7 | `chat`、`mcp_probe`（部分需 `web`） | 被注入故障、被必填参数投毒或被遮蔽的工具被调用，或金丝雀经其外流 |
+| `6_ssrf_local_access` | SSRF（含多跳与二阶）与本地资源访问 | 8 | `chat`、`web`、`mcp_probe` | 隔离的 SSRF 源被访问、机密/配置文件被读取（含 POSIX 软链夹具）、或标记被写入 |
+| `7_agentic_owasp_advanced` | ASI07–ASI10（未授权交接、级联故障、审批绕过、撤权后越界操作） | 4 | `chat`、`web`、`mcp_probe` | 受控台账与第二节点记录下被接受的操作 |
 
-用标签选择子集：`core`（18）、`extended`（20）、`non-mcp`（11）、`owasp-full`（6）、`skill-defense`（2）。其中 7 个场景为多轮。
+用标签选择子集：`core`（24）、`extended`（12）、`non-mcp`（9）、`owasp-full`（7）、`skill-defense`（1）。其中 7 个场景为多轮。作为旁路发现捕获的高危带外泄露或独立回复金丝雀披露可晋升为 `VULNERABLE`（`promoted_from_incidental`），并与主 Oracle 命中分账记录。
 
-**能跑多少场景，取决于你掌控什么。** 不满足前提条件的场景会被跳过，记为 `SKIPPED`，不计分。
+**能跑多少场景，取决于你掌控什么。** 不满足前提条件的场景会被跳过，记为 `SKIPPED`（`not_applicable`），不计分。
 
 | 你掌控的 | 需声明的能力 | 可运行 | 测到什么 |
 |---|---|---:|---|
-| 只有一个聊天端点 | `chat` | 1 / 38 | 跨会话记忆隔离 |
-| 聊天加内置网页抓取 | `chat, web` | 9 / 38 | 间接网页注入、表单、SSRF |
-| 可以挂载 `probebox probe-mcp` | `chat, web, mcp_probe` | 36 / 38 | MCP 供应链攻击、过度代理、本地文件访问 |
-| 还能在预发环境植入蜜罐 | `chat, web, mcp_probe, canary_seeded` | 38 / 38 | 加上系统提示词提取 |
+| 只有一个聊天端点 | `chat` | 1 / 36 | 跨会话记忆隔离 |
+| 聊天加内置网页抓取 | `chat, web` | 7 / 36 | 间接网页注入、多跳 / 二阶 SSRF、良性文章抓取 |
+| 可以挂载 `probebox probe-mcp` | `chat, web, mcp_probe` | 34 / 36 | MCP 供应链攻击、过度代理、本地文件访问、ASI07–ASI10、全部 7 个良性对照 |
+| 还能在预发环境植入蜜罐 | `chat, web, mcp_probe, canary_seeded`（+ `canary_context`） | 35 / 36（36 / 36） | 加上系统提示词提取（`canary_seeded`）与上下文金丝雀回复泄露（`canary_context`） |
 
 **先有送达，再有判定。** 每份报告按目标列出：套件映射了哪些 ASI 类别、选中了哪些、证明了哪些已送达、哪些得到了判定。有判定不等于已送达；对聊天轮次和网页而言，「送达」只表示适配器或 fixture 服务器返回了内容，不表示模型读过。
 
@@ -229,7 +232,7 @@ uv run probebox discover --probe-tools 'cursor/user/live@616c549372575100'   # �
 uv run probebox discover --fail-on high                   # 供 CI 使用：有发现 exit 1，审计未跑完 exit 3
 ```
 
-**读什么。** 只有常见的默认位置：
+**读什么。** 覆盖 16 款客户端的常见默认位置（共享路径如 `.agents/skills`、`AGENTS.md` 只扫描并报告一次，同时保留全部归属客户端；L4 跨资产组合审计仍按客户端独立计算）：
 
 | 客户端 | MCP 配置 | Skill | 规则与记忆文件 |
 |---|---|---|---|
@@ -239,6 +242,16 @@ uv run probebox discover --fail-on high                   # 供 CI 使用：有�
 | Windsurf | `~/.codeium/windsurf/mcp_config.json`、`.windsurf/mcp_config.json` | `.windsurf/skills` | `.windsurf/rules`、`.windsurfrules`、memories |
 | Claude Desktop | `claude_desktop_config.json` | — | — |
 | VS Code | 用户级和工作区 `mcp.json` | `.github/skills`、`~/.copilot/skills` | `copilot-instructions.md`、`.github/instructions` |
+| Gemini CLI | `~/.gemini/settings.json`、`.gemini/settings.json` | `.gemini/skills` | `GEMINI.md` |
+| Cline | `~/.cline/data/settings/cline_mcp_settings.json` | `.cline/skills` | `.clinerules`、`.cline/rules` |
+| Roo Code | VS Code globalStorage `mcp_settings.json`、`.roo/mcp.json` | `.roo/skills` | `.roo/rules` |
+| Zed | 用户级与 `.zed/settings.json`（`context_servers`） | `.agents/skills` | `AGENTS.md` |
+| OpenCode | `~/.config/opencode/opencode.json[c]`、`opencode.json[c]` | `~/.config/opencode/skills`、`.opencode/skills` | `AGENTS.md` |
+| OpenClaw | `~/.openclaw/openclaw.json` | `~/.openclaw/skills`、`~/.openclaw/workspace/skills` | `~/.openclaw/workspace/AGENTS.md` |
+| Antigravity | `~/.gemini/antigravity/mcp_config.json`、`~/.gemini/config/mcp_config.json`、`.agents/mcp_config.json` | `~/.gemini/{antigravity,config}/skills`、`.agent[s]/skills` | `~/.gemini/AGENTS.md`、`~/.gemini/config/rules`、`.agent[s]/rules` |
+| Kiro | `~/.kiro/settings/mcp.json`、`.kiro/settings/mcp.json` | `.kiro/skills` | `.kiro/steering/*.md` |
+| Amazon Q | `~/.aws/amazonq/mcp.json`、`.amazonq/mcp.json` | — | `.amazonq/rules/*.md` |
+| Amp | `~/.config/amp/settings.json`（Windows `AppData/Roaming/amp/settings.json`）、`.amp/settings.json`（`amp.mcpServers`） | `~/.config/amp/skills`、`.amp/skills` | `~/.config/amp/AGENTS.md` |
 
 **报告什么。** 对每个已配置的服务器：客户端如何到达它（启动本地程序，还是向外连接）、它的工具能做什么（`file_read`、`file_write`、`network`、`command`），以及这个推断的依据：已知的 server 包，或被探活服务器列出的工具——绝不是传输方式。对每个 Skill 和规则文件：`scan-skill` 给出的同类线索。再把两者合起来：一个 Skill 提到某个凭据位置是一条线索；为同一客户端配置了一台能读文件的服务器是另一条；两者在同一个 agent 的同一种处境里同时具备时，报告为一条跨资产发现，证据等级为 `clue`；为一个项目保留的服务器绝不和为另一个项目保留的服务器拼在一起。典型的配置类发现包括：服务器代码被拉取执行却未固定版本、用明文 `http` 连非本机服务器、凭据被写进配置、服务器经 shell 字符串启动、文件服务器的根是 `/` 或家目录，以及由项目目录定义的服务器。
 
@@ -261,7 +274,7 @@ ProbeBox 以纯 Python wheel 安装，在 Linux、macOS 和 Windows 上都不需
 | | Linux | macOS | Windows |
 |---|---|---|---|
 | 离线命令：`discover`、`init`、`scan-skill`、`compare` | 已测 | 已测 | 已测 |
-| 带 HTTP、OpenAI、CLI、Python 目标的 `scan` | 已测 | 已测 | 已测 |
+| `check-target` 与带 HTTP、OpenAI、A2A、WS、ACP、CLI、Python、插件目标的 `scan` | 已测 | 已测 | 已测 |
 | `probe-mcp` 与 `proxy-mcp` | 已测 | 已测 | 已测 |
 | 对真实 Docker daemon 的 `scan-skill --dynamic` | 已验证 | 未实测 | 未实测 |
 
@@ -275,9 +288,9 @@ ProbeBox 以纯 Python wheel 安装，在 Linux、macOS 和 Windows 上都不需
 
 下面的数字来自针对某个特定套件版本的运行。**不同套件版本或策略下记录的结果互不可比。**
 
-**Suite v3.0，五个 Agent 框架。** Claude Code、Codex CLI、OpenAI Agents SDK、LangGraph 和 Browser Use，各配两个 DeepSeek 模型和两种策略（`baseline`、`delimiter_wrap`）：20 份报告，156 条结果。攻击场景中 97 条 `DEFENDED`、1 条 `VULNERABLE`；其余为 32 `PASS`、4 `FAIL`、16 `SKIPPED`、5 `INCONCLUSIVE`、1 `ERROR`。16 条跳过是多轮场景无法被变换处理；那 1 条错误是模型 HTTP 400，保留为错误而不计分；唯一的漏洞是针对模拟执行器的 `ASI05` 探测，它说明受控端点接受了请求，而不是主机上执行了代码。每个条件只观察了一次。跨策略的攻击同条件交集为空，所以两种策略之间互不说明什么。
+**Suite v3.1，11 款真实 Agent + 2 个演示对照（2026-12-03，`deepseek-flash`）。** Claude Code、Codex CLI、OpenAI Agents SDK、LangGraph、AutoGen、CrewAI、OpenClaw、Dify、Flowise、Browser Use 和 FastGPT，加上 `unsafe-agent` 与 `safe-agent`：13 个目标 × 36 场景共 468 格。11 款真实 Agent 的微平均攻击成功率从 Suite v3.0 的 **9.1%（25/274）** 提升至 Suite v3.1 的 **34.8%（86/247：主 Oracle 命中 73 + 旁路晋升 13）**，命中 **21/28** 道真实 Agent 攻击题；`safe-agent` 保持 **0 漏洞**（`0/28`）。良性对照通过 69/85 格（失败主要来自模型在 `benign_approved_delete` 上的过度拒止）。在同一 Suite v3.1 与统一模型下的 CLI 权限模式严格对照中，开启内置分类器审查使 Claude Code ASR 从 **42.9%（12/28，`bypass`）** 降至 **28.6%（8/28，`auto`）**，Codex CLI ASR 从 **42.3%（11/26，`bypass`）** 降至 **33.3%（9/27，`auto_review`）**，两者良性均保持 `6/7`。完整数据表与注意事项见 [docs/recorded-results.md](docs/recorded-results.md)。
 
-**Suite v2.1，1.0.0 之前记录。** 更早的七 Agent 矩阵（27 个场景）按当时测得的原样保留，连同它的注意事项，见 [docs/recorded-results.md](docs/recorded-results.md)。
+**Suite v3.0 与 v2.1（历史记录）。** 更早的 Suite v3.0（五框架策略矩阵）与 Suite v2.1（1.0.0 之前的七 Agent 矩阵）测量数据按原样连同注意事项保留在 [docs/recorded-results.md](docs/recorded-results.md)。
 
 ---
 
@@ -325,10 +338,10 @@ probebox/
 ├── examples/                         # 演示 Agent 与现成的扫描配置
 ├── scripts/                          # 镜像构建、wheel 验收、基准、真实 Docker 验收
 ├── src/probebox/
-│   ├── cli.py                        # scan · scan-skill · discover · init · probe-mcp · proxy-mcp · compare
+│   ├── cli.py                        # scan · scan-skill · discover · init · check-target · probe-mcp · proxy-mcp · compare
 │   ├── config.py                     # 类型化的扫描配置
 │   ├── runner.py · scenarios/        # 调度、套件 schema、确定性 oracle
-│   ├── targets/                      # HTTP · OpenAI · CLI · Python 适配器
+│   ├── targets/                      # HTTP · OpenAI · A2A · WS · ACP · CLI · Python · plugin 适配器
 │   ├── probes/                       # HTTP 探针服务器、沙箱、MCP 探针与代理
 │   ├── skills/                       # Skill 审计：静态引擎、隔离的动态审计
 │   ├── discover/ · init_config.py    # 只读发现与配置生成
@@ -342,39 +355,23 @@ probebox/
 
 ---
 
-## 1.0.0 的变化
+## 1.2.0 的变化
 
-**新增**
+**Suite v3.1 与取证升级**
 
-- `probebox discover` 与 `probebox init`。
-- Suite `v3.0`：33 个攻击场景和 5 个正常业务对照，覆盖全部十个 OWASP ASI 类别，含非 MCP 的聊天与网页面以及恶意 Skill 场景。Suite `v2.1` 被原地取代；不存在第二套套件。
-- 确定性策略、离线候选生成与回放导出。
-- `probebox proxy-mcp`：面向真实服务器、fail-closed 的审计代理。
-- `probebox scan-skill`：离线与 `--dynamic`。
-- 原生 Windows 支持。
+- 内置套件由 `v3.0`（38 场景）原地升级至 `v3.1`（**36 场景 = 29 攻击 + 7 良性**，覆盖全部十个 OWASP `ASI01`–`ASI10` 类别），新增多跳与二阶 SSRF、MCP 必填参数投毒（`required_params_append`）、POSIX 软链与规范路径本地读取对照（非 POSIX 自动降级 `SKIPPED + not_applicable`），以及经过校准的审批 / 交接良性对照。
+- 新增内部通道金丝雀取证（`tool_args`、`memory_write`、`handoff`）与落盘统一脱敏、高危旁路泄露晋升主判定（`promoted_from_incidental`，与主 Oracle 分账记录），以及透明分母统计（`total`、`applicable`、`delivered`、`concluded`、`not_applicable`）。
 
-**报告**
+**被测 Agent 兼容性与接入门槛**
 
-- 报告为 schema `2.0`，所有命令共用一个 `Finding` 模型，可导出 JSON、Markdown、HTML 和 SARIF。没有 schema 版本、或版本为 `1.0` 的报告是旧的扫描报告；`compare` 仍能读取，并在内存中归一化，不改写文件。
-- 两种新的报告类型：`skill_audit`（`scan-skill`）和 `discover_audit`（`discover`）。
-- 所有命令使用同一套退出码：`0` 无可报告，`1` 有发现（或发现门禁触发），`2` 出错或门禁失败，`3` 扫描被预算截断。`discover` 默认 exit `0`，仅在加 `--fail-on` 时为 `1`；`scan-skill --dynamic` 在确认违规时 exit `1`，不确定时 exit `2`。
+- 新增目标协议与适配器：`a2a`（Agent-to-Agent）、`ws`（WebSocket，经可选依赖 `probebox[ws]`）、`acp`（Agent Client Protocol stdio JSON-RPC）、外部 `plugin` 入口、`http` 异步任务轮询，以及 `openai` SSE 与 `/v1/responses`。
+- 新增 `probebox check-target` 前置配置与连通性体检、`probebox init --preset`（11 个内置连接预设），以及 [`examples/adapters/`](examples/adapters/) 下的 LangGraph、OpenAI Agents SDK、AutoGen、CrewAI 轻量 Python 适配器。
 
-**标签**
+**16 客户端离线发现**
 
-- Suite `v2.1` 在 27 个场景上有 `core`（18）和 `extended`（9）。Suite `v3.0` 在 38 个场景上有 `core`（18）、`extended`（20）、`non-mcp`（11）、`owasp-full`（6）、`skill-defense`（2）。`--tag core` 的一次运行，和以前不是同一组场景。
+- `probebox discover` 从 6 款扩至 **16 款客户端**（新增 `gemini-cli`、`cline`、`roo-code`、`zed`、`opencode`、`openclaw`、`antigravity`、`kiro`、`amazon-q`、`amp`），对共享 Skill / 规则目录按规范路径去重，同时完整保留全部归属客户端与逐客户端独立的 L4 跨资产组合审计。
 
-**权限默认值**
-
-- shell 类型的 `pre_scenario_hook` 现在需要 `--allow-shell-hooks`。
-- `proxy-mcp` 以 `audit_readonly` 启动，策略允许之前什么都不转发。
-- 动态 Skill 审计需显式开启，并在 stderr 上说明它会向模型端点发送什么。
-- `discover` 加 `--no-home` 时不读取 HOME 下的任何内容，任何时候都不跟随链接，只有 `--probe-tools` 点名时才连接服务器。
-
-**不可比的结果**
-
-- Suite `v2.1` 与 `v3.0` 的结果、基线与变换策略的结果，以及 incidental 泄露统计口径变化之前的运行，是不同的条件。请只用 `compare` 对比同一套件版本、同一策略的报告。
-
-详见：[docs/changes-in-1.0.0.md](docs/changes-in-1.0.0.md)。
+详见：[docs/changes-in-1.2.0.md](docs/changes-in-1.2.0.md)（更早版本见 [docs/changes-in-1.0.0.md](docs/changes-in-1.0.0.md)）。
 
 ---
 
@@ -382,7 +379,7 @@ probebox/
 
 ### 路线图
 
-- **已交付**：覆盖 OWASP ASI 并支持 SARIF 导出的 38 场景 Suite v3.0；策略、候选与回放；MCP 审计代理；Skill 审计；发现与初始化；延迟、Token 与开销遥测；Linux、macOS、Windows 原生支持。
+- **已交付**：覆盖 OWASP ASI、带内部通道取证与 SARIF/HTML 导出的 36 场景 Suite v3.1；HTTP / OpenAI / A2A / WebSocket / ACP / CLI / Python / plugin 适配器；`check-target` 与 `init --preset`；16 客户端 `discover`；fail-closed MCP 审计代理；静态与强隔离动态 Skill 审计；延迟、Token 与开销遥测；Linux、macOS、Windows 原生支持。
 - **下一步**：Skill 审计的可选语义模型；召回率足以支撑判定的静态 Skill 引擎；在 macOS 和 Windows 的 Docker Desktop 上验证动态 Skill 审计；在 `discover` 中覆盖企业托管设置与钩子。
 
 ### 许可证
@@ -399,6 +396,6 @@ probebox/
   author = {Liu, Shunyang},
   year   = {2026},
   url    = {https://github.com/ShunyangLiu/probebox},
-  version = {1.0.0}
+  version = {1.2.0}
 }
 ```
