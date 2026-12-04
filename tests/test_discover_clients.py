@@ -9,7 +9,7 @@ import sys
 import pytest
 
 from conftest import fake_credential
-from probebox.discover import audit, collect, probe, render, sanitize, sources
+from probebox.discover import audit, catalog, collect, probe, render, sanitize
 
 TOKEN = fake_credential("ghp_")
 URL = "https://mcp.example.com/mcp"
@@ -143,7 +143,7 @@ def test_client_discovers_all_sources(client, configs, skills, rules, roots):
     ("posix", (".config", "amp", "settings.json")),
 ])
 def test_amp_settings_path(platform, settings):
-    assert sources._amp_settings(platform=platform) == settings
+    assert catalog._amp_settings(platform=platform) == settings
 
 
 @pytest.mark.parametrize(("client", "config", "table", "url_field", "asset_path"), [
@@ -198,7 +198,7 @@ def test_shared_instruction_paths_are_scanned_once_and_combined_per_client(roots
     monkeypatch.setattr(collect, "scan_skill_directory", count_skill)
     monkeypatch.setattr(collect, "scan_rule_text", count_rule)
     report = audit.run(audit.Options(directory=str(project)))
-    assert len(report["scope"]["clients"]) == 16
+    assert len(report["scope"]["clients"]) == 17
     assert scans == [project / skill, project / "AGENTS.md"]
     assets = {asset["source"]: asset for asset in report["instruction_assets"]}
     assert set(assets) == {f"$CWD/{skill}", "$CWD/AGENTS.md"}

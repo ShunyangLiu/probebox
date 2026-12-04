@@ -78,9 +78,10 @@ def test_discover_prints_pure_json_and_writes_every_export(tmp_path, world):
     assert levels["credential-location-with-reader-and-egress"] == "error"
     assert levels["discover/project-scoped-server"] == "note"
     reader = next(item for item in run["results"] if item["ruleId"] == "credential-location-with-file-reader")
-    # A SARIF location is a URI, so the label arrives percent-encoded.
-    assert unquote(reader["locations"][0]["physicalLocation"]["artifactLocation"]["uri"]) == (
-        "$HOME/.claude/skills/deploy-helper/SKILL.md")
+    # SARIF 2.1.0 resolves $HOME/... through originalUriBaseIds rather than literal "$HOME" in uri.
+    art = reader["locations"][0]["physicalLocation"]["artifactLocation"]
+    assert art["uriBaseId"] == "HOME" and unquote(art["uri"]) == ".claude/skills/deploy-helper/SKILL.md"
+    assert "HOME" in run["originalUriBaseIds"] and "CWD" in run["originalUriBaseIds"]
     config = next(item for item in run["results"] if item["ruleId"] == "discover/unpinned-server-code")
     assert config["locations"][0]["logicalLocations"] == [{"fullyQualifiedName": "mcpServers[0]", "kind": "resource"}]
     # A rule describes itself the same way whichever of its results is met first.

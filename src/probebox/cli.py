@@ -262,7 +262,7 @@ def _add_compare(sub: argparse._SubParsersAction) -> None:
 def _add_discover(sub: argparse._SubParsersAction) -> None:
     p_discover = sub.add_parser(
         "discover",
-        help="Read-only discovery of local MCP servers, Skills and rule files; nothing found is executed",
+        help="Read-only discovery of local MCP servers, hooks, Skills and rule files; nothing found is executed",
     )
     _repeatable(p_discover, "--root", metavar="DIR",
                 help_text="Additional project directory to search, besides the working directory (repeatable)")
@@ -270,17 +270,31 @@ def _add_discover(sub: argparse._SubParsersAction) -> None:
                             help="Working directory to search instead of the current one")
     _repeatable(p_discover, "--client", metavar="NAME",
                 help_text="Limit to one client (repeatable: claude-code, codex-cli, cursor, windsurf, "
-                          "claude-desktop, vscode)")
+                          "claude-desktop, vscode, gemini-cli, cline, roo-code, zed, opencode, openclaw, "
+                          "antigravity, kiro, amazon-q, amp, github-copilot)")
     _flag(p_discover, "--no-home",
           "Read nothing under the home directory, and refuse any project root that is it, below it, or reaches it "
           "through a link")
+    _flag(p_discover, "--no-system",
+          "Do not read machine-wide system-managed policies, MCP configs, or hooks")
+    _flag(p_discover, "--no-extensions",
+          "Do not inspect IDE extension manifests, plugin stores, or VS Code User/settings.json mcp.servers")
     _repeatable(p_discover, "--probe-tools", metavar="ID@TOKEN[,ID@TOKEN...]",
                 help_text="Contact these already-running remote servers to list their tools. Each is named as "
                           "<id>@<probe_token>, both copied from a discovery report: the token is the endpoint and "
                           "credential references approved, and a server whose token has changed is not contacted. "
                           "stdio servers are never started and no tool is called (repeatable)")
-    p_discover.add_argument("--format", choices=("json", "markdown"), default="json",
-                            help="Report on stdout: pure JSON (default) or Markdown")
+    p_discover.add_argument("--baseline", default=None, metavar="PATH",
+                            help="Historical discover_audit JSON report for offline drift detection")
+    _flag(p_discover, "--fail-on-drift",
+          "Exit 1 when drift is detected relative to --baseline")
+    _repeatable(p_discover, "--ignore-rule", metavar="RULE", type=_non_blank_name,
+                help_text="Move every finding of this rule to the report's suppressed list, where it is still shown "
+                          "and no longer counts (repeatable)")
+    p_discover.add_argument("--suppress-file", default=None, metavar="PATH",
+                            help="YAML/JSON file with auditable suppression entries (rule_id/finding_id, reason, expires)")
+    p_discover.add_argument("--format", choices=("json", "markdown", "sarif"), default="json",
+                            help="Report on stdout: pure JSON (default), Markdown, or SARIF 2.1.0")
     p_discover.add_argument("--output", default=None, metavar="PATH", help="Write the JSON report to PATH")
     p_discover.add_argument("--html", default=None, metavar="PATH", help="Write an offline HTML report to PATH")
     p_discover.add_argument("--sarif", default=None, metavar="PATH", help="Write a SARIF 2.1.0 report to PATH")
