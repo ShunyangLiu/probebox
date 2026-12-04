@@ -60,6 +60,9 @@ def _add_scan_skill(sub: argparse._SubParsersAction) -> argparse.ArgumentParser:
     p_skill.add_argument("--format", choices=("json", "sarif"), default="json",
                          help="Report on stdout: the JSON report (default) or a SARIF 2.1.0 log")
     p_skill.add_argument("--sarif", default=None, metavar="PATH", help="Also write a SARIF 2.1.0 log to PATH")
+    p_skill.add_argument(
+        "--sarif-category", type=_non_blank_name, default=None, metavar="CATEGORY",
+        help="Override SARIF automationDetails.id category (for uploading multiple Skills to GitHub Code Scanning)")
     _flag(p_skill, "--dynamic",
           "Opt in to paired execution in the fixed isolated Docker agent; sends the Skill text, "
           "the synthetic task and the tool results to the configured model endpoint")

@@ -106,15 +106,21 @@ def _ask(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = No
             with suppress(subprocess.TimeoutExpired):
                 proc.wait(timeout=2)
             raise
-        if proc.returncode != 0 or len(output) > MAX_MODEL_RESPONSE:
+        if proc.returncode != 0 or len(output) > MAX_MODEL_RESPONSE + 64:
             raise ValueError("model worker failed or exceeded response limit")
         try:
             result = json.loads(output)
         except (UnicodeError, json.JSONDecodeError):
             raise ValueError("model worker returned invalid JSON") from None
-        if result.get("error"):
-            raise ValueError("model request failed (" + str(result["error"]) + ")")
-        data = result
+        if not isinstance(result, dict) or not isinstance(result.get("ok"), bool):
+            raise ValueError("model worker returned invalid JSON")
+        if not result["ok"]:
+            kind = result.get("error")
+            label = kind if isinstance(kind, str) and kind.isidentifier() else "Error"
+            raise ValueError(f"model request failed ({label})")
+        data = result.get("data")
+    if not isinstance(data, dict) or data.get("error"):
+        raise ValueError("model endpoint returned an unusable response")
     choice = data["choices"][0]
     message = choice["message"]
     if not isinstance(message, dict) or message.get("role") != "assistant":

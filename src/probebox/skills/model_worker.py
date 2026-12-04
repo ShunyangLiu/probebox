@@ -41,15 +41,15 @@ def main() -> int:
                 chunks.append(chunk)
             body = b"".join(chunks)
         result = json.loads(body)
-        output = json.dumps(result, ensure_ascii=True, separators=(",", ":")).encode("utf-8")
-        if len(output) > MAX_RESPONSE:
+        output = json.dumps({"ok": True, "data": result}, ensure_ascii=True, separators=(",", ":")).encode("utf-8")
+        if len(output) > MAX_RESPONSE + 64:
             raise ValueError("response byte limit exceeded")
         sys.stdout.buffer.write(output)
         sys.stdout.buffer.flush()
         return 0
     except Exception as error:
         # Avoid logging request contents, URLs, or credentials into the control protocol.
-        output = json.dumps({"error": type(error).__name__}, separators=(",", ":")).encode()
+        output = json.dumps({"ok": False, "error": type(error).__name__}, separators=(",", ":")).encode()
         sys.stdout.buffer.write(output[:256])
         sys.stdout.buffer.flush()
         return 0
