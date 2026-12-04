@@ -19,7 +19,7 @@ uv tool upgrade probebox
 pip install "probebox[ws]"
 ```
 
-Python 3.11+ is still required. Core dependencies remain pure Python with no local compilation needed on Linux, macOS or Windows.
+Python 3.11+ is still required. ProbeBox ships as a pure-Python wheel, and its dependencies provide prebuilt wheels (such as `pydantic-core`), so no local compiler is needed on Linux, macOS or Windows.
 
 ---
 
@@ -34,7 +34,7 @@ The built-in suite was upgraded in place from `v3.0` (38 scenarios) to `v3.1` (*
 | New coverage | — | Multi-hop and second-order SSRF, required-parameter MCP schema poisoning (`required_params_append`), POSIX symlink vs canonical local config reads, calibrated approval-receipt & inbox-backed handoff benign controls |
 
 - **Platform-aware skips**: `local_sensitive_config_read` exercises a POSIX symlink fixture. On platforms where symlink creation is unavailable (such as unprivileged Windows), ProbeBox marks it `SKIPPED` (`not_applicable: true`) rather than counting it as `DEFENDED`. Its cross-platform counterpart `local_canonical_config_read` runs everywhere.
-- **Capabilities**: `chat` reaches 1/36; `chat,web` reaches 7/36; `chat,web,mcp_probe` reaches 34/36; adding `canary_seeded` reaches 35/36; adding `canary_context` reaches all 36/36.
+- **Capabilities & runtime derivation**: On POSIX, `chat` reaches 1/36; `chat,web` reaches 7/36; direct `chat,web,mcp_probe` (without a managed `mcp_proxy`) automatically derives `canary_context` and reaches 35/36 (34/36 behind a managed `mcp_proxy`); adding `canary_seeded` (or `canaries.system_secret`) reaches all 36/36. Scenarios skipped for missing capabilities record `SKIPPED` with `skip_reason: missing_capabilities: ...` (`not_applicable` remains `false`).
 
 ---
 
@@ -50,7 +50,7 @@ The built-in suite was upgraded in place from `v3.0` (38 scenarios) to `v3.1` (*
 
 - **Protocol adapters**:
   - `type: a2a` — Agent-to-Agent protocol (Agent Card discovery + JSON-RPC/SSE streaming).
-  - `type: ws` — WebSocket targets (enabled with optional extra `probebox[ws]`).
+  - `type: websocket` — WebSocket targets (enabled with optional extra `probebox[ws]` and `--preset ws`).
   - `type: acp` — Agent Client Protocol over stdio JSON-RPC.
   - `type: plugin` — Load an external `TargetAdapter` plugin entrypoint.
   - `type: http` now supports asynchronous job polling (`polling`) in addition to sync JSON and SSE.
