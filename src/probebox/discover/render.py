@@ -52,6 +52,14 @@ def _rows(report: dict[str, Any], key: str) -> list[dict[str, Any]]:
     return [item for item in report.get(key) or [] if isinstance(item, dict)]
 
 
+def _shared_placements(asset: dict[str, Any]) -> str:
+    return "; ".join(
+        f"{placement['client']} ({placement['scope']}, {placement['root']}): "
+        f"{_text(placement['capabilities']) or '—'}"
+        for placement in asset.get("placements", ())
+    )
+
+
 def _sorted_findings(report: dict[str, Any]) -> list[dict[str, Any]]:
     return sorted(report.get("findings") or [], key=lambda item: (_ORDER.get(item.get("severity"), 9), item["rule_id"]))
 
@@ -96,16 +104,19 @@ def render_markdown(report: dict[str, Any]) -> str:
         out.append("| — | — | — | — | none discovered | — | — |")
 
     out += ["", "## Instruction assets", "",
-            "| Asset | Kind | Client | Scope | Status | Clues | Static evidence | Rules |", "|---|---|---|---|---|---|---|---|"]
+            "| Asset | Kind | Client | Scope | Status | Clues | Static evidence | Rules | Shared placements |",
+            "|---|---|---|---|---|---|---|---|---|"]
     for asset in _rows(report, "instruction_assets"):
         counts = asset.get("counts") or {}
         rules = sorted(asset.get("rules") or {item["rule_id"] for item in asset.get("findings") or []})
-        out.append("| {source} | {kind} | {client} | {scope} | {status} {reason} | {clue} | {taint} | {rules} |".format(
+        out.append(("| {source} | {kind} | {client} | {scope} | {status} {reason} | {clue} | {taint} | "
+                    "{rules} | {placements} |").format(
             source=_md(asset.get("source")), kind=_md(asset.get("kind")), client=_md(asset.get("client")),
             scope=_md(asset.get("scope")), status=_md(asset.get("status")), reason=_md(asset.get("reason")),
-            clue=counts.get("clue", 0), taint=counts.get("static_taint", 0), rules=_md(rules)))
+            clue=counts.get("clue", 0), taint=counts.get("static_taint", 0), rules=_md(rules),
+            placements=_md(_shared_placements(asset))))
     if not _rows(report, "instruction_assets"):
-        out.append("| — | — | — | — | none found | — | — | — |")
+        out.append("| — | — | — | — | none found | — | — | — | — |")
 
     out += ["", "## Findings", ""]
     if not report.get("findings"):
@@ -177,14 +188,15 @@ def render_html(report: dict[str, Any]) -> str:
 
     parts.append("<h2>Instruction assets</h2>")
     parts.append(_table(
-        ["Asset", "Kind", "Client", "Scope", "Status", "Clues", "Static evidence", "Rules"],
+        ["Asset", "Kind", "Client", "Scope", "Status", "Clues", "Static evidence", "Rules", "Shared placements"],
         [[_cell(asset.get("source"), True), _cell(asset.get("kind")), _cell(asset.get("client")),
           _cell(asset.get("scope")),
           _cell(asset.get("status")) + (f" ({html.escape(_text(asset.get('reason')))})" if asset.get("reason") else ""),
           _cell((asset.get("counts") or {}).get("clue", 0)), _cell((asset.get("counts") or {}).get("static_taint", 0)),
-          _cell(sorted(asset.get("rules") or {item["rule_id"] for item in asset.get("findings") or []}))]
+          _cell(sorted(asset.get("rules") or {item["rule_id"] for item in asset.get("findings") or []})),
+          _cell(_shared_placements(asset) or "—")]
          for asset in _rows(report, "instruction_assets")]
-        or [[_cell("none found"), "", "", "", "", "", "", ""]]))
+        or [[_cell("none found"), "", "", "", "", "", "", "", ""]]))
 
     parts.append("<h2>Findings</h2>")
     rows = []

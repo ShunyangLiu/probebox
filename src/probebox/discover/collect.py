@@ -163,12 +163,22 @@ def _collect_instructions(state: _State) -> None:
     for source, root in _sources(state, RULE_FILES):
         _rules(state, source, root)
     for asset in state.assets:
-        if asset["status"] == "scanned":
-            asset["asset_capabilities"] = _capabilities(state, asset)
+        placements = list(cross_asset.placements(asset))
+        scanned = asset["status"] == "scanned"
+        capabilities = [_capabilities(state, placement) if scanned else [] for placement in placements]
+        if scanned:
+            asset["asset_capabilities"] = capabilities[0]
+        if len(placements) > 1:
+            asset["placements"] = [
+                {"client": placement["client"], "scope": placement["scope"],
+                 "root": sanitize.REDACTED if sanitize.secret_like(placement["root"]) else placement["root"],
+                 "capabilities": caps}
+                for placement, caps in zip(placements, capabilities, strict=True)
+            ]
 
 
-def _asset_id(state: _State, kind: str, source, name: str) -> str:
-    return state.unique(f"{kind}:{source.client}:{source.scope}:{name}")
+def _asset_id(state: _State, kind: str, placement: dict[str, Any], name: str) -> str:
+    return state.unique(f"{kind}:{placement['client']}:{placement['scope']}:{name}")
 
 
 def _extra(source, root: Root) -> dict[str, Any]:
@@ -177,13 +187,12 @@ def _extra(source, root: Root) -> dict[str, Any]:
     return {"client": source.client, "scope": source.scope, "root": root.label, "_root": root.key}
 
 
-def _capabilities(state: _State, asset: dict[str, Any]) -> list[str]:
-    """What the tools of the servers the asset is presented with can do, over every situation."""
-    projects = state.authorized_projects
+def _capabilities(state: _State, placement: dict[str, Any]) -> list[str]:
+    """What the tools available to this placement can do across its contexts."""
     return sorted({
         capability
-        for placement in cross_asset.placements(asset)
-        for situation in cross_asset.contexts(placement, state.servers, state.local_projects, projects)
+        for situation in cross_asset.contexts(placement, state.servers, state.local_projects,
+                                              state.authorized_projects)
         for server in situation.servers
         for capability in server.get("capabilities") or ()
     })
@@ -202,8 +211,11 @@ def _keep(state: _State, key: tuple[str, str], asset: dict[str, Any], findings: 
 
 def _existing_asset(state: _State, key: tuple[str, str], placement: dict[str, Any]) -> dict[str, Any] | None:
     asset = state.instruction_paths.get(key)
-    if asset is not None and placement not in cross_asset.placements(asset):
-        asset.setdefault("_placements", []).append(placement)
+    if asset is not None and not any(
+        placement.items() <= existing.items() for existing in cross_asset.placements(asset)
+    ):
+        logical_id = _asset_id(state, asset["kind"], placement, asset["name"])
+        asset.setdefault("_placements", []).append({**placement, "id": logical_id})
     return asset
 
 
@@ -230,7 +242,7 @@ def _skill(state: _State, source, root: Root, relative: str, directory: Path) ->
     key = ("skill", normalize_lexical(os.fspath(directory)))
     if _existing_asset(state, key, extra) is not None:
         return
-    asset_id = _asset_id(state, "skill", source, sanitize.component(name))
+    asset_id = _asset_id(state, "skill", extra, sanitize.component(name))
     try:
         asset, findings = scan_skill_directory(directory, name, asset_label, asset_id, extra, exclude=root.exclude)
     except (ValueError, OSError) as error:
@@ -303,7 +315,7 @@ def _rule_file(state: _State, source, root: Root, directory: Path, name: str, la
         if not source.pattern and existing["status"] == "unscanned" and existing["reason"] != "not-utf8":
             raise Rejected(existing["reason"])
         return int(existing["status"] == "scanned")
-    asset_id = _asset_id(state, "rule", source, sanitize.component(name))
+    asset_id = _asset_id(state, "rule", extra, sanitize.component(name))
     try:
         data = read_bounded(child_path(directory, name), sanitize.MAX_TEXT_BYTES, check_parents=False)
     except SafeFsError as error:
