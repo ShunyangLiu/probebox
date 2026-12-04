@@ -153,10 +153,10 @@ def _entries(table: Any, prefix: str, reason: str) -> Parsed:
     return result
 
 
-def parse_mcp_servers(data: bytes, *, comments: bool = False) -> Parsed:
+def parse_mcp_servers(data: bytes, *, comments: bool = False, table: str = "mcpServers",
+                      server_url: bool = False) -> Parsed:
     """Read the common ``mcpServers`` table and client-specific field aliases."""
-    result = _entries(_document(data, comments=comments).get("mcpServers", {}),
-                      "mcpServers", "mcp-servers-not-an-object")
+    result = _entries(_document(data, comments=comments).get(table, {}), table, "mcp-servers-not-an-object")
     for entry in result.entries:
         body = entry.body
         _normalize_disabled(body)
@@ -164,6 +164,9 @@ def parse_mcp_servers(data: bytes, *, comments: bool = False) -> Parsed:
         if isinstance(http_url, str) and http_url.strip() and body.get("command") is None:
             body["url"] = http_url
             body.setdefault("type", "http")
+        alias = body.get("serverUrl") if server_url else None
+        if isinstance(alias, str) and alias.strip() and body.get("command") is None:
+            body.setdefault("url", alias)
     return result
 
 
@@ -269,6 +272,8 @@ def parse_openclaw(data: bytes) -> Parsed:
 
 PARSERS = {"claude-code-user": parse_claude_code_user, "mcp-servers": parse_mcp_servers,
            "mcp-servers-jsonc": partial(parse_mcp_servers, comments=True),
+           "antigravity-mcp": partial(parse_mcp_servers, server_url=True),
+           "amp-mcp": partial(parse_mcp_servers, comments=True, table="amp.mcpServers"),
            "codex-toml": parse_codex_toml, "vscode-servers": parse_vscode, "zed-context-servers": parse_zed,
            "opencode-mcp": parse_opencode, "openclaw-mcp": parse_openclaw}
 

@@ -80,6 +80,12 @@ class Context:
 _MAX_PROVIDERS_PER_CAPABILITY = 16
 
 
+def placements(asset: dict[str, Any]) -> Iterator[dict[str, Any]]:
+    """Each client and scope in which this physical asset is loaded."""
+    yield {key: asset[key] for key in ("client", "scope", "root", "_root") if key in asset}
+    yield from asset.get("_placements", ())
+
+
 def _same_client(asset: dict[str, Any], servers: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """All servers configured for the same client (including disabled overrides before merging)."""
     return [server for server in servers
@@ -166,10 +172,13 @@ def iter_compose(assets: list[dict[str, Any]], servers: list[dict[str, Any]],
                  authorized_projects: Mapping[str, str] | None = None) -> Iterator[Finding]:
     """Yield one finding per instruction asset, composition and context that the configuration makes
     possible, without materializing an unbounded intermediate list."""
-    for asset in assets:
-        if asset.get("status") != "scanned" or not asset.get("rules"):
-            continue
-        situations = contexts(asset, servers, local_projects, authorized_projects)
+    bindings = (
+        (asset, placement, index)
+        for asset in assets if asset.get("status") == "scanned" and asset.get("rules")
+        for index, placement in enumerate(placements(asset))
+    )
+    for asset, placement, index in bindings:
+        situations = contexts(placement, servers, local_projects, authorized_projects)
         if not situations:
             continue
         base = next((situation for situation in situations if situation.kind == "user"), None)
@@ -197,8 +206,11 @@ def iter_compose(assets: list[dict[str, Any]], servers: list[dict[str, Any]],
                 basis_map = {item["server"]: item["basis"] for item in shown_providers}
                 location = asset["first_location"][asset_rule]
                 where = (f" In the project '{situation.project}', " if situation.project is not None else " ")
+                identity = f"{asset['id']}:{situation.key}"
+                if index:
+                    identity = f"{identity}:{placement['client']}:{placement['scope']}:{placement['root']}"
                 yield Finding(
-                    finding_id=make_finding_id("cross_asset", rule_id, f"{asset['id']}:{situation.key}"),
+                    finding_id=make_finding_id("cross_asset", rule_id, identity),
                     rule_id=rule_id, source="cross_asset", evidence_level="clue", severity=severity, title=title,
                     summary=f"{asset['kind']} '{asset['source']}' carries the clue '{asset_rule}';"
                             f"{where}{', '.join(unique_servers)} "
@@ -207,7 +219,7 @@ def iter_compose(assets: list[dict[str, Any]], servers: list[dict[str, Any]],
                     location=FindingLocation(kind="file", path=location["path"], start_line=location["start_line"],
                                              end_line=location["end_line"]),
                     evidence=bounded_evidence,
-                    metadata={"asset": asset["id"], "asset_kind": asset["kind"], "client": asset["client"],
+                    metadata={"asset": asset["id"], "asset_kind": asset["kind"], "client": placement["client"],
                               "asset_rule": asset_rule, "capabilities": list(needed),
                               "context": {"kind": situation.kind, "project": situation.project},
                               "servers": unique_servers,

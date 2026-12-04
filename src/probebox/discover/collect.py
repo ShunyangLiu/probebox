@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import os
 from dataclasses import replace
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from probebox._safefs import FILE, LINK, SafeFsError, child_path, normalize_lexical, read_bounded
@@ -161,6 +162,9 @@ def _collect_instructions(state: _State) -> None:
         _skills(state, source, root)
     for source, root in _sources(state, RULE_FILES):
         _rules(state, source, root)
+    for asset in state.assets:
+        if asset["status"] == "scanned":
+            asset["asset_capabilities"] = _capabilities(state, asset)
 
 
 def _asset_id(state: _State, kind: str, source, name: str) -> str:
@@ -173,21 +177,34 @@ def _extra(source, root: Root) -> dict[str, Any]:
     return {"client": source.client, "scope": source.scope, "root": root.label, "_root": root.key}
 
 
-def _capabilities(state: _State, extra: dict[str, Any]) -> list[str]:
+def _capabilities(state: _State, asset: dict[str, Any]) -> list[str]:
     """What the tools of the servers the asset is presented with can do, over every situation."""
-    situations = cross_asset.contexts(extra, state.servers, state.local_projects, state.authorized_projects)
-    return sorted({capability for situation in situations
-                   for capability in cross_asset.capabilities_of(list(situation.servers))[0]})
+    projects = state.authorized_projects
+    return sorted({
+        capability
+        for placement in cross_asset.placements(asset)
+        for situation in cross_asset.contexts(placement, state.servers, state.local_projects, projects)
+        for server in situation.servers
+        for capability in server.get("capabilities") or ()
+    })
 
 
-def _keep(state: _State, asset: dict[str, Any], findings: list[dict[str, Any]]) -> None:
+def _keep(state: _State, key: tuple[str, str], asset: dict[str, Any], findings: list[dict[str, Any]]) -> None:
     coverage = asset.get("coverage") or {}
     if coverage.get("incomplete") or any(
         str(reason).startswith("finding limit exceeded") for reason in coverage.get("partial", {}).values()
     ):
         state.incomplete = True  # A document or analyzer budget left part of this asset unexamined.
+    state.instruction_paths[key] = asset
     state.assets.append(asset)
     state.add_findings(findings)
+
+
+def _existing_asset(state: _State, key: tuple[str, str], placement: dict[str, Any]) -> dict[str, Any] | None:
+    asset = state.instruction_paths.get(key)
+    if asset is not None and placement not in cross_asset.placements(asset):
+        asset.setdefault("_placements", []).append(placement)
+    return asset
 
 
 def _skills(state: _State, source, root: Root) -> None:
@@ -205,28 +222,29 @@ def _skills(state: _State, source, root: Root) -> None:
         state.incomplete = True
 
 
-def _skill(state: _State, source, root: Root, relative: str, directory) -> None:
+def _skill(state: _State, source, root: Root, relative: str, directory: Path) -> None:
     """Scan one Skill from its verified directory."""
     name = relative.rsplit("/", 1)[-1]
     asset_label = sanitize.label_path(root.label, *source.parts, *relative_path(relative).split("/"))
     extra = _extra(source, root)
+    key = ("skill", normalize_lexical(os.fspath(directory)))
+    if _existing_asset(state, key, extra) is not None:
+        return
     asset_id = _asset_id(state, "skill", source, sanitize.component(name))
     try:
-        asset, findings = scan_skill_directory(
-            directory, name, asset_label, asset_id, _capabilities(state, extra), extra, exclude=root.exclude)
+        asset, findings = scan_skill_directory(directory, name, asset_label, asset_id, extra, exclude=root.exclude)
     except (ValueError, OSError) as error:
         if isinstance(error, SafeFsError) and error.reason == "home-withheld":
             reason = "home-withheld"
             state.not_scanned.append({"source": asset_label, "pointer": "", "reason": reason})
-            state.assets.append(unscanned(asset_id, "skill", sanitize.component(name), asset_label, reason, extra))
-            return
-        reason = "too-large" if (isinstance(error, SafeFsError) and error.reason == "limit") or (
-            "limit exceeded" in str(error).lower() or "too many" in str(error).lower()) else safe_failure(error)
+        else:
+            reason = "too-large" if (isinstance(error, SafeFsError) and error.reason == "limit") or (
+                "limit exceeded" in str(error).lower() or "too many" in str(error).lower()) else safe_failure(error)
         if reason == "too-large":
             state.incomplete = True
-        state.assets.append(unscanned(asset_id, "skill", sanitize.component(name), asset_label, reason, extra))
-        return
-    _keep(state, asset, findings)
+        asset = unscanned(asset_id, "skill", sanitize.component(name), asset_label, reason, extra)
+        findings = []
+    _keep(state, key, asset, findings)
 
 
 def _rules(state: _State, source, root: Root) -> None:
@@ -271,7 +289,7 @@ def _rules(state: _State, source, root: Root) -> None:
     state.sources.append(_record(source, root, "found", "", scanned))
 
 
-def _rule_file(state: _State, source, root: Root, directory, name: str, label: str | None = None) -> int:
+def _rule_file(state: _State, source, root: Root, directory: Path, name: str, label: str | None = None) -> int:
     """Scan a rule or memory file below its verified directory. Return 1 when scanned.
 
     For a file among many, anything that keeps it from being read makes it an asset that was not
@@ -279,6 +297,12 @@ def _rule_file(state: _State, source, root: Root, directory, name: str, label: s
     """
     label = label if label is not None else f"{sanitize.label_path(root.label, *source.parts)}/{sanitize.component(name)}"
     extra = _extra(source, root)
+    key = ("rule", normalize_lexical(os.fspath(directory / name)))
+    existing = _existing_asset(state, key, extra)
+    if existing is not None:
+        if not source.pattern and existing["status"] == "unscanned" and existing["reason"] != "not-utf8":
+            raise Rejected(existing["reason"])
+        return int(existing["status"] == "scanned")
     asset_id = _asset_id(state, "rule", source, sanitize.component(name))
     try:
         data = read_bounded(child_path(directory, name), sanitize.MAX_TEXT_BYTES, check_parents=False)
@@ -288,16 +312,15 @@ def _rule_file(state: _State, source, root: Root, directory, name: str, label: s
             state.incomplete = True
         if not source.pattern:
             raise Rejected(reason) from None
-        state.assets.append(unscanned(asset_id, "rule", sanitize.component(name), label, reason, extra))
+        _keep(state, key, unscanned(asset_id, "rule", sanitize.component(name), label, reason, extra), [])
         return 0
     try:
         text = data.decode("utf-8-sig")
     except UnicodeDecodeError:
-        state.assets.append(unscanned(asset_id, "rule", sanitize.component(name), label, "not-utf8", extra))
+        _keep(state, key, unscanned(asset_id, "rule", sanitize.component(name), label, "not-utf8", extra), [])
         return 0
     asset, findings = scan_rule_text(name, text, state.rules, asset_id, label, extra)
     asset["sha256"] = hashlib.sha256(data).hexdigest()
     asset["bytes"] = len(data)
-    asset["asset_capabilities"] = _capabilities(state, extra)
-    _keep(state, asset, findings)
+    _keep(state, key, asset, findings)
     return 1

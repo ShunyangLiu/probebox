@@ -19,7 +19,7 @@ from typing import Any
 from probebox._safefs import SafeFsError
 from probebox.contracts import make_finding_id
 from probebox.discover import sanitize
-from probebox.skills.audit import AssetCapability, scan_open_directory, scan_text_with_limits
+from probebox.skills.audit import scan_open_directory, scan_text_with_limits
 
 
 def relative_path(name: str) -> str:
@@ -79,17 +79,13 @@ def _anchored(report: dict[str, Any], label: str, asset_id: str) -> list[dict[st
     return findings
 
 
-def scan_skill_directory(directory: Path, name: str, label: str, asset_id: str, capabilities: frozenset[str],
-                         extra: dict[str, Any], *,
+def scan_skill_directory(directory: Path, name: str, label: str, asset_id: str, extra: dict[str, Any], *,
                          exclude: tuple[int, int] | None = None) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Scan a verified Skill directory and return its asset record and anchored findings."""
-    report, digest = scan_open_directory(
-        directory, asset_capabilities=frozenset(AssetCapability(item) for item in capabilities), exceed="stop",
-        exclude=exclude)
+    report, digest = scan_open_directory(directory, exceed="stop", exclude=exclude)
     findings = _anchored(report, label, asset_id)
     record = _record(asset_id, "skill", sanitize.component(name), label, findings, digest,
                      _shown_coverage(report["coverage"]), extra)
-    record["asset_capabilities"] = sorted(capabilities)
     return record, findings
 
 

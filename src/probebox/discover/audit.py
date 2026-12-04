@@ -101,6 +101,7 @@ class _State:
     local_projects: dict[str, str] = field(default_factory=dict)  # Server id -> its project's path, as written.
     projects: dict[str, str] = field(default_factory=dict)  # Such a path -> the label it is reported under.
     assets: list[dict[str, Any]] = field(default_factory=list)
+    instruction_paths: dict[tuple[str, str], dict[str, Any]] = field(default_factory=dict)
     kept: dict[str, list[dict[str, Any]]] = field(default_factory=lambda: {level: [] for level in LEVELS})
     totals: Counter = field(default_factory=Counter)  # Every finding produced, by severity.
     by_source: Counter = field(default_factory=Counter)  # The same, by source.
@@ -173,6 +174,7 @@ def run(options: Options) -> dict[str, Any]:
                                              state.authorized_projects))
     for asset in state.assets:
         asset.pop("_root", None)
+        asset.pop("_placements", None)
     for server in state.servers:
         server.pop("_identity_key", None)
     return _report(state, options, list(approved), started)
