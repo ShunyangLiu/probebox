@@ -82,6 +82,12 @@ def _zed_user() -> tuple[str, ...]:
     return (".config", "zed", "settings.json")
 
 
+def _amp_settings(*, platform: str = os.name) -> tuple[str, ...]:
+    if platform == "nt":
+        return ("AppData", "Roaming", "amp", "settings.json")
+    return (".config", "amp", "settings.json")
+
+
 MCP_CONFIGS: tuple[Source, ...] = (
     Source("claude-code", "mcp_config", USER, (".claude.json",), "claude-code-user"),
     Source("claude-code", "mcp_config", PROJECT, (".mcp.json",), "mcp-servers"),
@@ -106,6 +112,15 @@ MCP_CONFIGS: tuple[Source, ...] = (
     Source("opencode", "mcp_config", PROJECT, ("opencode.json",), "opencode-mcp"),
     Source("opencode", "mcp_config", PROJECT, ("opencode.jsonc",), "opencode-mcp"),
     Source("openclaw", "mcp_config", USER, (".openclaw", "openclaw.json"), "openclaw-mcp"),
+    Source("antigravity", "mcp_config", USER, (".gemini", "antigravity", "mcp_config.json"), "antigravity-mcp"),
+    Source("antigravity", "mcp_config", USER, (".gemini", "config", "mcp_config.json"), "antigravity-mcp"),
+    Source("antigravity", "mcp_config", PROJECT, (".agents", "mcp_config.json"), "antigravity-mcp"),
+    Source("kiro", "mcp_config", USER, (".kiro", "settings", "mcp.json"), "mcp-servers"),
+    Source("kiro", "mcp_config", PROJECT, (".kiro", "settings", "mcp.json"), "mcp-servers"),
+    Source("amazon-q", "mcp_config", USER, (".aws", "amazonq", "mcp.json"), "mcp-servers"),
+    Source("amazon-q", "mcp_config", PROJECT, (".amazonq", "mcp.json"), "mcp-servers"),
+    Source("amp", "mcp_config", USER, _amp_settings(), "amp-mcp"),
+    Source("amp", "mcp_config", PROJECT, (".amp", "settings.json"), "amp-mcp"),
 )
 
 SKILL_ROOTS: tuple[Source, ...] = (
@@ -135,6 +150,14 @@ SKILL_ROOTS: tuple[Source, ...] = (
     Source("opencode", "skills", PROJECT, (".opencode", "skills")),
     Source("openclaw", "skills", USER, (".openclaw", "skills")),
     Source("openclaw", "skills", USER, (".openclaw", "workspace", "skills")),
+    Source("antigravity", "skills", USER, (".gemini", "antigravity", "skills")),
+    Source("antigravity", "skills", USER, (".gemini", "config", "skills")),
+    Source("antigravity", "skills", PROJECT, (".agent", "skills")),
+    Source("antigravity", "skills", PROJECT, (".agents", "skills")),
+    Source("kiro", "skills", USER, (".kiro", "skills")),
+    Source("kiro", "skills", PROJECT, (".kiro", "skills")),
+    Source("amp", "skills", USER, (".config", "amp", "skills")),
+    Source("amp", "skills", PROJECT, (".amp", "skills")),
 )
 
 RULE_FILES: tuple[Source, ...] = (
@@ -164,6 +187,15 @@ RULE_FILES: tuple[Source, ...] = (
     Source("zed", "rules", PROJECT, ("AGENTS.md",)),
     Source("opencode", "rules", PROJECT, ("AGENTS.md",)),
     Source("openclaw", "rules", USER, (".openclaw", "workspace", "AGENTS.md")),
+    Source("antigravity", "rules", USER, (".gemini", "AGENTS.md")),
+    Source("antigravity", "rules", USER, (".gemini", "config", "rules"), pattern=".md"),
+    Source("antigravity", "rules", PROJECT, (".agent", "rules"), pattern=".md"),
+    Source("antigravity", "rules", PROJECT, (".agents", "rules"), pattern=".md"),
+    Source("kiro", "rules", USER, (".kiro", "steering"), pattern=".md"),
+    Source("kiro", "rules", PROJECT, (".kiro", "steering"), pattern=".md"),
+    Source("amazon-q", "rules", USER, (".amazonq", "rules"), pattern=".md"),
+    Source("amazon-q", "rules", PROJECT, (".amazonq", "rules"), pattern=".md"),
+    Source("amp", "rules", USER, (".config", "amp", "AGENTS.md")),
 )
 
 SOURCES: tuple[Source, ...] = MCP_CONFIGS + SKILL_ROOTS + RULE_FILES
