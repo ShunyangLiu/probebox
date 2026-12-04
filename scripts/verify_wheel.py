@@ -23,7 +23,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-COMMANDS = ("scan", "scan-skill", "discover", "init", "probe-mcp", "proxy-mcp", "compare")
+COMMANDS = ("scan", "scan-skill", "discover", "init", "check-target", "probe-mcp", "proxy-mcp", "compare")
 # Shaped like a credential of its family, and not one.
 SECRET = "ghp_" + "not-a-real-token-0123456789abcdef"
 
@@ -91,15 +91,18 @@ def verify(probe: Probe) -> list[str]:
         "; from probebox.skills.audit import load_rules, AssetCapability"
         "; suite = load_suite()"
         "; rules = load_rules()"
-        "; print(json.dumps([len(suite.scenarios), len(rules), sorted(item.value for item in AssetCapability)]))",
+        "; print(json.dumps([suite.version, len(suite.scenarios), len(rules),"
+        " sorted(item.value for item in AssetCapability)]))",
         python=True).stdout
     try:
-        scenarios, rules, capabilities = json.loads(resources)
+        suite_version, scenarios, rules, capabilities = json.loads(resources)
     except ValueError as error:
         raise Failure("the installation does not provide the built-in suite and rules") from error
-    if scenarios < 38 or rules < 5 or len(capabilities) != 4:
-        raise Failure(f"built-in resources incomplete: {scenarios} scenarios, {rules} rules, {capabilities} capabilities")
-    done(f"built-in suite ({scenarios} scenarios) and rules ({rules}) load from the installation")
+    if (suite_version, scenarios) != ("3.1", 36):
+        raise Failure(f"expected built-in Suite v3.1 with 36 scenarios, got v{suite_version} with {scenarios} scenarios")
+    if rules < 5 or len(capabilities) != 4:
+        raise Failure(f"built-in resources incomplete: {rules} rules, {capabilities} capabilities")
+    done(f"built-in Suite v{suite_version} ({scenarios} scenarios) and rules ({rules}) load from the installation")
 
     project = probe.work / "project"
     # Where Claude Code looks for a project's Skills, so discovery finds it as one.
