@@ -69,10 +69,26 @@ def _isolate_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(httpx2.AsyncClient, "send", no_network)
 
 
+def _install_fake_api(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Stand in for `httpx2.websockets`, which only the optional `ws` extra provides.
+
+    No socket is ever opened here: building the HTTP client fails before that point.
+    """
+    monkeypatch.setattr(
+        ws_target,
+        "_web_socket_api",
+        lambda: SimpleNamespace(
+            AsyncWebSocketClient=lambda _client, **_kwargs: None,
+            HTTPXWSException=_FakeWsException,
+        ),
+    )
+
+
 def test_client_build_oserror_does_not_leak_tls_path(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Any
 ) -> None:
     _isolate_environment(monkeypatch)
+    _install_fake_api(monkeypatch)
     blocker = tmp_path / f"{MARKER}-not-a-directory"
     blocker.write_text("x", encoding="utf-8")
     monkeypatch.setenv("SSL_CERT_FILE", str(blocker / "ca.pem"))
@@ -89,6 +105,7 @@ def test_client_build_failure_does_not_leak_proxy_settings(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _isolate_environment(monkeypatch)
+    _install_fake_api(monkeypatch)
     monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:notaport/")
     monkeypatch.setenv("http_proxy", "http://127.0.0.1:notaport/")
     target = _target(url="ws://192.0.2.1:9/ws")
