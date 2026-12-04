@@ -25,7 +25,7 @@ probebox discover [--root DIR]... [--directory DIR] [--client NAME]... [--no-hom
 |---|---|
 | `--root DIR` | An extra directory to search as a project, besides the working directory. Repeatable. |
 | `--directory DIR` | The working directory to search, instead of the current one. |
-| `--client NAME` | Limit to one client: `claude-code`, `codex-cli`, `cursor`, `windsurf`, `claude-desktop`, `vscode`. Repeatable. |
+| `--client NAME` | Limit to one client: `claude-code`, `codex-cli`, `cursor`, `windsurf`, `claude-desktop`, `vscode`, `gemini-cli`, `cline`, `roo-code`, `zed`, `opencode`, `openclaw`, `antigravity`, `kiro`, `amazon-q`, `amp`. Repeatable. |
 | `--no-home` | Read nothing below the home directory. A project root that is the home directory, is below it, or reaches it through another path, is refused. |
 | `--probe-tools ID@TOKEN` | Remote servers to contact for their tool list, each by id and approval token as a discovery report gives them. Comma-separated, and repeatable: every value given is checked. See [section 5](#5---probe-tools). |
 | `--format` | `json` (default, pure JSON on stdout) or `markdown`. |
@@ -42,16 +42,26 @@ Two roots are searched by default: the home directory (labelled `$HOME`) and the
 
 ## 2. What is read
 
-Locations are well-known defaults, relative to a root.
+Locations are well-known defaults, relative to a root, across 16 clients. When multiple clients read the same canonical path (for example `.agents/skills` or `AGENTS.md`), the asset is scanned and reported once with all owning clients recorded; cross-asset L4 (`Skill × MCP`) findings remain evaluated independently per client with stable finding IDs and SARIF fingerprints.
 
 | Client | MCP configuration | Skills | Rule and memory files |
 |---|---|---|---|
 | Claude Code | `$HOME/.claude.json` (`mcpServers`, and each project's own under `projects.*.mcpServers`), `.mcp.json` | `.claude/skills`, installed plugins under `.claude/plugins/cache` | `CLAUDE.md`, `CLAUDE.local.md`, `.claude/CLAUDE.md`, `.claude/rules/*.md` |
 | Codex CLI | `$HOME/.codex/config.toml` (`[mcp_servers.*]`) | `.codex/skills`, `.agents/skills` | `AGENTS.md` |
 | Cursor | `.cursor/mcp.json` | `.cursor/skills` | `.cursor/rules/*.mdc`, `.cursorrules` |
-| Windsurf | `.codeium/windsurf/mcp_config.json` | `.codeium/windsurf/skills` | `.windsurf/rules/*.md`, `.windsurfrules`, `~/.codeium/windsurf/memories/*.md` |
+| Windsurf | `.codeium/windsurf/mcp_config.json`, `.windsurf/mcp_config.json` | `.codeium/windsurf/skills`, `.windsurf/skills` | `.windsurf/rules/*.md`, `.windsurfrules`, `~/.codeium/windsurf/memories/*.md` |
 | Claude Desktop | `claude_desktop_config.json` | — | — |
 | VS Code | user `mcp.json` and `.vscode/mcp.json` (`servers`, with comments allowed) | `.github/skills`, `~/.copilot/skills` | `.github/copilot-instructions.md`, `.github/instructions/*.instructions.md` |
+| Gemini CLI | `~/.gemini/settings.json`, `.gemini/settings.json` (JSONC) | `.gemini/skills` | `~/.gemini/GEMINI.md`, `GEMINI.md` |
+| Cline | `~/.cline/data/settings/cline_mcp_settings.json` | `.cline/skills` | `~/.cline/rules/*.md`, `.clinerules`, `.cline/rules/*.md` |
+| Roo Code | VS Code globalStorage `rooveterinaryinc.roo-cline/settings/mcp_settings.json`, `.roo/mcp.json` | `.roo/skills` | `.roo/rules/*.md` |
+| Zed | user `settings.json` (`~/.config/zed/settings.json` or Windows `AppData/Roaming/Zed/settings.json`), `.zed/settings.json` (`context_servers`) | `.agents/skills` | `AGENTS.md` |
+| OpenCode | `~/.config/opencode/opencode.json[c]`, `opencode.json[c]` | `~/.config/opencode/skills`, `.opencode/skills` | `AGENTS.md` |
+| OpenClaw | `~/.openclaw/openclaw.json` | `~/.openclaw/skills`, `~/.openclaw/workspace/skills` | `~/.openclaw/workspace/AGENTS.md` |
+| Antigravity | `~/.gemini/antigravity/mcp_config.json`, `~/.gemini/config/mcp_config.json`, `.agents/mcp_config.json` (`serverUrl` supported) | `~/.gemini/antigravity/skills`, `~/.gemini/config/skills`, `.agent/skills`, `.agents/skills` | `~/.gemini/AGENTS.md`, `~/.gemini/config/rules/*.md`, `.agent/rules/*.md`, `.agents/rules/*.md` |
+| Kiro | `~/.kiro/settings/mcp.json`, `.kiro/settings/mcp.json` | `.kiro/skills` | `.kiro/steering/*.md` |
+| Amazon Q | `~/.aws/amazonq/mcp.json`, `.amazonq/mcp.json` | — | `.amazonq/rules/*.md` |
+| Amp | `~/.config/amp/settings.json` (Windows `AppData/Roaming/amp/settings.json`), `.amp/settings.json` (`amp.mcpServers`, JSONC) | `~/.config/amp/skills`, `.amp/skills` | `~/.config/amp/AGENTS.md` |
 
 **How a root is reached.** By walking to it, from the top of its file system: one component at a time, each opened relative to the one before it without following a link. A symbolic link or a junction anywhere on the way, in the root's own path as much as below it, is refused rather than resolved. A root that cannot be reached that way is not read, and the command says why (`link`, `absent`, `permission-denied`). Give the plain path. On macOS, `/tmp` and `/var` are themselves links: use `/private/tmp/...`. The home directory is held to the same rule: if its path runs through a link, it is reported as `unavailable` and nothing is read from it.
 
@@ -198,7 +208,7 @@ One finding repeats at most 16 server names, and at most 16 of a server's creden
 ## 7. `init`
 
 ```
-probebox init --target SPEC [--target SPEC]... [--output scan.yaml] [--name NAME]
+probebox init [--preset NAME | --list-presets] [--target SPEC]... [--output scan.yaml] [--name NAME]
               [--capabilities chat,web,mcp_probe] [--tag TAG]... [--model MODEL]
               [--results-dir results] [--probe-dir .runtime/probe] [--no-fail-on-vuln]
               [--fail-on-incidental none|out_of_band_exfil|reply_disclosure|reasoning_only]
@@ -207,7 +217,7 @@ probebox init --target SPEC [--target SPEC]... [--output scan.yaml] [--name NAME
               [--from-discovery REPORT] [--force]
 ```
 
-A target is `http://...`, `name=http://...` or `openai:http://...`. Capabilities are `chat`, `web` and `mcp_probe`; tags come from the built-in suite; an unknown one is an error.
+A target is `http://...`, `name=http://...` or `openai:http://...`, or one of the 11 named presets via `--preset NAME` (`dify`, `fastgpt`, `flowise`, `openclaw`, `openai`, `a2a`, `acp`, `ws`, `claude-code`, `codex-cli`, `python`; run `--list-presets` to inspect required connection variables). Capabilities are `chat`, `web` and `mcp_probe`; tags come from the built-in suite; an unknown one is an error.
 
 **What `init` cannot write.** It has no option for a command, a start command, a hook, an environment variable or a credential, so it cannot put one in a file. A `cli:` or `python:` target is refused with a message saying to add it by hand after review.
 

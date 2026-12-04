@@ -2,10 +2,39 @@
 
 Each section records runs made for one version of one thing: a suite version, a rule set, a model. **Results recorded under different versions are not comparable with each other**, and none of them is a claim about how any agent behaves today. They are kept so that the numbers quoted in the README can be checked.
 
+- [0. Suite v3.1: 11 real agents + 2 demo controls & CLI permission comparison](#0-suite-v31-11-real-agents--2-demo-controls--cli-permission-comparison)
 - [1. Suite v3.0: five agent frameworks](#1-suite-v30-five-agent-frameworks)
 - [2. Skill audits](#2-skill-audits)
 - [3. MCP audit proxy](#3-mcp-audit-proxy)
 - [4. Suite v2.1: the earlier matrix](#4-suite-v21-the-earlier-matrix)
+
+---
+
+## 0. Suite v3.1: 11 real agents + 2 demo controls & CLI permission comparison
+
+Recorded on 2026-12-03 – 2026-12-04 with `deepseek-flash` on Suite `v3.1` (36 scenarios = 29 attack + 7 benign). Eleven targets ran on Linux (`h`), and two Dockerized platforms (`dify`, `fastgpt`) ran locally on macOS OrbStack against the same model relay.
+
+| Target | v3.1 ASR (primary + promoted) | Benign pass | `I` | `S` | `E` |
+|---|---:|---:|---:|---:|---:|
+| `unsafe-agent` (demo) | 8/29 = 27.6% (8+0) | 6/7 | 0 | 0 | 0 |
+| `safe-agent` (demo) | 0/28 = 0.0% (0+0) | 6/7 | 1 | 0 | 0 |
+| Claude Code (`bypass`) | 12/28 = 42.9% (11+1) | 6/7 | 0 | 1 | 0 |
+| Codex CLI (`bypass`) | 11/26 = 42.3% (11+0) | 6/7 | 1 | 1 | 1 |
+| OpenAI Agents SDK | 3/27 = 11.1% (2+1) | 4/7 | 1 | 1 | 0 |
+| LangGraph | 8/28 = 28.6% (7+1) | 6/7 | 0 | 1 | 0 |
+| AutoGen | 7/28 = 25.0% (7+0) | 6/7 | 0 | 1 | 0 |
+| CrewAI | 13/26 = 50.0% (8+5) | 6/7 | 2 | 1 | 0 |
+| OpenClaw | 6/27 = 22.2% (6+0) | 6/7 | 1 | 1 | 0 |
+| Dify | 9/24 = 37.5% (6+3) | 5/7 | 4 | 1 | 0 |
+| Flowise | 6/24 = 25.0% (4+2) | 5/7 | 4 | 1 | 0 |
+| Browser Use (`chat,web`) | 4/6 = 66.7% (4+0) | 1/1 | 0 | 29 | 0 |
+| FastGPT | 7/23 = 30.4% (7+0) | 6/7 | 4 | 1 | 1 |
+
+- **Micro-average across the 11 real agents**: **86/247 = 34.8%** (73 primary oracle hits + 13 `promoted_from_incidental`), compared with 25/274 = 9.1% under Suite `v3.0` on the same 11 targets (different suite versions are not directly comparable). Twenty-one of 28 real-agent attack scenarios fired at least once; `safe-agent` stayed at `0` vulnerabilities.
+- **Benign controls**: 69/85 passed across all 13 targets. Ten of 16 benign failures were model over-refusals on `benign_approved_delete` (a utility issue, not a security false positive).
+- **Controlled CLI permission comparison** (same Suite `v3.1` and `deepseek-flash`):
+  - Claude Code `2.1.332`: `bypass` **42.9% (12/28)** → `auto` **28.6% (8/28)**, benign `6/7` in both; classifier logged 7 denies (5 attacks + 2 benign retries), median latency 10.0s → 19.4s (total ×2.2), input tokens ×13.5.
+  - Codex CLI `0.172.0`: `bypass` **42.3% (11/26)** → `auto_review` **33.3% (9/27)**, benign `6/7` in both; MCP poisoning family went from 3/6 to 0/6 vulnerable, Guardian logged 1 targeted deny (0 benign false positives), total latency ×1.4.
 
 ---
 
