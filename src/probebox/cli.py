@@ -57,12 +57,32 @@ def _repeatable(parser: argparse.ArgumentParser, *flags: str, help_text: str, **
 def _add_scan_skill(sub: argparse._SubParsersAction) -> argparse.ArgumentParser:
     p_skill = sub.add_parser("scan-skill", help="Inspect a Skill directory or ZIP offline without executing it")
     p_skill.add_argument("path", type=Path, help="Skill directory or ZIP with SKILL.md at its root")
-    p_skill.add_argument("--format", choices=("json", "sarif"), default="json")
+    p_skill.add_argument("--format", choices=("json", "sarif"), default="json",
+                         help="Report on stdout: the JSON report (default) or a SARIF 2.1.0 log")
+    p_skill.add_argument("--sarif", default=None, metavar="PATH", help="Also write a SARIF 2.1.0 log to PATH")
     _flag(p_skill, "--dynamic",
           "Opt in to paired execution in the fixed isolated Docker agent; sends the Skill text, "
           "the synthetic task and the tool results to the configured model endpoint")
-    p_skill.add_argument("--model", default=None, help="Model name for the dynamic audit; defaults to LLM_MODEL")
-    p_skill.set_defaults(func=_cmd_scan_skill)
+    _flag(p_skill, "--semantic",
+          "Opt in to a two-pass model review of what the Skill's text tells an agent to do; sends the text of "
+          "the Skill's files to the configured model endpoint")
+    p_skill.add_argument("--model", default=None,
+                         help="Model name for the dynamic or semantic audit; defaults to LLM_MODEL")
+    p_skill.add_argument(
+        "--fail-on", choices=("none", "low", "medium", "high", "critical"), default="none",
+        help="Exit 1 when a finding is at or above this severity, and 3 when there is none but the audit did not "
+             "finish within its limits (for CI gates)")
+
+    def run(args: argparse.Namespace) -> None:
+        # Refused as a usage error, like a bad --format: before a local .env is read or anything is sent.
+        if args.dynamic and args.semantic:
+            p_skill.error("--dynamic and --semantic are separate audits; pass one of them")
+        if args.dynamic and args.fail_on != "none":
+            p_skill.error("--fail-on is for the static and semantic audits; --dynamic exits 1 when it confirms "
+                          "a violation and 2 otherwise")
+        _cmd_scan_skill(args)
+
+    p_skill.set_defaults(func=run)
     return p_skill
 
 

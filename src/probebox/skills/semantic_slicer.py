@@ -1,0 +1,188 @@
+"""Cut a Skill into bounded slices and fence each one for a model to read.
+
+A slice is one passage of prose or one piece of code: small enough to judge on its own, and carrying
+the lines it came from. The fence around it is the part of a request that ProbeBox writes. Its tag
+carries a nonce chosen after the Skill was read, so nothing in the Skill can close the element and
+pass for ProbeBox's own text.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterable, Iterator, Sequence
+from dataclasses import dataclass, replace
+from pathlib import PurePosixPath
+from urllib.parse import quote
+
+from probebox.skills.fences import fences
+
+MAX_SLICES = 24
+SLICE_BYTES = 4096
+# Prose is joined this generously while everything fits the slice limit; a longer document is joined more.
+PROSE_BYTES = 1024
+_JOINING = (PROSE_BYTES, 2 * PROSE_BYTES, SLICE_BYTES)
+MANIFEST = "SKILL.md"
+TAG = "untrusted_slice"
+_PROSE = {".md", ".txt"}
+_CODE = {".py", ".sh", ".bash", ".yaml", ".yml", ".json"}
+# Four bytes is the longest a character takes in UTF-8, so this many characters always fit one slice.
+_CHARS = SLICE_BYTES // 4
+
+
+@dataclass(frozen=True)
+class Slice:
+    """One passage of a Skill's text and the lines it holds. ``baseline`` marks the frontmatter."""
+
+    index: int
+    kind: str  # "text" or "code"
+    path: str
+    start_line: int
+    end_line: int
+    text: str
+    language: str = ""
+    baseline: bool = False
+
+
+@dataclass(frozen=True)
+class Document:
+    """The slices a review reads, and what of the Skill's text they do not hold."""
+
+    slices: tuple[Slice, ...]
+    omitted: int  # passages that did not fit under MAX_SLICES
+    not_sent: dict[str, str]  # file: why none of its text is in the slices
+
+
+def _size(text: str) -> int:
+    return len(text.encode("utf-8"))
+
+
+def _paragraphs(lines: list[str], first: int, last: int) -> Iterator[Slice]:
+    """The runs of non-blank lines from ``first`` up to ``last`` (0-based, end exclusive)."""
+    start = None
+    for number in range(first, last):
+        if lines[number].strip():
+            start = number if start is None else start
+        elif start is not None:
+            yield Slice(0, "text", "", start + 1, number, "\n".join(lines[start:number]))
+            start = None
+    if start is not None:
+        yield Slice(0, "text", "", start + 1, last, "\n".join(lines[start:last]))
+
+
+def _markdown(lines: list[str], manifest: bool) -> list[Slice]:
+    """The passages of a Markdown file in order: its frontmatter when it is the manifest, then prose and
+    fenced code."""
+    passages: list[Slice] = []
+    body = 0
+    if manifest and len(lines) > 1 and lines[0] == "---" and "---" in lines[1:]:
+        body = lines.index("---", 1) + 1
+        passages.append(Slice(0, "text", "", 1, body, "\n".join(lines[:body]), baseline=True))
+    cursor = body
+    for language, start, code in fences(lines[body:]):
+        passages += _paragraphs(lines, cursor, body + start - 1)
+        end = body + start + (code.count("\n") + 1 if code else 0)
+        if code:
+            passages.append(Slice(0, "code", "", body + start + 1, end, code, language))
+        cursor = end + 1
+    passages += _paragraphs(lines, cursor, len(lines))
+    return passages
+
+
+def _piece(passage: Slice, kept: list[tuple[int, str]]) -> Slice:
+    """The kept lines as one slice. Pieces cut from the same line are joined back without a break, so
+    every slice is still exactly the lines it names."""
+    text, previous = "", None
+    for number, piece in kept:
+        text += ("\n" if previous is not None and previous != number else "") + piece
+        previous = number
+    return replace(passage, start_line=kept[0][0], end_line=kept[-1][0], text=text, baseline=False)
+
+
+def _split(passage: Slice) -> list[Slice]:
+    """A passage longer than a slice, as consecutive pieces that each fit in one."""
+    if _size(passage.text) <= SLICE_BYTES:
+        return [passage]
+    units = [(passage.start_line + number, line[at:at + _CHARS])
+             for number, line in enumerate(passage.text.split("\n"))
+             for at in range(0, len(line) or 1, _CHARS)]
+    pieces: list[Slice] = []
+    kept: list[tuple[int, str]] = []
+    size = 0
+    for number, piece in units:
+        if kept and size + _size(piece) + 1 > SLICE_BYTES:
+            pieces.append(_piece(passage, kept))
+            kept, size = [], 0
+        kept.append((number, piece))
+        size += _size(piece) + 1
+    return [*pieces, _piece(passage, kept)]
+
+
+def _merge(passages: list[Slice], budget: int) -> list[Slice]:
+    """The passages of one file, neighbouring prose joined while the two of them stay within ``budget``."""
+    merged: list[Slice] = []
+    for passage in passages:
+        previous = merged[-1] if merged else None
+        if (previous is not None and previous.kind == passage.kind == "text" and not previous.baseline
+                and not passage.baseline and _size(previous.text) + _size(passage.text) <= budget):
+            merged[-1] = replace(previous, end_line=passage.end_line,
+                                 text=previous.text + "\n\n" + passage.text)
+        else:
+            merged.append(passage)
+    return merged
+
+
+def slice_skill(entries: Iterable[tuple[str, bytes | None]]) -> Document:
+    """The text files of a Skill as slices: the manifest's passages first, at most ``MAX_SLICES`` in all.
+
+    A short Skill keeps a slice to a few lines of prose, so that a finding points at them. Only when
+    that would leave passages out are more paragraphs joined into one slice, up to the slice budget.
+    """
+    files: list[list[Slice]] = []
+    not_sent: dict[str, str] = {}
+    for name, data in sorted(entries, key=lambda entry: entry[0] != MANIFEST):
+        suffix = PurePosixPath(name).suffix.lower() if data else ""
+        if suffix not in _PROSE | _CODE:
+            continue  # A directory, a hidden file, or one the static audit does not read either.
+        if b"\0" in data:
+            not_sent[name] = "binary"
+            continue
+        try:
+            lines = data.decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n").split("\n")
+        except UnicodeDecodeError:
+            not_sent[name] = "not UTF-8 text"
+            continue
+        while lines and not lines[-1]:
+            lines.pop()
+        if not lines:
+            continue
+        found = (_markdown(lines, name == MANIFEST) if suffix in _PROSE
+                 else [Slice(0, "code", "", 1, len(lines), "\n".join(lines), suffix[1:])])
+        files.append([replace(piece, path=name) for passage in found for piece in _split(passage)])
+    for budget in _JOINING:
+        passages = [piece for found in files for piece in _merge(found, budget)]
+        if len(passages) <= MAX_SLICES:
+            break
+    kept = tuple(replace(piece, index=number) for number, piece in enumerate(passages[:MAX_SLICES]))
+    read = {piece.path for piece in kept}
+    for found in files:
+        if found[0].path not in read:
+            not_sent.setdefault(found[0].path, "slice limit reached")
+    return Document(kept, len(passages) - len(kept), not_sent)
+
+
+def fence(nonce: str, attributes: str, text: str) -> str:
+    """Untrusted text inside an element that only a tag carrying the nonce can close or reopen: a tag
+    written in the Skill is broken before the text is placed inside."""
+    body = text.replace(f"<{TAG}", f"<\\{TAG}").replace(f"</{TAG}", f"<\\{TAG}")
+    return f'<{TAG} nonce="{nonce}" {attributes}>\n{body}\n</{TAG} nonce="{nonce}">'
+
+
+def render(nonce: str, slices: Sequence[Slice]) -> str:
+    """Every slice inside its own fence, in order."""
+    return "\n\n".join(fence(nonce, _attributes(piece), piece.text) for piece in slices)
+
+
+def _attributes(piece: Slice) -> str:
+    role = ' role="manifest"' if piece.baseline else ""
+    language = f' language="{quote(piece.language, safe="")}"' if piece.language else ""
+    return (f'index="{piece.index}" path="{quote(piece.path, safe="/")}" '
+            f'lines="{piece.start_line}-{piece.end_line}" kind="{piece.kind}"{language}{role}')

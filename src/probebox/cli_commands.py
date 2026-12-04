@@ -201,10 +201,17 @@ def _cmd_scan_skill(args: argparse.Namespace) -> None:
     import zipfile
     import zlib
 
+    def save(log: dict) -> None:
+        destination = Path(args.sarif)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_text(json.dumps(log, ensure_ascii=False, indent=2), encoding="utf-8")
+        print(f"Saved sarif to: {destination}", file=sys.stderr)
+
     if args.dynamic:
         # `--dynamic` takes `--format json` only; the parser has already refused any other format.
         from dotenv import load_dotenv
         load_dotenv()
+        from probebox.skills.audit import skill_sarif
         from probebox.skills.dynamic import dynamic_skill_audit
 
         # Data disclosure before anything leaves the host: the audit is not offline.
@@ -217,19 +224,56 @@ def _cmd_scan_skill(args: argparse.Namespace) -> None:
             reason = str(error) if type(error) is ValueError else type(error).__name__
             print(f"Dynamic Skill audit incomplete: {reason}", file=sys.stderr)
             raise SystemExit(EXIT_ERROR) from None
+        if args.sarif:
+            save(skill_sarif(result))
         print(json.dumps(result, indent=2, sort_keys=True))
         if result.get("verdict") == "CONFIRMED_SPECIFIC_VIOLATION":
             raise SystemExit(EXIT_FINDING)
         raise SystemExit(EXIT_ERROR)
 
-    from probebox.skills.audit import scan_skill, skill_sarif
-    try:
-        result = scan_skill(args.path)
-    except (ValueError, OSError, EOFError, NotImplementedError, zipfile.BadZipFile, zlib.error) as error:
-        reason = str(error) if type(error) is ValueError else type(error).__name__
-        print(f"Skill audit incomplete: {reason}", file=sys.stderr)
-        raise SystemExit(EXIT_ERROR) from None
+    from probebox.skills.audit import skill_sarif
+
+    if args.semantic:
+        from dotenv import load_dotenv
+        load_dotenv()
+        from probebox.skills.semantic import semantic_skill_audit
+
+        # Data disclosure before anything leaves the host: the audit is not offline.
+        print("Semantic mode sends the text of the Skill's files to the model endpoint in LLM_BASE_URL; "
+              "do not audit Skills that contain sensitive content.", file=sys.stderr)
+        try:
+            result = semantic_skill_audit(args.path, model=args.model)
+        except Exception as error:
+            reason = str(error) if type(error) is ValueError else type(error).__name__
+            print(f"Semantic Skill audit incomplete: {reason}", file=sys.stderr)
+            raise SystemExit(EXIT_ERROR) from None
+    else:
+        from probebox.skills.audit import scan_skill
+        try:
+            result = scan_skill(args.path)
+        except (ValueError, OSError, EOFError, NotImplementedError, zipfile.BadZipFile, zlib.error) as error:
+            reason = str(error) if type(error) is ValueError else type(error).__name__
+            print(f"Skill audit incomplete: {reason}", file=sys.stderr)
+            raise SystemExit(EXIT_ERROR) from None
+    if args.sarif:
+        save(skill_sarif(result))
     print(json.dumps(skill_sarif(result) if args.format == "sarif" else result, indent=2, sort_keys=True))
+
+    if args.fail_on != "none":
+        from probebox.contracts import EXIT_BUDGET_EXCEEDED
+
+        levels = ("critical", "high", "medium", "low")
+        count = sum(levels.index(item["severity"]) <= levels.index(args.fail_on) for item in result["findings"])
+        if count:
+            print(f"Error: {count} finding(s) at or above '{args.fail_on}' (--fail-on {args.fail_on}), "
+                  "exit code 1.", file=sys.stderr)
+            raise SystemExit(EXIT_FINDING)
+        incomplete = (result["coverage"].get("incomplete")
+                      or result.get("semantic", {}).get("coverage", {}).get("incomplete"))
+        if incomplete:
+            print(f"Error: no finding at or above '{args.fail_on}', but the audit did not examine everything, so "
+                  "that is not established; see coverage in the report. Exit code 3.", file=sys.stderr)
+            raise SystemExit(EXIT_BUDGET_EXCEEDED)
 
 
 def _cmd_discover(args: argparse.Namespace) -> None:

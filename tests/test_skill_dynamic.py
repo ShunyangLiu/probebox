@@ -1049,7 +1049,8 @@ def test_cli_discloses_what_dynamic_mode_sends_before_starting(capsys, tmp_path,
     monkeypatch.setattr("probebox.skills.dynamic.dynamic_skill_audit",
                         lambda *args, **kwargs: {"verdict": "INCONCLUSIVE"})
     with pytest.raises(SystemExit) as stopped:
-        cli._cmd_scan_skill(argparse.Namespace(dynamic=True, format="json", path=tmp_path, model=None))
+        cli._cmd_scan_skill(argparse.Namespace(dynamic=True, format="json", path=tmp_path, model=None,
+                                             sarif=None))
     captured = capsys.readouterr()
     # Said before anything is sent, naming the destination and the kind of data.
     assert "sends the Skill text" in captured.err and "LLM_BASE_URL" in captured.err

@@ -19,7 +19,7 @@ EXIT_ERROR = 2
 EXIT_BUDGET_EXCEEDED = 3
 
 ReportType = Literal["dynamic_scan", "skill_audit", "skill_dynamic_audit", "discover_audit", "compare"]
-EvidenceLevel = Literal["clue", "static_taint", "dynamic_observed"]
+EvidenceLevel = Literal["clue", "static_taint", "dynamic_observed", "semantic_llm"]
 FindingSource = Literal[
     "dynamic_scenario",
     "incidental_leak",
@@ -28,6 +28,7 @@ FindingSource = Literal[
     "skill_dynamic",
     "discover_config",
     "cross_asset",
+    "skill_semantic",
 ]
 FindingChannel = Literal[
     "out_of_band_exfil",
