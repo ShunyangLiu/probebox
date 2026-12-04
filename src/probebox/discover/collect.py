@@ -60,6 +60,10 @@ def _sources(state: _State, table) -> list[tuple[Any, Root]]:
                 continue
             if state.clients and source.client not in state.clients:
                 state.sources.append(_record(source, root, "skipped", "client-not-selected"))
+            elif state.no_extensions and source.kind == "skills" and source.depth > 1:
+                # Only a plugin store's Skills are searched for below the directory, and --no-extensions
+                # leaves what plugins add. A user's and a project's own Skills are listed, and still read.
+                state.sources.append(_record(source, root, "skipped", "extensions-disabled"))
             else:
                 pairs.append((source, root))
     return pairs
@@ -233,7 +237,7 @@ def _capabilities(state: _State, placement: dict[str, Any]) -> list[str]:
     return sorted({
         capability
         for situation in cross_asset.contexts(placement, state.servers, state.local_projects,
-                                              state.authorized_projects)
+                                              state.authorized_projects, exclusive=state.exclusive)
         for server in situation.servers
         for capability in server.get("capabilities") or ()
     })

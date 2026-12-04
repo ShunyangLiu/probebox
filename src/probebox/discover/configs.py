@@ -284,16 +284,17 @@ def _normalize_copilot_body(body: dict[str, Any]) -> None:
         body.setdefault("type", "http")
 
 
-def parse_copilot_mcp(data: bytes) -> Parsed:
+def parse_copilot_mcp(data: bytes, *, bare: bool = False) -> Parsed:
     """GitHub Copilot's ``mcp-config.json`` and the ``.mcp.json`` an extension or plugin ships: a
-    ``mcpServers`` or a ``servers`` table, comments allowed, and ``local`` for a stdio server."""
+    ``mcpServers`` or a ``servers`` table, comments allowed, and ``local`` for a stdio server. A
+    project file of Copilot CLI may also name its servers at the top level, which ``bare`` allows."""
     document = _document(data, comments=True)
     if "mcpServers" in document:
         result = _entries(document["mcpServers"], "mcpServers", "mcp-servers-not-an-object")
     elif "servers" in document:
         result = _entries(document["servers"], "servers", "servers-not-an-object")
     else:
-        result = Parsed()
+        result = _entries(document, "", "mcp-servers-not-an-object") if bare else Parsed()
     for entry in result.entries:
         _normalize_copilot_body(entry.body)
     inputs = document.get("inputs", [])
@@ -326,7 +327,8 @@ PARSERS = {"claude-code-user": parse_claude_code_user, "mcp-servers": parse_mcp_
            "amp-mcp": partial(parse_mcp_servers, comments=True, table="amp.mcpServers"),
            "codex-toml": parse_codex_toml, "vscode-servers": parse_vscode, "zed-context-servers": parse_zed,
            "opencode-mcp": parse_opencode, "openclaw-mcp": parse_openclaw,
-           "copilot-mcp": parse_copilot_mcp, "extension-mcp": parse_copilot_mcp,
+           "copilot-mcp": parse_copilot_mcp, "copilot-project-mcp": partial(parse_copilot_mcp, bare=True),
+           "extension-mcp": parse_copilot_mcp,
            "claude-managed-mcp": parse_claude_managed_mcp}
 
 
