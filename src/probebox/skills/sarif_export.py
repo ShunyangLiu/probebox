@@ -8,8 +8,9 @@ allows the absolute URI of a base to be left out for exactly this: to keep a use
 file, and to keep the file the same from one machine to another.
 
 A result's ``primaryLocationLineHash`` is made from the rule, the file and what the finding stands
-on: the text of its lines, or the scenario a dynamic finding was confirmed in. A line number or a
-finding id never enters it, so GitHub keeps one alert for a finding when lines move above it.
+on: the text of its lines, or the scenario a dynamic finding was confirmed in. A line number never
+enters it, so GitHub keeps one alert for a finding when lines move above it. A 2.0 report written
+before the audit recorded that text stands on its finding id instead.
 """
 
 from __future__ import annotations
@@ -183,9 +184,15 @@ def _line_hash(uri: str, rule_id: str, context: str, occurrence: int) -> str:
 
 
 def _context(item: dict[str, Any]) -> str:
-    """What a finding stands on: the lines of a file, or the scenario a dynamic finding was confirmed in."""
+    """What a finding stands on: the lines of a file, or the scenario a dynamic finding was confirmed in.
+
+    A 2.0 report written before the audit recorded ``source_hash`` stands on its finding id, which
+    names the lines.
+    """
     location = item["location"]
-    return item["metadata"]["source_hash"] if location["kind"] == "file" else location["scenario_id"]
+    if location["kind"] != "file":
+        return location["scenario_id"]
+    return (item.get("metadata") or {}).get("source_hash") or item["finding_id"]
 
 
 def _uri(item: dict[str, Any], prefix: str) -> str:
