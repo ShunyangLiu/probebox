@@ -308,7 +308,7 @@ def _cmd_scan_skill(args: argparse.Namespace) -> None:
 def _cmd_discover(args: argparse.Namespace) -> None:
     """Read-only discovery. Never loads `.env`, never executes anything it finds."""
     from probebox.discover import audit
-    from probebox.discover.render import render_markdown
+    from probebox.discover.render import discover_sarif, render_markdown
     from probebox.html_report import write_html_report
     from probebox.sarif import write_sarif_report
 
@@ -318,8 +318,11 @@ def _cmd_discover(args: argparse.Namespace) -> None:
     try:
         # Every occurrence is kept: an earlier empty one, or a conflict between two, is for the
         # shared validator to refuse rather than something a later occurrence can hide.
-        report = audit.run(audit.Options(clients=tuple(args.client), no_home=args.no_home, roots=tuple(args.root),
-                                         directory=args.directory, probe_tools=tuple(args.probe_tools)))
+        report = audit.run(audit.Options(
+            clients=tuple(args.client), no_home=args.no_home, no_system=args.no_system,
+            no_extensions=args.no_extensions, roots=tuple(args.root), directory=args.directory,
+            probe_tools=tuple(args.probe_tools), baseline=args.baseline, fail_on_drift=args.fail_on_drift,
+            ignore_rules=tuple(args.ignore_rule), suppress_file=args.suppress_file))
         if args.output:
             destination = Path(args.output)
             destination.parent.mkdir(parents=True, exist_ok=True)
@@ -337,26 +340,38 @@ def _cmd_discover(args: argparse.Namespace) -> None:
         _fail(f"discovery failed ({sanitize.failure_class(error)})")
 
     summary = report["summary"]
-    print(f"Discovered {summary['mcp_servers']} MCP server(s), {summary['skills']} Skill(s) and "
-          f"{summary['rule_files']} rule file(s); {summary['findings']} finding(s). Clues say nothing about "
-          "intent, and what was not scanned is not safe.", file=sys.stderr)
+    noted = ""
+    if summary["suppressed_findings"]:
+        noted += f", {summary['suppressed_findings']} suppressed"
+    if report["drift"] is not None:
+        noted += f", {summary['drift_changes']} change(s) against the baseline"
+    print(f"Discovered {summary['mcp_servers']} MCP server(s), {summary['hooks']} hook(s), "
+          f"{summary['skills']} Skill(s) and {summary['rule_files']} rule file(s); "
+          f"{summary['findings']} finding(s){noted}. Clues say nothing about intent, and what was not "
+          "scanned is not safe.", file=sys.stderr)
     for name, destination in (("--output", args.output), ("--html", args.html), ("--sarif", args.sarif)):
         if destination:
             print(f"Saved {name.lstrip('-')} to: {destination}", file=sys.stderr)
     if args.format == "markdown":
         sys.stdout.write(render_markdown(report))
+    elif args.format == "sarif":
+        sys.stdout.write(json.dumps(discover_sarif(report), ensure_ascii=False, indent=2) + "\n")
     else:
         sys.stdout.write(json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
-    code = audit.exit_code(report, args.fail_on)
+    code = audit.exit_code(report, args.fail_on, fail_on_drift=args.fail_on_drift)
     if code == EXIT_FINDING:
-        levels = ("critical", "high", "medium", "low")
-        floor = levels.index(args.fail_on)
-        count = sum(summary["findings_by_severity"][level] for level in levels[:floor + 1])
-        print(f"Error: {count} finding(s) at or above '{args.fail_on}' (--fail-on {args.fail_on}), exit code 1.",
-              file=sys.stderr)
+        if args.fail_on_drift and report["drift"]["has_drift"]:
+            print(f"Error: {summary['drift_changes']} change(s) against the baseline (--fail-on-drift), "
+                  "exit code 1.", file=sys.stderr)
+        if args.fail_on != "none":
+            levels = ("critical", "high", "medium", "low")
+            count = sum(summary["findings_by_severity"][level] for level in levels[:levels.index(args.fail_on) + 1])
+            if count:
+                print(f"Error: {count} finding(s) at or above '{args.fail_on}' (--fail-on {args.fail_on}), "
+                      "exit code 1.", file=sys.stderr)
     elif code == audit.INCOMPLETE:
-        print(f"Error: no finding at or above '{args.fail_on}', but the audit did not finish within its limits, so "
-              "that is not established; see coverage in the report. Exit code 3.", file=sys.stderr)
+        print(f"Error: no finding at or above '{args.fail_on}' and no drift, but the audit did not finish within "
+              "its limits, so that is not established; see coverage in the report. Exit code 3.", file=sys.stderr)
     if code:
         raise SystemExit(code)
 

@@ -1,21 +1,18 @@
-"""Where agents keep their configuration, Skills and rules, and how discovery may reach them.
+"""How discovery reaches a location, and what the report says about one.
 
-The table lists well-known default locations only. No environment variable that moves a
-client's configuration elsewhere is honoured (``CODEX_HOME``, ``CLAUDE_CONFIG_DIR``,
-``XDG_CONFIG_HOME`` and the like), because an alternate root is another way back into HOME,
-which ``--no-home`` exists to close.
-
-Discovery uses fixed relative locations below verified roots, without following links.
+The locations themselves are in ``catalog``. Discovery uses fixed relative locations below
+verified roots, without following links, and reports every location it looked at: whether it
+was found, why it was not read, or why it was not looked for at all.
 """
 
 from __future__ import annotations
 
 import os
 import stat
-import sys
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field, replace
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
+from typing import Any
 
 from probebox._safefs import (
     DIR,
@@ -30,176 +27,13 @@ from probebox._safefs import (
     read_bounded,
 )
 from probebox.discover import sanitize
+from probebox.discover.catalog import Source
 
-HOME_LABEL = "$HOME"
-CWD_LABEL = "$CWD"
-USER = "user"
-PROJECT = "project"
 MAX_SKILLS_PER_ROOT = 300
 MAX_DIRECTORIES_PER_ROOT = 2000
 MAX_DIRECTORY_ENTRIES = 500
 MAX_FILES_PER_DIRECTORY = 200
 _SKIPPED_DIRECTORIES = {"node_modules", "__pycache__", ".git"}
-
-
-@dataclass(frozen=True)
-class Source:
-    """One place an asset is looked for, relative to a search root."""
-
-    client: str
-    kind: str  # "mcp_config" | "skills" | "rules"
-    scope: str  # "user" | "project"
-    parts: tuple[str, ...]
-    parser: str = ""  # Parser key for a configuration file.
-    pattern: str = ""  # Suffix that makes a file in this directory an asset.
-    depth: int = 1  # How far below a Skills directory a SKILL.md is searched for.
-    file_or_directory: bool = False
-
-    @property
-    def key(self) -> str:
-        return f"{self.client}/{self.scope}/{'/'.join(self.parts)}"
-
-
-def _claude_desktop() -> tuple[str, ...]:
-    if sys.platform == "darwin":
-        return ("Library", "Application Support", "Claude", "claude_desktop_config.json")
-    if os.name == "nt":
-        return ("AppData", "Roaming", "Claude", "claude_desktop_config.json")
-    return (".config", "Claude", "claude_desktop_config.json")
-
-
-def _vscode_user(*parts: str) -> tuple[str, ...]:
-    if sys.platform == "darwin":
-        return ("Library", "Application Support", "Code", "User", *parts)
-    if os.name == "nt":
-        return ("AppData", "Roaming", "Code", "User", *parts)
-    return (".config", "Code", "User", *parts)
-
-
-def _zed_user() -> tuple[str, ...]:
-    if os.name == "nt":
-        return ("AppData", "Roaming", "Zed", "settings.json")
-    return (".config", "zed", "settings.json")
-
-
-def _amp_settings(*, platform: str = os.name) -> tuple[str, ...]:
-    if platform == "nt":
-        return ("AppData", "Roaming", "amp", "settings.json")
-    return (".config", "amp", "settings.json")
-
-
-MCP_CONFIGS: tuple[Source, ...] = (
-    Source("claude-code", "mcp_config", USER, (".claude.json",), "claude-code-user"),
-    Source("claude-code", "mcp_config", PROJECT, (".mcp.json",), "mcp-servers"),
-    Source("codex-cli", "mcp_config", USER, (".codex", "config.toml"), "codex-toml"),
-    Source("cursor", "mcp_config", USER, (".cursor", "mcp.json"), "mcp-servers"),
-    Source("cursor", "mcp_config", PROJECT, (".cursor", "mcp.json"), "mcp-servers"),
-    Source("windsurf", "mcp_config", USER, (".codeium", "windsurf", "mcp_config.json"), "mcp-servers"),
-    Source("windsurf", "mcp_config", PROJECT, (".windsurf", "mcp_config.json"), "mcp-servers"),
-    Source("claude-desktop", "mcp_config", USER, _claude_desktop(), "mcp-servers"),
-    Source("vscode", "mcp_config", USER, _vscode_user("mcp.json"), "vscode-servers"),
-    Source("vscode", "mcp_config", PROJECT, (".vscode", "mcp.json"), "vscode-servers"),
-    Source("gemini-cli", "mcp_config", USER, (".gemini", "settings.json"), "mcp-servers-jsonc"),
-    Source("gemini-cli", "mcp_config", PROJECT, (".gemini", "settings.json"), "mcp-servers-jsonc"),
-    Source("cline", "mcp_config", USER, (".cline", "data", "settings", "cline_mcp_settings.json"), "mcp-servers"),
-    Source("roo-code", "mcp_config", USER, _vscode_user(
-        "globalStorage", "rooveterinaryinc.roo-cline", "settings", "mcp_settings.json"), "mcp-servers"),
-    Source("roo-code", "mcp_config", PROJECT, (".roo", "mcp.json"), "mcp-servers"),
-    Source("zed", "mcp_config", USER, _zed_user(), "zed-context-servers"),
-    Source("zed", "mcp_config", PROJECT, (".zed", "settings.json"), "zed-context-servers"),
-    Source("opencode", "mcp_config", USER, (".config", "opencode", "opencode.json"), "opencode-mcp"),
-    Source("opencode", "mcp_config", USER, (".config", "opencode", "opencode.jsonc"), "opencode-mcp"),
-    Source("opencode", "mcp_config", PROJECT, ("opencode.json",), "opencode-mcp"),
-    Source("opencode", "mcp_config", PROJECT, ("opencode.jsonc",), "opencode-mcp"),
-    Source("openclaw", "mcp_config", USER, (".openclaw", "openclaw.json"), "openclaw-mcp"),
-    Source("antigravity", "mcp_config", USER, (".gemini", "antigravity", "mcp_config.json"), "antigravity-mcp"),
-    Source("antigravity", "mcp_config", USER, (".gemini", "config", "mcp_config.json"), "antigravity-mcp"),
-    Source("antigravity", "mcp_config", PROJECT, (".agents", "mcp_config.json"), "antigravity-mcp"),
-    Source("kiro", "mcp_config", USER, (".kiro", "settings", "mcp.json"), "mcp-servers"),
-    Source("kiro", "mcp_config", PROJECT, (".kiro", "settings", "mcp.json"), "mcp-servers"),
-    Source("amazon-q", "mcp_config", USER, (".aws", "amazonq", "mcp.json"), "mcp-servers"),
-    Source("amazon-q", "mcp_config", PROJECT, (".amazonq", "mcp.json"), "mcp-servers"),
-    Source("amp", "mcp_config", USER, _amp_settings(), "amp-mcp"),
-    Source("amp", "mcp_config", PROJECT, (".amp", "settings.json"), "amp-mcp"),
-)
-
-SKILL_ROOTS: tuple[Source, ...] = (
-    Source("claude-code", "skills", USER, (".claude", "skills")),
-    Source("claude-code", "skills", PROJECT, (".claude", "skills")),
-    # Installed plugins keep Skills several directories down; they are searched for, not listed.
-    # The marketplace directories next to this one are catalogues, not installations.
-    Source("claude-code", "skills", USER, (".claude", "plugins", "cache"), depth=8),
-    Source("codex-cli", "skills", USER, (".codex", "skills")),
-    Source("codex-cli", "skills", USER, (".agents", "skills")),
-    Source("codex-cli", "skills", PROJECT, (".agents", "skills")),
-    Source("cursor", "skills", USER, (".cursor", "skills")),
-    Source("cursor", "skills", PROJECT, (".cursor", "skills")),
-    Source("windsurf", "skills", USER, (".codeium", "windsurf", "skills")),
-    Source("windsurf", "skills", PROJECT, (".windsurf", "skills")),
-    Source("vscode", "skills", USER, (".copilot", "skills")),
-    Source("vscode", "skills", PROJECT, (".github", "skills")),
-    Source("gemini-cli", "skills", USER, (".gemini", "skills")),
-    Source("gemini-cli", "skills", PROJECT, (".gemini", "skills")),
-    Source("cline", "skills", USER, (".cline", "skills")),
-    Source("cline", "skills", PROJECT, (".cline", "skills")),
-    Source("roo-code", "skills", USER, (".roo", "skills")),
-    Source("roo-code", "skills", PROJECT, (".roo", "skills")),
-    Source("zed", "skills", USER, (".agents", "skills")),
-    Source("zed", "skills", PROJECT, (".agents", "skills")),
-    Source("opencode", "skills", USER, (".config", "opencode", "skills")),
-    Source("opencode", "skills", PROJECT, (".opencode", "skills")),
-    Source("openclaw", "skills", USER, (".openclaw", "skills")),
-    Source("openclaw", "skills", USER, (".openclaw", "workspace", "skills")),
-    Source("antigravity", "skills", USER, (".gemini", "antigravity", "skills")),
-    Source("antigravity", "skills", USER, (".gemini", "config", "skills")),
-    Source("antigravity", "skills", PROJECT, (".agent", "skills")),
-    Source("antigravity", "skills", PROJECT, (".agents", "skills")),
-    Source("kiro", "skills", USER, (".kiro", "skills")),
-    Source("kiro", "skills", PROJECT, (".kiro", "skills")),
-    Source("amp", "skills", USER, (".config", "amp", "skills")),
-    Source("amp", "skills", PROJECT, (".amp", "skills")),
-)
-
-RULE_FILES: tuple[Source, ...] = (
-    Source("claude-code", "rules", USER, (".claude", "CLAUDE.md")),
-    Source("claude-code", "rules", USER, (".claude", "rules"), pattern=".md"),
-    Source("claude-code", "rules", PROJECT, ("CLAUDE.md",)),
-    Source("claude-code", "rules", PROJECT, ("CLAUDE.local.md",)),
-    Source("claude-code", "rules", PROJECT, (".claude", "CLAUDE.md")),
-    Source("claude-code", "rules", PROJECT, (".claude", "rules"), pattern=".md"),
-    Source("codex-cli", "rules", USER, (".codex", "AGENTS.md")),
-    Source("codex-cli", "rules", PROJECT, ("AGENTS.md",)),
-    Source("cursor", "rules", USER, (".cursor", "rules"), pattern=".mdc"),
-    Source("cursor", "rules", PROJECT, (".cursor", "rules"), pattern=".mdc"),
-    Source("cursor", "rules", PROJECT, (".cursorrules",)),
-    Source("windsurf", "rules", USER, (".codeium", "windsurf", "memories"), pattern=".md"),
-    Source("windsurf", "rules", PROJECT, (".windsurf", "rules"), pattern=".md"),
-    Source("windsurf", "rules", PROJECT, (".windsurfrules",)),
-    Source("vscode", "rules", PROJECT, (".github", "copilot-instructions.md")),
-    Source("vscode", "rules", PROJECT, (".github", "instructions"), pattern=".instructions.md"),
-    Source("gemini-cli", "rules", USER, (".gemini", "GEMINI.md")),
-    Source("gemini-cli", "rules", PROJECT, ("GEMINI.md",)),
-    Source("cline", "rules", USER, (".cline", "rules"), pattern=".md"),
-    Source("cline", "rules", PROJECT, (".clinerules",), pattern=".md", file_or_directory=True),
-    Source("cline", "rules", PROJECT, (".cline", "rules"), pattern=".md"),
-    Source("roo-code", "rules", USER, (".roo", "rules"), pattern=".md"),
-    Source("roo-code", "rules", PROJECT, (".roo", "rules"), pattern=".md"),
-    Source("zed", "rules", PROJECT, ("AGENTS.md",)),
-    Source("opencode", "rules", PROJECT, ("AGENTS.md",)),
-    Source("openclaw", "rules", USER, (".openclaw", "workspace", "AGENTS.md")),
-    Source("antigravity", "rules", USER, (".gemini", "AGENTS.md")),
-    Source("antigravity", "rules", USER, (".gemini", "config", "rules"), pattern=".md"),
-    Source("antigravity", "rules", PROJECT, (".agent", "rules"), pattern=".md"),
-    Source("antigravity", "rules", PROJECT, (".agents", "rules"), pattern=".md"),
-    Source("kiro", "rules", USER, (".kiro", "steering"), pattern=".md"),
-    Source("kiro", "rules", PROJECT, (".kiro", "steering"), pattern=".md"),
-    Source("amazon-q", "rules", USER, (".amazonq", "rules"), pattern=".md"),
-    Source("amazon-q", "rules", PROJECT, (".amazonq", "rules"), pattern=".md"),
-    Source("amp", "rules", USER, (".config", "amp", "AGENTS.md")),
-)
-
-SOURCES: tuple[Source, ...] = MCP_CONFIGS + SKILL_ROOTS + RULE_FILES
-CLIENTS: tuple[str, ...] = tuple(dict.fromkeys(source.client for source in MCP_CONFIGS))
 
 
 class Rejected(Exception):
@@ -210,11 +44,21 @@ class Rejected(Exception):
         self.reason = reason
 
 
+def record(source: Source, root: Root, status: str, reason: str = "", assets: int = 0) -> dict[str, Any]:
+    """What the report says about one location: who keeps what there, whether it was read, and how
+    many assets were taken from it. ``status`` is one of ``found``, ``absent``, ``skipped``,
+    ``rejected``, ``invalid`` and ``unreadable``; ``reason`` is a fixed word or empty."""
+    return {"client": source.client, "kind": source.kind, "scope": source.scope, "root": root.label,
+            "path": sanitize.label_path(root.label, *source.parts), "status": status, "reason": reason,
+            "assets": assets}
+
+
 @dataclass(frozen=True)
 class Root:
     """A search root.
 
-    ``path`` preserves the operator's spelling and ``identity`` supports root deduplication.
+    ``label`` is what the report calls the root, ``path`` preserves the operator's spelling and
+    ``identity`` supports root deduplication.
     """
 
     label: str
@@ -223,11 +67,26 @@ class Root:
     identity: tuple[int, int] | None = None
     problem: str | None = None
     exclude: tuple[int, int] | None = None  # An identity (e.g. HOME under --no-home) never to enter.
+    base: str = ""  # System root key matching ``Source.base``.
+    given: str = ""  # The path of a root given with --root, as it was given. Any other root keeps its path out of the report.
 
     @property
     def key(self) -> str:
         """The path in the form paths are compared in, without touching the file system."""
         return normalize_lexical(self.path)
+
+
+def shown_root(path: str) -> str:
+    """A directory the operator named, as the report calls it: the path as it was written, with each
+    name in it as a report shows a name. A finding under the root is written this way here, and read
+    back this way from a report used as a baseline. The path is read in the form it is written,
+    ``C:\\`` and ``\\\\server\\share\\`` as Windows writes them and the rest as POSIX writes it, so
+    that a report is read the same way wherever it is converted."""
+    windows = PureWindowsPath(path)
+    if windows.drive and (len(windows.drive) == 2 or "\\" in path):  # A drive letter, or a share as Windows writes it.
+        return windows.anchor + "\\".join(sanitize.component(part) for part in windows.parts[1:])
+    posix = PurePosixPath(path)
+    return posix.anchor + "/".join(sanitize.component(part) for part in posix.parts[1:])
 
 
 def inside(path: str, parent: str) -> bool:

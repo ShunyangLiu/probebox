@@ -1,4 +1,5 @@
-"""Collect and assess configurations and instructions from the approved roots."""
+"""Collect and assess what the roots hold: MCP configuration (in files of their own, in system
+directories, and in what extensions and plugins add), Skills, and rule files."""
 
 from __future__ import annotations
 
@@ -9,7 +10,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from probebox._safefs import FILE, LINK, SafeFsError, child_path, normalize_lexical, read_bounded
-from probebox.discover import cross_asset, sanitize, servers
+from probebox.discover import catalog, cross_asset, sanitize, servers
 from probebox.discover.approval import _connection, _describe_probe
 from probebox.discover.configs import PARSERS, Invalid, is_opencode_disable_override
 from probebox.discover.instructions import (
@@ -20,11 +21,6 @@ from probebox.discover.instructions import (
     unscanned,
 )
 from probebox.discover.sources import (
-    MCP_CONFIGS,
-    PROJECT,
-    RULE_FILES,
-    SKILL_ROOTS,
-    USER,
     Rejected,
     Root,
     find_skills,
@@ -33,6 +29,7 @@ from probebox.discover.sources import (
     open_directory,
     read_config,
 )
+from probebox.discover.sources import record as _record
 
 if TYPE_CHECKING:
     from probebox.discover.audit import _State
@@ -53,25 +50,20 @@ def _rejected(source, root: Root, reason: str) -> dict[str, Any]:
     return _record(source, root, "absent" if absent else "rejected", "" if absent else reason)
 
 
-def _wanted(state: _State, client: str) -> bool:
-    return not state.clients or client in state.clients
-
-
-def _record(source, root: Root, status: str, reason: str = "", assets: int = 0) -> dict[str, Any]:
-    return {"client": source.client, "kind": source.kind, "scope": source.scope, "root": root.label,
-            "path": sanitize.label_path(root.label, *source.parts), "status": status, "reason": reason,
-            "assets": assets}
-
-
 def _sources(state: _State, table) -> list[tuple[Any, Root]]:
-    """Every applicable location: user locations under HOME, project locations under each project root."""
+    """Every applicable location: under HOME for the user, under each project root for a project,
+    and under the system directories an administrator deploys to."""
     pairs = []
     for root in state.roots:
         for source in table:
-            if source.scope != root.scope:
+            if source.scope != root.scope or (source.scope == catalog.SYSTEM and source.base != root.base):
                 continue
-            if not _wanted(state, source.client):
+            if state.clients and source.client not in state.clients:
                 state.sources.append(_record(source, root, "skipped", "client-not-selected"))
+            elif state.no_extensions and source.kind == "skills" and source.depth > 1:
+                # Only a plugin store's Skills are searched for below the directory, and --no-extensions
+                # leaves what plugins add. A user's and a project's own Skills are listed, and still read.
+                state.sources.append(_record(source, root, "skipped", "extensions-disabled"))
             else:
                 pairs.append((source, root))
     return pairs
@@ -93,74 +85,127 @@ def _project_label(state: _State, key: str) -> str:
     return state.projects[key]
 
 
-def _collect_servers(state: _State) -> None:
-    for source, root in _sources(state, MCP_CONFIGS):
+def add_servers(state: _State, parsed, *, client: str, scope: str, label: str, root_label: str,
+                canonical: str | None = None) -> int:
+    """Describe, assess and add the servers of one parsed configuration file.
+
+    ``canonical`` is the file's path as text. Two clients that read one file (Claude Code and
+    GitHub Copilot both read the workspace-root ``.mcp.json``) report its servers once, under the
+    first of them, with the other named as sharing them.
+    """
+    if canonical and (first := state.mcp_config_paths.get(canonical)) and first[0]["client"] != client:
+        for view in first:
+            if client not in view.setdefault("shared_clients", []):
+                view["shared_clients"].append(client)
+        return len(first)
+    views: list[dict[str, Any]] = []
+    for index, entry in enumerate(parsed.entries):
+        disabled_override = client == "opencode" and is_opencode_disable_override(entry.body)
+        if not disabled_override and not servers.usable(entry):
+            state.not_scanned.append({"source": label, "pointer": entry.pointer,
+                                      "reason": "entry states no usable command or URL"})
+            continue
+        local = entry.scope == "local"
+        view = servers.describe(entry, client=client, scope="local" if local else scope,
+                                source=label, home=_home_path(state), index=index)
+        # The same name may be configured twice, in two files; each is its own server.
+        view["id"] = state.unique(view["id"])
+        view["root"] = root_label
+        if local:
+            key = normalize_lexical(entry.project) if entry.project else ""
+            view["project"] = _project_label(state, key) if entry.project else None
+            if entry.project:
+                state.local_projects[view["id"]] = key
+        servers.assess(view)
+        connection = _connection(entry, view)
+        state.connections[view["id"]] = connection
+        _describe_probe(view, connection)
+        views.append(view)
+    for skipped in parsed.skipped:
+        state.not_scanned.append({"source": label, **skipped})
+    if canonical:
+        state.mcp_config_paths.setdefault(canonical, views)
+    state.servers.extend(views)
+    state.add_findings(
+        item.model_dump(exclude_none=True)
+        for view in views
+        for item in servers.config_findings(view)
+    )
+    active = [view for view in views if view.get("enabled") is not False]
+    if scope == catalog.PROJECT and active:
+        state.add_findings([servers.project_scoped(label, client, [view["name"] for view in active]).model_dump(
+            exclude_none=True)])
+    return len(views)
+
+
+def _parse(state: _State, source, root: Root, label: str, parts: tuple[str, ...]) -> int:
+    """The servers of one configuration file below ``root``; -1 when the file is not in its format."""
+    try:
+        data = read_config(root, parts)
+    except Rejected as error:
+        if error.reason == "too-large":
+            state.incomplete = True
+        raise
+    try:
+        parsed = PARSERS[source.parser](data)
+    except Invalid as error:
+        state.not_scanned.append({"source": label, "pointer": "", "reason": error.reason})
+        return -1
+    return add_servers(state, parsed, client=source.client, scope=source.scope, label=label, root_label=root.label,
+                       canonical=normalize_lexical(os.path.join(root.path, *parts)))
+
+
+def _collect_servers(state: _State, table=catalog.MCP_CONFIGS) -> None:
+    for source, root in _sources(state, table):
+        if source.pattern:  # A directory of parts, each a file of the same format.
+            _server_parts(state, source, root)
+            continue
         label = sanitize.label_path(root.label, *source.parts)
         try:
-            data = read_config(root, source.parts)
+            count = _parse(state, source, root, label, tuple(source.parts))
         except Rejected as error:
-            if error.reason == "too-large":
-                state.incomplete = True
             state.sources.append(_rejected(source, root, error.reason))
             continue
         except OSError as error:
             state.sources.append(_record(source, root, "unreadable", sanitize.failure_class(error)))
             continue
+        state.sources.append(_record(source, root, "invalid" if count < 0 else "found",
+                                     state.not_scanned[-1]["reason"] if count < 0 else "", max(count, 0)))
+
+
+def _server_parts(state: _State, source, root: Root) -> None:
+    """Every file of a directory that holds a configuration in parts."""
+    base = sanitize.label_path(root.label, *source.parts)
+    try:
+        names, truncated = list_files(open_directory(root, source.parts), source.pattern)
+    except Rejected as error:
+        state.sources.append(_rejected(source, root, error.reason))
+        return
+    except OSError as error:
+        state.sources.append(_record(source, root, "unreadable", sanitize.failure_class(error)))
+        return
+    state.incomplete = state.incomplete or truncated
+    total = 0
+    for name in names:
+        label = f"{base}/{sanitize.component(name)}"
         try:
-            parsed = PARSERS[source.parser](data)
-        except Invalid as error:
-            state.sources.append(_record(source, root, "invalid", error.reason))
+            total += max(0, _parse(state, source, root, label, (*source.parts, name)))
+        except Rejected as error:
+            state.incomplete = state.incomplete or error.reason == "too-large"
             state.not_scanned.append({"source": label, "pointer": "", "reason": error.reason})
-            continue
-        views: list[dict[str, Any]] = []
-        for index, entry in enumerate(parsed.entries):
-            disabled_override = source.client == "opencode" and is_opencode_disable_override(entry.body)
-            if not disabled_override and not servers.usable(entry):
-                state.not_scanned.append({"source": label, "pointer": entry.pointer,
-                                          "reason": "entry states no usable command or URL"})
-                continue
-            local = entry.scope == "local"
-            view = servers.describe(entry, client=source.client, scope="local" if local else source.scope,
-                                    source=label, home=_home_path(state), index=index)
-            # The same name may be configured twice, in two files; each is its own server.
-            view["id"] = state.unique(view["id"])
-            view["root"] = root.label
-            if local:
-                key = normalize_lexical(entry.project) if entry.project else ""
-                view["project"] = _project_label(state, key) if entry.project else None
-                if entry.project:
-                    state.local_projects[view["id"]] = key
-            servers.assess(view)
-            connection = _connection(entry, view)
-            state.connections[view["id"]] = connection
-            _describe_probe(view, connection)
-            views.append(view)
-        for skipped in parsed.skipped:
-            state.not_scanned.append({"source": label, **skipped})
-        active = [view for view in views if view.get("enabled") is not False]
-        state.servers.extend(views)
-        state.add_findings(
-            item.model_dump(exclude_none=True)
-            for view in views
-            for item in servers.config_findings(view)
-        )
-        if source.scope == PROJECT and active:
-            state.add_findings([
-                servers.project_scoped(label, source.client, [view["name"] for view in active]).model_dump(
-                    exclude_none=True
-                )
-            ])
-        state.sources.append(_record(source, root, "found", "", len(views)))
+        except OSError as error:
+            state.not_scanned.append({"source": label, "pointer": "", "reason": sanitize.failure_class(error)})
+    state.sources.append(_record(source, root, "found" if names else "absent", "", total))
 
 
 def _home_path(state: _State) -> str | None:
-    return next((root.path for root in state.roots if root.scope == USER), None)
+    return next((root.path for root in state.roots if root.scope == catalog.USER), None)
 
 
 def _collect_instructions(state: _State) -> None:
-    for source, root in _sources(state, SKILL_ROOTS):
+    for source, root in _sources(state, catalog.SKILL_ROOTS):
         _skills(state, source, root)
-    for source, root in _sources(state, RULE_FILES):
+    for source, root in _sources(state, catalog.RULE_FILES):
         _rules(state, source, root)
     for asset in state.assets:
         placements = list(cross_asset.placements(asset))
@@ -192,7 +237,7 @@ def _capabilities(state: _State, placement: dict[str, Any]) -> list[str]:
     return sorted({
         capability
         for situation in cross_asset.contexts(placement, state.servers, state.local_projects,
-                                              state.authorized_projects)
+                                              state.authorized_projects, exclusive=state.exclusive)
         for server in situation.servers
         for capability in server.get("capabilities") or ()
     })

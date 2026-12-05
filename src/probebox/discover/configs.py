@@ -196,17 +196,19 @@ def parse_claude_code_user(data: bytes) -> Parsed:
     return result
 
 
-def parse_codex_toml(data: bytes) -> Parsed:
-    """Codex CLI's ``~/.codex/config.toml``: ``[mcp_servers.<name>]`` tables."""
+def load_toml(data: bytes) -> dict[str, Any]:
+    """A TOML document, as Codex writes its configuration."""
     try:
-        document = tomllib.loads(decode(data))
+        return tomllib.loads(decode(data))
     except RecursionError as error:
         raise Invalid("nested-too-deeply") from error
-    except tomllib.TOMLDecodeError as error:
+    except (tomllib.TOMLDecodeError, ValueError) as error:
         raise Invalid("invalid-toml") from error
-    except ValueError as error:
-        raise Invalid("invalid-toml") from error
-    return _entries(document.get("mcp_servers", {}), "mcp_servers", "mcp-servers-not-a-table")
+
+
+def parse_codex_toml(data: bytes) -> Parsed:
+    """Codex CLI's ``~/.codex/config.toml``: ``[mcp_servers.<name>]`` tables."""
+    return _entries(load_toml(data).get("mcp_servers", {}), "mcp_servers", "mcp-servers-not-a-table")
 
 
 def parse_vscode(data: bytes) -> Parsed:
@@ -270,12 +272,64 @@ def parse_openclaw(data: bytes) -> Parsed:
     return _entries(_mcp_table(data).get("servers", {}), "mcp.servers", "mcp-servers-not-an-object")
 
 
+def _normalize_copilot_body(body: dict[str, Any]) -> None:
+    _normalize_disabled(body)
+    if body.get("type") == "local":
+        body["type"] = "stdio"
+    elif body.get("type") == "remote":
+        del body["type"]
+    http_url = body.get("httpUrl")
+    if isinstance(http_url, str) and http_url.strip() and body.get("command") is None:
+        body["url"] = http_url
+        body.setdefault("type", "http")
+
+
+def parse_copilot_mcp(data: bytes, *, bare: bool = False) -> Parsed:
+    """GitHub Copilot's ``mcp-config.json`` and the ``.mcp.json`` an extension or plugin ships: a
+    ``mcpServers`` or a ``servers`` table, comments allowed, and ``local`` for a stdio server. A
+    project file of Copilot CLI may also name its servers at the top level, which ``bare`` allows."""
+    document = _document(data, comments=True)
+    if "mcpServers" in document:
+        result = _entries(document["mcpServers"], "mcpServers", "mcp-servers-not-an-object")
+    elif "servers" in document:
+        result = _entries(document["servers"], "servers", "servers-not-an-object")
+    else:
+        result = _entries(document, "", "mcp-servers-not-an-object") if bare else Parsed()
+    for entry in result.entries:
+        _normalize_copilot_body(entry.body)
+    inputs = document.get("inputs", [])
+    if isinstance(inputs, list):
+        for item in inputs:
+            if isinstance(item, dict) and isinstance(item.get("id"), str):
+                result.inputs.append({"id": sanitize.variable_name(item["id"]),
+                                      "password": item.get("password") is True})
+    return result
+
+
+def parse_claude_managed_mcp(data: bytes) -> Parsed:
+    """Claude Code ``managed-settings.json``: optional ``managedMcpServers`` and ``mcpServers``."""
+    document = _document(data)
+    result = Parsed()
+    for table_name in ("managedMcpServers", "mcpServers"):
+        if table_name not in document:
+            continue
+        parsed = _entries(document[table_name], table_name, "mcp-servers-not-an-object")
+        for entry in parsed.entries:
+            _normalize_disabled(entry.body)
+        result.entries.extend(parsed.entries)
+        result.skipped.extend(parsed.skipped)
+    return result
+
+
 PARSERS = {"claude-code-user": parse_claude_code_user, "mcp-servers": parse_mcp_servers,
            "mcp-servers-jsonc": partial(parse_mcp_servers, comments=True),
            "antigravity-mcp": partial(parse_mcp_servers, server_url=True),
            "amp-mcp": partial(parse_mcp_servers, comments=True, table="amp.mcpServers"),
            "codex-toml": parse_codex_toml, "vscode-servers": parse_vscode, "zed-context-servers": parse_zed,
-           "opencode-mcp": parse_opencode, "openclaw-mcp": parse_openclaw}
+           "opencode-mcp": parse_opencode, "openclaw-mcp": parse_openclaw,
+           "copilot-mcp": parse_copilot_mcp, "copilot-project-mcp": partial(parse_copilot_mcp, bare=True),
+           "extension-mcp": parse_copilot_mcp,
+           "claude-managed-mcp": parse_claude_managed_mcp}
 
 
 def server_name(raw: str, index: int) -> str:
