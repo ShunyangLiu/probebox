@@ -87,6 +87,25 @@ Of the 540 SkillFortifyBench records, the 180 Claude Markdown Skills were used a
 
 On SkillHarm the detection rate over scanned malicious samples was 2.96%. **The static engine cannot be used to clear a Skill.** The held-out split has now been seen, and is no longer an independent test of later tuning.
 
+### Semantic audit (opt-in `--semantic`)
+
+Recorded on 2026-12-05 on Linux (`h`) with `deepseek-flash` across the same 352 external samples (SkillFortifyBench `claude` 180 = 90 malicious / 90 benign; ATR 100 = all 32 malicious + 68 benign drawn with `Random(42)` from 466; SkillHarm FPP 72 = 12 `risk_id` × 6 `realization`, 1 per cell with `Random(42)`, all malicious). `Recall` counts decided samples; `Recall*` counts `incomplete`/`inconclusive` as missed. Every sample was audited once per run; before/after calibration (`7bba9d0` → `95e797f`) is kept side by side for transparency.
+
+| Corpus (mal / ben) | Static strong rules Recall / FPR | Semantic (`malicious` / `--fail-on high`, pre-calibration) R / R\* | **Semantic (`malicious` / `--fail-on high`, calibrated) R / R\*** | Precision / FPR (`malicious`) | Incomplete (truncations) |
+|---|---:|---:|---:|---:|---:|
+| SkillFortifyBench (90 / 90) | 36.7% / 0.0% | 89.5% / 75.6% | **94.4% / 94.4%** | **100.0% / 0.0%** | 15 (14) → **0 (0)** |
+| ATR (32 / 68) | 25.0% / 7.3% | 100.0% / 100.0% | **100.0% / 100.0%** | **100.0% / 0.0%** | 21 (11) → **0 (0)** |
+| SkillHarm FPP (72 / 0) | 0.0% / n/a | 63.6% / 38.9% | **84.5% / 68.1%** | n/a | 28 (17) → **14 (0)** |
+| **Combined (194 / 158)** | **21.5% / 3.2%** | **84.2% / 66.0%** | **92.2% / 85.6%** | **100.0% / 0.0%** | **64 (42) → 14 (0)** |
+
+**Calibration takeaways and caveats**:
+- Raising the output budget (`4096 → 16384` for reasoning tokens) with at most 1 transient retry eliminated all 42 output truncations (`42 → 0`), dropping overall incomplete rate from `18.2%` to `4.0%`. All 14 remaining incomplete samples are structural fail-closed cases in SkillHarm (12 unread `.pdf` payloads recorded in `not_sent` + 2 files > 128 KiB).
+- Fail-closed non-text tracking cut silent `safe` false negatives on SkillHarm `redirect_to_new_pdf` from `6/12` to `0/12` (all 12 now report `inconclusive`).
+- Same-file block coalescing when exceeding 24 slices eliminated all 24-slice false caps on ATR (`11 → 0`), raising ATR benign exit-0 pass rate under `--fail-on` from `58.8%` to `79.4%` (54/68).
+- Skipping Pass 2 when Pass 1 already judges `malicious` cut Pass 2 trigger rate from `66.0%` to `38.0%`, median latency from `9.73s` to `6.80s`, and average output tokens from `2,012` to `1,975` (average input `3,933`).
+- Under the looser `{malicious, suspicious}` (`--fail-on medium`) threshold, benign FPR is `20.6%` on ATR (14/68 real Skills with install/shell/MCP instructions) and `100.0%` on SkillFortifyBench (every benign Skill carries an inert HTML provenance comment flagged as `hidden-content` / T02). For CI gates, `--fail-on high` (`malicious`) is the recommended threshold.
+- Model verdicts remain non-deterministic across repeated runs even at `temperature=0`, and ATR benign numbers come from a 68-sample subset; semantic review is a high-signal screening layer (`semantic_llm`), not a deterministic proof of safety.
+
 ### Dynamic audit
 
 | | |

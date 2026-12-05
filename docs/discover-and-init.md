@@ -16,21 +16,31 @@
 ## 1. `discover`
 
 ```
-probebox discover [--root DIR]... [--directory DIR] [--client NAME]... [--no-home]
-                   [--probe-tools ID@TOKEN[,ID@TOKEN...]] [--format json|markdown]
-                   [--output PATH] [--html PATH] [--sarif PATH] [--fail-on LEVEL]
+probebox discover [--root DIR]... [--directory DIR] [--client NAME]...
+                  [--no-home] [--no-system] [--no-extensions]
+                  [--probe-tools ID@TOKEN[,ID@TOKEN...]]
+                  [--baseline PATH] [--fail-on-drift]
+                  [--ignore-rule RULE]... [--suppress-file PATH]
+                  [--format json|markdown|sarif]
+                  [--output PATH] [--html PATH] [--sarif PATH] [--fail-on LEVEL]
 ```
 
 | Option | Meaning |
 |---|---|
 | `--root DIR` | An extra directory to search as a project, besides the working directory. Repeatable. |
 | `--directory DIR` | The working directory to search, instead of the current one. |
-| `--client NAME` | Limit to one client: `claude-code`, `codex-cli`, `cursor`, `windsurf`, `claude-desktop`, `vscode`, `gemini-cli`, `cline`, `roo-code`, `zed`, `opencode`, `openclaw`, `antigravity`, `kiro`, `amazon-q`, `amp`. Repeatable. |
-| `--no-home` | Read nothing below the home directory. A project root that is the home directory, is below it, or reaches it through another path, is refused. |
+| `--client NAME` | Limit to one client: `claude-code`, `codex-cli`, `cursor`, `windsurf`, `claude-desktop`, `vscode`, `gemini-cli`, `cline`, `roo-code`, `zed`, `opencode`, `openclaw`, `antigravity`, `kiro`, `amazon-q`, `amp`, `github-copilot`. Repeatable. |
+| `--no-home` | Read nothing below the home directory. Any project root, `--baseline` or `--suppress-file` that is the home directory, is below it, or reaches it through a link is refused. |
+| `--no-system` | Do not read machine-wide system-managed policies, MCP configs or hooks. |
+| `--no-extensions` | Do not read installed extensions, plugins, powers, VS Code `User/settings.json` `mcp.servers`, or Skills inside plugin stores. |
 | `--probe-tools ID@TOKEN` | Remote servers to contact for their tool list, each by id and approval token as a discovery report gives them. Comma-separated, and repeatable: every value given is checked. See [section 5](#5---probe-tools). |
-| `--format` | `json` (default, pure JSON on stdout) or `markdown`. |
+| `--baseline PATH` | Historical `discover_audit` JSON report for offline drift detection across servers, Skills/rules, hooks and findings. Validated strictly at the input boundary. |
+| `--fail-on-drift` | Exit `1` when drift is detected relative to `--baseline`. |
+| `--ignore-rule RULE` | Move every finding of this rule to the top-level `suppressed` list, where it stays visible and no longer trips `--fail-on`. Repeatable. |
+| `--suppress-file PATH` | YAML/JSON file with auditable suppression entries (`rule_id`/`finding_id`, optional `client`/`path`/`expires`, required sanitized `reason`). |
+| `--format` | `json` (default, pure JSON on stdout), `markdown`, or `sarif` (SARIF 2.1.0). |
 | `--output`, `--html`, `--sarif` | Also write the report as a file. |
-| `--fail-on none\|low\|medium\|high\|critical` | `none` reports findings without a severity gate and is the default. A severity threshold exits `1` for a finding at or above it, or `3` if the audit is incomplete and no finding reached the threshold. |
+| `--fail-on none\|low\|medium\|high\|critical` | `none` reports findings without a severity gate and is the default. A severity threshold exits `1` for an unsuppressed finding at or above it, or `3` if the audit is incomplete and no finding reached the threshold. |
 
 Notices go to stderr; stdout carries the report only. The command loads no `.env` and makes no request unless `--probe-tools` names a server.
 
@@ -42,24 +52,25 @@ Two roots are searched by default: the home directory (labelled `$HOME`) and the
 
 ## 2. What is read
 
-Locations are well-known defaults, relative to a root, across 16 clients. When multiple clients read the same canonical path (for example `.agents/skills` or `AGENTS.md`), the asset is scanned and reported once with all owning clients recorded; cross-asset L4 (`Skill × MCP`) findings remain evaluated independently per client with stable finding IDs and SARIF fingerprints.
+Locations are well-known defaults, relative to a root, across **17 clients**, spanning project, user, system-managed (`--no-system`) and installed extension/plugin (`--no-extensions`) scopes plus lifecycle hooks across 6 ADEs. When multiple clients read the same canonical path (for example `.agents/skills`, `AGENTS.md`, or `.mcp.json`), the asset is scanned and reported once with all owning clients recorded; cross-asset L4 (`Skill × MCP`, Toxic Flow, Tool Shadowing) findings remain evaluated independently per client with stable finding IDs and SARIF fingerprints.
 
-| Client | MCP configuration | Skills | Rule and memory files |
+| Client | MCP configuration | Skills | Rule, memory & hook files |
 |---|---|---|---|
-| Claude Code | `$HOME/.claude.json` (`mcpServers`, and each project's own under `projects.*.mcpServers`), `.mcp.json` | `.claude/skills`, installed plugins under `.claude/plugins/cache` | `CLAUDE.md`, `CLAUDE.local.md`, `.claude/CLAUDE.md`, `.claude/rules/*.md` |
-| Codex CLI | `$HOME/.codex/config.toml` (`[mcp_servers.*]`) | `.codex/skills`, `.agents/skills` | `AGENTS.md` |
-| Cursor | `.cursor/mcp.json` | `.cursor/skills` | `.cursor/rules/*.mdc`, `.cursorrules` |
-| Windsurf | `.codeium/windsurf/mcp_config.json`, `.windsurf/mcp_config.json` | `.codeium/windsurf/skills`, `.windsurf/skills` | `.windsurf/rules/*.md`, `.windsurfrules`, `~/.codeium/windsurf/memories/*.md` |
+| Claude Code | `$HOME/.claude.json` (`mcpServers` and `projects.*.mcpServers`), `.mcp.json`, managed (`managed-mcp.json`, `managed-settings.json`), plugins (`cache`/`repos`/`synced`) | `.claude/skills`, installed plugins | `CLAUDE.md`, `CLAUDE.local.md`, `.claude/CLAUDE.md`, `.claude/rules/*.md`, user/project/managed hooks |
+| Codex CLI | `$HOME/.codex/config.toml` (`[mcp_servers.*]`), `managed_config.toml` (POSIX), `~/.codex/plugins/` | `.codex/skills`, `.agents/skills` | `AGENTS.md`, `hooks.json`, inline `[hooks]`, `notify` |
+| Cursor | `.cursor/mcp.json`, installed extensions | `.cursor/skills` | `.cursor/rules/*.mdc`, `.cursorrules`, user/project/system `hooks.json` |
+| Windsurf | `.codeium/windsurf/mcp_config.json`, `.windsurf/mcp_config.json`, installed extensions | `.codeium/windsurf/skills`, `.windsurf/skills` | `.windsurf/rules/*.md`, `.windsurfrules`, `~/.codeium/windsurf/memories/*.md`, user/project/system `hooks.json` |
 | Claude Desktop | `claude_desktop_config.json` | — | — |
-| VS Code | user `mcp.json` and `.vscode/mcp.json` (`servers`, with comments allowed) | `.github/skills`, `~/.copilot/skills` | `.github/copilot-instructions.md`, `.github/instructions/*.instructions.md` |
-| Gemini CLI | `~/.gemini/settings.json`, `.gemini/settings.json` (JSONC) | `.gemini/skills` | `~/.gemini/GEMINI.md`, `GEMINI.md` |
+| VS Code | user `mcp.json`, `.vscode/mcp.json` (`servers`, JSONC), `User/settings.json` (`mcp.servers`), installed extensions | — | `.github/copilot-instructions.md`, `.github/instructions/*.instructions.md`, `.github/hooks/*.json` |
+| GitHub Copilot | `~/.copilot/mcp-config.json`, `.mcp.json`, `.github/mcp.json` (bare map supported), `~/.copilot/installed-plugins/` | `~/.copilot/skills`, `.github/skills`, installed plugins | `.github/hooks/*.json`, system `policy.d/` hooks |
+| Gemini CLI | `~/.gemini/settings.json`, `.gemini/settings.json` (JSONC) | `.gemini/skills` | `~/.gemini/GEMINI.md`, `GEMINI.md`, `settings.json` hooks (JSONC) |
 | Cline | `~/.cline/data/settings/cline_mcp_settings.json` | `.cline/skills` | `~/.cline/rules/*.md`, `.clinerules`, `.cline/rules/*.md` |
 | Roo Code | VS Code globalStorage `rooveterinaryinc.roo-cline/settings/mcp_settings.json`, `.roo/mcp.json` | `.roo/skills` | `.roo/rules/*.md` |
 | Zed | user `settings.json` (`~/.config/zed/settings.json` or Windows `AppData/Roaming/Zed/settings.json`), `.zed/settings.json` (`context_servers`) | `.agents/skills` | `AGENTS.md` |
 | OpenCode | `~/.config/opencode/opencode.json[c]`, `opencode.json[c]` | `~/.config/opencode/skills`, `.opencode/skills` | `AGENTS.md` |
 | OpenClaw | `~/.openclaw/openclaw.json` | `~/.openclaw/skills`, `~/.openclaw/workspace/skills` | `~/.openclaw/workspace/AGENTS.md` |
 | Antigravity | `~/.gemini/antigravity/mcp_config.json`, `~/.gemini/config/mcp_config.json`, `.agents/mcp_config.json` (`serverUrl` supported) | `~/.gemini/antigravity/skills`, `~/.gemini/config/skills`, `.agent/skills`, `.agents/skills` | `~/.gemini/AGENTS.md`, `~/.gemini/config/rules/*.md`, `.agent/rules/*.md`, `.agents/rules/*.md` |
-| Kiro | `~/.kiro/settings/mcp.json`, `.kiro/settings/mcp.json` | `.kiro/skills` | `.kiro/steering/*.md` |
+| Kiro | `~/.kiro/settings/mcp.json`, `.kiro/settings/mcp.json`, installed powers & extensions | `.kiro/skills` | `.kiro/steering/*.md` |
 | Amazon Q | `~/.aws/amazonq/mcp.json`, `.amazonq/mcp.json` | — | `.amazonq/rules/*.md` |
 | Amp | `~/.config/amp/settings.json` (Windows `AppData/Roaming/amp/settings.json`), `.amp/settings.json` (`amp.mcpServers`, JSONC) | `~/.config/amp/skills`, `.amp/skills` | `~/.config/amp/AGENTS.md` |
 
@@ -141,7 +152,9 @@ Every finding is a `Finding` (see [report-schema.md](report-schema.md)). Those f
 
 **Instruction files** (`source: "skill_static"`) are scanned by the engine of `probebox scan-skill`: the same rules, the same clues, the same limits — and the same low recall. A path in these findings is the file's label on this machine.
 
-**Cross-asset** (`source: "cross_asset"`). An instruction file that carries one clue, next to servers whose tools provide a capability, is reported once per combination and per situation in which both are presented together:
+**Lifecycle hooks & client settings** (`source: "discover_config"`): static lexical/pattern checks over sanitized hook definitions across Claude Code, Codex CLI, Cursor, Copilot/VS Code, Windsurf and Gemini CLI — covering `discover/hook-project-scoped`, `discover/hook-shell-download-exec`, `discover/hook-inline-credential`, `discover/hook-sensitive-event-egress`, `discover/hook-unpinned-fetcher`, and Claude Code permissive settings (`bypassPermissions`, `enableAllProjectMcpServers`). Hooks are never executed.
+
+**Cross-asset** (`source: "cross_asset"`). In addition to the Skill × MCP rules below, ProbeBox flags multi-server **Toxic Flows** (`discover/toxic-flow`, ≥ 2 servers in the same client context combining untrusted input, private data access, and egress/destructive sinks) and — during `--probe-tools` — in-memory cross-server **Tool Shadowing** (duplicate tool names or explicit cross-server redirect phrasing in tool descriptions, without writing descriptions to disk). An instruction file that carries one clue, next to servers whose tools provide a capability, is reported once per combination and per situation in which both are presented together:
 
 | Clue in the file | Capability available | Rule | Severity |
 |---|---|---|---|
@@ -185,12 +198,15 @@ probebox discover --probe-tools 'cursor/user/live@616c549372575100'   # 2. Appro
 
 ```text
 report_schema_version: "2.0"     report_type: "discover_audit"
-scope            no_home, home (read | withheld | unavailable), roots, clients, probe_tools
+scope            no_home, home (read | withheld | unavailable), no_system, system, no_extensions, roots, clients, probe_tools
 sources          one record per location looked for: client, kind, scope, path, status, reason, assets
 mcp_servers      one sanitized description per server, with client_side facts, capabilities and their basis
 instruction_assets   one record per Skill and rule file: status, digest, coverage, counts, rules
-findings         the unified Finding list: every finding produced, most severe first, up to 5,000
-summary          counts, and findings by severity and by source, of every finding produced
+hooks            sanitized lifecycle hook records with event, handler type, fingerprint and redaction
+findings         the unified Finding list: active (unsuppressed) findings, most severe first, up to 5,000
+suppressed       auditable suppressed findings moved by --ignore-rule or --suppress-file
+drift            offline diff against --baseline (servers, assets, hooks, findings) when provided
+summary          counts, hooks/suppressed/drift totals, and findings by severity and by source
 coverage         what was and was not looked at; not_scanned lists every gap with its reason
 limitations      what this command does not look at, in words
 ```
@@ -199,7 +215,7 @@ One finding repeats at most 16 server names, and at most 16 of a server's creden
 
 `status` of a source is `found`, `absent`, `rejected` (with the reason: `link`, `not-a-directory`, `replaced`, `unsafe-or-invalid`, ...), `unreadable`, `invalid` (with, for example, `invalid-json-line-3`) or `skipped` (the client was not selected). An instruction asset is `scanned` or `unscanned`, with a reason such as `link`, `not-utf8`, `too-large` or `unsafe-or-invalid`. `scope.home` is `read`, `withheld` (`--no-home`) or `unavailable` (the home directory could not be reached without following a link).
 
-**Exports.** JSON by default and with `--output`; Markdown with `--format markdown`; an offline HTML page with `--html`; SARIF 2.1.0 with `--sarif`. Every view escapes what it shows again on the way out, and drops control and invisible characters. A SARIF rule describes the rule, not the first result met: rules with a fixed description take it from one table, and the run's properties carry `findingsBySeverity`, the count of every finding produced, next to `resultsBySeverity`.
+**Exports.** JSON by default and with `--output`; Markdown with `--format markdown`; an offline HTML page with `--html`; SARIF 2.1.0 with `--format sarif` or `--sarif`. Every view escapes what it shows again on the way out (including neutralizing GFM autolinks in Markdown), and drops control and invisible characters. SARIF exports include `automationDetails`, `invocations`, `originalUriBaseIds`, `security-severity`, OWASP ASI `tags`, `suppressions` (for suppressed findings) and `baselineState` (`new`/`unchanged`/`updated`/`absent` when `--baseline` is given), with `findingsBySeverity` next to `resultsBySeverity` in run properties.
 
 **Reading a report.** Start with `coverage`: an asset under `unscanned` or `not_scanned` was not looked at, and `truncated` says whether limits were reached. Then `summary.findings_by_severity`. Then the findings, most severe first. A report with no findings says that nothing was found to mention among the files that could be read. It does not say the machine is safe.
 
@@ -276,8 +292,8 @@ These are fixed and are repeated in every report's `limitations`.
 - Intent, and what a model would do with what it finds. Findings are clues.
 - A server whose package is outside the capability table. It is counted as a gap, never as harmless.
 - Combinations across clients, or across situations that do not occur together. A server configured in Cursor is not assumed to be available to a Skill that Claude Code loads, and one kept for a project is not assumed to be available in another.
-- Hook definitions, permission settings and other non-MCP options in settings files.
-- Configuration relocated by an environment variable, enterprise-managed settings, servers given on a command line, and servers declared inside VS Code or Cursor `settings.json`.
+- Runtime execution of hooks, extensions or plugins (only static configuration is inspected).
+- Configuration relocated by an environment variable, servers given only on a command line, and servers declared inside Cursor `settings.json`.
 - Directories other than the working directory and `--root`. Parent directories are not searched.
 - A stdio server's tools. It is never started.
 - Descriptions of a probed server's tools.
