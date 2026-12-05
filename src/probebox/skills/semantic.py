@@ -295,8 +295,8 @@ def _review(entries: Iterable[tuple[str, bytes | None]], report: dict[str, Any],
     agreement = "alone" if not two_pass else "agree" if all(compared) else "differ"
     verdict = next((level for level in ("malicious", "suspicious")
                     if any(item["verdict"] == level for item in final)), "safe")
-    if verdict == "safe" and section["coverage"]["incomplete"]:
-        verdict = "inconclusive"  # Something was left unread, so safe is not established.
+    if verdict != "malicious" and section["coverage"]["incomplete"]:
+        verdict = "inconclusive"  # Something was left unread: safe is not established, and no doubt is settled.
     section.update(verdict=verdict, confidence=0.0 if verdict == "inconclusive" else _CONFIDENCE[(verdict, agreement)],
                    stages_run=stages)
     section["slices"], findings = [], []

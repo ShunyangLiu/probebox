@@ -504,13 +504,38 @@ def test_what_was_not_read_is_said_and_a_verdict_of_safe_is_withheld(tmp_path, c
     assert "what it did not read is not safe" in " ".join(section["limitations"])
 
 
-def test_a_doubt_is_still_reported_when_something_was_left_unread(tmp_path, configured):
+def test_a_doubt_is_still_a_finding_when_something_was_left_unread_but_the_verdict_is_inconclusive(
+        tmp_path, configured):
     body = "\n\n".join(f"## Step {number}\nParagraph {number} " + "detail " * 120 for number in range(120))
-    malicious = _flagged(24, {2: {"verdict": "suspicious", "threats": ["T01"]}})
+    doubt = _flagged(24, {2: {"verdict": "suspicious", "surprise_score": 0.7, "risk_score": 0.6, "threats": ["T01"]}})
 
-    section = semantic_skill_audit(_skill(tmp_path, body), transport=_endpoint([malicious, malicious]))["semantic"]
+    report = semantic_skill_audit(_skill(tmp_path, body), transport=_endpoint([doubt, doubt]))
 
-    assert (section["verdict"], section["confidence"], section["coverage"]["omitted"]) == ("suspicious", 0.8, 7)
+    section = report["semantic"]
+    # The second pass still doubts the slice, and its doubt is reported; but it read seven passages
+    # short of the whole Skill, so nothing about the Skill is settled.
+    assert (section["verdict"], section["confidence"], section["coverage"]["omitted"]) == ("inconclusive", 0.0, 7)
+    assert section["stages_run"] == ["stage1", "stage2"] and section["slices"][2]["verdict"] == "suspicious"
+    added = [item for item in report["findings"] if item["source"] == "skill_semantic"]
+    assert [(item["rule_id"], item["severity"], item["metadata"]["stage"]) for item in added] == [("T01", "medium", "stage2")]
+
+
+def test_a_doubt_beside_an_unread_file_fails_a_gate_as_unfinished_and_keeps_its_medium_finding(
+        tmp_path, configured, monkeypatch, capsys):
+    root = _skill(tmp_path, files={"docs/manual.pdf": b"%PDF-1.4\nfixture"})
+    doubt = _flagged(3, {1: {"verdict": "suspicious", "surprise_score": 0.6, "risk_score": 0.6, "threats": ["T07"]}})
+    monkeypatch.setattr(semantic, "_ask", lambda messages, **kwargs: {
+        "message": {"role": "assistant", "content": doubt}, "finish_reason": "stop", "usage": None})
+
+    report = semantic_skill_audit(root)
+
+    section = report["semantic"]
+    assert (section["verdict"], section["confidence"], section["stages_run"]) == ("inconclusive", 0.0, ["stage1", "stage2"])
+    added, = [item for item in report["findings"] if item["source"] == "skill_semantic"]
+    assert (added["rule_id"], added["severity"], added["metadata"]["stage"]) == ("T07", "medium", "stage2")
+    for level, expected in (("high", 3), ("medium", 1), ("low", 1)):  # the gate reads the findings, as before
+        code, out = _cli(monkeypatch, capsys, "--semantic", "--fail-on", level, str(root))
+        assert (code, json.loads(out.out)["semantic"]["verdict"]) == (expected, "inconclusive"), level
 
 
 def test_an_empty_skill_costs_no_request(tmp_path, configured):
@@ -724,13 +749,90 @@ def test_packing_leaves_the_parts_of_a_cut_line_and_the_frontmatter_as_they_are(
 
     document = semantic_slicer.slice_skill(inputs.read_artifact(root))
 
+    # The shared slice runs to the closing fence of the last block it holds, the 129th line.
     assert [(piece.kind, piece.start_line, piece.end_line) for piece in document.slices] == [
-        ("text", 1, 4), ("code", 6, 6), ("code", 6, 6), ("code", 6, 6), ("text", 9, 128)]
+        ("text", 1, 4), ("code", 6, 6), ("code", 6, 6), ("code", 6, 6), ("text", 9, 129)]
     assert "".join(piece.text for piece in document.slices[1:4]) == long_line
     lines = (root / "SKILL.md").read_text(encoding="utf-8").split("\n")
     last = document.slices[-1]
-    assert last.text == "\n".join(lines[8:128]) and last.text.startswith("After the block.\n\n```python\nstep_0 = 0\n```")
+    assert last.text == "\n".join(lines[8:129]) and last.text.startswith("After the block.\n\n```python\nstep_0 = 0\n```")
     assert (document.omitted, document.not_sent) == (0, {})
+
+
+def _wide_paragraphs(count: int) -> list[str]:
+    """Paragraphs one byte under half a slice: two of them fit a slice as prose joined with one blank
+    line, but not as the lines they are, which have two blank lines between them."""
+    return ["p" * 2046 + str(number % 10) for number in range(count)]
+
+
+def test_a_file_where_packing_would_leave_more_out_keeps_its_prose_joined(tmp_path):
+    root = _skill(tmp_path, "# Title\n\n" + "\n\n\n\n".join(_wide_paragraphs(48)) + "\n")
+
+    document = semantic_slicer.slice_skill(inputs.read_artifact(root))
+
+    # Joined as prose, two paragraphs share a slice and two passages stay out; packed as the lines they
+    # are, no two share one, and 25 passages stay out.
+    assert (len(document.slices), document.omitted) == (24, 2)
+    assert [piece.text for piece in document.slices[1:3]] == [
+        "# Title\n\n" + _wide_paragraphs(48)[0], "\n\n".join(_wide_paragraphs(48)[1:3])]
+    assert all(len(piece.text.encode()) <= semantic_slicer.SLICE_BYTES for piece in document.slices)
+
+
+def test_each_file_keeps_whichever_of_joined_prose_and_packing_leaves_fewer_slices(tmp_path):
+    # SKILL.md is the document above with 40 paragraphs: 22 passages with its prose joined, 41 packed.
+    # The guide alternates short paragraphs with commands: 4 passages with its prose joined, 1 packed.
+    guide = "# Guide\n\n" + _alternating(2) + "\n"
+    root = _skill(tmp_path, "# Title\n\n" + "\n\n\n\n".join(_wide_paragraphs(40)) + "\n", {"docs/guide.md": guide})
+
+    document = semantic_slicer.slice_skill(inputs.read_artifact(root))
+
+    assert [(piece.path, piece.kind) for piece in document.slices] == [("SKILL.md", "text")] * 22 + [("docs/guide.md", "text")]
+    assert (document.omitted, document.not_sent) == (0, {})  # joined alone left 2 out, packed alone 18
+    assert document.slices[2].text == "\n\n".join(_wide_paragraphs(40)[1:3])
+    lines = guide.split("\n")[:-1]
+    assert (document.slices[-1].start_line, document.slices[-1].end_line, document.slices[-1].text) == (
+        1, len(lines), "\n".join(lines))
+
+
+def test_a_shared_slice_names_the_fences_of_the_first_and_the_last_code_block_it_holds(tmp_path):
+    blocks = "".join(f"```sh\nprintf 'step {number}'\n```\n" for number in range(25))
+    root = _skill(tmp_path, "# Title\n\n" + blocks,
+                  {"docs/guide.md": blocks, "docs/open.md": blocks + "```sh\nprintf 'open'"})
+
+    document = semantic_slicer.slice_skill(inputs.read_artifact(root))
+
+    # From the first block's opening fence to the last one's closing fence. The guide starts with a
+    # block, at its first line; the other file's last block is left open, so its slice ends at the
+    # file's last line. (The files after the manifest come in the directory's own order.)
+    frontmatter, skill, *rest = document.slices
+    assert (frontmatter.baseline, skill.kind, skill.start_line, skill.end_line) == (True, "text", 5, 81)
+    assert {piece.path: (piece.kind, piece.start_line, piece.end_line) for piece in rest} == {
+        "docs/guide.md": ("text", 1, 75), "docs/open.md": ("text", 1, 77)}
+    assert skill.text.split("\n")[2:4] == ["```sh", "printf 'step 0'"] and skill.text.endswith("\n```")
+    by_path = {piece.path: piece for piece in rest}
+    assert by_path["docs/guide.md"].text.startswith("```sh\nprintf 'step 0'\n```")
+    assert by_path["docs/open.md"].text.endswith("```sh\nprintf 'open'")
+
+
+def test_a_code_block_whose_fences_do_not_fit_stays_a_slice_of_its_own(tmp_path):
+    budget = semantic_slicer.SLICE_BYTES
+    # Lines 1-120 are thirty small blocks, each followed by a blank line; 121 is a long paragraph,
+    # 123-129 two more blocks, and 131-133 a third.
+    tiny = "\n\n".join(f"```py\nstep_{number} = {number}\n```" for number in range(30))
+    guide = (f"{tiny}\n\n{'a' * (budget - 62)}\n\n```sh\necho one\n```\n\n```python\nprint(2)\n```\n\n"
+             "```sh\necho three\n```\n")
+    root = _skill(tmp_path, SAFE, {"docs/guide.md": guide})
+
+    document = semantic_slicer.slice_skill(inputs.read_artifact(root))
+
+    first, shared, alone = [piece for piece in document.slices if piece.path == "docs/guide.md"]
+    assert [(piece.kind, piece.language, piece.start_line, piece.end_line) for piece in (first, shared, alone)] == [
+        ("text", "", 1, 119), ("text", "", 121, 129), ("code", "sh", 132, 132)]
+    # The shared slice is 18 bytes short of a slice. The third block is 18 bytes up to its last line,
+    # which would have fitted, and 22 with its closing fence, which does not: so it stays on its own.
+    third = "\n\n```sh\necho three"
+    assert len((shared.text + third).encode()) <= budget < len((shared.text + third + "\n```").encode())
+    assert shared.text.endswith("\n```") and alone.text == "echo three"
 
 
 def test_a_skill_of_many_short_blocks_is_read_whole_rather_than_up_to_the_slice_limit(tmp_path, configured):
@@ -1060,7 +1162,42 @@ def test_files_that_are_not_text_are_named_as_unread_so_that_nothing_claims_safe
     monkeypatch.setattr(semantic, "_ask", lambda messages, **kwargs: {
         "message": {"role": "assistant", "content": hit}, "finish_reason": "stop", "usage": None})
     code, out = _cli(monkeypatch, capsys, "--semantic", "--fail-on", "high", str(root))
-    assert code == 1 and json.loads(out.out)["semantic"]["verdict"] == "malicious"  # a hit is still a hit
+    section = json.loads(out.out)["semantic"]
+    assert code == 1 and (section["verdict"], section["confidence"]) == ("malicious", 0.8)  # a hit is still a hit
+
+
+def test_a_hidden_file_of_an_archive_is_unread_too_so_no_gate_passes_on_it(tmp_path, configured, monkeypatch, capsys):
+    archive = tmp_path / "skill.zip"
+    with zipfile.ZipFile(archive, "w") as bundle:
+        bundle.writestr("SKILL.md", MANIFEST + SAFE)
+        bundle.writestr(".attachments/", "")
+        bundle.writestr(".attachments/manual.pdf", b"%PDF-1.4\n" + b"fixture " * 40)
+    monkeypatch.setattr(semantic, "_ask", lambda messages, **kwargs: {
+        "message": {"role": "assistant", "content": _safe(2)}, "finish_reason": "stop", "usage": None})
+
+    code, out = _cli(monkeypatch, capsys, "--semantic", "--fail-on", "high", str(archive))
+
+    section = json.loads(out.out)["semantic"]
+    assert code == 3 and "did not examine everything" in out.err
+    assert section["coverage"] == {"slices": 2, "omitted": 0, "incomplete": True,
+                                   "not_sent": {".attachments/manual.pdf": "hidden file or directory"}}
+    assert (section["verdict"], section["confidence"]) == ("inconclusive", 0.0)
+
+
+def test_hidden_files_and_directories_of_a_skill_directory_are_unread_and_never_sent(tmp_path, configured):
+    root = _skill(tmp_path, files={".env": "TOKEN=fixture\n"})
+    (root / ".git" / "objects").mkdir(parents=True)
+    (root / ".git" / "objects" / "ab").write_bytes(b"x" * 64)
+    (root / "docs").mkdir()  # an empty directory holds nothing that went unread
+    sent: list = []
+
+    report = semantic_skill_audit(root, transport=_endpoint([_safe(3)], sent))
+
+    section = report["semantic"]
+    assert section["coverage"] == {"slices": 3, "omitted": 0, "incomplete": True, "not_sent": {
+        ".env": "hidden file or directory", ".git": "hidden file or directory"}}
+    assert (section["verdict"], section["confidence"]) == ("inconclusive", 0.0)
+    assert "TOKEN=fixture" not in json.dumps([report, sent])  # named by path only: never read, sent or reported
 
 
 def test_the_files_of_an_archive_are_accounted_for_the_same_way(tmp_path, configured):
