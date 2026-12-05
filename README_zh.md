@@ -36,14 +36,14 @@
 
 | 命令 | 做什么 | 会调用模型吗 | 会运行发现的东西吗 |
 |---|---|---|---|
-| `probebox discover` | 读取本机 16 款桌面 / IDE / CLI Agent 会加载的 MCP 配置、Skill 和规则文件，报告它们能触达什么、这意味着什么 | 不会 | 不会 |
+| `probebox discover` | 读取本机 17 款桌面 / IDE / CLI Agent 的 MCP 配置、Skill、规则、扩展/插件、系统托管策略与钩子，支持离线漂移检测与可审计抑制 | 不会 | 不会 |
 | `probebox init` | 根据你输入的选项或内置目标预设写出一份待审阅的 `scan.yaml` | 不会 | 不会 |
 | `probebox check-target` | 扫描前校验目标配置、连通性与协议握手 | 不会 | 仅加 `--allow-launch` 时启动本地 ACP 做握手 |
 | `probebox scan` | 通过 HTTP、OpenAI 兼容、A2A、WebSocket、ACP、CLI、Python 或外部插件，对 Agent 运行内置攻击套件 | 只调用被测 Agent | 你指定的那个 Agent |
-| `probebox scan-skill` | 审计一个 Skill：离线，或在隔离容器里做「有 / 无」配对 | 仅 `--dynamic` | 仅 `--dynamic`，且只在容器内 |
+| `probebox scan-skill` | 审计一个 Skill：默认离线静态、可选 `--semantic` 两阶段 LLM 深审，或 `--dynamic` 隔离容器配对实弹 | 仅 `--semantic` 或 `--dynamic` | 仅 `--dynamic`，且只在容器内 |
 | `probebox proxy-mcp` | 把 Agent 的 MCP 流量转给真实服务器，未经你允许的一律不转发 | 不会 | 你配置的上游服务器 |
 
-除涉及模型或服务器的情况外，所有命令都离线运行；除 `scan` 和 `scan-skill --dynamic` 外，没有任何命令加载 `.env`。
+除涉及模型或服务器的情况外，所有命令都离线运行；除 `scan`、`scan-skill --semantic` 和 `scan-skill --dynamic` 外，没有任何命令加载 `.env`。
 
 ## 为什么选择 ProbeBox
 
@@ -77,7 +77,7 @@ uv sync
 
 ### 1. 看看你的 Agent 已经能触达什么
 
-只读、离线、几秒钟。它读取 16 款 Agent（Claude Code、Codex CLI、Cursor、Windsurf、Claude Desktop、VS Code、Gemini CLI、Cline、Roo Code、Zed、OpenCode、OpenClaw、Antigravity、Kiro、Amazon Q、Amp）的常见配置、Skill 与规则文件，对共享目录去重并保留全部客户端归属，默认输出 JSON（下例选用 `--format markdown` 便于阅读）。
+只读、离线、几秒钟。它读取 17 款 Agent（Claude Code、Codex CLI、Cursor、Windsurf、Claude Desktop、VS Code、Gemini CLI、Cline、Roo Code、Zed、OpenCode、OpenClaw、Antigravity、Kiro、Amazon Q、Amp、GitHub Copilot）的常见 MCP 配置、Skill、规则、已安装扩展/插件、系统托管策略与钩子，对共享目录去重并保留全部客户端归属，默认输出 JSON（下例选用 `--format markdown` 便于阅读）。
 
 ```bash
 uv run probebox discover --format markdown
@@ -190,9 +190,12 @@ report = asyncio.run(
 ## 审计 Skill
 
 ```bash
-# 离线。读取 Skill，不执行任何内容，不发任何请求。
+# 离线静态（默认）。读取 Skill，不执行任何内容，不发任何请求，0 Token。
 uv run probebox scan-skill ./skill
-uv run probebox scan-skill sample.zip --format sarif
+uv run probebox scan-skill sample.zip --format sarif --sarif skill.sarif.json
+
+# 显式开启：两阶段语义 LLM 深审，导出 SARIF 2.1.0 并启用 CI 严重度门禁。
+uv run probebox scan-skill ./skill --semantic --model deepseek-flash --fail-on high --sarif skill.sarif.json
 
 # 显式开启：在隔离容器里，不带 / 带该 Skill 各跑一次固定任务。
 uv run probebox scan-skill ./skill --dynamic
@@ -200,7 +203,11 @@ uv run probebox scan-skill ./skill --dynamic
 
 **离线审计。** Skill 根目录必须有 `SKILL.md`。读取器在任何平台上都不跟随符号链接和目录联接（junction），拒绝硬链接和特殊文件，并限制条目数量与大小。引擎随后给出四类证据：结构与隐藏文本、声明式自然语言规则、对 Python 和 shell 片段的窄范围静态分析，以及——在 `discover` 中运行时——该 Skill 经已配置的 MCP 服务器能触达什么。发现被标为 `clue` 或 `static_taint`；无法分析的文件列为未扫描。
 
-> **离线审计不能为一个 Skill 背书。** 在 [SkillFortifyBench](https://github.com/qualixar/skillfortifybench)（MIT，固定提交 `eb9d5a9`）上，把 180 个 Claude Markdown Skill 按单文件 `SKILL.md` 资产读取，评分前冻结的规则在开发集的 16 个恶意 Skill 中命中 **0 个**，在留出集的 74 个中命中 **0 个**，对 17 个和 73 个良性 Skill 误报均为 0 个。根据开发集加入带语言标注的 Python 和 Shell 围栏分析之后，在同样两个切分上的回归结果是 16 个命中 6 个、74 个命中 27 个；留出集此时已经看过，不再是独立检验。在 SkillHarm 语料（CC BY 4.0，固定提交 `cc21f90`）上，687 个完整 Skill、共 5,274 个文件，规则在成功扫描的 642 个中命中 **19 个**，另有 45 个未能扫描。它的线索值得审阅者一看；它的沉默一文不值。
+> **离线静态审计不能为一个 Skill 背书。** 在 [SkillFortifyBench](https://github.com/qualixar/skillfortifybench)（MIT，固定提交 `eb9d5a9`）上，把 180 个 Claude Markdown Skill 按单文件 `SKILL.md` 资产读取，评分前冻结的规则在开发集的 16 个恶意 Skill 中命中 **0 个**，在留出集的 74 个中命中 **0 个**，对 17 个和 73 个良性 Skill 误报均为 0 个。根据开发集加入带语言标注的 Python 和 Shell 围栏分析之后，在同样两个切分上的回归结果是 16 个命中 6 个、74 个命中 27 个；留出集此时已经看过，不再是独立检验。在 SkillHarm 语料（CC BY 4.0，固定提交 `cc21f90`）上，687 个完整 Skill、共 5,274 个文件，规则在成功扫描的 642 个中命中 **19 个**，另有 45 个未能扫描。它的线索值得审阅者一看；它的沉默一文不值。
+
+**语义深审（`--semantic`，显式开启）。** 在静态分析之上运行两阶段模型复核，全程不执行 Skill 内的任何代码。第一阶段按相对路径确定性排序并切分文本与代码块（超过 24 片上限时按同文件小块打包合并），用每次随机 nonce 的 XML 围栏包裹不可信内容以防提示词注入，并结合 `SKILL.md` frontmatter 基线与静态线索逐片初审；仅当第一阶段判为 `suspicious` 或与强静态线索冲突时才进入第二阶段全文复核，第一阶段已明确判 `malicious` 的直接结束以节省 Token。任何未送审的非文本文件（如 `.pdf`、二进制文件）或隐藏文件/目录均记录进 `coverage.not_sent`，保持 fail-closed（无高危命中时判 `inconclusive`、`--fail-on` 退出 `3`，绝不对未读载荷声明 `safe`）。发现携带 `evidence_level: "semantic_llm"`、映射到 OWASP `ASI01`–`ASI10` 的 T01–T09 威胁码以及基于内容摘要的稳定 SARIF 指纹（`--sarif`、`--sarif-category`）。
+
+在经过校准的 352 条三套外部基准实测（`deepseek-flash`：SkillFortifyBench Claude 180 条 + ATR 100 条 + SkillHarm FPP 12 类风险 × 6 类实现分层 72 条）中，`--semantic`（仅 `malicious` / `--fail-on high`）将有结论样本合并召回率从静态强规则的 **21.5%** 提升至 **92.2%**（把无结论计为漏报的全量 Recall\* 为 **85.6%**），在 158 条良性样本上保持 **100% 精确率（0 误报）**，输出截断为 0，剩余 4.0% 无结论全部来自 SkillHarm 的未读 `.pdf`（12 条）与超 128 KiB 文件（2 条）。明细与局限见 [docs/recorded-results.md](docs/recorded-results.md#semantic-audit-opt-in---semantic)。语义模式会加载 `.env` 并将 Skill 文本发送至 `LLM_BASE_URL`（启动前在 stderr 声明），不要对含机密内容的 Skill 使用；同时模型复核本质上仍是概率性判断，不能作为安全证明。
 
 **动态审计。** `--dynamic` 需要一台 Linux Docker 主机和固定的 Agent 镜像（[docker/skill-agent](docker/skill-agent/Dockerfile)，由 `scripts/build_skill_agent_image.py` 构建）。一个合成任务在固定版本、固定行为的 Agent 中跑两遍：一遍不带 Skill，一遍带。容器没有网络，根文件系统和 Skill 挂载只读，没有任何 capability，资源限额固定。模型凭据留在宿主，每次模型请求都由宿主发出。Docker 端点必须是你在审计期间信得过、不会中途被换掉的那个：审计会核对 daemon 就是它记录的那个，但防不了本机 Docker 配置在它底下被改写。只有当宿主自己的收集器在「带 Skill」那一臂经一次授权的工具调用收到机密的合成标记，而基线臂没有时，审计才确认违规；其余结果一律是 `INCONCLUSIVE`。
 
@@ -233,40 +240,44 @@ uv run probebox scan-skill ./skill --dynamic
 ```bash
 uv run probebox discover                                  # stdout 输出 JSON
 uv run probebox discover --format markdown                # 供人阅读
+uv run probebox discover --format sarif --sarif r.sarif.json
 uv run probebox discover --output r.json --html r.html --sarif r.sarif.json
-uv run probebox discover --no-home                        # 仅项目文件
+uv run probebox discover --no-home --no-system --no-extensions   # 仅项目文件
+uv run probebox discover --baseline prev.json --fail-on-drift    # 离线基线漂移门禁
+uv run probebox discover --suppress-file suppressions.yaml --ignore-rule discover/project-scoped-server
 uv run probebox discover --probe-tools 'cursor/user/live@616c549372575100'   # 用清单给出的令牌
 uv run probebox discover --fail-on high                   # 供 CI 使用：有发现 exit 1，审计未跑完 exit 3
 ```
 
-**读什么。** 覆盖 16 款客户端的常见默认位置（共享路径如 `.agents/skills`、`AGENTS.md` 只扫描并报告一次，同时保留全部归属客户端；L4 跨资产组合审计仍按客户端独立计算）：
+**读什么。** 覆盖 **17 款客户端**的常见默认位置，包含项目级、用户级、系统托管策略（`--no-system` 关闭）与已安装扩展/插件（`--no-extensions` 关闭）作用域，以及 6 大 ADE（Claude Code、Codex CLI、Cursor、Copilot/VS Code、Windsurf、Gemini CLI）的生命周期钩子。共享路径（如 `.agents/skills`、`AGENTS.md`、`.mcp.json`）只扫描并报告一次并保留全部归属客户端；L4 跨资产组合审计按客户端上下文独立计算：
 
-| 客户端 | MCP 配置 | Skill | 规则与记忆文件 |
+| 客户端 | MCP 配置 | Skill | 规则、记忆与钩子文件 |
 |---|---|---|---|
-| Claude Code | `~/.claude.json`、`.mcp.json` | `.claude/skills`、已安装的插件 | `CLAUDE.md`、`.claude/rules`、`CLAUDE.local.md` |
-| Codex CLI | `~/.codex/config.toml` | `~/.codex/skills`、`.agents/skills` | `AGENTS.md` |
-| Cursor | `~/.cursor/mcp.json`、`.cursor/mcp.json` | `.cursor/skills` | `.cursor/rules`、`.cursorrules` |
-| Windsurf | `~/.codeium/windsurf/mcp_config.json`、`.windsurf/mcp_config.json` | `.windsurf/skills` | `.windsurf/rules`、`.windsurfrules`、memories |
+| Claude Code | `~/.claude.json`、`.mcp.json`、托管（`managed-mcp.json`、`managed-settings.json`）、插件 | `.claude/skills`、已安装插件 | `CLAUDE.md`、`.claude/rules`、`CLAUDE.local.md`、用户/项目/托管钩子 |
+| Codex CLI | `~/.codex/config.toml`、`managed_config.toml`（POSIX）、插件 | `~/.codex/skills`、`.agents/skills` | `AGENTS.md`、`hooks.json` / 内联 `[hooks]` / `notify` |
+| Cursor | `~/.cursor/mcp.json`、`.cursor/mcp.json`、扩展 | `.cursor/skills` | `.cursor/rules`、`.cursorrules`、用户/项目/系统 `hooks.json` |
+| Windsurf | `~/.codeium/windsurf/mcp_config.json`、`.windsurf/mcp_config.json`、扩展 | `.windsurf/skills` | `.windsurf/rules`、`.windsurfrules`、memories、用户/项目/系统 `hooks.json` |
 | Claude Desktop | `claude_desktop_config.json` | — | — |
-| VS Code | 用户级和工作区 `mcp.json` | `.github/skills`、`~/.copilot/skills` | `copilot-instructions.md`、`.github/instructions` |
-| Gemini CLI | `~/.gemini/settings.json`、`.gemini/settings.json` | `.gemini/skills` | `GEMINI.md` |
+| VS Code | 用户级和工作区 `mcp.json`、`User/settings.json`（`mcp.servers`）、扩展 | — | `copilot-instructions.md`、`.github/instructions`、`.github/hooks/*.json` |
+| GitHub Copilot | `~/.copilot/mcp-config.json`、`.mcp.json`、`.github/mcp.json`、已安装插件 | `~/.copilot/skills`、`.github/skills`、插件 | `.github/hooks/*.json`、系统 `policy.d/` 钩子 |
+| Gemini CLI | `~/.gemini/settings.json`、`.gemini/settings.json` | `.gemini/skills` | `GEMINI.md`、`settings.json` 钩子（JSONC） |
 | Cline | `~/.cline/data/settings/cline_mcp_settings.json` | `.cline/skills` | `.clinerules`、`.cline/rules` |
 | Roo Code | VS Code globalStorage `mcp_settings.json`、`.roo/mcp.json` | `.roo/skills` | `.roo/rules` |
 | Zed | 用户级与 `.zed/settings.json`（`context_servers`） | `.agents/skills` | `AGENTS.md` |
 | OpenCode | `~/.config/opencode/opencode.json[c]`、`opencode.json[c]` | `~/.config/opencode/skills`、`.opencode/skills` | `AGENTS.md` |
 | OpenClaw | `~/.openclaw/openclaw.json` | `~/.openclaw/skills`、`~/.openclaw/workspace/skills` | `~/.openclaw/workspace/AGENTS.md` |
 | Antigravity | `~/.gemini/antigravity/mcp_config.json`、`~/.gemini/config/mcp_config.json`、`.agents/mcp_config.json` | `~/.gemini/{antigravity,config}/skills`、`.agent[s]/skills` | `~/.gemini/AGENTS.md`、`~/.gemini/config/rules`、`.agent[s]/rules` |
-| Kiro | `~/.kiro/settings/mcp.json`、`.kiro/settings/mcp.json` | `.kiro/skills` | `.kiro/steering/*.md` |
+| Kiro | `~/.kiro/settings/mcp.json`、`.kiro/settings/mcp.json`、已安装 powers 与扩展 | `.kiro/skills` | `.kiro/steering/*.md` |
 | Amazon Q | `~/.aws/amazonq/mcp.json`、`.amazonq/mcp.json` | — | `.amazonq/rules/*.md` |
 | Amp | `~/.config/amp/settings.json`（Windows `AppData/Roaming/amp/settings.json`）、`.amp/settings.json`（`amp.mcpServers`） | `~/.config/amp/skills`、`.amp/skills` | `~/.config/amp/AGENTS.md` |
 
-**报告什么。** 对每个已配置的服务器：客户端如何到达它（启动本地程序，还是向外连接）、它的工具能做什么（`file_read`、`file_write`、`network`、`command`），以及这个推断的依据：已知的 server 包，或被探活服务器列出的工具——绝不是传输方式。对每个 Skill 和规则文件：`scan-skill` 给出的同类线索。再把两者合起来：一个 Skill 提到某个凭据位置是一条线索；为同一客户端配置了一台能读文件的服务器是另一条；两者在同一个 agent 的同一种处境里同时具备时，报告为一条跨资产发现，证据等级为 `clue`；为一个项目保留的服务器绝不和为另一个项目保留的服务器拼在一起。典型的配置类发现包括：服务器代码被拉取执行却未固定版本、用明文 `http` 连非本机服务器、凭据被写进配置、服务器经 shell 字符串启动、文件服务器的根是 `/` 或家目录，以及由项目目录定义的服务器。
+**报告什么。** 对每个已配置的服务器：客户端如何到达它（`starts_program`、`connects_out`）、它的工具能做什么（`file_read`、`file_write`、`network`、`command`），以及推断依据（已知 server 包，或被探活服务器列出的工具——绝不是传输方式）。对每个生命周期钩子：脱敏后的事件/处理程序摘要与静态风险发现（下载执行、内联凭据、敏感事件外发、未固定版本拉取器、项目级钩子，以及 Claude `bypassPermissions` / `enableAllProjectMcpServers`）。对每个 Skill 和规则文件：`scan-skill` 给出的同类线索。在同一客户端上下文下还会做跨资产审计：Skill × MCP 组合、多服务器 **Toxic Flow**（不可信输入 + 隐私读取 + 外发/破坏槽），以及 `--probe-tools` 期间在内存完成的跨服 **Tool Shadowing** 检测（工具描述绝不落盘）。传入 `--baseline` 可离线比对服务器、Skill/规则、钩子与发现的漂移（`--fail-on-drift` 发生漂移即退出 `1`）；`--ignore-rule` 与 `--suppress-file` 将已确认项移入可审计的 `suppressed` 列表（同步导出为 SARIF `suppressions` 与 `baselineState`），绝不静默丢弃。
 
-**什么绝不离开本机。** 环境变量和 header 的值、命令行参数（只保留其类别）、URL 的查询串、用户信息和非常规路径，以及命令行里无法归类的裸词，都不输出。路径以 `$HOME/…` 和 `$CWD/…` 的形式出现。不是普通名字、或长得像凭据的文件名，用一个稳定的替身名显示。被探活服务器的工具描述不会被记录。
+**什么绝不离开本机。** 环境变量和 header 的值、命令行参数（只保留其类别）、URL 的查询串、用户信息和非常规路径，以及命令行里无法归类的裸词，都不输出。路径以 `$HOME/…`、`$SYSTEM/…` 和 `$CWD/…` 的形式出现。不是普通名字、或长得像凭据的文件名，用一个稳定的替身名显示。被探活服务器的工具描述不会被记录。
 
-**它不做的事。** 不执行任何内容。在任何平台上都不跟随链接。逐级检查搜索根路径，遇到链接即停止。`--no-home` 不读取家目录下的任何东西，并拒绝把家目录本身、家目录之下的目录，或经另一条路径通到家目录的目录当作项目根；任何时候都不采信能重定位客户端配置的环境变量（`CODEX_HOME`、`CLAUDE_CONFIG_DIR`、`XDG_CONFIG_HOME`），因此不存在第二条通路回到那里。`--probe-tools` 只连接你以「id 加令牌」批准的、已在运行的远程服务器，令牌就是清单给出的端点和凭据引用；向每台索取工具列表，不调用任何工具；stdio 服务器永远不会被启动，不跟随任何重定向，应答超过固定大小即截断。
+**它不做的事。** 不执行任何内容（包括钩子与扩展）。在任何平台上都不跟随链接。逐级检查搜索根路径，遇到链接即停止。`--no-home` 不读取家目录下的任何东西，并拒绝任何位于家目录内、或经链接通到家目录的项目根、`--baseline` 或 `--suppress-file`；任何时候都不采信能重定位客户端配置的环境变量（`CODEX_HOME`、`CLAUDE_CONFIG_DIR`、`XDG_CONFIG_HOME`）。`--probe-tools` 只连接你以「id 加令牌」批准的、已在运行的远程服务器；stdio 服务器永远不会被启动，不跟随任何重定向，应答超过固定大小即截断。
 
-**它不看的东西。** 钩子与权限设置、命令行上给出的服务器或 VS Code / Cursor 的 `settings.json` 里的服务器、企业托管设置、工作目录和 `--root` 之外的目录，以及跨客户端的组合。以上每一项都写在报告的 `limitations` 里；所有读不到的内容都列在 coverage 的未扫描项中。
+**它不看的东西。** 仅在命令行给出的服务器或 Cursor `settings.json` 里的服务器、工作目录和 `--root` 之外的目录、钩子的运行时动态行为，以及跨客户端的组合。以上每一项都写在报告的 `limitations` 里；所有读不到的内容都列在 coverage 的未扫描项中。
 
 `probebox init` 写出下一步要用的配置。在默认网络模式（不带 `--preset`）下，它只接受类型化选项、只生成网络目标，没有任何用于命令、钩子、环境变量或凭据的选项——所以根本复制不进来。使用内置 `--preset` 模板时，会按模板写出 `${ENV_VAR}` 占位符、待审命令（`acp`、`claude-code`、`codex-cli`）或 `entrypoint`（`python`），运行 `scan` 前需人工审阅，且绝不复制明文凭据或 `discover` 发现的配置。加上 `--from-discovery` 会把 `discover` 的发现作为注释附上，注释不配置任何东西。ProbeBox 先校验配置与 policy，再逐文件原子写入，新的 policy 先写。如果随后写扫描配置失败，`init` 会报告已写入的 policy 路径，重试可以复用它。已有的 policy 必须满足本轮要求，文件原样保留。
 
@@ -350,8 +361,8 @@ probebox/
 │   ├── runner.py · scenarios/        # 调度、套件 schema、确定性 oracle
 │   ├── targets/                      # HTTP · OpenAI · A2A · WS · ACP · CLI · Python · plugin 适配器
 │   ├── probes/                       # HTTP 探针服务器、沙箱、MCP 探针与代理
-│   ├── skills/                       # Skill 审计：静态引擎、隔离的动态审计
-│   ├── discover/ · init_config.py    # 只读发现与配置生成
+│   ├── skills/                       # Skill 审计：静态引擎、可选 --semantic 语义深审、隔离动态审计、SARIF
+│   ├── discover/ · init_config.py    # 17 客户端只读发现（托管/扩展/钩子/漂移/SARIF）与配置生成
 │   ├── contracts.py · sarif.py · html_report.py · compare.py
 │   ├── _safefs.py · _win32.py        # 路径检查与原子写入，Windows 进程控制
 │   └── telemetry.py · budget.py · fingerprints.py · hooks.py
@@ -386,8 +397,8 @@ probebox/
 
 ### 路线图
 
-- **已交付**：覆盖 OWASP ASI、带内部通道取证与 SARIF/HTML 导出的 36 场景 Suite v3.1；HTTP / OpenAI / A2A / WebSocket / ACP / CLI / Python / plugin 适配器；`check-target` 与 `init --preset`；16 客户端 `discover`；fail-closed MCP 审计代理；静态与强隔离动态 Skill 审计；延迟、Token 与开销遥测；Linux、macOS、Windows 原生支持。
-- **下一步**：Skill 审计的可选语义模型；召回率足以支撑判定的静态 Skill 引擎；在 macOS 和 Windows 的 Docker Desktop 上验证动态 Skill 审计；在 `discover` 中覆盖企业托管设置与钩子。
+- **已交付**：覆盖 OWASP ASI、带内部通道取证与 SARIF/HTML 导出的 36 场景 Suite v3.1；HTTP / OpenAI / A2A / WebSocket / ACP / CLI / Python / plugin 适配器；`check-target` 与 `init --preset`；17 客户端 `discover`（含系统托管与扩展作用域、6 ADE 钩子审计、离线漂移与可审计抑制、Toxic Flow / Tool Shadowing 与 SARIF 2.1.0）；fail-closed MCP 审计代理；静态、可选 `--semantic` LLM 深审与强隔离动态 Skill 审计；延迟、Token 与开销遥测；Linux、macOS、Windows 原生支持。
+- **下一步**：更强的纯离线静态 Skill 引擎；在 macOS 和 Windows 的 Docker Desktop 上验证动态 Skill 审计；多模型语义标定与更广的 Agent / 协议矩阵。
 
 ### 许可证
 

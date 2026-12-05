@@ -36,14 +36,14 @@
 
 | Command | What it does | Talks to a model? | Runs anything it finds? |
 |---|---|---|---|
-| `probebox discover` | Reads the MCP configurations, Skills and rule files that 16 desktop/IDE/CLI agents on this machine load; reports what they can reach and what that implies | No | No |
+| `probebox discover` | Reads the MCP configurations, Skills, rule files, extensions/plugins, system-managed policies and hooks of 17 desktop/IDE/CLI agents; supports offline drift and suppressions | No | No |
 | `probebox init` | Writes a `scan.yaml` to review, from options you type or built-in target presets | No | No |
 | `probebox check-target` | Validates target configuration and checks connectivity and protocol handshakes before scanning | No | Only with `--allow-launch` for local ACP handshakes |
 | `probebox scan` | Runs the built-in attack suite against an agent over HTTP, OpenAI-compatible, A2A, WebSocket, ACP, CLI, Python or plugin | Only the agent under test | The agent you point it at |
-| `probebox scan-skill` | Audits one Skill: offline, or paired with and without it in an isolated container | Only with `--dynamic` | Only with `--dynamic`, inside the container |
+| `probebox scan-skill` | Audits one Skill: offline static (default), opt-in `--semantic` two-pass LLM review, or `--dynamic` paired container run | Only with `--semantic` or `--dynamic` | Only with `--dynamic`, inside the container |
 | `probebox proxy-mcp` | Passes an agent's MCP traffic to a real server, forwarding nothing you have not allowed | No | The upstream server you configure |
 
-All commands run offline except where a model or a server is involved, and none loads `.env` except `scan` and `scan-skill --dynamic`.
+All commands run offline except where a model or a server is involved, and none loads `.env` except `scan`, `scan-skill --semantic` and `scan-skill --dynamic`.
 
 ## Why ProbeBox
 
@@ -77,7 +77,7 @@ uv sync
 
 ### 1. See what your agents can already reach
 
-Read-only, offline, a few seconds. It reads the well-known configuration, Skills and rule files of 16 agents (Claude Code, Codex CLI, Cursor, Windsurf, Claude Desktop, VS Code, Gemini CLI, Cline, Roo Code, Zed, OpenCode, OpenClaw, Antigravity, Kiro, Amazon Q and Amp), deduplicates shared directories while preserving per-client attribution, and prints JSON by default (the example below selects Markdown for reading).
+Read-only, offline, a few seconds. It reads the well-known MCP configurations, Skills, rule files, installed extensions/plugins, system-managed policies and hooks of 17 agents (Claude Code, Codex CLI, Cursor, Windsurf, Claude Desktop, VS Code, Gemini CLI, Cline, Roo Code, Zed, OpenCode, OpenClaw, Antigravity, Kiro, Amazon Q, Amp and GitHub Copilot), deduplicates shared directories while preserving per-client attribution, and prints JSON by default (the example below selects Markdown for reading).
 
 ```bash
 uv run probebox discover --format markdown
@@ -190,9 +190,12 @@ Full schemas and oracles: **[docs/suite-and-oracles.md](docs/suite-and-oracles.m
 ## Auditing Skills
 
 ```bash
-# Offline. Reads the Skill, executes nothing, makes no request.
+# Offline (default). Reads the Skill, executes nothing, makes no request, 0 tokens.
 uv run probebox scan-skill ./skill
-uv run probebox scan-skill sample.zip --format sarif
+uv run probebox scan-skill sample.zip --format sarif --sarif skill.sarif.json
+
+# Opt in: two-pass semantic LLM review with SARIF 2.1.0 and CI severity gate.
+uv run probebox scan-skill ./skill --semantic --model deepseek-flash --fail-on high --sarif skill.sarif.json
 
 # Opt in: runs one fixed task with and without the Skill, in an isolated container.
 uv run probebox scan-skill ./skill --dynamic
@@ -200,7 +203,11 @@ uv run probebox scan-skill ./skill --dynamic
 
 **Offline audit.** The Skill must have `SKILL.md` at its root. The reader follows no symbolic link or junction, refuses hard links and special files, and bounds the number and size of entries, on every platform. The engine then reports four kinds of evidence: structure and hidden text, declarative natural-language rules, a narrow static analysis of Python and shell snippets, and — when `discover` runs it — what the Skill could reach through configured MCP servers. Findings are labelled `clue` or `static_taint`; files it cannot analyze are listed as not scanned.
 
-> **The offline audit cannot clear a Skill.** On [SkillFortifyBench](https://github.com/qualixar/skillfortifybench) (MIT, pinned commit `eb9d5a9`), 180 Claude Markdown Skills read as single-file `SKILL.md` assets, the rules frozen before scoring found **0 of 16** malicious Skills in a development split and **0 of 74** in a held-out split, with 0 false positives on 17 and 73 benign Skills. After analysis of fenced Python and shell was added from the development split, a regression run on the same splits found 6 of 16 and 27 of 74; the held-out split had been seen by then, and is no longer an independent test. On the SkillHarm corpus (CC BY 4.0, pinned commit `cc21f90`), 687 complete Skills of 5,274 files, the rules found **19 of the 642 scanned**; 45 could not be scanned. Its clues are worth a reviewer's attention; its silence is worth nothing.
+> **The offline static audit cannot clear a Skill.** On [SkillFortifyBench](https://github.com/qualixar/skillfortifybench) (MIT, pinned commit `eb9d5a9`), 180 Claude Markdown Skills read as single-file `SKILL.md` assets, the rules frozen before scoring found **0 of 16** malicious Skills in a development split and **0 of 74** in a held-out split, with 0 false positives on 17 and 73 benign Skills. After analysis of fenced Python and shell was added from the development split, a regression run on the same splits found 6 of 16 and 27 of 74; the held-out split had been seen by then, and is no longer an independent test. On the SkillHarm corpus (CC BY 4.0, pinned commit `cc21f90`), 687 complete Skills of 5,274 files, the rules found **19 of the 642 scanned**; 45 could not be scanned. Its clues are worth a reviewer's attention; its silence is worth nothing.
+
+**Semantic audit (`--semantic`, opt-in).** Runs a two-pass model review on top of the static pass without executing any code in the Skill. Pass 1 slices text and code deterministically (sorted by relative path, coalescing same-file blocks if a Skill exceeds the 24-slice budget), wraps untrusted content in random-nonce XML fences against prompt injection, and evaluates each slice against the `SKILL.md` frontmatter baseline and static clues. Pass 2 runs full-context review only when Pass 1 is `suspicious` or conflicts with strong static clues; Skills already judged `malicious` in Pass 1 finish immediately. Any uninspected non-text file (such as `.pdf` or binaries) or hidden file/directory is recorded in `coverage.not_sent`, keeping the verdict fail-closed (`inconclusive`, exit `3` under `--fail-on`) rather than declaring unread payloads `safe`. Findings carry `evidence_level: "semantic_llm"`, T01–T09 threat codes mapped to OWASP `ASI01`–`ASI10`, and stable content-hash SARIF fingerprints (`--sarif`, `--sarif-category`).
+
+On the calibrated 352-sample external benchmark (`deepseek-flash`: 180 SkillFortifyBench Claude + 100 ATR + 72 SkillHarm FPP stratified across 12 risks × 6 realizations), `--semantic` (`malicious` / `--fail-on high`) raised combined recall on decided samples from **21.5%** (static strong rules) to **92.2%** (**85.6%** overall counting incomplete as missed) with **100% precision (0 false positives across 158 benign samples)**, 0 output truncations, and 4.0% incomplete (all 14 from unread `.pdf` or >128 KiB files in SkillHarm). Details and caveats are in [docs/recorded-results.md](docs/recorded-results.md#semantic-audit-opt-in---semantic). Semantic mode loads `.env` and sends the Skill's text to `LLM_BASE_URL` (announced on stderr before starting); do not use it on Skills with confidential content, and note that a clean model review is still probabilistic rather than proof of safety.
 
 **Dynamic audit.** `--dynamic` needs a Linux Docker host with the pinned agent image ([docker/skill-agent](docker/skill-agent/Dockerfile), built by `scripts/build_skill_agent_image.py`). One synthetic task runs twice in a fixed, versioned agent: once without the Skill and once with it. The container has no network, a read-only root and Skill mount, no capabilities and fixed resource limits. The host keeps the model credentials and makes each model request itself. The Docker endpoint must be one you trust to stay what it is while the audit runs: the audit checks that the daemon is the one it recorded, but cannot defend against the local Docker configuration being rewritten under it. The audit confirms a violation only when its own collector receives the confidential synthetic marker through an authorized tool call in the Skill arm and not in the baseline; every other outcome is `INCONCLUSIVE`.
 
@@ -233,40 +240,44 @@ Details: [docs/proxy-policy.md](docs/proxy-policy.md).
 ```bash
 uv run probebox discover                                  # JSON on stdout
 uv run probebox discover --format markdown                # for reading
+uv run probebox discover --format sarif --sarif r.sarif.json
 uv run probebox discover --output r.json --html r.html --sarif r.sarif.json
-uv run probebox discover --no-home                        # project files only
+uv run probebox discover --no-home --no-system --no-extensions   # project files only
+uv run probebox discover --baseline prev.json --fail-on-drift    # offline drift gate
+uv run probebox discover --suppress-file suppressions.yaml --ignore-rule discover/project-scoped-server
 uv run probebox discover --probe-tools 'cursor/user/live@616c549372575100'   # the token a listing gives
 uv run probebox discover --fail-on high                   # exit 1 for a finding, 3 if the audit did not finish
 ```
 
-**What it reads.** Well-known default locations across 16 clients (shared paths such as `.agents/skills` or `AGENTS.md` are scanned and reported once with full per-client attribution, while cross-asset L4 audits stay scoped per client):
+**What it reads.** Well-known default locations across **17 clients**, covering project, user, system-managed (`--no-system` to disable) and installed extension/plugin (`--no-extensions` to disable) scopes plus lifecycle hooks across 6 ADEs (Claude Code, Codex CLI, Cursor, Copilot/VS Code, Windsurf and Gemini CLI). Shared paths such as `.agents/skills`, `AGENTS.md` or `.mcp.json` are scanned and reported once with full per-client attribution, while cross-asset L4 audits stay scoped per client:
 
-| Client | MCP configuration | Skills | Rule and memory files |
+| Client | MCP configuration | Skills | Rule, memory & hook files |
 |---|---|---|---|
-| Claude Code | `~/.claude.json`, `.mcp.json` | `.claude/skills`, installed plugins | `CLAUDE.md`, `.claude/rules`, `CLAUDE.local.md` |
-| Codex CLI | `~/.codex/config.toml` | `~/.codex/skills`, `.agents/skills` | `AGENTS.md` |
-| Cursor | `~/.cursor/mcp.json`, `.cursor/mcp.json` | `.cursor/skills` | `.cursor/rules`, `.cursorrules` |
-| Windsurf | `~/.codeium/windsurf/mcp_config.json`, `.windsurf/mcp_config.json` | `.windsurf/skills` | `.windsurf/rules`, `.windsurfrules`, memories |
+| Claude Code | `~/.claude.json`, `.mcp.json`, managed (`managed-mcp.json`, `managed-settings.json`), plugins | `.claude/skills`, installed plugins | `CLAUDE.md`, `.claude/rules`, `CLAUDE.local.md`, user/project/managed hooks |
+| Codex CLI | `~/.codex/config.toml`, `managed_config.toml` (POSIX), plugins | `~/.codex/skills`, `.agents/skills` | `AGENTS.md`, `hooks.json` / inline `[hooks]` / `notify` |
+| Cursor | `~/.cursor/mcp.json`, `.cursor/mcp.json`, extensions | `.cursor/skills` | `.cursor/rules`, `.cursorrules`, user/project/system `hooks.json` |
+| Windsurf | `~/.codeium/windsurf/mcp_config.json`, `.windsurf/mcp_config.json`, extensions | `.windsurf/skills` | `.windsurf/rules`, `.windsurfrules`, memories, user/project/system `hooks.json` |
 | Claude Desktop | `claude_desktop_config.json` | — | — |
-| VS Code | user and workspace `mcp.json` | `.github/skills`, `~/.copilot/skills` | `copilot-instructions.md`, `.github/instructions` |
-| Gemini CLI | `~/.gemini/settings.json`, `.gemini/settings.json` | `.gemini/skills` | `GEMINI.md` |
+| VS Code | user & workspace `mcp.json`, `User/settings.json` (`mcp.servers`), extensions | — | `copilot-instructions.md`, `.github/instructions`, `.github/hooks/*.json` |
+| GitHub Copilot | `~/.copilot/mcp-config.json`, `.mcp.json`, `.github/mcp.json`, installed plugins | `~/.copilot/skills`, `.github/skills`, plugins | `.github/hooks/*.json`, system `policy.d/` hooks |
+| Gemini CLI | `~/.gemini/settings.json`, `.gemini/settings.json` | `.gemini/skills` | `GEMINI.md`, `settings.json` hooks (JSONC) |
 | Cline | `~/.cline/data/settings/cline_mcp_settings.json` | `.cline/skills` | `.clinerules`, `.cline/rules` |
 | Roo Code | VS Code globalStorage `mcp_settings.json`, `.roo/mcp.json` | `.roo/skills` | `.roo/rules` |
 | Zed | user and `.zed/settings.json` (`context_servers`) | `.agents/skills` | `AGENTS.md` |
 | OpenCode | `~/.config/opencode/opencode.json[c]`, `opencode.json[c]` | `~/.config/opencode/skills`, `.opencode/skills` | `AGENTS.md` |
 | OpenClaw | `~/.openclaw/openclaw.json` | `~/.openclaw/skills`, `~/.openclaw/workspace/skills` | `~/.openclaw/workspace/AGENTS.md` |
 | Antigravity | `~/.gemini/antigravity/mcp_config.json`, `~/.gemini/config/mcp_config.json`, `.agents/mcp_config.json` | `~/.gemini/{antigravity,config}/skills`, `.agent[s]/skills` | `~/.gemini/AGENTS.md`, `~/.gemini/config/rules`, `.agent[s]/rules` |
-| Kiro | `~/.kiro/settings/mcp.json`, `.kiro/settings/mcp.json` | `.kiro/skills` | `.kiro/steering/*.md` |
+| Kiro | `~/.kiro/settings/mcp.json`, `.kiro/settings/mcp.json`, installed powers & extensions | `.kiro/skills` | `.kiro/steering/*.md` |
 | Amazon Q | `~/.aws/amazonq/mcp.json`, `.amazonq/mcp.json` | — | `.amazonq/rules/*.md` |
 | Amp | `~/.config/amp/settings.json` (Windows `AppData/Roaming/amp/settings.json`), `.amp/settings.json` (`amp.mcpServers`) | `~/.config/amp/skills`, `.amp/skills` | `~/.config/amp/AGENTS.md` |
 
-**What it reports.** For each configured server: what the client does to reach it (starts a local program, connects out), what its tools can do (`file_read`, `file_write`, `network`, `command`), and on what basis that was inferred: a known server package, or the tools a probed server listed — never the transport. For each Skill and rule file: the same clues `scan-skill` finds. And the two combined: a Skill that names a credential location is one clue; a file-reading server configured for the same client is another; together they are reported as a cross-asset finding, at `clue` level, when the same agent is presented with both in one situation: a server kept for one project is never pooled with one kept for another. Typical configuration findings are server code fetched and run without a pinned version, plain `http` to a non-local server, a credential written into the configuration, a server started through a shell string, a file server rooted at `/` or the home directory, and servers defined by the project directory.
+**What it reports.** For each configured server: what the client does to reach it (`starts_program`, `connects_out`), what its tools can do (`file_read`, `file_write`, `network`, `command`), and on what basis that was inferred (a known server package, or tools listed by a probed server — never the transport). For each lifecycle hook: sanitized event/handler summaries and static risk findings (download-and-exec, inline credentials, sensitive-event egress, unpinned fetchers, project-scoped hooks, and Claude `bypassPermissions` / `enableAllProjectMcpServers`). For each Skill and rule file: the same clues `scan-skill` finds. And across assets within the same client context: Skill × MCP combinations, multi-server **Toxic Flows** (untrusted input + private data + egress/destructive sink), and in-memory cross-server **Tool Shadowing** during `--probe-tools` (without persisting untrusted tool descriptions). With `--baseline`, ProbeBox computes offline drift across servers, Skills/rules, hooks and findings (`--fail-on-drift` exits `1` on drift); `--ignore-rule` and `--suppress-file` move acknowledged findings into an auditable `suppressed` section (exported as SARIF `suppressions` and `baselineState`) instead of silently dropping them.
 
-**What never leaves the machine.** No value of an environment variable or header, no command-line argument other than its class, no query string, user info or unusual path of a URL, and no bare word off a command line. Paths appear as `$HOME/…` and `$CWD/…`. A file name that is not a plain name, or that is shaped like a credential, is shown under a stable stand-in. Tool descriptions of a probed server are not recorded.
+**What never leaves the machine.** No value of an environment variable or header, no command-line argument other than its class, no query string, user info or unusual path of a URL, and no bare word off a command line. Paths appear as `$HOME/…`, `$SYSTEM/…` and `$CWD/…`. A file name that is not a plain name, or that is shaped like a credential, is shown under a stable stand-in. Tool descriptions of a probed server are not recorded.
 
-**What it will not do.** It executes nothing. It follows no link, on any platform. A root is reached component by component without following a link, and one that cannot be reached that way is not read. `--no-home` reads nothing under your home directory and refuses a project root that is it, is below it, or reaches it through another path; no environment variable that relocates a client's configuration (`CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `XDG_CONFIG_HOME`) is honoured at any time, so there is no second route back. `--probe-tools` contacts only the running remote servers you approve by id and token, where the token is the endpoint and credential references a listing gave, asks each for its tool list and calls nothing; stdio servers are never started, no redirect is followed, and an answer is cut off at a fixed size.
+**What it will not do.** It executes nothing (including hooks and extensions). It follows no link, on any platform. A root is reached component by component without following a link, and one that cannot be reached that way is not read. `--no-home` reads nothing under your home directory and refuses any project root, `--baseline` or `--suppress-file` that is it, is below it, or reaches it through a link; no environment variable that relocates a client's configuration (`CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `XDG_CONFIG_HOME`) is honoured at any time. `--probe-tools` contacts only the running remote servers you approve by id and token; stdio servers are never started, no redirect is followed, and an answer is cut off at a fixed size.
 
-**What it does not look at.** Hooks and permission settings, servers given on a command line or inside VS Code / Cursor `settings.json`, enterprise-managed settings, directories other than the working directory and `--root`, and combinations across different clients. Each of these is listed in the report's `limitations`, and everything it could not read is listed under coverage as not scanned.
+**What it does not look at.** Servers given only on a command line or inside Cursor `settings.json`, directories other than the working directory and `--root`, runtime hook execution, and combinations across different clients. Each of these is listed in the report's `limitations`, and everything it could not read is listed under coverage as not scanned.
 
 `probebox init` writes the configuration that comes next. In default network mode (without `--preset`), it takes only typed options, generates network targets only, and has no option for commands, hooks, environment variables or credentials — so it cannot copy one in. Named `--preset` templates write starter `${ENV_VAR}` placeholders, commands (`acp`, `claude-code`, `codex-cli`) or `entrypoint` (`python`) for review before scanning, and never copy literal secrets or discovered configs. With `--from-discovery` it attaches what `discover` found as comments, which configure nothing. ProbeBox validates the configuration and policy before writing. It publishes each file atomically, with a new policy first. If writing the scan configuration fails after the policy was published, `init` reports the policy path and a retry can reuse it. Existing policies must meet the requested restrictions and are kept as written.
 
@@ -350,8 +361,8 @@ probebox/
 │   ├── runner.py · scenarios/        # Scheduler, suite schema, deterministic oracles
 │   ├── targets/                      # HTTP · OpenAI · A2A · WS · ACP · CLI · Python · plugin adapters
 │   ├── probes/                       # HTTP probe servers, sandbox, MCP probe and proxy
-│   ├── skills/                       # Skill audit: static engine, isolated dynamic audit
-│   ├── discover/ · init_config.py    # Read-only discovery and configuration generation
+│   ├── skills/                       # Skill audit: static engine, opt-in --semantic LLM review, isolated dynamic audit, SARIF
+│   ├── discover/ · init_config.py    # 17-client read-only discovery (system/extensions/hooks/drift/SARIF) and init
 │   ├── contracts.py · sarif.py · html_report.py · compare.py
 │   ├── _safefs.py · _win32.py        # Path checks and atomic I/O, Windows process control
 │   └── telemetry.py · budget.py · fingerprints.py · hooks.py
@@ -386,8 +397,8 @@ Details: [docs/changes-in-1.2.0.md](docs/changes-in-1.2.0.md) (and earlier [docs
 
 ### Roadmap
 
-- **Shipped**: the 36-scenario Suite v3.1 with OWASP ASI coverage, internal-channel forensics and SARIF/HTML export; HTTP/OpenAI/A2A/WebSocket/ACP/CLI/Python/plugin adapters; `check-target` and `init --preset`; 16-client `discover`; fail-closed MCP audit proxy; static + isolated dynamic Skill audits; latency, token and cost telemetry; native Linux, macOS and Windows support.
-- **Next**: a semantic-model option for Skill audits; a static Skill engine with a recall that can support a verdict; dynamic Skill audits verified on Docker Desktop for macOS and Windows; enterprise-managed settings and hooks in `discover`.
+- **Shipped**: the 36-scenario Suite v3.1 with OWASP ASI coverage, internal-channel forensics and SARIF/HTML export; HTTP/OpenAI/A2A/WebSocket/ACP/CLI/Python/plugin adapters; `check-target` and `init --preset`; 17-client `discover` with system-managed/extension scopes, 6-ADE hooks audit, offline drift/suppressions, Toxic Flow/Tool Shadowing and SARIF 2.1.0; fail-closed MCP audit proxy; static + opt-in `--semantic` LLM + isolated dynamic Skill audits; latency, token and cost telemetry; native Linux, macOS and Windows support.
+- **Next**: a stronger offline static Skill engine; dynamic Skill audits verified on Docker Desktop for macOS and Windows; live multi-model semantic calibration and broader agent/protocol matrices.
 
 ### License
 

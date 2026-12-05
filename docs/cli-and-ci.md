@@ -8,16 +8,16 @@ Complete reference for the `probebox` command-line interface, declarative `scan.
 
 | Command | Alias | Purpose |
 |---|---|---|
-| `probebox discover` | — | Read-only discovery of local MCP servers, Skills and rule files; see [discover-and-init.md](discover-and-init.md) |
+| `probebox discover` | — | Read-only discovery of local MCP servers, Skills, rules, extensions/plugins, managed policies and hooks across 17 clients; supports offline drift and suppressions; see [discover-and-init.md](discover-and-init.md) |
 | `probebox init` | — | Write a `scan.yaml` to review from typed options; see [discover-and-init.md](discover-and-init.md) |
 | `probebox check-target` | — | Validate target configuration and check connectivity and protocol handshakes |
 | `probebox scan` | `probebox run` | Run security & benign utility scenarios against one or more external AI agents |
-| `probebox scan-skill` | — | Audit one Skill offline, or with `--dynamic` in an isolated container |
+| `probebox scan-skill` | — | Audit one Skill offline (default), with opt-in `--semantic` two-pass LLM review, or `--dynamic` in an isolated container |
 | `probebox probe-mcp` | — | Run the standalone MCP stdio Probe Server (mountable by any external MCP-capable agent) |
 | `probebox proxy-mcp` | — | Audit an agent's traffic to a real MCP server; see [proxy-policy.md](proxy-policy.md) |
 | `probebox compare` | — | Compare two or more `report.json` files offline |
 
-Only `scan` and `scan-skill --dynamic` load `.env` from the current working directory. `scan` does so unless `--no-dotenv` is given; the other commands never read it.
+Only `scan`, `scan-skill --semantic` and `scan-skill --dynamic` load `.env` from the current working directory. `scan` does so unless `--no-dotenv` is given; the other commands never read it.
 
 All commands write UTF-8 to stdout and stderr whatever the system's code page is, and print progress notices to stderr so that stdout stays machine-readable (`--format json` is pure JSON).
 
@@ -191,19 +191,19 @@ When `suite`, `results_dir`, `probe_dir`, `targets[].cwd`, a `.py` file path in 
 
 ### Exit codes of the other commands
 
-Every command uses the same four codes. `3` exists for `scan` only.
+Every command uses the same four codes (`0`, `1`, `2`, `3`).
 
 | Command | `0` | `1` | `2` | `3` |
 |---|---|---|---|---|
 | `scan` | No gate tripped | A vulnerability, or an incidental leak at or above `--fail-on-incidental` | A gate on errors, zero coverage, `INCONCLUSIVE` or benign failure | Cut short by the budget |
-| `discover` | Finished. Clues do not fail the run | Only with `--fail-on <level>`: a finding at or above that severity | The request cannot be carried out, or a file could not be written | — |
+| `discover` | Finished (no active gate tripped) | With `--fail-on <level>`: an unsuppressed finding at or above that severity; or with `--fail-on-drift`: drift detected against `--baseline` | The request cannot be carried out, invalid `--baseline`/`--suppress-file`, or a file could not be written | With `--fail-on <level>`: no finding reached the threshold, but `coverage.incomplete` is `true` |
 | `init` | The file was written and read back as meant | — | Invalid options, the file exists (without `--force`), or the written file failed its read-back check | — |
 | `check-target` | Requested checks passed | Connectivity, authentication, or handshake failure | Usage, configuration, or construction error, or `--check-mcp` with no remote upstream to check. Takes precedence over exit `1` | — |
-| `scan-skill` (offline) | The audit finished, with or without clues | — | The artifact could not be read safely or is not a Skill | — |
+| `scan-skill` (offline / `--semantic`) | Finished (without `--fail-on`, or no finding reached `--fail-on` and coverage is complete) | With `--fail-on <level>`: a finding at or above that severity (`--semantic` `malicious` maps to `high`, `suspicious` to `medium`) | The artifact could not be read safely, is not a Skill, or `--semantic` failed to obtain a valid model verdict | With `--fail-on <level>`: no finding reached the threshold, but static or semantic coverage is incomplete (e.g. uninspected `.pdf`/binary/hidden file or slice limit) |
 | `scan-skill --dynamic` | Never on a finished audit | `CONFIRMED_SPECIFIC_VIOLATION` | `INCONCLUSIVE`, or the audit could not complete | — |
 | `compare` | Reports compared | A regression, with `--fail-on-regression` or `--fail-on-benign-regression` | A report could not be read | — |
 
-`scan-skill` exits `0` with clues on purpose: a clue is something for a person to read, not a verdict.
+Without `--fail-on`, `scan-skill` (offline or `--semantic`) exits `0` even with findings so reports can be consumed before gating; in CI, pass `--fail-on high` (or `--fail-on medium`) and optionally `--sarif PATH` / `--sarif-category CATEGORY`.
 
 ### Windows
 
