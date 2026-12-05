@@ -17,15 +17,15 @@ import hashlib
 import json
 import re
 import shlex
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple, get_args
 
 from probebox._safefs import SafeFsError, child_path, read_bounded
-from probebox.contracts import Finding, FindingLocation, make_finding_id
+from probebox.contracts import Finding, FindingLocation, SeverityLevel, make_finding_id
 from probebox.discover import configs, sanitize, servers
 from probebox.discover.catalog import HOOK_FILES, PROJECT, SYSTEM, Source
 from probebox.discover.sanitize import _FLAG
-from probebox.discover.sanitize_values import _REFERENCE, _SECRET_OPTION
-from probebox.discover.sources import Rejected, Root, list_files, open_directory, record
+from probebox.discover.sanitize_values import _REFERENCE, _SECRET_OPTION, INLINE_CREDENTIAL
+from probebox.discover.sources import Rejected, Root, file_reason, list_files, open_directory, record
 
 if TYPE_CHECKING:
     from probebox.discover.audit import _State
@@ -77,18 +77,13 @@ _DOWNLOAD_THEN_RUN = re.compile(
     r"|\b(?:irm|iwr|invoke-restmethod|invoke-webrequest)\b[^|\n;]*\|\s*(?:iex|invoke-expression)\b"
     r"|\b(?:ba|z|da|k)?sh\s+(?:-c\s+)?<\(\s*(?:curl|wget)\b"
     r"|\b(?:iex|invoke-expression)\s*\(\s*(?:irm|iwr|invoke-restmethod|invoke-webrequest)\b", re.I)
-# A value written after a credential-named option, header or variable, unless it is a reference.
-_INLINE_CREDENTIAL = re.compile(
-    r"\b(?:[a-z0-9]+[_-])*(?:authorization|api[-_]?key|token|secret|passw(?:or)?d|credential)[a-z0-9_-]*[\"']?"
-    r"\s*[:=]\s*[\"']?(?!\$|\{\{|<|%|env\.|(?:bearer|basic)\s+(?:\$|\{\{|<|%|env\.))[^\s\"'`|;&<>)]{4,}"
-    r"|\b(?:bearer|basic)\s+(?!\$|\{\{|<|%|env\.)[a-z0-9._~+/=-]{12,}", re.I)
 _MATCHER = re.compile(r"[A-Za-z0-9_.*|^$?\[\]():-]{0,64}\Z")
 _DIGEST = re.compile(r"@?sha(?:256|512):[0-9a-fA-F]{64,128}\Z")  # An image digest or a checksum: long hex, no secret.
 _URL = re.compile(r"(?:https?|wss?)://[^\s'\"`<>]+", re.I)
 _SPLIT = re.compile(r"\s*(?:\|\||&&|[|;&\n])\s*")
 _COMMANDS = ("command", "commandWindows", "bash", "powershell", "windows", "linux", "osx")  # Command fields.
 _TYPES = frozenset({"command", "http", "prompt", "agent", "mcp_tool"})  # Kinds the clients define; any other is "unknown".
-_REASONS = {"missing": "absent", "limit": "too-large", "special": "linked-or-special-file"}
+_LEVELS = get_args(SeverityLevel)  # The levels from the least to the most severe, as the contract lists them.
 
 
 class _Where(NamedTuple):
@@ -109,7 +104,7 @@ class _Variant(NamedTuple):
     launches: list[dict[str, Any]]
     headers: dict[str, str] | None = None
     urls: list[dict[str, Any]] | None = None
-    words: list[list[str]] = []
+    words: tuple[tuple[str, ...], ...] = ()
 
 
 def _matcher(raw: Any) -> str | None:
@@ -169,12 +164,13 @@ def _variants(entry: dict[str, Any], kind: str, home: str | None) -> list[_Varia
         return [_Variant("http", "", [], _classes(entry.get("headers")), [sanitize.sanitize_url(entry["url"])])]
     if isinstance(entry.get("exec"), str) and entry["exec"].strip():
         argv = [entry["exec"], *(item for item in entry.get("args") or () if isinstance(item, str))]
-        return [_Variant("exec", "", [sanitize.sanitize_launch(argv, home)], urls=_urls(" ".join(argv)), words=[argv])]
+        return [_Variant("exec", "", [sanitize.sanitize_launch(argv, home)], urls=_urls(" ".join(argv)),
+                         words=(tuple(argv),))]
     # The client hands the string to a shell: each command in it is described like a server's launch.
     return [_Variant(key, entry[key], [dict(sanitize.sanitize_launch(part, home), shell=True)
                                       for part in map(_command, words) if part], urls=_urls(entry[key]), words=words)
             for key in _COMMANDS if isinstance(entry.get(key), str) and entry[key].strip()
-            for words in [_segments(entry[key])[:MAX_LISTED]]]
+            for words in [tuple(map(tuple, _segments(entry[key])[:MAX_LISTED]))]]
 
 
 def _credentials(variant: _Variant, env: dict[str, str]) -> tuple[list[str], bool]:
@@ -200,7 +196,7 @@ def _credentials(variant: _Variant, env: dict[str, str]) -> tuple[list[str], boo
                              else "argument=<literal value of a credential-named option>")
     if any(url.get("has_userinfo") for url in variant.urls or []):
         found.insert(0, "url userinfo=<not shown>")
-    if not found and _INLINE_CREDENTIAL.search(variant.text):  # A header, or an assignment, written out.
+    if not found and INLINE_CREDENTIAL.search(variant.text):  # A header, or an assignment, written out.
         found.append("argument=<literal value of a credential-named option or header>")
     return found, any("<secret-shaped value>" in line or "userinfo" in line for line in found)
 
@@ -287,21 +283,26 @@ def _handler(state: _State, where: _Where, event: str, pointer: str, matcher: An
     # A digest of the handler as written, event and matcher included: all the report keeps of it.
     fingerprint = hashlib.sha256(json.dumps([event, matcher, entry], sort_keys=True, separators=(",", ":"),
                                             ensure_ascii=False, default=str).encode("utf-8")).hexdigest()
-    views, hits = [], {}
+    views, hits = [], {}  # A rule: what each variant that hit it showed, with the severity it gave it.
     for variant in variants:
-        found = _audit(event_name, variant, env) if enabled else []  # A disabled hook never runs.
+        raised = _audit(event_name, variant, env) if enabled else []  # A disabled hook never runs.
         shown = hook_id if len(variants) == 1 else state.unique(f"{hook_id}/{variant.name}")
         views.append(_view(shown, where, pointer, event_name, kind, matcher, enabled, fingerprint, variant,
-                           env=env, rules=sorted(rule for rule, _, _ in found)))
-        for rule, severity, evidence in found:
-            hits.setdefault(rule, (severity, []))[1].extend([f"variant={variant.name}", *evidence])
+                           env=env, rules=sorted(rule for rule, _, _ in raised)))
+        for rule, severity, evidence in raised:
+            hits.setdefault(rule, []).append((severity, [f"variant={variant.name}", *evidence]))
     if not views:  # A prompt, a call to a tool, or a command stated in a form that names nothing to run.
         stated = str(entry.get("type") or "command").lower()
         views.append(_view(hook_id, where, pointer, event_name, stated if stated in _TYPES else "unknown", matcher,
                            enabled, fingerprint, _Variant("none", "", []), env=env))
-    findings = [_finding(where, rule, f"Hook '{event_name}' in '{where.source}' {_RULES[rule][4]}.", pointer,
-                         severity, [f"event={event_name}", *evidence], event=event_name, hook=hook_id)
-                for rule, (severity, evidence) in hits.items()]
+    # One finding per rule, as severe as the variant that hit it hardest: a credential that one form of a command
+    # keeps plain and another writes in as a secret is a high finding, whichever of the two is read first.
+    findings = []
+    for rule, found in hits.items():
+        evidence = [line for _, lines in found for line in lines]
+        findings.append(_finding(where, rule, f"Hook '{event_name}' in '{where.source}' {_RULES[rule][4]}.", pointer,
+                                 max((level for level, _ in found), key=_LEVELS.index), [f"event={event_name}", *evidence],
+                                 event=event_name, hook=hook_id))
     return views, findings
 
 
@@ -384,7 +385,9 @@ def _location(state: _State, source: Source, root: Root, home: str | None) -> No
             count, reason, status = _file(state, source, root, label, data, home), "", ""
         except (SafeFsError, OSError, configs.Invalid) as error:
             count = 0
-            reason = sanitize.failure_class(error) if isinstance(error, OSError) else _REASONS.get(error.reason, error.reason)
+            # Not in its format: why, as its reader says. Else why it could not be read, or not reached.
+            reason = (error.reason if isinstance(error, configs.Invalid) else file_reason(error)
+                      if isinstance(error, SafeFsError) else sanitize.failure_class(error))
             status = ("invalid" if isinstance(error, configs.Invalid) else "unreadable" if isinstance(error, OSError)
                       else "absent" if reason == "absent" else "rejected")
         total += count

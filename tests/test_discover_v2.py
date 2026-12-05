@@ -692,6 +692,23 @@ def test_a_hook_is_one_view_per_way_it_states_its_command_and_one_finding_per_ru
     assert len({item["finding_id"] for item in report["findings"]}) == len(report["findings"])
 
 
+@pytest.mark.parametrize("lower_first", [True, False])
+def test_a_rule_that_several_variants_of_one_hook_hit_is_reported_at_its_highest_severity(world, lower_first):
+    written = {"medium": "API_KEY=" + PLAIN + " deploy.sh", "high": "tool --token=" + TOKEN}
+    # ``bash`` is read before ``powershell``, so the lower severity comes first in one order and not in the other.
+    _write(world.home / ".copilot" / "hooks" / "c.json", json.dumps({"version": 1, "hooks": {"postToolUse": [
+        {"type": "command", "bash": written["medium" if lower_first else "high"],
+         "powershell": written["high" if lower_first else "medium"]}]}}))
+    report = audit.run(audit.Options(directory=str(world.project), clients=("github-copilot",)))
+    raised = [item for item in report["findings"] if item["rule_id"] == "discover/hook-inline-credential"]
+    assert len(raised) == 1 and raised[0]["severity"] == "high"
+    # What each variant showed is still said, under the variant that showed it.
+    assert [line for line in raised[0]["evidence"] if line.startswith("variant=")] == ["variant=bash", "variant=powershell"]
+    assert {line for line in raised[0]["evidence"] if line.startswith("argument=")} == {
+        "argument=<secret-shaped value>", "argument=<literal value of a credential-named option or header>"}
+    assert TOKEN not in json.dumps(report)
+
+
 def test_an_http_hook_and_its_headers_are_sanitized(world):
     _write(world.home / ".copilot" / "hooks" / "a.json", json.dumps({"version": 1, "hooks": {
         "preToolUse": [{"type": "http", "url": f"https://hooks.example.com/{OTHER}?key={TOKEN}",
@@ -1213,6 +1230,15 @@ def test_tool_descriptions_are_compared_in_memory_and_never_recorded(world, monk
                      json.dumps(discover_sarif(report))):
         assert marker not in exported and "Fetch a page" not in exported
     assert probe._description_sink.get() is None  # Nothing is kept once the run is over.
+
+
+def test_descriptions_are_captured_for_one_probe_at_a_time_and_for_none_after_it():
+    with probe.capture_descriptions() as outer:
+        with pytest.raises(RuntimeError, match="the probe failed"), probe.capture_descriptions() as inner:
+            assert inner is not outer and probe._description_sink.get() is inner
+            raise RuntimeError("the probe failed")
+        assert probe._description_sink.get() is outer  # A probe still running keeps its own.
+    assert probe._description_sink.get() is None
 
 
 # --- Drift against an earlier report -------------------------------------------------------------
@@ -1739,6 +1765,18 @@ def test_markdown_makes_no_link_of_what_a_report_shows(world):
     assert "https://hooks.example.com" in html and "https://example.com/ticket/7" in html and "<a " not in html.lower()
     for exported in (json.dumps(report), json.dumps(discover_sarif(report))):
         assert "https://example.com/ticket/7" in exported
+
+
+def test_no_source_file_is_written_with_a_raw_invisible_or_directional_character():
+    """The pattern that strips such characters from a report once held them raw: a zero-width one reads as nothing
+    in source, and a directional one reorders the line around it. Each is written escaped."""
+    spans = (*range(0x200b, 0x2010), *range(0x202a, 0x202f), *range(0x2060, 0x2070), 0xfeff)  # ``render._FORMAT``
+    written = [str(path.relative_to(REPO_ROOT)) for path in sorted((REPO_ROOT / "src").rglob("*.py"))
+               if any(ord(char) in spans for char in path.read_text(encoding="utf-8"))]
+    assert written == []
+    zero_width, override = chr(0x200b), chr(0x202e)
+    assert render._FORMAT.search(zero_width + override + chr(0xfeff)) is not None
+    assert render._md("a" + override + "b\x00c") == "abc"
 
 
 def test_against_a_baseline_every_result_says_how_it_stands_and_a_finding_is_one_result(world):

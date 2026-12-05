@@ -24,6 +24,7 @@ from probebox.discover.sources import (
     Rejected,
     Root,
     bounded_entries,
+    file_reason,
     open_directory,
     read_config,
     record,
@@ -37,7 +38,6 @@ MAX_MANIFESTS = 200  # Manifest files one store yields.
 MAX_DIRECTORIES = 500  # Directories one store visits before its search stops.
 _SKIPPED = frozenset({"node_modules", "__pycache__", ".git", ".trash", ".set-aside"})
 _MANIFESTS = (".mcp.json", "mcp.json")  # The latter is what a Kiro power names its manifest.
-_REASONS = {"missing": "absent", "limit": "too-large", "special": "linked-or-special-file"}
 
 Ingest = Callable[..., int]
 
@@ -107,8 +107,9 @@ def _from_manifest(state: _State, source: Source, root: Root, directory: Path, i
             # The directory is there, but the editor never installed anything into it.
             state.sources.append(record(source, root, "skipped", "no-installation-manifest"))
             return
-        _note(state, manifest_label, _REASONS.get(error.reason, error.reason))
-        state.sources.append(record(source, root, "rejected", _REASONS.get(error.reason, error.reason)))
+        reason = file_reason(error)
+        _note(state, manifest_label, reason)
+        state.sources.append(record(source, root, "rejected", reason))
         return
     except OSError as error:
         state.sources.append(record(source, root, "unreadable", sanitize.failure_class(error)))

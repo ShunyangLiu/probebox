@@ -452,12 +452,8 @@ async def _probe(state: _State, approved: dict[str, str]) -> None:
             view["probed"] = {"status": "refused", "reason": "approval-does-not-match"}
             continue
         # Tool descriptions are kept for this run only, to compare with other servers' tool names.
-        descriptions: dict[str, str] = {}
-        context = probe._description_sink.set(descriptions)
-        try:
+        with probe.capture_descriptions() as descriptions:
             result = await probe.probe_remote(transports, url, headers)
-        finally:
-            probe._description_sink.reset(context)
         view["probed"] = {key: result.get(key) for key in (
             "status", "reason", "server_name", "server_version", "protocol_version", "tool_count", "truncated",
             "budget_exhausted")}

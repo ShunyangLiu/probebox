@@ -104,6 +104,7 @@ def split_path(path: str) -> tuple[str, tuple[str, ...]]:
 
 
 def _reason(error: SafeFsError) -> str:
+    """Why a location could not be reached, as a fixed word."""
     if error.reason in ("missing", "link", "not-a-directory", "escape"):
         return {"missing": "absent", "escape": "replaced"}.get(error.reason, error.reason)
     return "unsafe-or-invalid"
@@ -169,10 +170,13 @@ def read_config(root: Root, parts: Sequence[str], maximum: int = sanitize.MAX_CO
     try:
         return read_bounded(child_path(directory, parts[-1]), maximum, check_parents=False)
     except SafeFsError as error:
-        raise Rejected(_file_reason(error)) from None
+        raise Rejected(file_reason(error)) from None
 
 
-def _file_reason(error: SafeFsError) -> str:
+def file_reason(error: SafeFsError) -> str:
+    """Why a file could not be read, as a fixed word. A file that is too large, or not a plain, unlinked
+    regular file, has a word of its own; anything else is why its path could not be followed. Whoever
+    reads a location reports the same file the same way."""
     if error.reason == "limit":
         return "too-large"
     if error.reason == "special":

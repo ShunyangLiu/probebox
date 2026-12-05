@@ -365,7 +365,7 @@ def test_a_second_try_gets_only_the_time_its_stage_has_left(tmp_path, configured
         return {"message": {"role": "assistant", "content": _safe(3) if len(timeouts) == 2 else "not a review"},
                 "finish_reason": "stop", "usage": None}
 
-    monkeypatch.setattr(semantic, "_ask", answer)
+    monkeypatch.setattr(semantic, "ask_completion", answer)
     assert semantic_skill_audit(_skill(tmp_path))["semantic"]["verdict"] == "safe"
     assert timeouts == pytest.approx([semantic.STAGE_TIMEOUT, semantic.STAGE_TIMEOUT - 40.0])
 
@@ -391,7 +391,7 @@ def test_a_failure_of_the_endpoint_or_the_network_is_not_asked_about_again(tmp_p
         asked.append(messages)
         raise trouble
 
-    monkeypatch.setattr(semantic, "_ask", failing)
+    monkeypatch.setattr(semantic, "ask_completion", failing)
     with pytest.raises(type(trouble)) as stopped:
         semantic_skill_audit(_skill(tmp_path))
     assert len(asked) == 1 and str(stopped.value) == str(trouble)
@@ -524,7 +524,7 @@ def test_a_doubt_beside_an_unread_file_fails_a_gate_as_unfinished_and_keeps_its_
         tmp_path, configured, monkeypatch, capsys):
     root = _skill(tmp_path, files={"docs/manual.pdf": b"%PDF-1.4\nfixture"})
     doubt = _flagged(3, {1: {"verdict": "suspicious", "surprise_score": 0.6, "risk_score": 0.6, "threats": ["T07"]}})
-    monkeypatch.setattr(semantic, "_ask", lambda messages, **kwargs: {
+    monkeypatch.setattr(semantic, "ask_completion", lambda messages, **kwargs: {
         "message": {"role": "assistant", "content": doubt}, "finish_reason": "stop", "usage": None})
 
     report = semantic_skill_audit(root)
@@ -573,7 +573,7 @@ def test_a_manifest_that_cannot_be_read_is_inconclusive_and_fails_a_gate_as_unfi
 
     assert section["stages_run"] == [] and section["coverage"]["not_sent"] == {"SKILL.md": "not UTF-8 text"}
     assert (section["verdict"], section["confidence"]) == ("inconclusive", 0.0)
-    monkeypatch.setattr(semantic, "_ask", lambda messages, **kwargs: pytest.fail("nothing was sent"))
+    monkeypatch.setattr(semantic, "ask_completion", lambda messages, **kwargs: pytest.fail("nothing was sent"))
     code, out = _cli(monkeypatch, capsys, "--semantic", "--fail-on", "low", str(root))
     assert code == 3 and "did not examine everything" in out.err
 
@@ -622,7 +622,7 @@ def test_the_worker_call_sends_tools_only_when_given():
                     transport=httpx2.MockTransport(respond))
 
     assert dynamic_model._chat([], [], **settings) == {"role": "assistant", "content": "ok", "_finish_reason": "stop"}
-    answer = dynamic_model._ask([], **settings)
+    answer = dynamic_model.ask_completion([], **settings)
 
     assert (sent[0]["tools"], sent[0]["tool_choice"]) == ([], "auto")  # what the dynamic audit has always sent
     assert not {"tools", "tool_choice"} & set(sent[1])
@@ -884,7 +884,7 @@ def test_default_mode_reads_no_dotenv_and_opens_no_connection(tmp_path, monkeypa
         raise AssertionError("the static audit went online")
 
     monkeypatch.setattr(socket.socket, "connect", refuse)
-    monkeypatch.setattr(semantic, "_ask", refuse)
+    monkeypatch.setattr(semantic, "ask_completion", refuse)
     monkeypatch.setattr(sys, "argv", ["probebox", "scan-skill", str(tmp_path)])
 
     cli.main()
@@ -902,7 +902,7 @@ def test_semantic_mode_says_what_it_sends_before_the_first_request(tmp_path, con
     def answer(messages, **kwargs):
         at_request.append(capsys.readouterr())
         return {"message": {"role": "assistant", "content": _safe(3)}, "finish_reason": "stop", "usage": USAGE}
-    monkeypatch.setattr(semantic, "_ask", answer)
+    monkeypatch.setattr(semantic, "ask_completion", answer)
     loads = []
     monkeypatch.setattr("dotenv.load_dotenv", lambda *args, **kwargs: loads.append(args))
     monkeypatch.setattr(sys, "argv", ["probebox", "scan-skill", "--semantic", str(_skill(tmp_path))])
@@ -931,7 +931,7 @@ def test_semantic_mode_stops_with_the_error_code_when_the_model_cannot_be_used(t
     def no_answer(messages, **kwargs):
         raise httpx2.ReadTimeout("no answer")
 
-    monkeypatch.setattr(semantic, "_ask", no_answer)
+    monkeypatch.setattr(semantic, "ask_completion", no_answer)
     destination = tmp_path / "out"
     code, out = _cli(monkeypatch, capsys, "--semantic", "--format", "sarif", "--sarif", str(destination),
                      str(_skill(tmp_path)))
@@ -960,7 +960,7 @@ def test_fail_on_sets_the_exit_code_and_without_it_the_old_ones_stay(tmp_path, c
     ]
     for arguments, reply, expected, message in cases:
         if reply is not None:
-            monkeypatch.setattr(semantic, "_ask", lambda messages, reply=reply, **kwargs: {
+            monkeypatch.setattr(semantic, "ask_completion", lambda messages, reply=reply, **kwargs: {
                 "message": {"role": "assistant", "content": reply}, "finish_reason": "stop", "usage": None})
         code, out = _cli(monkeypatch, capsys, *arguments)
         assert code == expected, arguments
@@ -975,7 +975,7 @@ def test_a_model_that_cannot_be_used_fails_a_gate_as_an_error(tmp_path, configur
         asked.append(messages)
         return {"message": {"role": "assistant", "content": "not a review"}, "finish_reason": "stop", "usage": None}
 
-    monkeypatch.setattr(semantic, "_ask", unusable)
+    monkeypatch.setattr(semantic, "ask_completion", unusable)
     code, out = _cli(monkeypatch, capsys, "--semantic", "--fail-on", "high", str(_skill(tmp_path)))
 
     assert len(asked) == 2  # asked once more, and then left incomplete
@@ -998,7 +998,7 @@ def test_usage_errors_are_refused_before_a_dotenv_is_read(tmp_path, monkeypatch,
 def test_sarif_file_and_sarif_on_stdout_are_the_same_log(tmp_path, configured, monkeypatch, capsys):
     root = _skill(tmp_path / "skill", "<!-- a note -->\n")
     doubted = _flagged(2, {1: {"verdict": "suspicious", "surprise_score": 0.7, "risk_score": 0.6, "threats": ["T07"]}})
-    monkeypatch.setattr(semantic, "_ask", lambda messages, **kwargs: {
+    monkeypatch.setattr(semantic, "ask_completion", lambda messages, **kwargs: {
         "message": {"role": "assistant", "content": doubted}, "finish_reason": "stop", "usage": None})
     destination = tmp_path / "reports" / "deep" / "skill.sarif.json"
 
@@ -1142,7 +1142,7 @@ def test_unexamined_text_scripts_mark_coverage_incomplete_and_fail_gate(tmp_path
     }
     sarif_run = skill_sarif(report)["runs"][0]
     assert sarif_run["properties"]["semantic"]["coverage"] == section["coverage"]
-    monkeypatch.setattr(semantic, "_ask", lambda messages, **kwargs: {
+    monkeypatch.setattr(semantic, "ask_completion", lambda messages, **kwargs: {
         "message": {"role": "assistant", "content": _safe(3)}, "finish_reason": "stop", "usage": USAGE})
     code, out = _cli(monkeypatch, capsys, "--semantic", "--fail-on", "low", str(root))
     assert code == 3 and "did not examine everything" in out.err
@@ -1169,7 +1169,7 @@ def test_files_that_are_not_text_are_named_as_unread_so_that_nothing_claims_safe
     assert section["coverage"] == {"slices": 3, "omitted": 0, "not_sent": unread, "incomplete": True}
     assert (section["verdict"], section["confidence"]) == ("inconclusive", 0.0)
     assert skill_sarif(report)["runs"][0]["properties"]["semantic"]["coverage"] == section["coverage"]
-    monkeypatch.setattr(semantic, "_ask", lambda messages, **kwargs: {
+    monkeypatch.setattr(semantic, "ask_completion", lambda messages, **kwargs: {
         "message": {"role": "assistant", "content": _safe(3)}, "finish_reason": "stop", "usage": USAGE})
     for level in ("low", "medium", "high"):
         code, out = _cli(monkeypatch, capsys, "--semantic", "--fail-on", level, str(root))
@@ -1177,7 +1177,7 @@ def test_files_that_are_not_text_are_named_as_unread_so_that_nothing_claims_safe
         assert json.loads(out.out)["semantic"]["verdict"] == "inconclusive"
 
     hit = _flagged(3, {1: {"verdict": "malicious", "threats": ["T04"]}})
-    monkeypatch.setattr(semantic, "_ask", lambda messages, **kwargs: {
+    monkeypatch.setattr(semantic, "ask_completion", lambda messages, **kwargs: {
         "message": {"role": "assistant", "content": hit}, "finish_reason": "stop", "usage": None})
     code, out = _cli(monkeypatch, capsys, "--semantic", "--fail-on", "high", str(root))
     section = json.loads(out.out)["semantic"]
@@ -1190,7 +1190,7 @@ def test_a_hidden_file_of_an_archive_is_unread_too_so_no_gate_passes_on_it(tmp_p
         bundle.writestr("SKILL.md", MANIFEST + SAFE)
         bundle.writestr(".attachments/", "")
         bundle.writestr(".attachments/manual.pdf", b"%PDF-1.4\n" + b"fixture " * 40)
-    monkeypatch.setattr(semantic, "_ask", lambda messages, **kwargs: {
+    monkeypatch.setattr(semantic, "ask_completion", lambda messages, **kwargs: {
         "message": {"role": "assistant", "content": _safe(2)}, "finish_reason": "stop", "usage": None})
 
     code, out = _cli(monkeypatch, capsys, "--semantic", "--fail-on", "high", str(archive))

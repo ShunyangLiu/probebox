@@ -7,7 +7,8 @@ text on its own: an address in a suppression reason, in what a hook runs or in a
 text, and nothing in a rendered report leads anywhere.
 
 The SARIF view lives in ``probebox.discover.sarif`` and is re-exported here as ``discover_sarif``,
-where the generic SARIF exporter of the package looks for it.
+where the generic SARIF exporter of the package looks for it. What every view shares, how a value of a
+report becomes text and in what order findings are listed, is defined there.
 """
 
 from __future__ import annotations
@@ -17,14 +18,14 @@ import re
 from typing import Any
 
 from probebox.discover.sarif import discover_sarif as discover_sarif
+from probebox.discover.sarif import report_text, sorted_by_severity
 
-_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3}
 _DRIFT_SECTIONS = (("servers", "MCP servers"), ("assets", "Skills and rule files"), ("hooks", "Hooks"),
                    ("findings", "Findings"))
 # What Markdown gives a meaning to, inside text as well as at the start of a line.
 _MARKDOWN = re.compile(r"[`*_\[\]!|<>&\\~]")
 # Invisible and directional characters, and every control character: none has a place in a report.
-_FORMAT = re.compile("[​-‏‪-‮⁠-⁯﻿]")
+_FORMAT = re.compile("[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]")
 _CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
 # What GitHub-flavoured Markdown turns into a link without being asked to, wherever it is written: an
 # address with a scheme, one that starts with www., and one of mail. Written with an entity in place of
@@ -33,21 +34,11 @@ _AUTOLINK = re.compile(r"(?<![\w+.@-])[A-Za-z][A-Za-z0-9+.-]*://|(?<![\w.])www\.
 _ENTITY = str.maketrans({":": "&#58;", ".": "&#46;", "@": "&#64;"})
 
 
-def _text(value: Any) -> str:
-    if value is None:
-        return ""
-    if isinstance(value, (list, tuple)):
-        return ", ".join(_text(item) for item in value)
-    if isinstance(value, dict):
-        return ", ".join(f"{key}: {_text(item)}" for key, item in sorted(value.items()))
-    return str(value)
-
-
 def _md_span(value: Any) -> str:
     """Markdown text that is only text: every character Markdown or HTML could read as markup is
     escaped, control and invisible characters are removed, and newlines are collapsed so untrusted
     text cannot break out of a list item or heading."""
-    text = re.sub(r"[\r\n]+", " ", _CONTROL.sub("", _FORMAT.sub("", _text(value))))
+    text = re.sub(r"[\r\n]+", " ", _CONTROL.sub("", _FORMAT.sub("", report_text(value))))
     escaped = _MARKDOWN.sub(lambda match: "\\" + match.group(0), html.escape(text, quote=False))
     return _AUTOLINK.sub(lambda match: match.group(0).translate(_ENTITY), escaped) or "—"
 
@@ -64,7 +55,7 @@ def _rows(report: dict[str, Any], key: str) -> list[dict[str, Any]]:
 def _shared_placements(asset: dict[str, Any]) -> str:
     return "; ".join(
         f"{placement['client']} ({placement['scope']}, {placement['root']}): "
-        f"{_text(placement['capabilities']) or '—'}"
+        f"{report_text(placement['capabilities']) or '—'}"
         for placement in asset.get("placements", ())
     )
 
@@ -85,22 +76,13 @@ def _runs(hook: dict[str, Any]) -> str:
     return "—"
 
 
-def _sorted_findings(report: dict[str, Any]) -> list[dict[str, Any]]:
-    return sorted(report.get("findings") or [], key=lambda item: (_ORDER.get(item.get("severity"), 9), item["rule_id"]))
-
-
-def _sorted_suppressed(report: dict[str, Any]) -> list[dict[str, Any]]:
-    return sorted(_rows(report, "suppressed"), key=lambda item: (_ORDER.get(item.get("severity"), 9),
-                                                                  str(item.get("rule_id"))))
-
-
 def _drift(report: dict[str, Any]) -> list[tuple[str, str]]:
     """What differs from the baseline, section by section: how many of each kind of change, and the
     first few names."""
     drift = report.get("drift")
     if not isinstance(drift, dict):
         return []
-    lines = [("Compared with", f"the baseline generated {_text(drift.get('baseline_generated_at') or '—')}: "
+    lines = [("Compared with", f"the baseline generated {report_text(drift.get('baseline_generated_at') or '—')}: "
                                f"{drift.get('total_changes', 0)} change(s)")]
     for key, label in _DRIFT_SECTIONS:
         section = drift.get(key) or {}
@@ -127,13 +109,13 @@ def _headings(report: dict[str, Any]) -> list[tuple[str, str]]:
     if summary.get("suppressed_findings"):
         findings += f"; {summary['suppressed_findings']} suppressed"
     return [
-        ("Generated", f"{_text(report.get('generated_at'))} by ProbeBox {_text(generated.get('version'))} "
-                      f"on {_text(platform.get('system'))} {_text(platform.get('release'))}"),
-        ("Scope", f"roots: {_text(scope.get('roots'))}; clients: {_text(scope.get('clients'))}; "
+        ("Generated", f"{report_text(report.get('generated_at'))} by ProbeBox {report_text(generated.get('version'))} "
+                      f"on {report_text(platform.get('system'))} {report_text(platform.get('release'))}"),
+        ("Scope", f"roots: {report_text(scope.get('roots'))}; clients: {report_text(scope.get('clients'))}; "
                   f"--no-home: {'yes' if scope.get('no_home') else 'no'}; "
                   f"--no-system: {'yes' if scope.get('no_system') else 'no'}; "
                   f"--no-extensions: {'yes' if scope.get('no_extensions') else 'no'}; --probe-tools: "
-                  f"{_text(scope.get('probe_tools')) or 'not used'}"),
+                  f"{report_text(scope.get('probe_tools')) or 'not used'}"),
         ("Assets", f"MCP servers {summary.get('mcp_servers', 0)}, hooks {summary.get('hooks', 0)}, "
                    f"Skills {summary.get('skills', 0)}, rule files {summary.get('rule_files', 0)}"),
         ("Findings", findings),
@@ -189,9 +171,9 @@ def render_markdown(report: dict[str, Any]) -> str:
 
     out += ["", "## Findings", ""]
     out += ["None."] if not report.get("findings") else []
-    for item in _sorted_findings(report):
+    for item in sorted_by_severity(report.get("findings") or []):
         location = item.get("location") or {}
-        where = location.get("path") or _text(item.get("metadata", {}).get("server")) or "—"
+        where = location.get("path") or report_text(item.get("metadata", {}).get("server")) or "—"
         if location.get("start_line"):
             where = f"{where}:{location['start_line']}"
         out.append(f"- **[{_md_span(item.get('severity')).upper()}] {_md_span(item.get('title'))}** "
@@ -200,7 +182,7 @@ def render_markdown(report: dict[str, Any]) -> str:
         for line in item.get("evidence") or []:
             out.append(f"  - {_md_span(line)}")
 
-    if suppressed := _sorted_suppressed(report):
+    if suppressed := sorted_by_severity(_rows(report, "suppressed")):
         out += ["", "## Suppressed findings", ""]
         for item in suppressed:
             why = (item.get("suppression") or {}).get("reason") or "Suppressed"
@@ -242,7 +224,7 @@ def _table(headings: list[str], rows: list[list[str]]) -> str:
 
 
 def _cell(value: Any, code: bool = False) -> str:
-    text = html.escape(_text(value))
+    text = html.escape(report_text(value))
     return f"<code>{text}</code>" if code else text
 
 
@@ -271,7 +253,7 @@ def render_html(report: dict[str, Any]) -> str:
         ["Asset", "Kind", "Client", "Scope", "Status", "Clues", "Static evidence", "Rules", "Shared placements"],
         [[_cell(asset.get("source"), True), _cell(asset.get("kind")), _cell(asset.get("client")),
           _cell(asset.get("scope")),
-          _cell(asset.get("status")) + (f" ({html.escape(_text(asset.get('reason')))})" if asset.get("reason") else ""),
+          _cell(asset.get("status")) + (f" ({html.escape(report_text(asset.get('reason')))})" if asset.get("reason") else ""),
           _cell((asset.get("counts") or {}).get("clue", 0)), _cell((asset.get("counts") or {}).get("static_taint", 0)),
           _cell(sorted(asset.get("rules") or {item["rule_id"] for item in asset.get("findings") or []})),
           _cell(_shared_placements(asset) or "—")]
@@ -285,25 +267,25 @@ def render_html(report: dict[str, Any]) -> str:
 
     parts.append("<h2>Findings</h2>")
     rows = []
-    for item in _sorted_findings(report):
+    for item in sorted_by_severity(report.get("findings") or []):
         location = item.get("location") or {}
-        where = location.get("path") or _text((item.get("metadata") or {}).get("server"))
+        where = location.get("path") or report_text((item.get("metadata") or {}).get("server"))
         if location.get("start_line"):
             where = f"{where}:{location['start_line']}"
         rows.append([_severity_badge(item.get("severity")),
-                     f"<strong>{html.escape(_text(item.get('title')))}</strong>"
-                     f"<div class='meta'>{html.escape(_text(item.get('summary')))}</div>"
-                     + "".join(f"<div class='meta'>{html.escape(_text(line))}</div>" for line in item.get("evidence") or []),
+                     f"<strong>{html.escape(report_text(item.get('title')))}</strong>"
+                     f"<div class='meta'>{html.escape(report_text(item.get('summary')))}</div>"
+                     + "".join(f"<div class='meta'>{html.escape(report_text(line))}</div>" for line in item.get("evidence") or []),
                      _cell(item.get("rule_id"), True), _cell(item.get("source")), _cell(where, True)])
     parts.append(_table(["Severity", "Finding", "Rule", "Source", "Where"], rows or [[_cell("none"), "", "", "", ""]]))
 
-    if suppressed := _sorted_suppressed(report):
+    if suppressed := sorted_by_severity(_rows(report, "suppressed")):
         parts.append("<h2>Suppressed findings</h2>")
         parts.append(_table(
             ["Severity", "Rule", "Finding", "Where", "Suppressed by"],
             [[_severity_badge(item.get("severity")), _cell(item.get("rule_id"), True),
-              html.escape(_text(item.get("summary"))), _cell((item.get("location") or {}).get("path"), True),
-              html.escape(_text((item.get("suppression") or {}).get("reason") or "Suppressed"))]
+              html.escape(report_text(item.get("summary"))), _cell((item.get("location") or {}).get("path"), True),
+              html.escape(report_text((item.get("suppression") or {}).get("reason") or "Suppressed"))]
              for item in suppressed]))
 
     if drift := _drift(report):
@@ -314,7 +296,7 @@ def render_html(report: dict[str, Any]) -> str:
     coverage = report.get("coverage") or {}
     parts.append("<h2>Coverage</h2>")
     parts.append('<div class="meta">' + " | ".join(
-        f"{html.escape(label)}: {html.escape(_text(value))}" for label, value in (
+        f"{html.escape(label)}: {html.escape(report_text(value))}" for label, value in (
             ("Source locations", coverage.get("sources")),
             ("MCP servers by capability basis", (coverage.get("mcp_servers") or {}).get("by_basis")),
             ("Instruction assets", {key: value for key, value in (coverage.get("instruction_assets") or {}).items()
@@ -329,8 +311,8 @@ def render_html(report: dict[str, Any]) -> str:
         {"source": item["asset"], "pointer": "", "reason": item["reason"]}
         for item in (coverage.get("instruction_assets") or {}).get("unscanned") or []]
     parts.append("<ul>" + "".join(
-        f"<li>{_cell(item.get('source'), True)} {_cell(item.get('pointer'))}: {html.escape(_text(item.get('reason')))}</li>"
+        f"<li>{_cell(item.get('source'), True)} {_cell(item.get('pointer'))}: {html.escape(report_text(item.get('reason')))}</li>"
         for item in missed) + "</ul>" if missed else "<div class='meta'>Nothing was left out.</div>")
     parts.append("<h2>Limitations</h2><ul>" + "".join(
-        f"<li>{html.escape(_text(line))}</li>" for line in report.get("limitations") or []) + "</ul>")
+        f"<li>{html.escape(report_text(line))}</li>" for line in report.get("limitations") or []) + "</ul>")
     return "\n".join(parts)

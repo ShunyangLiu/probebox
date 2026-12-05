@@ -6,7 +6,7 @@ with the request. Only HTTP is used; a stdio server is never started, because st
 whatever its command is. The server is asked to list its tools and nothing else; no tool is
 called. Descriptions are not recorded, being untrusted text that would otherwise travel inside
 the report; names and the shape of schemas are. A caller may still compare them in memory
-(see ``_description_sink``); the probe's own result says only how long each one is.
+(see ``capture_descriptions``); the probe's own result says only how long each one is.
 
 What the server sends back is taken only within limits that are enforced where the bytes arrive,
 before anything is decoded or parsed: no redirect is followed, not even one to the same origin,
@@ -49,8 +49,8 @@ MAX_PROPERTY_NAMES = 40
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 MAX_DESCRIPTION_CHARS = 8192
 CAPABILITIES = ("file_read", "file_write", "network", "command")
-# Set by a caller that compares what tools say about each other while the probe runs. The result
-# the probe returns never holds a description: only its length is kept there.
+# Set by ``capture_descriptions`` for a caller that compares what tools say about each other while the
+# probe runs. The result the probe returns never holds a description: only its length is kept there.
 _description_sink: contextvars.ContextVar[dict[str, str] | None] = contextvars.ContextVar(
     "tool_descriptions", default=None)
 REDIRECTS = frozenset({301, 302, 303, 307, 308})
@@ -320,6 +320,20 @@ def _describe_tool(tool: types.Tool) -> dict[str, Any]:
 def _plain(value: Any) -> bool:
     return (isinstance(value, str) and re.fullmatch(r"[0-9A-Za-z.+_-]{1,32}", value) is not None
             and not sanitize.secret_like(value))
+
+
+@contextlib.contextmanager
+def capture_descriptions() -> Iterator[dict[str, str]]:
+    """Where the descriptions of the tools a probe lists are kept while it runs, by sanitized tool
+    name, for a caller that compares them in memory. Nothing is kept once the ``with`` ends,
+    the probe having failed included: the probe's own result says only how long each description
+    is, and no description reaches a report."""
+    sink: dict[str, str] = {}
+    context = _description_sink.set(sink)
+    try:
+        yield sink
+    finally:
+        _description_sink.reset(context)
 
 
 async def _tools(read: Any, write: Any, deadline: float, budget: _Budget) -> dict[str, Any]:

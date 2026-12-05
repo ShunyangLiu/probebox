@@ -176,7 +176,7 @@ def _merge_servers(*layers: Iterable[dict[str, Any]]) -> tuple[dict[str, Any], .
 
 def contexts(asset: dict[str, Any], servers: list[dict[str, Any]], local_projects: dict[str, str],
              authorized_projects: Mapping[str, str] | None = None, *,
-             exclusive: Mapping[str, str] = {}) -> list[Context]:
+             exclusive: Mapping[str, str] | None = None) -> list[Context]:
     """Every situation in which the asset is loaded, each with the effective servers it is loaded with.
 
     A server configured for the user, for the system, or by an installed extension applies
@@ -189,6 +189,7 @@ def contexts(asset: dict[str, Any], servers: list[dict[str, Any]], local_project
     ``exclusive`` names, by client, the file an administrator deployed that the client could read:
     from then on it presents only what that file and its managed settings state.
     """
+    exclusive = exclusive or {}  # None: no client's whole set is stated for it.
     client = asset["client"]
     visible = _precedent(client, _same_client(client, servers))
     if client in exclusive:
@@ -242,7 +243,7 @@ def capabilities_of(servers: list[dict[str, Any]]) -> tuple[list[str], dict[str,
 def iter_compose(assets: list[dict[str, Any]], servers: list[dict[str, Any]],
                  local_projects: dict[str, str],
                  authorized_projects: Mapping[str, str] | None = None, *,
-                 exclusive: Mapping[str, str] = {}) -> Iterator[Finding]:
+                 exclusive: Mapping[str, str] | None = None) -> Iterator[Finding]:
     """Yield one finding per instruction asset, composition and context that the configuration makes
     possible, without materializing an unbounded intermediate list."""
     bindings = (
@@ -438,7 +439,7 @@ def _shadowing(client: str, situation: Context, descriptions: Mapping[str, Mappi
 def iter_server_findings(servers: list[dict[str, Any]], local_projects: dict[str, str],
                          authorized_projects: Mapping[str, str] | None = None, *,
                          tool_descriptions: Mapping[str, Mapping[str, str]] | None = None,
-                         exclusive: Mapping[str, str] = {}) -> Iterator[Finding]:
+                         exclusive: Mapping[str, str] | None = None) -> Iterator[Finding]:
     """What the servers of one client make possible together, in every situation they are presented
     in. A project's situation reports only what its own servers take part in: what every project
     already has is reported once, for the situation that holds wherever the client runs."""
