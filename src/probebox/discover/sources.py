@@ -11,7 +11,7 @@ import os
 import stat
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field, replace
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
 from probebox._safefs import (
@@ -57,7 +57,8 @@ def record(source: Source, root: Root, status: str, reason: str = "", assets: in
 class Root:
     """A search root.
 
-    ``path`` preserves the operator's spelling and ``identity`` supports root deduplication.
+    ``label`` is what the report calls the root, ``path`` preserves the operator's spelling and
+    ``identity`` supports root deduplication.
     """
 
     label: str
@@ -67,11 +68,25 @@ class Root:
     problem: str | None = None
     exclude: tuple[int, int] | None = None  # An identity (e.g. HOME under --no-home) never to enter.
     base: str = ""  # System root key matching ``Source.base``.
+    given: str = ""  # The path of a root given with --root, as it was given. Any other root keeps its path out of the report.
 
     @property
     def key(self) -> str:
         """The path in the form paths are compared in, without touching the file system."""
         return normalize_lexical(self.path)
+
+
+def shown_root(path: str) -> str:
+    """A directory the operator named, as the report calls it: the path as it was written, with each
+    name in it as a report shows a name. A finding under the root is written this way here, and read
+    back this way from a report used as a baseline. The path is read in the form it is written,
+    ``C:\\`` and ``\\\\server\\share\\`` as Windows writes them and the rest as POSIX writes it, so
+    that a report is read the same way wherever it is converted."""
+    windows = PureWindowsPath(path)
+    if windows.drive and (len(windows.drive) == 2 or "\\" in path):  # A drive letter, or a share as Windows writes it.
+        return windows.anchor + "\\".join(sanitize.component(part) for part in windows.parts[1:])
+    posix = PurePosixPath(path)
+    return posix.anchor + "/".join(sanitize.component(part) for part in posix.parts[1:])
 
 
 def inside(path: str, parent: str) -> bool:

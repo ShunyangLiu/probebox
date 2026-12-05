@@ -151,23 +151,22 @@ def _urls(text: str) -> list[dict[str, Any]]:
     return [url for match in _URL.finditer(text) if not (url := sanitize.sanitize_url(match.group(0).rstrip(".,;:)'\""))).get("invalid")]
 
 
+def _addressed(url: dict[str, Any] | None) -> bool:
+    """Whether a request can be sent to a URL as its sanitized view states it: it names a host, or a
+    variable that may hold the address. One written without a host, or not as a URL at all, sends nothing."""
+    return bool(url) and (url["host_class"] != "unknown" or "references" in url)
+
+
 def _classes(values: Any) -> dict[str, str]:
     """An environment or header block: the names of its variables and the classes of their values."""
     return {sanitize.variable_name(key): sanitize.value_class(value)
             for key, value in (values if isinstance(values, dict) else {}).items()}
 
 
-def _fingerprint(event: str, matcher: Any, entry: dict[str, Any]) -> str:
-    """A digest of the handler as written, event and matcher included: all the report keeps of it."""
-    written = json.dumps([event, matcher, entry], sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str)
-    return hashlib.sha256(written.encode("utf-8")).hexdigest()
-
-
 def _variants(entry: dict[str, Any], kind: str, home: str | None) -> list[_Variant]:
     """How one handler states what to run: a request, an argument list, or one command string per platform."""
     if kind == "http" and isinstance(entry.get("url"), str) and entry["url"].strip():
-        url = sanitize.sanitize_url(entry["url"])
-        return [_Variant("http", "", [], _classes(entry.get("headers")), [url])]
+        return [_Variant("http", "", [], _classes(entry.get("headers")), [sanitize.sanitize_url(entry["url"])])]
     if isinstance(entry.get("exec"), str) and entry["exec"].strip():
         argv = [entry["exec"], *(item for item in entry.get("args") or () if isinstance(item, str))]
         return [_Variant("exec", "", [sanitize.sanitize_launch(argv, home)], urls=_urls(" ".join(argv)), words=[argv])]
@@ -209,7 +208,7 @@ def _credentials(variant: _Variant, env: dict[str, str]) -> tuple[list[str], boo
 def _egress(variant: _Variant) -> list[str]:
     """Evidence, when a hook can send data to another machine; empty when that cannot be shown. A network client
     counts wherever it is written, also inside ``$(...)`` or after ``then``."""
-    urls = variant.urls or []
+    urls = [url for url in variant.urls or [] if _addressed(url)]
     if remote := next((url for url in urls if url.get("host") != sanitize.REDACTED and url.get("host_class") in ("public", "private")), None):
         port = f":{remote['port']}" if remote.get("port") else ""
         return [f"url={remote['scheme']}://{remote['host']}{port}"]
@@ -285,7 +284,9 @@ def _handler(state: _State, where: _Where, event: str, pointer: str, matcher: An
     env = _classes(entry.get("env"))
     variants = _variants(entry, kind, home)
     hook_id = state.unique(f"{where.client}/{where.scope}/{pointer}")
-    fingerprint = _fingerprint(event, matcher, entry)
+    # A digest of the handler as written, event and matcher included: all the report keeps of it.
+    fingerprint = hashlib.sha256(json.dumps([event, matcher, entry], sort_keys=True, separators=(",", ":"),
+                                            ensure_ascii=False, default=str).encode("utf-8")).hexdigest()
     views, hits = [], {}
     for variant in variants:
         found = _audit(event_name, variant, env) if enabled else []  # A disabled hook never runs.
@@ -338,12 +339,11 @@ def _file(state: _State, source: Source, root: Root, label: str, data: bytes, ho
         views.extend(found)
         findings.extend(raised)
     # What a project makes run for whoever opens it: a hook that is on and states a command or a request.
-    running = [view for view in views if view["enabled"] and (view["launch"] or view["url"])]
+    running = [view for view in views if view["enabled"] and (view["launch"] or _addressed(view["url"]))]
     if source.scope == PROJECT and running:
         events = sorted({view["event"] for view in running})
         shown, omitted = events[:MAX_LISTED], max(0, len(events) - MAX_LISTED)
-        findings.append(_finding(
-            where, "discover/hook-project-scoped",
+        findings.append(_finding(where, "discover/hook-project-scoped",
             f"'{where.source}' belongs to the project and defines {len(running)} hook(s) that run for whoever "
             f"opens it: {', '.join(shown)}" + (f" (+{omitted} more)" if omitted else "") + ".",
             "hooks", "medium", [f"client={where.client}", f"hooks={len(running)}", f"events={','.join(shown)}"]))

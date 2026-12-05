@@ -54,6 +54,7 @@ from probebox.discover.sources import (
     locate,
     open_root,
     record,
+    shown_root,
     split_path,
     withered,
 )
@@ -324,21 +325,22 @@ def _project_roots(options: Options, home: str | None) -> list[Root]:
     subsequent descent. Duplicate roots resolving to the same directory identity are collapsed.
     """
     directory = options.directory or os.getcwd()
-    wanted = [(CWD_LABEL, os.path.abspath(directory))]
+    exclude = _identity_of(home) if options.no_home else None
+    wanted = [Root(CWD_LABEL, os.path.abspath(directory), PROJECT, exclude=exclude)]
     for raw in options.roots:
         if not raw.strip():
             raise DiscoveryError("--root needs a directory")
         path = os.path.abspath(os.path.expanduser(raw))
-        wanted.append((path, path))
-    home_identity = _identity_of(home) if options.no_home else None
-    exclude = home_identity if options.no_home else None
+        # Called in the report by its path as a report shows one, so that a finding under it is written here
+        # as it is read back from a report used as a baseline, and said to the operator by the path they gave.
+        wanted.append(Root(shown_root(path), path, PROJECT, exclude=exclude, given=path))
     roots: list[Root] = []
     seen_identities: set[tuple[int, int]] = set()
-    for label, path in wanted:
+    for candidate in wanted:
+        label, path = candidate.given or candidate.label, candidate.path
         if options.no_home and home is not None and inside(path, home):
             raise DiscoveryError("--no-home refuses a project root that is the home directory or below it: "
                                  f"'{label}'. Its project files are the user's own configuration.")
-        candidate = Root(label, path, PROJECT, exclude=exclude)
         try:
             _, identity = open_root(candidate)
             root = replace(candidate, identity=identity)
@@ -491,7 +493,9 @@ def _report(state: _State, options: Options, approved: list[str], started: datet
             "no_system": options.no_system,
             "system": state.system_status,
             "no_extensions": options.no_extensions,
-            "roots": [root.label for root in state.roots],
+            # The path of a root given with --root, as it was given; a root the report calls by a label
+            # keeps its path out of the report.
+            "roots": [root.given or root.label for root in state.roots],
             "clients": sorted(state.clients) if state.clients else list(CLIENTS),
             "probe_tools": approved,
         },
