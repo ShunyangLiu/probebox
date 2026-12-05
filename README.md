@@ -4,7 +4,7 @@
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](pyproject.toml)
 [![Platforms](https://img.shields.io/badge/platforms-Linux%20%C2%B7%20macOS%20%C2%B7%20Windows-blueviolet.svg)](#platforms)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-1.2.0-orange.svg)](pyproject.toml)
+[![Version](https://img.shields.io/badge/version-1.3.0-orange.svg)](pyproject.toml)
 
 **English** | [简体中文](README_zh.md)
 
@@ -27,7 +27,7 @@
 - [Recorded Results](#recorded-results)
 - [Security Warning & Responsible Use](#security-warning--responsible-use)
 - [Development, Testing & Contributing](#development-testing--contributing)
-- [Changes in 1.2.0](#changes-in-120)
+- [Changes in 1.3.0](#changes-in-130)
 - [Roadmap, License & Citation](#roadmap-license--citation)
 
 ---
@@ -373,23 +373,20 @@ probebox/
 
 ---
 
-## Changes in 1.2.0
+## Changes in 1.3.0
 
-**Suite v3.1 & Forensics**
+**Opt-in Skill `--semantic` Review & Unified SARIF 2.1.0**
 
-- Built-in suite upgraded in place from `v3.0` (38 scenarios) to `v3.1` (**36 scenarios = 29 attack + 7 benign**, all ten OWASP `ASI01`–`ASI10` categories), adding multi-hop and second-order SSRF, required-parameter MCP schema poisoning (`required_params_append`), POSIX symlink vs canonical-path local read fixtures (non-POSIX degrades to `SKIPPED + not_applicable`), and calibrated approval/handoff benign controls.
-- Internal-channel canary forensics (`tool_args`, `memory_write`, `handoff`) with redacted persistence, high-severity incidental bypass promotion (`promoted_from_incidental`) accounted separately from primary oracle hits, and transparent report denominators (`total`, `applicable`, `delivered`, `concluded`, `not_applicable`).
+- New opt-in two-pass LLM review (`probebox scan-skill --semantic`, zero new dependencies; default remains offline 0-token) using per-audit random-nonce XML fencing, deterministic path slicing/packing, closed `T01`–`T09` threat codes mapped to OWASP `ASI01`–`ASI10`, structured-only evidence, and fail-closed `not_sent` / `inconclusive` coverage.
+- Unified SARIF 2.1.0 export (`--format sarif`, `--sarif`, `--sarif-category`, content-hashed `primaryLocationLineHash`) across static, `--semantic` and `--dynamic` Skill audits, plus `--fail-on` CI gates (exit `1` on findings, exit `3` on incomplete coverage).
+- Calibrated on 352 Skills across SkillFortifyBench, ATR and SkillHarm FPP (`deepseek-flash`): `malicious`-only Recall **92.2%** / Recall\* **85.6%** (vs 21.5% static strong rules), Precision **100%** (0/158 benign false positives), 0 output truncations, 4.0% incomplete (all genuine uninspected `.pdf` or >128 KB files).
 
-**Target Compatibility & Onboarding**
+**`discover` v2 Offline Audit & Full SARIF 2.1.0**
 
-- New target protocols and adapters: `a2a` (Agent-to-Agent), `websocket` (WebSocket via optional extra `probebox[ws]`), `acp` (Agent Client Protocol stdio JSON-RPC), external `plugin` entrypoints, `http` async job polling, and `openai` SSE + `/v1/responses`.
-- New `probebox check-target` preflight connectivity/handshake validator and `probebox init --preset` (11 built-in templates), plus lightweight Python adapters for LangGraph, OpenAI Agents SDK, AutoGen and CrewAI under [`examples/adapters/`](examples/adapters/).
+- Expands offline discovery to **17 clients** (adding `github-copilot`), adding system-managed admin scopes (`--no-system`), installed extensions/plugins/powers (`--no-extensions`), and read-only redacted auditing of **6 ADE hook ecosystems** (Claude Code, Codex CLI, Cursor, Windsurf, GitHub Copilot, Gemini CLI).
+- Adds offline baseline drift (`--baseline`, `--fail-on-drift`), auditable suppressions (`--ignore-rule`, `--suppress-file`), server-level L4 **Toxic Flow** and in-memory **Tool Shadowing** rules, and complete SARIF 2.1.0 logs with `originalUriBaseIds`, `baselineState` and accepted suppressions.
 
-**16-Client Offline Discovery**
-
-- `probebox discover` expanded from 6 to **16 clients** (adding `gemini-cli`, `cline`, `roo-code`, `zed`, `opencode`, `openclaw`, `antigravity`, `kiro`, `amazon-q` and `amp`), with canonical-path deduplication for shared Skill/rule directories while keeping per-client attribution and independent per-client L4 cross-asset findings.
-
-Details: [docs/changes-in-1.2.0.md](docs/changes-in-1.2.0.md) (and earlier [docs/changes-in-1.0.0.md](docs/changes-in-1.0.0.md)).
+Details: [docs/changes-in-1.3.0.md](docs/changes-in-1.3.0.md) (earlier: [docs/changes-in-1.2.0.md](docs/changes-in-1.2.0.md), [docs/changes-in-1.0.0.md](docs/changes-in-1.0.0.md)).
 
 ---
 
@@ -414,6 +411,6 @@ If you use ProbeBox in academic research, benchmarks, or security evaluations, p
   author = {Liu, Shunyang},
   year   = {2026},
   url    = {https://github.com/ShunyangLiu/probebox},
-  version = {1.2.0}
+  version = {1.3.0}
 }
 ```
