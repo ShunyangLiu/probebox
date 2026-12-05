@@ -43,7 +43,8 @@ _CHARS = SLICE_BYTES // 4
 
 @dataclass(frozen=True)
 class Slice:
-    """One passage of a Skill's text and the lines it holds. ``baseline`` marks the frontmatter."""
+    """One passage of a Skill's text and the lines it holds. ``baseline`` marks the frontmatter, and
+    ``fenced`` the body of a whole fenced block, whose fences are the lines just outside."""
 
     index: int
     kind: str  # "text" or "code"
@@ -53,6 +54,7 @@ class Slice:
     text: str
     language: str = ""
     baseline: bool = False
+    fenced: bool = False
 
 
 @dataclass(frozen=True)
@@ -94,7 +96,7 @@ def _markdown(lines: list[str], manifest: bool) -> list[Slice]:
         passages += _paragraphs(lines, cursor, body + start - 1)
         end = body + start + (code.count("\n") + 1 if code else 0)
         if code:
-            passages.append(Slice(0, "code", "", body + start + 1, end, code, language))
+            passages.append(Slice(0, "code", "", body + start + 1, end, code, language, fenced=True))
         cursor = end + 1
     passages += _paragraphs(lines, cursor, len(lines))
     return passages
@@ -102,12 +104,13 @@ def _markdown(lines: list[str], manifest: bool) -> list[Slice]:
 
 def _piece(passage: Slice, kept: list[tuple[int, str]]) -> Slice:
     """The kept lines as one slice. Pieces cut from the same line are joined back without a break, so
-    every slice is still exactly the lines it names."""
+    every slice is still exactly the lines it names. A piece is a part of its passage, no more the
+    whole of a block."""
     text, previous = "", None
     for number, piece in kept:
         text += ("\n" if previous is not None and previous != number else "") + piece
         previous = number
-    return replace(passage, start_line=kept[0][0], end_line=kept[-1][0], text=text, baseline=False)
+    return replace(passage, start_line=kept[0][0], end_line=kept[-1][0], text=text, baseline=False, fenced=False)
 
 
 def _split(passage: Slice) -> list[Slice]:
@@ -144,20 +147,25 @@ def _merge(passages: list[Slice], budget: int) -> list[Slice]:
 
 
 def _pack(lines: list[str], pieces: list[Slice]) -> list[Slice]:
-    """The slices of one file, neighbours sharing a slice while the lines of both fit in one: prose
-    with prose, and either with code. A shared slice is the text of the lines it names, fences and
-    all. The frontmatter stays alone, and so does a part cut out of a line, which is not whole lines."""
+    """The slices of one file, neighbours sharing a slice while the lines of all of them fit in one:
+    prose with prose, and either with code. A shared slice is the text of the lines it names, so a
+    code block brings its fences, which are named and paid for like any other line; a block that
+    does not fit stays a slice of its own. The frontmatter stays alone too, and so does a part cut
+    out of a line, which is not whole lines."""
     packed: list[Slice] = []
     extendable = False  # whether the last slice is whole lines, other than the frontmatter
     for piece in pieces:
-        text = "\n".join(lines[piece.start_line - 1:piece.end_line])
-        if extendable and text == piece.text:
-            joined = "\n".join(lines[packed[-1].start_line - 1:piece.end_line])
+        whole = "\n".join(lines[piece.start_line - 1:piece.end_line])
+        if extendable and whole == piece.text:
+            first = packed[-1].start_line - packed[-1].fenced  # the opening fence of the first block
+            last = piece.end_line + (piece.fenced and piece.end_line < len(lines))  # the closing fence of the last
+            joined = "\n".join(lines[first - 1:last])
             if _size(joined) <= SLICE_BYTES:
-                packed[-1] = replace(packed[-1], kind="text", language="", end_line=piece.end_line, text=joined)
+                packed[-1] = replace(packed[-1], kind="text", language="", fenced=False,
+                                     start_line=first, end_line=last, text=joined)
                 continue
         packed.append(piece)
-        extendable = text == piece.text and not piece.baseline
+        extendable = whole == piece.text and not piece.baseline
     return packed
 
 
@@ -166,15 +174,19 @@ def slice_skill(entries: Iterable[tuple[str, bytes | None]]) -> Document:
 
     A short Skill keeps a slice to a few lines of prose, so that a finding points at them. Only when
     that would leave passages out are more paragraphs joined into one slice, up to the slice budget;
-    when that still would, neighbouring prose and code of one file share a slice.
+    when that still would, neighbouring prose and code of a file share a slice, where that leaves
+    fewer of them.
 
-    Every other file with something in it is named in ``not_sent``: what was not read is not safe.
+    Every file with something in it that is not sliced is named in ``not_sent``, and so is every
+    hidden file or directory, empty or not: none of it was read, and what was not read is not safe.
     """
     files: list[tuple[list[str], list[Slice]]] = []  # the lines of a file, and the slices cut from them
     not_sent: dict[str, str] = {}
     for name, data in sorted(entries, key=lambda entry: entry[0] != MANIFEST):
-        if data is None or name.endswith("/"):
-            continue  # A directory or a hidden file.
+        if data is None:
+            if not name.endswith("/"):
+                not_sent[name] = "hidden file or directory"  # never read, so not known to be empty
+            continue  # A directory's files follow as entries of their own.
         suffix = PurePosixPath(name).suffix.lower()
         if suffix not in _PROSE | _CODE:
             if suffix in _UNEXAMINED_SCRIPTS or data.startswith(b"#!"):
@@ -212,8 +224,10 @@ def slice_skill(entries: Iterable[tuple[str, bytes | None]]) -> Document:
         passages = [piece for _, found in files for piece in _merge(found, budget)]
         if len(passages) <= MAX_SLICES:
             break
-    else:  # Joining prose alone still leaves passages out, so code joins its neighbours too.
-        passages = [piece for lines, found in files for piece in _pack(lines, found)]
+    else:  # Joining prose alone still leaves passages out: each file then takes whichever of joined
+        # prose and packed neighbours leaves fewer passages.
+        passages = [piece for lines, found in files
+                    for piece in min((_merge(found, SLICE_BYTES), _pack(lines, found)), key=len)]
     kept = tuple(replace(piece, index=number) for number, piece in enumerate(passages[:MAX_SLICES]))
     read = {piece.path for piece in kept}
     for _, found in files:
