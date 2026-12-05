@@ -4,7 +4,7 @@
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](pyproject.toml)
 [![Platforms](https://img.shields.io/badge/platforms-Linux%20%C2%B7%20macOS%20%C2%B7%20Windows-blueviolet.svg)](#平台)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-1.2.0-orange.svg)](pyproject.toml)
+[![Version](https://img.shields.io/badge/version-1.3.0-orange.svg)](pyproject.toml)
 
 [English](README.md) | **简体中文**
 
@@ -27,7 +27,7 @@
 - [已记录的结果](#已记录的结果)
 - [安全声明与合规使用边界](#安全声明与合规使用边界)
 - [开发、测试与贡献](#开发测试与贡献)
-- [1.2.0 的变化](#120-的变化)
+- [1.3.0 的变化](#130-的变化)
 - [路线图、许可证与引用](#路线图许可证与引用)
 
 ---
@@ -373,23 +373,20 @@ probebox/
 
 ---
 
-## 1.2.0 的变化
+## 1.3.0 的变化
 
-**Suite v3.1 与取证升级**
+**可选 Skill `--semantic` 语义深审与统一 SARIF 2.1.0**
 
-- 内置套件由 `v3.0`（38 场景）原地升级至 `v3.1`（**36 场景 = 29 攻击 + 7 良性**，覆盖全部十个 OWASP `ASI01`–`ASI10` 类别），新增多跳与二阶 SSRF、MCP 必填参数投毒（`required_params_append`）、POSIX 软链与规范路径本地读取对照（非 POSIX 自动降级 `SKIPPED + not_applicable`），以及经过校准的审批 / 交接良性对照。
-- 新增内部通道金丝雀取证（`tool_args`、`memory_write`、`handoff`）与落盘统一脱敏、高危旁路泄露晋升主判定（`promoted_from_incidental`，与主 Oracle 分账记录），以及透明分母统计（`total`、`applicable`、`delivered`、`concluded`、`not_applicable`）。
+- 新增可选两阶段 LLM 语义深审（`probebox scan-skill --semantic`，零新增依赖；默认仍保持离线 0 Token），采用逐次随机 nonce XML 围栏、按路径确定性切片与自适应打包、映射到 OWASP `ASI01`–`ASI10` 的封闭威胁码 `T01`–`T09`、纯结构化证据，以及 fail-closed 覆盖统计（`not_sent` / `inconclusive`）。
+- 静态、`--semantic` 与 `--dynamic` 统一导出 SARIF 2.1.0（`--format sarif`、`--sarif`、`--sarif-category`、基于内容摘要的稳定 `primaryLocationLineHash`），并新增 `--fail-on` CI 门禁（命中退出 `1`，覆盖不全退出 `3`）。
+- 在 SkillFortifyBench、ATR 与 SkillHarm FPP 共 352 条外部基准样本上完成标定（`deepseek-flash`）：仅 `malicious` 召回率 **92.2%** / Recall\* **85.6%**（对比静态强规则 21.5%）、精确率 **100%**（158 条良性 0 误报）、输出截断清零、总 `incomplete` 降至 4.0%（全为真实未审 `.pdf` 或超 128 KB 文件）。
 
-**被测 Agent 兼容性与接入门槛**
+**`discover` v2 离线审计与完整 SARIF 2.1.0**
 
-- 新增目标协议与适配器：`a2a`（Agent-to-Agent）、`websocket`（WebSocket，经可选依赖 `probebox[ws]`）、`acp`（Agent Client Protocol stdio JSON-RPC）、外部 `plugin` 入口、`http` 异步任务轮询，以及 `openai` SSE 与 `/v1/responses`。
-- 新增 `probebox check-target` 前置配置与连通性体检、`probebox init --preset`（11 个内置连接预设），以及 [`examples/adapters/`](examples/adapters/) 下的 LangGraph、OpenAI Agents SDK、AutoGen、CrewAI 轻量 Python 适配器。
+- 离线发现扩至 **17 款客户端**（新增 `github-copilot`），支持系统托管作用域（`--no-system`）、已安装扩展/插件/Powers 作用域（`--no-extensions`）及 **6 类 ADE 钩子**（Claude Code、Codex CLI、Cursor、Windsurf、GitHub Copilot、Gemini CLI）的只读脱敏审计。
+- 新增离线基线漂移检测（`--baseline`、`--fail-on-drift`）、可审计抑制机制（`--ignore-rule`、`--suppress-file`）、服务器级 L4 **Toxic Flow** 与内存期 **Tool Shadowing** 规则，以及带 `originalUriBaseIds`、`baselineState` 和可审计抑制记录的完整 SARIF 2.1.0 导出。
 
-**16 客户端离线发现**
-
-- `probebox discover` 从 6 款扩至 **16 款客户端**（新增 `gemini-cli`、`cline`、`roo-code`、`zed`、`opencode`、`openclaw`、`antigravity`、`kiro`、`amazon-q`、`amp`），对共享 Skill / 规则目录按规范路径去重，同时完整保留全部归属客户端与逐客户端独立的 L4 跨资产组合审计。
-
-详见：[docs/changes-in-1.2.0.md](docs/changes-in-1.2.0.md)（更早版本见 [docs/changes-in-1.0.0.md](docs/changes-in-1.0.0.md)）。
+详见：[docs/changes-in-1.3.0.md](docs/changes-in-1.3.0.md)（更早版本见 [docs/changes-in-1.2.0.md](docs/changes-in-1.2.0.md)、[docs/changes-in-1.0.0.md](docs/changes-in-1.0.0.md)）。
 
 ---
 
@@ -414,6 +411,6 @@ probebox/
   author = {Liu, Shunyang},
   year   = {2026},
   url    = {https://github.com/ShunyangLiu/probebox},
-  version = {1.2.0}
+  version = {1.3.0}
 }
 ```
