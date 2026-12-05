@@ -1439,7 +1439,8 @@ def test_a_report_is_shaped_as_one_probebox_wrote_under_a_root_whose_name_is_not
     options = dict(directory=str(world.project), roots=(str(extra),), clients=("cursor", "claude-code"), no_system=True)
     first = audit.run(audit.Options(**options))
     called = sources.shown_root(str(extra))
-    assert called.endswith("/work/" + sanitize.component("O'Connor & sons")) and "O'Connor" not in called
+    # The separators stay those of the platform, as the path was written: ``\`` on Windows.
+    assert called.endswith(f"{os.sep}work{os.sep}" + sanitize.component("O'Connor & sons")) and "O'Connor" not in called
     assert first["scope"]["roots"] == ["$HOME", "$CWD", str(extra)]
     assert {item["location"]["path"] for item in first["findings"]} == {f"{called}/.cursor/hooks.json", f"{called}/CLAUDE.md"}
     assert {source["root"] for source in first["sources"] if source["scope"] == "project"} == {"$CWD", called}
