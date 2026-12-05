@@ -170,7 +170,9 @@ def _pack(lines: list[str], pieces: list[Slice]) -> list[Slice]:
 
 
 def slice_skill(entries: Iterable[tuple[str, bytes | None]]) -> Document:
-    """The text files of a Skill as slices: the manifest's passages first, at most ``MAX_SLICES`` in all.
+    """The text files of a Skill as slices: the manifest's passages first, then the other files by path,
+    at most ``MAX_SLICES`` in all. A file system lists a directory as it likes, so the paths alone decide
+    what is read first and what the limit leaves out.
 
     A short Skill keeps a slice to a few lines of prose, so that a finding points at them. Only when
     that would leave passages out are more paragraphs joined into one slice, up to the slice budget;
@@ -182,7 +184,7 @@ def slice_skill(entries: Iterable[tuple[str, bytes | None]]) -> Document:
     """
     files: list[tuple[list[str], list[Slice]]] = []  # the lines of a file, and the slices cut from them
     not_sent: dict[str, str] = {}
-    for name, data in sorted(entries, key=lambda entry: entry[0] != MANIFEST):
+    for name, data in sorted(entries, key=lambda entry: (entry[0] != MANIFEST, entry[0])):
         if data is None:
             if not name.endswith("/"):
                 not_sent[name] = "hidden file or directory"  # never read, so not known to be empty
