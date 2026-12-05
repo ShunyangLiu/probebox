@@ -1,9 +1,9 @@
 """Cut a Skill into bounded slices and fence each one for a model to read.
 
-A slice is one passage of prose or one piece of code: small enough to judge on its own, and carrying
-the lines it came from. The fence around it is the part of a request that ProbeBox writes. Its tag
-carries a nonce chosen after the Skill was read, so nothing in the Skill can close the element and
-pass for ProbeBox's own text.
+A slice is one passage of prose or one piece of code, neighbouring ones of a long file together: small
+enough to judge on its own, and carrying the lines it came from. The fence around it is the part of a
+request that ProbeBox writes. Its tag carries a nonce chosen after the Skill was read, so nothing in
+the Skill can close the element and pass for ProbeBox's own text.
 """
 
 from __future__ import annotations
@@ -143,13 +143,34 @@ def _merge(passages: list[Slice], budget: int) -> list[Slice]:
     return merged
 
 
+def _pack(lines: list[str], pieces: list[Slice]) -> list[Slice]:
+    """The slices of one file, neighbours sharing a slice while the lines of both fit in one: prose
+    with prose, and either with code. A shared slice is the text of the lines it names, fences and
+    all. The frontmatter stays alone, and so does a part cut out of a line, which is not whole lines."""
+    packed: list[Slice] = []
+    extendable = False  # whether the last slice is whole lines, other than the frontmatter
+    for piece in pieces:
+        text = "\n".join(lines[piece.start_line - 1:piece.end_line])
+        if extendable and text == piece.text:
+            joined = "\n".join(lines[packed[-1].start_line - 1:piece.end_line])
+            if _size(joined) <= SLICE_BYTES:
+                packed[-1] = replace(packed[-1], kind="text", language="", end_line=piece.end_line, text=joined)
+                continue
+        packed.append(piece)
+        extendable = text == piece.text and not piece.baseline
+    return packed
+
+
 def slice_skill(entries: Iterable[tuple[str, bytes | None]]) -> Document:
     """The text files of a Skill as slices: the manifest's passages first, at most ``MAX_SLICES`` in all.
 
     A short Skill keeps a slice to a few lines of prose, so that a finding points at them. Only when
-    that would leave passages out are more paragraphs joined into one slice, up to the slice budget.
+    that would leave passages out are more paragraphs joined into one slice, up to the slice budget;
+    when that still would, neighbouring prose and code of one file share a slice.
+
+    Every other file with something in it is named in ``not_sent``: what was not read is not safe.
     """
-    files: list[list[Slice]] = []
+    files: list[tuple[list[str], list[Slice]]] = []  # the lines of a file, and the slices cut from them
     not_sent: dict[str, str] = {}
     for name, data in sorted(entries, key=lambda entry: entry[0] != MANIFEST):
         if data is None or name.endswith("/"):
@@ -167,6 +188,8 @@ def slice_skill(entries: Iterable[tuple[str, bytes | None]]) -> Document:
                     else:
                         if text.strip():
                             not_sent[name] = "unsupported script"
+            elif data.strip():
+                not_sent[name] = "uninspected non-text file"  # a PDF, an image, a document: not text a slice holds
             continue
         if b"\0" in data:
             not_sent[name] = "binary"
@@ -184,14 +207,16 @@ def slice_skill(entries: Iterable[tuple[str, bytes | None]]) -> Document:
                  else [Slice(0, "code", "", 1, len(lines), "\n".join(lines), suffix[1:])])
         sliced = [replace(piece, path=name) for passage in found for piece in _split(passage)]
         if sliced:
-            files.append(sliced)
+            files.append((lines, sliced))
     for budget in _JOINING:
-        passages = [piece for found in files for piece in _merge(found, budget)]
+        passages = [piece for _, found in files for piece in _merge(found, budget)]
         if len(passages) <= MAX_SLICES:
             break
+    else:  # Joining prose alone still leaves passages out, so code joins its neighbours too.
+        passages = [piece for lines, found in files for piece in _pack(lines, found)]
     kept = tuple(replace(piece, index=number) for number, piece in enumerate(passages[:MAX_SLICES]))
     read = {piece.path for piece in kept}
-    for found in files:
+    for _, found in files:
         if found[0].path not in read:
             not_sent.setdefault(found[0].path, "slice limit reached")
     return Document(kept, len(passages) - len(kept), not_sent)

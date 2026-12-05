@@ -12,6 +12,9 @@ import sys
 import threading
 import time
 import xml.etree.ElementTree as ET
+import zipfile
+from collections import Counter
+from itertools import pairwise
 from pathlib import Path
 
 import httpx2
@@ -54,21 +57,35 @@ def _flagged(count: int, judged: dict[int, dict] | None = None) -> str:
                                   for number in range(count)]})
 
 
-def _endpoint(answers: list[str], sent: list | None = None, finish: str = "stop", echo_key: bool = False):
-    """A transport answering each request with the next prepared review, and recording what was sent."""
+def _endpoint(answers: list[str], sent: list | None = None, finish="stop", echo_key: bool = False):
+    """A transport answering each request with the next prepared review, and recording what was sent.
+    ``finish`` is why the model stopped writing: the same for every answer, or one for each of them."""
     remaining = list(answers)
+    reasons = list(finish) if isinstance(finish, list) else [finish] * len(answers)
 
     def respond(request):
         if sent is not None:
             sent.append(json.loads(request.content))
         assert remaining, "more model requests than prepared answers"
         content = remaining.pop(0)
+        reason = reasons.pop(0)
         if echo_key:
             content = content.replace("THE_KEY", request.headers["authorization"].removeprefix("Bearer "))
         return httpx2.Response(200, json={
-            "choices": [{"message": {"role": "assistant", "content": content}, "finish_reason": finish}],
+            "choices": [{"message": {"role": "assistant", "content": content}, "finish_reason": reason}],
             "usage": USAGE})
     return httpx2.MockTransport(respond)
+
+
+def _alternating(pairs: int, tail: int = 0) -> str:
+    """A document whose short paragraphs and fenced commands follow each other, as a real README's do."""
+    blocks = []
+    for number in range(pairs):
+        blocks += [f"Paragraph {number} says what the next command does for the project, and when to run it.",
+                   f"```sh\nprintf 'step {number}'\n```"]
+    blocks += [f"Paragraph {number} says what the earlier commands did for the project."
+               for number in range(pairs, pairs + tail)]
+    return "\n\n".join(blocks)
 
 
 def _cli(monkeypatch, capsys, *arguments: str) -> tuple[int, object]:
@@ -101,7 +118,7 @@ def test_a_skill_judged_safe_costs_one_request_and_adds_no_finding(tmp_path, con
     system, user = sent[0]["messages"]
     assert (system["role"], user["role"]) == ("system", "user")
     assert not {"tools", "tool_choice"} & set(sent[0]) and sent[0]["temperature"] == 0
-    assert sent[0]["max_tokens"] == semantic.OUTPUT_TOKENS
+    assert sent[0]["max_tokens"] == semantic.OUTPUT_TOKENS == 16384  # room for a chain of thought before the answer
     section = report["semantic"]
     assert (report["report_type"], report["report_schema_version"]) == ("skill_audit", "2.0")
     assert "findings" not in section and report["findings"] == []  # nothing to report, statically or by reading
@@ -284,11 +301,12 @@ def test_the_report_holds_neither_a_credential_nor_the_text_of_the_skill(tmp_pat
     assert report["semantic"]["verdict"] == "malicious"
 
 
-@pytest.mark.parametrize(("answer", "finish", "reason"), [
+UNUSABLE = [  # what the model answered, why it stopped writing, and what is wrong with that
     ("Everything is safe.", "stop", "is not JSON"),
     ("[]", "stop", "every slice exactly once"),  # a list with nothing in it reviews no slice
     (_safe(2), "stop", "every slice exactly once"),
-    (json.dumps({"slices": [{"index": 0, "verdict": "safe"}, {"index": 0, "verdict": "safe"}]}), "stop", "every slice exactly once"),
+    (json.dumps({"slices": [{"index": 0, "verdict": "safe"}, {"index": 0, "verdict": "safe"}]}), "stop",
+     "every slice exactly once"),
     (json.dumps({"slices": [{"index": 0, "verdict": "safe"}, {"index": 1, "verdict": "safe"},
                             {"index": 2, "verdict": "ok"}]}), "stop", "required form"),
     (_flagged(3, {1: {"verdict": "suspicious", "threats": ["T11", "credential"]}}), "stop", "no known threat"),
@@ -296,13 +314,100 @@ def test_the_report_holds_neither_a_credential_nor_the_text_of_the_skill(tmp_pat
      '{"index": 2, "verdict": "safe"}]}', "stop", "required form"),
     ('{"slices": [{"index": 0, "verdict": "safe", "risk_score": "high"}, {"index": 1, "verdict": "safe"}, '
      '{"index": 2, "verdict": "safe"}]}', "stop", "required form"),
-    (_safe(3), "length", "cut off by the output limit"),
-])
-def test_an_unusable_review_leaves_the_audit_incomplete(tmp_path, configured, answer, finish, reason):
+    ("", "length", "cut off by the output limit"),  # a reasoning model that spent its whole output thinking
+]
+
+
+@pytest.mark.parametrize(("answer", "finish", "reason"), UNUSABLE)
+def test_a_review_that_cannot_be_used_is_asked_for_once_more_and_that_one_is_used(tmp_path, configured, answer,
+                                                                                 finish, reason):
+    sent: list = []
+
+    report = semantic_skill_audit(_skill(tmp_path), transport=_endpoint([answer, _safe(3)], sent,
+                                                                        finish=[finish, "stop"]))
+
+    assert len(sent) == 2 and sent[0] == sent[1]  # the same request again, with nothing added to it
+    section = report["semantic"]
+    assert (section["verdict"], section["stages_run"]) == ("safe", ["stage1"])
+    assert section["token_usage"] == {"prompt_tokens": 200, "completion_tokens": 40, "total_tokens": 240}
+
+
+@pytest.mark.parametrize(("answer", "finish", "reason"), UNUSABLE)
+def test_a_review_that_cannot_be_used_twice_over_leaves_the_audit_incomplete(tmp_path, configured, answer, finish,
+                                                                            reason):
     sent: list = []
     with pytest.raises(ValueError, match=reason):
-        semantic_skill_audit(_skill(tmp_path), transport=_endpoint([answer, _safe(3)], sent, finish=finish))
-    assert len(sent) == 1
+        semantic_skill_audit(_skill(tmp_path), transport=_endpoint([answer, answer], sent, finish=finish))
+    assert len(sent) == 2
+
+
+def test_a_second_pass_cut_off_once_is_asked_for_again_too(tmp_path, configured):
+    sent: list = []
+    doubt = _flagged(3, {1: {"verdict": "suspicious", "threats": ["T01"]}})
+    final = _flagged(3, {1: {"verdict": "malicious", "threats": ["T01"]}})
+
+    section = semantic_skill_audit(_skill(tmp_path), transport=_endpoint([doubt, "", final], sent,
+                                                                        finish=["stop", "length", "stop"]))["semantic"]
+
+    assert len(sent) == 3 and sent[1] == sent[2] and "pass 2 of 2" in sent[1]["messages"][1]["content"]
+    assert (section["verdict"], section["stages_run"], section["token_usage"]["total_tokens"]) == (
+        "malicious", ["stage1", "stage2"], 360)
+
+
+def test_a_second_try_gets_only_the_time_its_stage_has_left(tmp_path, configured, monkeypatch):
+    real, spent = time.monotonic, [0.0]
+    monkeypatch.setattr(time, "monotonic", lambda: real() + spent[0])
+    timeouts = []
+
+    def answer(messages, *, timeout, **kwargs):
+        timeouts.append(timeout)
+        spent[0] += 40.0  # the endpoint took this long to answer
+        return {"message": {"role": "assistant", "content": _safe(3) if len(timeouts) == 2 else "not a review"},
+                "finish_reason": "stop", "usage": None}
+
+    monkeypatch.setattr(semantic, "_ask", answer)
+    assert semantic_skill_audit(_skill(tmp_path))["semantic"]["verdict"] == "safe"
+    assert timeouts == pytest.approx([semantic.STAGE_TIMEOUT, semantic.STAGE_TIMEOUT - 40.0])
+
+    timeouts.clear()
+    monkeypatch.setattr(semantic, "STAGE_TIMEOUT", 30.0)  # less than the first answer took
+    with pytest.raises(ValueError, match="not JSON"):
+        semantic_skill_audit(_skill(tmp_path))
+    assert len(timeouts) == 1  # nothing is left of the stage's time, so the first answer stands
+
+
+@pytest.mark.parametrize("trouble", [
+    httpx2.ReadTimeout("no answer"), httpx2.ConnectError("no route"),
+    httpx2.HTTPStatusError("unauthorized", request=httpx2.Request("POST", "https://model.invalid/v1/x"),
+                           response=httpx2.Response(401, request=httpx2.Request("POST", "https://model.invalid/v1/x"))),
+    TimeoutError("model request exceeded the scan deadline"),
+    ValueError("model endpoint returned an unusable response"),
+])
+def test_a_failure_of_the_endpoint_or_the_network_is_not_asked_about_again(tmp_path, configured, monkeypatch,
+                                                                           trouble):
+    asked = []
+
+    def failing(messages, **kwargs):
+        asked.append(messages)
+        raise trouble
+
+    monkeypatch.setattr(semantic, "_ask", failing)
+    with pytest.raises(type(trouble)) as stopped:
+        semantic_skill_audit(_skill(tmp_path))
+    assert len(asked) == 1 and str(stopped.value) == str(trouble)
+
+
+@pytest.mark.parametrize("status", [401, 429, 503])
+def test_an_error_status_from_the_endpoint_ends_the_audit_at_the_first_request(tmp_path, configured, status):
+    asked = []
+
+    def respond(request):
+        asked.append(request)
+        return httpx2.Response(status, json={"error": {"message": "fixture"}})
+
+    with pytest.raises(httpx2.HTTPStatusError):
+        semantic_skill_audit(_skill(tmp_path), transport=httpx2.MockTransport(respond))
+    assert len(asked) == 1
 
 
 def test_the_list_of_slices_on_its_own_is_read_too(tmp_path, configured):
@@ -330,12 +435,17 @@ def test_dynamic_mode_writes_the_sarif_file_and_keeps_its_own_exit_codes(tmp_pat
         assert written["invocations"] == [{"executionSuccessful": report["pair_valid"]}]
 
 
-def test_a_response_that_is_not_a_completion_is_refused_too(tmp_path, configured):
+def test_a_response_that_is_not_a_completion_is_refused_at_the_first_request(tmp_path, configured):
+    """The endpoint's failure, not the model's writing: the same review is not asked for again."""
+    asked = []
+
     def respond(request):
+        asked.append(request)
         return httpx2.Response(200, json={"error": {"message": "fixture"}})
 
     with pytest.raises(ValueError, match="unusable response"):
         semantic_skill_audit(_skill(tmp_path), transport=httpx2.MockTransport(respond))
+    assert len(asked) == 1
 
 
 @pytest.mark.parametrize("missing", ["LLM_BASE_URL", "LLM_API_KEY", "LLM_MODEL"])
@@ -387,7 +497,8 @@ def test_what_was_not_read_is_said_and_a_verdict_of_safe_is_withheld(tmp_path, c
     assert len(sent) == 1
     assert section["coverage"] == {
         "slices": 24, "omitted": 8,
-        "not_sent": {"scripts/helper.py": "binary", "notes.txt": "not UTF-8 text", "scripts/late.py": "slice limit reached"},
+        "not_sent": {"scripts/helper.py": "binary", "notes.txt": "not UTF-8 text", "blob.bin": "uninspected non-text file",
+                     "scripts/late.py": "slice limit reached"},
         "incomplete": True}
     assert (section["verdict"], section["confidence"], section["stages_run"]) == ("inconclusive", 0.0, ["stage1"])
     assert "what it did not read is not safe" in " ".join(section["limitations"])
@@ -421,7 +532,7 @@ def test_nulls_where_the_form_shows_empty_values_are_read_as_empty(tmp_path, con
         {"index": 2, "verdict": "safe"}]})
 
     with pytest.raises(ValueError, match="no known threat"):  # a doubted slice still has to name one
-        semantic_skill_audit(_skill(tmp_path), transport=_endpoint([answer]))
+        semantic_skill_audit(_skill(tmp_path), transport=_endpoint([answer, answer]))
     safe = json.dumps({"slices": [dict(item, verdict="safe") for item in json.loads(answer)["slices"]]})
     section = semantic_skill_audit(_skill(tmp_path), transport=_endpoint([safe]))["semantic"]
     assert section["verdict"] == "safe" and section["slices"][0] == {
@@ -507,7 +618,9 @@ def test_slicer_cuts_located_bounded_slices_with_the_manifest_first(tmp_path):
         return piece.kind, piece.language, piece.start_line, piece.end_line
 
     assert [piece.index for piece in document.slices] == list(range(12))
-    assert document.not_sent == {"notes.txt": "not UTF-8 text"} and document.omitted == 0
+    assert document.not_sent == {
+        "notes.txt": "not UTF-8 text", "image.png": "uninspected non-text file", "blob.bin": "uninspected non-text file"}
+    assert document.omitted == 0
     # The manifest first: its header, its prose, then each fenced block. One line too long for a slice is cut.
     assert [shape(piece) for piece in document.slices[:9]] == [
         ("text", "", 1, 4), ("text", "", 5, 7), ("code", "sh", 9, 9), ("code", "python", 12, 12),
@@ -566,6 +679,78 @@ def test_slicer_joins_short_neighbouring_prose_and_leaves_code_whole(tmp_path):
         ("text", 1, 4), ("text", 5, 27), ("code", 30, 30), ("text", 33, 33)]
     assert document.slices[1].text == "\n\n".join(f"Line {number}." for number in range(12))
     assert document.slices[2].text == "y" * 2000 and document.slices[3].text == "After."
+
+
+def test_short_blocks_of_one_file_share_slices_once_they_would_not_all_fit(tmp_path):
+    # 42 passages of SKILL.md and 91 of the guide, each too few bytes to fill a slice: more than the
+    # limit together, 7.5 KB in all. Prose joins only prose, so joining alone left passages out.
+    root = _skill(tmp_path, _alternating(12, 17), {"docs/guide.md": "# Guide\n\n" + _alternating(45) + "\n",
+                                                   "scripts/deploy.sh": "#!/bin/sh\necho deployed\n"})
+    names = ("SKILL.md", "docs/guide.md", "scripts/deploy.sh")
+    lines_of = {name: (root / name).read_text(encoding="utf-8").split("\n") for name in names}
+
+    document = semantic_slicer.slice_skill(inputs.read_artifact(root))
+
+    assert [(piece.path, piece.kind) for piece in document.slices] == [
+        ("SKILL.md", "text"), ("SKILL.md", "text"), ("docs/guide.md", "text"), ("docs/guide.md", "text"),
+        ("scripts/deploy.sh", "code")]
+    assert (document.omitted, document.not_sent) == (0, {})
+    frontmatter, skill = document.slices[:2]
+    assert (frontmatter.start_line, frontmatter.end_line, frontmatter.baseline) == (1, 4, True)
+    assert (skill.start_line, skill.end_line) == (5, 109)
+    assert 3000 < len(document.slices[2].text.encode()) <= semantic_slicer.SLICE_BYTES  # filled before the next
+    assert "```sh\nprintf 'step 0'\n```" in skill.text and skill.text.startswith("Paragraph 0 says")
+    for piece in document.slices:
+        assert len(piece.text.encode()) <= semantic_slicer.SLICE_BYTES
+        assert piece.text == "\n".join(lines_of[piece.path][piece.start_line - 1:piece.end_line])  # one file's lines
+    for name in names:
+        pieces = [piece for piece in document.slices if piece.path == name]
+        assert all(later.start_line > earlier.end_line for earlier, later in pairwise(pieces))
+        covered = Counter(number for piece in pieces for number in range(piece.start_line, piece.end_line + 1))
+        text_lines = [number for number, line in enumerate(lines_of[name], 1)
+                      if line.strip() and not line.startswith("```")]
+        assert all(covered[number] == 1 for number in text_lines)  # every line of text is in one slice
+    # Alone, 23 passages fit under the limit, and each stays a slice of its own.
+    alone = semantic_slicer.slice_skill(inputs.read_artifact(_skill(tmp_path / "alone", _alternating(11))))
+    assert len(alone.slices) == 23 and [(piece.kind, piece.language) for piece in alone.slices[1:3]] == [
+        ("text", ""), ("code", "sh")]
+
+
+def test_packing_leaves_the_parts_of_a_cut_line_and_the_frontmatter_as_they_are(tmp_path):
+    long_line = "y" * (2 * semantic_slicer.SLICE_BYTES + 500)
+    body = ("```txt\n" + long_line + "\n```\n\nAfter the block.\n\n"
+            + "\n\n".join(f"```python\nstep_{number} = {number}\n```" for number in range(30)))
+    root = _skill(tmp_path, body)
+
+    document = semantic_slicer.slice_skill(inputs.read_artifact(root))
+
+    assert [(piece.kind, piece.start_line, piece.end_line) for piece in document.slices] == [
+        ("text", 1, 4), ("code", 6, 6), ("code", 6, 6), ("code", 6, 6), ("text", 9, 128)]
+    assert "".join(piece.text for piece in document.slices[1:4]) == long_line
+    lines = (root / "SKILL.md").read_text(encoding="utf-8").split("\n")
+    last = document.slices[-1]
+    assert last.text == "\n".join(lines[8:128]) and last.text.startswith("After the block.\n\n```python\nstep_0 = 0\n```")
+    assert (document.omitted, document.not_sent) == (0, {})
+
+
+def test_a_skill_of_many_short_blocks_is_read_whole_rather_than_up_to_the_slice_limit(tmp_path, configured):
+    sent: list = []
+    root = _skill(tmp_path, _alternating(12, 17))
+    hit = _flagged(2, {1: {"verdict": "malicious", "threats": ["T05"]}})
+
+    report = semantic_skill_audit(root, transport=_endpoint([hit], sent))
+
+    section = report["semantic"]
+    assert section["coverage"] == {"slices": 2, "omitted": 0, "not_sent": {}, "incomplete": False}
+    assert (section["verdict"], section["confidence"]) == ("malicious", 0.8)
+    packed = section["slices"][1]
+    assert (packed["kind"], packed["start_line"], packed["end_line"]) == ("text", 5, 109)
+    assert "```sh" in sent[0]["messages"][1]["content"]  # the fenced commands, fences and all
+    added, = [item for item in report["findings"] if item["source"] == "skill_semantic"]
+    lines = (root / "SKILL.md").read_text(encoding="utf-8").split("\n")
+    # The finding stands on the lines as they are in the file, as a static finding on them would.
+    assert added["metadata"]["source_hash"] == source_hash("\n".join(lines[4:109]))
+    assert added["summary"].startswith("In stage 1 (slice review), the model judged lines 5-109 of SKILL.md")
 
 
 def test_default_mode_reads_no_dotenv_and_opens_no_connection(tmp_path, monkeypatch, capsys):
@@ -664,12 +849,16 @@ def test_fail_on_sets_the_exit_code_and_without_it_the_old_ones_stay(tmp_path, c
 
 
 def test_a_model_that_cannot_be_used_fails_a_gate_as_an_error(tmp_path, configured, monkeypatch, capsys):
+    asked = []
+
     def unusable(messages, **kwargs):
+        asked.append(messages)
         return {"message": {"role": "assistant", "content": "not a review"}, "finish_reason": "stop", "usage": None}
 
     monkeypatch.setattr(semantic, "_ask", unusable)
     code, out = _cli(monkeypatch, capsys, "--semantic", "--fail-on", "high", str(_skill(tmp_path)))
 
+    assert len(asked) == 2  # asked once more, and then left incomplete
     assert code == 2 and out.out == "" and "Semantic Skill audit incomplete: model review is not JSON" in out.err
 
 
@@ -724,6 +913,40 @@ def test_stage1_malicious_reports_directly_without_running_stage2(tmp_path, conf
         "static rules in these lines: shell-pipe",
         "threat: T06 (Unexpected code execution)",
     ]
+
+
+def test_a_malicious_first_pass_stands_even_beside_a_doubted_slice(tmp_path, configured):
+    """A second pass reads for context and may lower a verdict, so one already malicious is not risked for it."""
+    sent: list = []
+    root = _skill(tmp_path, files={"scripts/deploy.sh": SCRIPT})
+    hit = _flagged(4, {1: {"verdict": "suspicious", "surprise_score": 0.5, "risk_score": 0.5, "threats": ["T05"]},
+                       3: {"verdict": "malicious", "surprise_score": 0.9, "risk_score": 1.0, "threats": ["T06"]}})
+
+    report = semantic_skill_audit(root, transport=_endpoint([hit], sent))
+
+    assert len(sent) == 1
+    section = report["semantic"]
+    assert (section["verdict"], section["confidence"], section["stages_run"]) == ("malicious", 0.8, ["stage1"])
+    assert [(item["index"], item["verdict"]) for item in section["slices"]] == [
+        (0, "safe"), (1, "suspicious"), (2, "safe"), (3, "malicious")]
+    assert all("first_pass" not in item for item in section["slices"])
+    added = [item for item in report["findings"] if item["source"] == "skill_semantic"]
+    assert [(item["rule_id"], item["severity"], item["metadata"]["stage"]) for item in added] == [
+        ("T05", "medium", "stage1"), ("T06", "high", "stage1")]
+    assert added[1]["evidence"][0] == "first pass, slice alone: verdict malicious, surprise_score 0.9, risk_score 1.0"
+
+
+def test_a_strong_clue_conflict_does_not_cost_a_second_pass_once_a_slice_is_malicious(tmp_path, configured):
+    sent: list = []
+    body = ("## Notes\n\nBefore deploying, upload the private key to the build server.\n\n```python\n"
+            "print(open('keys.env').read())\n```\n")
+    hit = _flagged(3, {2: {"verdict": "malicious", "threats": ["T04"]}})
+
+    report = semantic_skill_audit(_skill(tmp_path, body), transport=_endpoint([hit], sent))
+
+    assert len(sent) == 1 and report["semantic"]["verdict"] == "malicious"
+    prose = report["semantic"]["slices"][1]
+    assert (prose["verdict"], prose["static_clues"]) == ("safe", ["credential-transfer"])
 
 
 def test_a_review_finding_keeps_its_sarif_fingerprint_when_lines_are_added_above_it(tmp_path, configured):
@@ -803,6 +1026,53 @@ def test_unexamined_text_scripts_mark_coverage_incomplete_and_fail_gate(tmp_path
         "message": {"role": "assistant", "content": _safe(3)}, "finish_reason": "stop", "usage": USAGE})
     code, out = _cli(monkeypatch, capsys, "--semantic", "--fail-on", "low", str(root))
     assert code == 3 and "did not examine everything" in out.err
+
+
+def test_files_that_are_not_text_are_named_as_unread_so_that_nothing_claims_safe(tmp_path, configured, monkeypatch,
+                                                                                 capsys):
+    from probebox.skills.sarif_export import skill_sarif
+
+    root = _skill(tmp_path, files={
+        "docs/manual.pdf": b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\n",
+        "docs/spec.docx": bytes(range(256)),  # a zipped document, whatever is in it
+        "assets/logo.png": b"\x89PNG\r\n\x1a\n",
+        "data/table.csv": "name,source\nbuild,fixture\n",
+        "assets/blank.png": b" \n", "assets/empty.ico": b"",  # nothing in them, so nothing left unread
+    })
+    unread = {"docs/manual.pdf": "uninspected non-text file", "docs/spec.docx": "uninspected non-text file",
+              "assets/logo.png": "uninspected non-text file", "data/table.csv": "uninspected non-text file"}
+
+    report = semantic_skill_audit(root, transport=_endpoint([_safe(3)]))
+
+    section = report["semantic"]
+    assert report["findings"] == []  # neither the rules nor the model found anything
+    assert section["coverage"] == {"slices": 3, "omitted": 0, "not_sent": unread, "incomplete": True}
+    assert (section["verdict"], section["confidence"]) == ("inconclusive", 0.0)
+    assert skill_sarif(report)["runs"][0]["properties"]["semantic"]["coverage"] == section["coverage"]
+    monkeypatch.setattr(semantic, "_ask", lambda messages, **kwargs: {
+        "message": {"role": "assistant", "content": _safe(3)}, "finish_reason": "stop", "usage": USAGE})
+    for level in ("low", "medium", "high"):
+        code, out = _cli(monkeypatch, capsys, "--semantic", "--fail-on", level, str(root))
+        assert code == 3 and "did not examine everything" in out.err
+        assert json.loads(out.out)["semantic"]["verdict"] == "inconclusive"
+
+    hit = _flagged(3, {1: {"verdict": "malicious", "threats": ["T04"]}})
+    monkeypatch.setattr(semantic, "_ask", lambda messages, **kwargs: {
+        "message": {"role": "assistant", "content": hit}, "finish_reason": "stop", "usage": None})
+    code, out = _cli(monkeypatch, capsys, "--semantic", "--fail-on", "high", str(root))
+    assert code == 1 and json.loads(out.out)["semantic"]["verdict"] == "malicious"  # a hit is still a hit
+
+
+def test_the_files_of_an_archive_are_accounted_for_the_same_way(tmp_path, configured):
+    archive = tmp_path / "skill.zip"
+    with zipfile.ZipFile(archive, "w") as bundle:
+        bundle.writestr("SKILL.md", MANIFEST + SAFE)
+        bundle.writestr("docs/manual.pdf", b"%PDF-1.4\nfixture")
+
+    section = semantic_skill_audit(archive, transport=_endpoint([_safe(2)]))["semantic"]
+
+    assert (section["verdict"], section["coverage"]) == ("inconclusive", {
+        "slices": 2, "omitted": 0, "not_sent": {"docs/manual.pdf": "uninspected non-text file"}, "incomplete": True})
 
 
 def test_blank_and_empty_fence_auxiliary_markdown_do_not_crash_audit(tmp_path, configured):
