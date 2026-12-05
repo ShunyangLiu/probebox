@@ -14,7 +14,7 @@ import time
 import xml.etree.ElementTree as ET
 import zipfile
 from collections import Counter
-from itertools import pairwise
+from itertools import pairwise, permutations
 from pathlib import Path
 
 import httpx2
@@ -716,6 +716,7 @@ def test_short_blocks_of_one_file_share_slices_once_they_would_not_all_fit(tmp_p
 
     document = semantic_slicer.slice_skill(inputs.read_artifact(root))
 
+    # The manifest first, then the other files by path, whatever order the directory listed them in.
     assert [(piece.path, piece.kind) for piece in document.slices] == [
         ("SKILL.md", "text"), ("SKILL.md", "text"), ("docs/guide.md", "text"), ("docs/guide.md", "text"),
         ("scripts/deploy.sh", "code")]
@@ -803,7 +804,7 @@ def test_a_shared_slice_names_the_fences_of_the_first_and_the_last_code_block_it
 
     # From the first block's opening fence to the last one's closing fence. The guide starts with a
     # block, at its first line; the other file's last block is left open, so its slice ends at the
-    # file's last line. (The files after the manifest come in the directory's own order.)
+    # file's last line. (The files after the manifest come by path.)
     frontmatter, skill, *rest = document.slices
     assert (frontmatter.baseline, skill.kind, skill.start_line, skill.end_line) == (True, "text", 5, 81)
     assert {piece.path: (piece.kind, piece.start_line, piece.end_line) for piece in rest} == {
@@ -812,6 +813,23 @@ def test_a_shared_slice_names_the_fences_of_the_first_and_the_last_code_block_it
     by_path = {piece.path: piece for piece in rest}
     assert by_path["docs/guide.md"].text.startswith("```sh\nprintf 'step 0'\n```")
     assert by_path["docs/open.md"].text.endswith("```sh\nprintf 'open'")
+
+
+def test_slices_and_what_is_left_out_follow_the_paths_not_the_directory_listing(tmp_path):
+    # A file system lists a directory as it likes: tmpfs names the newest entry first, so a Skill read
+    # on Linux came out in another order than on macOS. The manifest takes 22 of the 24 slices here, so
+    # one of the three other files stays out: which one, and what is read first, follows the paths alone.
+    root = _skill(tmp_path, "# Title\n\n" + "\n\n\n\n".join(_wide_paragraphs(40)) + "\n", {
+        "deploy.sh": "#!/bin/sh\necho deployed\n", "docs/guide.md": "Guide.\n",
+        "alpha.md": "First.\n", ".env": "TOKEN=fixture\n"})
+    entries = list(inputs.read_artifact(root))
+
+    document = semantic_slicer.slice_skill(entries)
+
+    assert all(semantic_slicer.slice_skill(order) == document for order in permutations(entries))
+    assert [piece.path for piece in document.slices[22:]] == ["alpha.md", "deploy.sh"]
+    assert (document.omitted, list(document.not_sent.items())) == (1, [
+        (".env", "hidden file or directory"), ("docs/guide.md", "slice limit reached")])
 
 
 def test_a_code_block_whose_fences_do_not_fit_stays_a_slice_of_its_own(tmp_path):
