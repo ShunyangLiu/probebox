@@ -1,6 +1,3 @@
-
-
-
 """The sanitized asset model: what may be written about a discovered asset, and what never is.
 
 Discovery reads configuration that holds credentials, local paths, private hostnames and free
@@ -32,6 +29,14 @@ _IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]{0,63}\Z")
 # A path component made of letters, digits and a few ordinary separators.
 _PLAIN_COMPONENT = re.compile(r"[\w. +@()\-]{1,64}\Z", re.UNICODE)
 _SECRET_OPTION = re.compile(r"key|token|secret|passw|pwd|credential|\bpat\b|private", re.I)
+
+# A value written after a credential-named option, header or variable, unless it is a reference. Shared by the
+# hook audit, which looks for one in a command, and the baseline reader, which withholds one written in a reason.
+INLINE_CREDENTIAL = re.compile(
+    r"\b(?:[a-z0-9]+[_-])*(?:authorization|api[-_]?key|token|secret|passw(?:or)?d|credential)[a-z0-9_-]*[\"']?"
+    r"\s*[:=]\s*[\"']?(?!\$|\{\{|<|%|env\.|(?:bearer|basic)\s+(?:\$|\{\{|<|%|env\.))[^\s\"'`|;&<>)]{4,}"
+    r"|\b(?:bearer|basic)\s+(?!\$|\{\{|<|%|env\.)[a-z0-9._~+/=-]{12,}", re.I)
+
 # Match known credential prefixes at the start of a string or after any non-alphanumeric separator
 # so values such as "my-ghp_..." or "prefix_sk-live123456" are also caught.
 _SECRET_PREFIXES = re.compile(

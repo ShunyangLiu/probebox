@@ -28,8 +28,9 @@ import yaml
 
 from probebox._safefs import SafeFsError, read_bounded
 from probebox.contracts import SeverityLevel
-from probebox.discover import hooks, sanitize
+from probebox.discover import sanitize
 from probebox.discover.catalog import CWD_LABEL, HOME_LABEL, SYSTEM_LABEL
+from probebox.discover.sanitize_values import INLINE_CREDENTIAL
 
 MAX_BASELINE_BYTES = 16 * 1024 * 1024
 MAX_SUPPRESS_BYTES = 1024 * 1024
@@ -133,7 +134,7 @@ def _reason(raw: Any, where: str) -> str:
     if not isinstance(raw, str) or not raw.strip():
         raise BaselineError(f"{where} must state a reason")
     text = "".join(char if char.isprintable() else " " for char in raw)
-    text = hooks._INLINE_CREDENTIAL.sub(sanitize.REDACTED, _AUTHORIZATION.sub(sanitize.REDACTED, text))
+    text = INLINE_CREDENTIAL.sub(sanitize.REDACTED, _AUTHORIZATION.sub(sanitize.REDACTED, text))
     return " ".join(sanitize.REDACTED if sanitize.secret_like(word) or not _PROSE.fullmatch(word) else word
                     for word in text.split())[:MAX_REASON].rstrip()
 

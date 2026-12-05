@@ -23,9 +23,9 @@ from urllib.parse import quote
 
 from probebox.sarif import (
     PROBEBOX_REPO_URL,
-    _sarif_level,
-    _security_score,
+    sarif_level,
     sarif_log,
+    security_score,
     tool_component,
 )
 from probebox.standards import OWASP_ASI_URL
@@ -228,7 +228,7 @@ def _rule(item: dict[str, Any]) -> dict[str, Any]:
     properties: dict[str, Any] = {
         "tags": ["security", "ai-agent", "skill", *extra_tags, *(f"external/owasp-asi/{c}" for c in asi), *asi],
         "precision": _PRECISION[item["evidence_level"]],
-        "security-severity": _security_score(severity),
+        "security-severity": security_score(severity),
         "severity": severity, "owasp_asi": asi,
         "source": item["source"], "evidence_level": item["evidence_level"],
     }
@@ -240,7 +240,7 @@ def _rule(item: dict[str, Any]) -> dict[str, Any]:
         "fullDescription": {"text": full_text},
         "help": {"text": help_text},
         "helpUri": OWASP_ASI_URL if asi else PROBEBOX_REPO_URL,
-        "defaultConfiguration": {"level": _sarif_level(severity)},
+        "defaultConfiguration": {"level": sarif_level(severity)},
         "properties": properties,
     }
 
@@ -266,7 +266,7 @@ def _result(item: dict[str, Any], rule_index: int, occurrence: int, *, prefix: s
     if item["rule_id"] in THREATS:
         properties["threat_code"] = item["rule_id"]
     return {
-        "ruleId": rule_id, "ruleIndex": rule_index, "level": _sarif_level(item["severity"]),
+        "ruleId": rule_id, "ruleIndex": rule_index, "level": sarif_level(item["severity"]),
         "message": {"text": item["summary"]},
         "partialFingerprints": {
             "primaryLocationLineHash": _line_hash(uri, rule_id, _context(item), occurrence),
@@ -297,15 +297,18 @@ def skill_sarif(
     semantic = report.get("semantic") or {}
     dynamic = report.get("report_type") == "skill_dynamic_audit"
     kind = "dynamic" if dynamic else "semantic" if semantic else "static"
-    rules: dict[str, dict[str, Any]] = {}
+    rules: dict[str, dict[str, Any]] = {}  # Each rule once, at the place its first result gives it.
+    places: dict[str, int] = {}  # That place, which each of its results states as its ruleIndex.
     results = []
     occurrences: Counter[tuple[str, str, str]] = Counter()
     for item in report.get("findings") or []:
         rule_id = _sarif_rule_id(item)
-        rules.setdefault(rule_id, _rule(item))
+        if rule_id not in rules:
+            places[rule_id] = len(rules)
+            rules[rule_id] = _rule(item)
         same_text = (_uri(item, prefix), rule_id, _context(item))
         occurrence, occurrences[same_text] = occurrences[same_text], occurrences[same_text] + 1
-        results.append(_result(item, list(rules).index(rule_id), occurrence, prefix=prefix, base_id=base_id))
+        results.append(_result(item, places[rule_id], occurrence, prefix=prefix, base_id=base_id))
     properties: dict[str, Any] = {"coverage": report.get("coverage")}
     if semantic:
         properties["semantic"] = {key: semantic[key] for key in _HEADLINE if key in semantic}

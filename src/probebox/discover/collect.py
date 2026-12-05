@@ -23,6 +23,7 @@ from probebox.discover.instructions import (
 from probebox.discover.sources import (
     Rejected,
     Root,
+    file_reason,
     find_skills,
     inside,
     list_files,
@@ -35,8 +36,6 @@ if TYPE_CHECKING:
     from probebox.discover.audit import _State
 
 OUTSIDE_ROOTS = "<project outside the scanned roots>"
-_reasons = {"limit": "too-large", "special": "linked-or-special-file", "missing": "absent", "link": "link",
-            "escape": "replaced", "not-a-directory": "not-a-directory"}
 
 
 def reason_of(kind: str) -> str:
@@ -319,7 +318,7 @@ def _rules(state: _State, source, root: Root) -> None:
             state.sources.append(_rejected(source, root, error.reason))
             return
         except SafeFsError as error:
-            state.sources.append(_rejected(source, root, _reasons.get(error.reason, "unsafe-or-invalid")))
+            state.sources.append(_rejected(source, root, file_reason(error)))
             return
         except OSError as error:
             state.sources.append(_record(source, root, "unreadable", sanitize.failure_class(error)))
@@ -338,7 +337,7 @@ def _rules(state: _State, source, root: Root) -> None:
         state.sources.append(_rejected(source, root, error.reason))
         return
     except SafeFsError as error:
-        state.sources.append(_rejected(source, root, _reasons.get(error.reason, "unsafe-or-invalid")))
+        state.sources.append(_rejected(source, root, file_reason(error)))
         return
     except OSError as error:
         state.sources.append(_record(source, root, "unreadable", sanitize.failure_class(error)))
@@ -364,7 +363,7 @@ def _rule_file(state: _State, source, root: Root, directory: Path, name: str, la
     try:
         data = read_bounded(child_path(directory, name), sanitize.MAX_TEXT_BYTES, check_parents=False)
     except SafeFsError as error:
-        reason = _reasons.get(error.reason, "unsafe-or-invalid")
+        reason = file_reason(error)
         if reason == "too-large":
             state.incomplete = True
         if not source.pattern:

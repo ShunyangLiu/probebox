@@ -244,6 +244,13 @@ def test_the_report_router_and_the_audit_module_reach_the_same_export(tmp_path):
     assert json.loads(written.read_text(encoding="utf-8")) == skill_sarif(report)
     plain = audit.scan_skill(_skill(tmp_path / "plain"))
     assert render_sarif_report(plain) == skill_sarif(plain)  # a report without the model review still exports
+    # The dynamic audit reaches the same export. Routed as a dynamic scan, it came out as a log with no run at all.
+    for pair_valid in (True, False):
+        dynamic = _dynamic(pair_valid)
+        assert render_sarif_report(dynamic) == skill_sarif(dynamic)
+        assert len(skill_sarif(dynamic)["runs"][0]["results"]) == int(pair_valid)
+        written = write_sarif_report(dynamic, tmp_path / f"dynamic-{pair_valid}" / "report.sarif.json")
+        assert json.loads(written.read_text(encoding="utf-8")) == skill_sarif(dynamic)
 
 
 def test_nested_skill_prefix_sets_repo_uris_fingerprints_and_independent_categories(tmp_path, monkeypatch, capsys):

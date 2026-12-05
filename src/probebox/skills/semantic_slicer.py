@@ -70,6 +70,17 @@ def _size(text: str) -> int:
     return len(text.encode("utf-8"))
 
 
+def _decoded(data: bytes) -> tuple[str | None, str]:
+    """A file's text, or why it has none: ``binary`` when it holds a NUL byte, and ``not UTF-8 text`` when
+    it does not decode."""
+    if b"\0" in data:
+        return None, "binary"
+    try:
+        return data.decode("utf-8-sig"), ""
+    except UnicodeDecodeError:
+        return None, "not UTF-8 text"
+
+
 def _paragraphs(lines: list[str], first: int, last: int) -> Iterator[Slice]:
     """The runs of non-blank lines from ``first`` up to ``last`` (0-based, end exclusive)."""
     start = None
@@ -157,8 +168,9 @@ def _pack(lines: list[str], pieces: list[Slice]) -> list[Slice]:
     for piece in pieces:
         whole = "\n".join(lines[piece.start_line - 1:piece.end_line])
         if extendable and whole == piece.text:
-            first = packed[-1].start_line - packed[-1].fenced  # the opening fence of the first block
-            last = piece.end_line + (piece.fenced and piece.end_line < len(lines))  # the closing fence of the last
+            # The opening fence of the first block and the closing fence of the last are lines of their own.
+            first = packed[-1].start_line - (1 if packed[-1].fenced else 0)
+            last = piece.end_line + (1 if piece.fenced and piece.end_line < len(lines) else 0)
             joined = "\n".join(lines[first - 1:last])
             if _size(joined) <= SLICE_BYTES:
                 packed[-1] = replace(packed[-1], kind="text", language="", fenced=False,
@@ -190,29 +202,20 @@ def slice_skill(entries: Iterable[tuple[str, bytes | None]]) -> Document:
                 not_sent[name] = "hidden file or directory"  # never read, so not known to be empty
             continue  # A directory's files follow as entries of their own.
         suffix = PurePosixPath(name).suffix.lower()
-        if suffix not in _PROSE | _CODE:
-            if suffix in _UNEXAMINED_SCRIPTS or data.startswith(b"#!"):
-                if b"\0" in data:
-                    not_sent[name] = "binary"
-                else:
-                    try:
-                        text = data.decode("utf-8-sig")
-                    except UnicodeDecodeError:
-                        not_sent[name] = "not UTF-8 text"
-                    else:
-                        if text.strip():
-                            not_sent[name] = "unsupported script"
-            elif data.strip():
+        held = suffix in _PROSE | _CODE  # A kind of file the slices hold.
+        if not held and not (suffix in _UNEXAMINED_SCRIPTS or data.startswith(b"#!")):
+            if data.strip():
                 not_sent[name] = "uninspected non-text file"  # a PDF, an image, a document: not text a slice holds
             continue
-        if b"\0" in data:
-            not_sent[name] = "binary"
+        text, unreadable = _decoded(data)
+        if unreadable:
+            not_sent[name] = unreadable
             continue
-        try:
-            lines = data.decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n").split("\n")
-        except UnicodeDecodeError:
-            not_sent[name] = "not UTF-8 text"
+        if not held:  # A script of a kind no slice holds: told apart above, and none of it is sent.
+            if text.strip():
+                not_sent[name] = "unsupported script"
             continue
+        lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
         while lines and not lines[-1]:
             lines.pop()
         if not lines or not any(line.strip() for line in lines):

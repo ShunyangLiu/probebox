@@ -27,7 +27,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from probebox.contracts import Finding, FindingLocation, make_finding_id
 from probebox.skills import semantic_slicer as slicer
-from probebox.skills.dynamic_model import _ask
+from probebox.skills.dynamic_model import ask_completion
 from probebox.skills.sarif_export import THREATS, source_hash
 
 STAGE_TIMEOUT = 120.0
@@ -178,8 +178,8 @@ def _ask_stage(messages: list[dict[str, Any]], *, model: str, base_url: str, api
     """One completion from the endpoint, for ``timeout`` seconds. What this raises is on the endpoint
     or the network, and ends the audit: nothing asks again for it."""
     try:
-        answer = _ask(messages, model=model, base_url=base_url, api_key=api_key, timeout=timeout,
-                      max_tokens=OUTPUT_TOKENS, transport=transport)
+        answer = ask_completion(messages, model=model, base_url=base_url, api_key=api_key, timeout=timeout,
+                                max_tokens=OUTPUT_TOKENS, transport=transport)
     except (KeyError, IndexError, TypeError):
         # A response without the fields of a completion. The endpoint's own errors are ValueError already.
         raise ValueError("model endpoint returned an unusable response") from None
@@ -259,15 +259,15 @@ def _review(entries: Iterable[tuple[str, bytes | None]], report: dict[str, Any],
     nonce = os.urandom(16).hex()
     system = _SYSTEM % {"tag": slicer.element_name(nonce)}
     pointed = [(piece.index, clue_ids) for piece, (clue_ids, _) in zip(pieces, clues, strict=True) if clue_ids]
+    pointed_line = ("Static rules point into these slices (rule in slice): "
+                    + ", ".join(f"{rule} in {index}" for index, clue_ids in pointed for rule in clue_ids) + "."
+                    if pointed else "Static rules found nothing to point at.")
+    # Both passes read the same Skill behind the instruction that differs: it is put together once, before either.
+    rest = "\n\n".join((_RUBRIC, pointed_line + " A clue is a hint about the text, not a verdict.",
+                        _ANSWER, slicer.render(nonce, pieces)))
 
     def ask(instruction: str) -> list[dict[str, Any]]:
-        pointed_line = ("Static rules point into these slices (rule in slice): "
-                        + ", ".join(f"{rule} in {index}" for index, clue_ids in pointed for rule in clue_ids) + "."
-                        if pointed else "Static rules found nothing to point at.")
-        user = "\n\n".join((instruction, _RUBRIC,
-                            pointed_line + " A clue is a hint about the text, not a verdict.",
-                            _ANSWER, slicer.render(nonce, pieces)))
-        messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
+        messages = [{"role": "system", "content": system}, {"role": "user", "content": f"{instruction}\n\n{rest}"}]
         deadline = time.monotonic() + STAGE_TIMEOUT
         retried = False
         while True:

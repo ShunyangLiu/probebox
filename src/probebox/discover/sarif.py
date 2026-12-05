@@ -24,8 +24,17 @@ from urllib.parse import quote
 
 from probebox.discover import cross_asset, hooks, servers
 from probebox.discover.sources import shown_root
+from probebox.sarif import (
+    PROBEBOX_REPO_URL,
+    sarif_level,
+    sarif_log,
+    security_score,
+    tool_component,
+)
+from probebox.standards import OWASP_ASI_URL
 
-_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3}
+# The levels from the most to the least severe: the order the views list findings in, and count them by.
+SEVERITY_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3}
 _SAFE = "/-._~"
 # A base: the id a location names it by, what to call it, and the path the operator gave it where they
 # gave one. A root the report shows by a label was given none, and states no URI.
@@ -39,18 +48,22 @@ _ROOTS = {"$HOME": ("HOME", "the user's home directory", ""),
 _STATES = {"added": "new", "updated": "updated"}
 
 
-def _text(value: Any) -> str:
+def report_text(value: Any) -> str:
+    """Any value of a report as plain text, for a view that shows it as one: nothing as "", a list or
+    a mapping as its items joined by commas, and anything else as ``str`` writes it."""
     if value is None:
         return ""
     if isinstance(value, (list, tuple)):
-        return ", ".join(_text(item) for item in value)
+        return ", ".join(report_text(item) for item in value)
     if isinstance(value, dict):
-        return ", ".join(f"{key}: {_text(item)}" for key, item in sorted(value.items()))
+        return ", ".join(f"{key}: {report_text(item)}" for key, item in sorted(value.items()))
     return str(value)
 
 
-def _sorted(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    return sorted(items, key=lambda item: (_ORDER.get(item.get("severity"), 9), str(item.get("rule_id"))))
+def sorted_by_severity(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Findings as every view lists them: the most severe first, and by rule among equals."""
+    return sorted(items, key=lambda item: (
+        SEVERITY_ORDER.get(item.get("severity"), 9), str(item.get("rule_id"))))
 
 
 def _bases(report: dict[str, Any]) -> dict[str, _Base]:
@@ -113,18 +126,15 @@ def _artifact(label: str, bases: dict[str, _Base], used: set[str]) -> dict[str, 
 def _rule(rule_id: str, item: dict[str, Any]) -> dict[str, Any]:
     """What a rule says about itself, the same for every result of it: its title, what it means,
     and the level and security-severity of its most severe result."""
-    from probebox.sarif import PROBEBOX_REPO_URL, _sarif_level, _security_score
-    from probebox.standards import OWASP_ASI_URL
-
     fixed = {**servers.RULES, **hooks.RULES, **cross_asset.RULES}.get(rule_id)
     title, description, severity = fixed or (str(item.get("title") or rule_id), "", item.get("severity"))
     codes = [str(code).upper() for code in item.get("owasp_asi") or ()]
     return {
         "id": rule_id, "name": rule_id, "shortDescription": {"text": title},
         "helpUri": OWASP_ASI_URL if codes else PROBEBOX_REPO_URL,
-        "defaultConfiguration": {"level": _sarif_level(severity)},
+        "defaultConfiguration": {"level": sarif_level(severity)},
         "properties": {"tags": ["security", "ai-agent", *(f"external/owasp-asi/{code}" for code in codes), *codes],
-                       "security-severity": _security_score(severity)},
+                       "security-severity": security_score(severity)},
         **({"help": {"text": description}} if description else {}),
     }
 
@@ -137,20 +147,19 @@ def _location(item: dict[str, Any], bases: dict[str, _Base], used: set[str]) -> 
     else:
         # A configuration file: the position within it is by index, not by line.
         return {"physicalLocation": physical, "logicalLocations": [
-            {"fullyQualifiedName": _text((item.get("metadata") or {}).get("pointer")) or "file", "kind": "resource"}]}
+            {"fullyQualifiedName": report_text((item.get("metadata") or {}).get("pointer")) or "file", "kind": "resource"}]}
     return {"physicalLocation": physical}
 
 
 def _result(item: dict[str, Any], bases: dict[str, _Base], used: set[str], rules: dict[str, dict[str, Any]],
             state: str | None) -> dict[str, Any]:
-    from probebox.sarif import _sarif_level
-
     rule_id = str(item.get("rule_id"))
-    rules.setdefault(rule_id, _rule(rule_id, item))
+    if rule_id not in rules:
+        rules[rule_id] = _rule(rule_id, item)
     metadata = item.get("metadata") or {}
     result: dict[str, Any] = {
-        "ruleId": rule_id, "level": _sarif_level(item.get("severity")),
-        "message": {"text": _text(item.get("summary"))},
+        "ruleId": rule_id, "level": sarif_level(item.get("severity")),
+        "message": {"text": report_text(item.get("summary"))},
         "partialFingerprints": {"probebox/v1": str(item.get("finding_id"))},
         "locations": [_location(item, bases, used)],
         "properties": {"source": item.get("source"), "evidence_level": item.get("evidence_level"),
@@ -162,7 +171,7 @@ def _result(item: dict[str, Any], bases: dict[str, _Base], used: set[str], rules
         # kind "external": suppressed by what the operator asked for, not by a mark in a scanned file.
         # What the entry of a suppress file calls itself is its own name, not a GUID.
         accepted: dict[str, Any] = {"kind": "external", "status": "accepted",
-                                    "justification": _text(suppression.get("reason")) or "Suppressed"}
+                                    "justification": report_text(suppression.get("reason")) or "Suppressed"}
         if suppression.get("id"):
             accepted["properties"] = {"id": str(suppression["id"])}
         result["suppressions"] = [accepted]
@@ -183,14 +192,11 @@ def discover_sarif(report: dict[str, Any]) -> dict[str, Any]:
     """A discovery report as a SARIF 2.1.0 log: one result per finding this run produced, a
     suppressed one included, and one per finding the baseline held and this run did not. The run's
     properties say how many findings were produced in all, which a gate goes by."""
-    from probebox import __version__
-    from probebox.sarif import PROBEBOX_REPO_URL, SARIF_SCHEMA_URL, SARIF_VERSION
-
     bases = _bases(report)
     used: set[str] = set()
     rules: dict[str, dict[str, Any]] = {}
-    findings = _sorted(report.get("findings") or [])
-    produced = findings + _sorted(report.get("suppressed") or [])
+    findings = sorted_by_severity(report.get("findings") or [])
+    produced = findings + sorted_by_severity(report.get("suppressed") or [])
     drift = report.get("drift") if isinstance(report.get("drift"), dict) else None
     compared = (drift or {}).get("findings") or {}
     # With a baseline, every result carries its state, a suppressed finding's among them: SARIF has
@@ -207,35 +213,31 @@ def discover_sarif(report: dict[str, Any]) -> dict[str, Any]:
     counts = Counter(item.get("severity") for item in findings)
     coverage = report.get("coverage") or {}
     incomplete = bool(coverage.get("incomplete", False))
-    return {
-        "$schema": SARIF_SCHEMA_URL, "version": SARIF_VERSION,
-        "runs": [{
-            # Trailing slash gives the category GitHub Code Scanning shows for these results.
-            "automationDetails": {"id": "probebox/discover/"},
-            "tool": {"driver": {"name": "ProbeBox", "version": __version__, "informationUri": PROBEBOX_REPO_URL,
-                                "rules": [rules[rule_id] for rule_id in sorted(rules)]}},
-            # The audit ran, and said so itself when a limit left part of the input unexamined: a run
-            # that did not finish is a warning about the run, not a tool that failed to execute.
-            "invocations": [{
-                "executionSuccessful": True,
-                **({"startTimeUtc": str(report["generated_at"]).replace("+00:00", "Z")}
-                   if report.get("generated_at") else {}),
-                **({"toolExecutionNotifications": [{
-                    "level": "warning",
-                    "message": {"text": "The audit did not finish within its limits. What was left out was not "
-                                         "examined, and may have held a finding; see coverage in the properties."},
-                    "properties": {"incomplete": True}}]} if incomplete else {}),
-            }],
-            **({"originalUriBaseIds": original} if original else {}),
-            "results": results,
-            "properties": {
-                "report_type": report.get("report_type"), "scope": report.get("scope"),
-                "summary": report.get("summary"),
-                "resultsBySeverity": {level: counts.get(level, 0) for level in _ORDER},
-                "findingsBySeverity": {level: every.get(level, 0) for level in _ORDER},
-                "suppressedFindings": len(report.get("suppressed") or ()),
-                "coverage": coverage, "limitations": list(report.get("limitations") or ()),
-                **({"drift": drift} if drift is not None else {}),
-            },
+    return sarif_log([{
+        # Trailing slash gives the category GitHub Code Scanning shows for these results.
+        "automationDetails": {"id": "probebox/discover/"},
+        "tool": tool_component([rules[rule_id] for rule_id in sorted(rules)]),
+        # The audit ran, and said so itself when a limit left part of the input unexamined: a run
+        # that did not finish is a warning about the run, not a tool that failed to execute.
+        "invocations": [{
+            "executionSuccessful": True,
+            **({"startTimeUtc": str(report["generated_at"]).replace("+00:00", "Z")}
+               if report.get("generated_at") else {}),
+            **({"toolExecutionNotifications": [{
+                "level": "warning",
+                "message": {"text": "The audit did not finish within its limits. What was left out was not "
+                                     "examined, and may have held a finding; see coverage in the properties."},
+                "properties": {"incomplete": True}}]} if incomplete else {}),
         }],
-    }
+        **({"originalUriBaseIds": original} if original else {}),
+        "results": results,
+        "properties": {
+            "report_type": report.get("report_type"), "scope": report.get("scope"),
+            "summary": report.get("summary"),
+            "resultsBySeverity": {level: counts.get(level, 0) for level in SEVERITY_ORDER},
+            "findingsBySeverity": {level: every.get(level, 0) for level in SEVERITY_ORDER},
+            "suppressedFindings": len(report.get("suppressed") or ()),
+            "coverage": coverage, "limitations": list(report.get("limitations") or ()),
+            **({"drift": drift} if drift is not None else {}),
+        },
+    }])

@@ -62,7 +62,7 @@ def _worker_command() -> list[str]:
     return [sys.executable, "-I", "-c", _BOOTSTRAP, str(worker), *active_paths]
 
 
-def _ask(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None, *, model: str,
+def ask_completion(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None, *, model: str,
          base_url: str, api_key: str, timeout: float, max_tokens: int = MAX_MODEL_TOKENS,
          transport: httpx2.BaseTransport | None = None) -> dict[str, Any]:
     """One completion: the endpoint's message, why it stopped writing, and the usage it reported.
@@ -134,6 +134,6 @@ def _chat(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = N
           base_url: str, api_key: str, timeout: float,
           transport: httpx2.BaseTransport | None = None) -> dict[str, Any]:
     """The message the dynamic audit hands back to the agent, with why the model stopped writing."""
-    answer = _ask(messages, tools, model=model, base_url=base_url, api_key=api_key, timeout=timeout,
-                  transport=transport)
+    answer = ask_completion(messages, tools, model=model, base_url=base_url, api_key=api_key, timeout=timeout,
+                            transport=transport)
     return {**answer["message"], "_finish_reason": answer["finish_reason"]}

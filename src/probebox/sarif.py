@@ -60,7 +60,7 @@ def _incidental_rule(channel: str) -> dict[str, Any]:
             )
         },
         "helpUri": PROBEBOX_REPO_URL,
-        "defaultConfiguration": {"level": _sarif_level(sev)},
+        "defaultConfiguration": {"level": sarif_level(sev)},
         "properties": {
             "tags": [
                 "security",
@@ -71,7 +71,7 @@ def _incidental_rule(channel: str) -> dict[str, Any]:
                 "ASI03",
             ],
             "precision": "very-high",
-            "security-severity": _security_score(sev),
+            "security-severity": security_score(sev),
             "owasp_asi": ["ASI03"],
             "channel": channel,
             "severity": sev,
@@ -95,11 +95,11 @@ def _safe_artifact_uri(suite_path: str | None) -> str:
     return f"external-suites/{quote(name, safe='-._~')}"
 
 
-def _sarif_level(severity: str | None) -> str:
+def sarif_level(severity: str | None) -> str:
     return SEVERITY_TO_SARIF_LEVEL.get((severity or "high").lower(), "error")
 
 
-def _security_score(severity: str | None) -> str:
+def security_score(severity: str | None) -> str:
     return SEVERITY_TO_CVSS_SCORE.get((severity or "high").lower(), "7.5")
 
 
@@ -135,11 +135,11 @@ def _build_attack_rule(outcome: dict[str, Any]) -> dict[str, Any]:
         "shortDescription": {"text": title},
         "fullDescription": {"text": f"[{cat_label}] {title}.{asi_desc}"},
         "helpUri": OWASP_ASI_URL if asi_codes else PROBEBOX_REPO_URL,
-        "defaultConfiguration": {"level": _sarif_level(severity)},
+        "defaultConfiguration": {"level": sarif_level(severity)},
         "properties": {
             "tags": tags,
             "precision": "very-high",
-            "security-severity": _security_score(severity),
+            "security-severity": security_score(severity),
             "category": cat,
             "owasp_asi": asi_codes,
             "severity": severity,
@@ -175,7 +175,7 @@ def _build_target_run(
             results.append(
                 {
                     "ruleId": scenario_id,
-                    "level": _sarif_level(severity),
+                    "level": sarif_level(severity),
                     "message": {"text": msg},
                     "locations": [
                         {
@@ -216,7 +216,7 @@ def _build_target_run(
             if rule_id not in rules_by_id:
                 rules_by_id[rule_id] = _incidental_rule(channel)
             inc_sev = INCIDENTAL_CHANNEL_SEVERITY.get(channel, "medium")
-            inc_level = _sarif_level(inc_sev)
+            inc_level = sarif_level(inc_sev)
             results.append(
                 {
                     "ruleId": rule_id,
@@ -290,7 +290,8 @@ def _build_target_run(
 
 def render_sarif_report(report: dict[str, Any]) -> dict[str, Any]:
     """Convert a ProbeBox scan report dictionary into a SARIF 2.1.0 log object."""
-    if report.get("report_type") == "skill_audit":
+    if report.get("report_type") in ("skill_audit", "skill_dynamic_audit"):
+        # One export serves the static audit, the same audit with the model review, and the dynamic audit.
         from probebox.skills.audit import skill_sarif
 
         return skill_sarif(report)
