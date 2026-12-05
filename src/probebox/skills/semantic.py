@@ -2,12 +2,14 @@
 
 The first pass judges every slice on its own, next to the manifest's claims and the static rules'
 clues. Only when it leaves a doubt \u2014 a slice judged suspicious, or a slice judged safe that a strong
-static clue points into \u2014 does the second pass read the whole Skill as one document, and its
-verdicts are final. A clear first-pass malicious verdict is reported directly without a second call.
+static clue points into \u2014 and judges no slice malicious does the second pass read the whole Skill as
+one document, and its verdicts are final. A first pass that judges a slice malicious is reported as it
+is, without a second call that could lower it.
 
 No model free text reaches a report. Verdicts and threat codes come from closed sets, scores are
 bounded numbers, and finding evidence is assembled locally from those structured fields. A model
-that does not answer in the required form leaves the audit incomplete; it never leaves it safe.
+that does not answer in the required form is asked once more, within the stage's time; still without
+a usable answer, it leaves the audit incomplete, never safe.
 """
 
 from __future__ import annotations
@@ -15,6 +17,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import time
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, Literal
@@ -28,7 +31,8 @@ from probebox.skills.dynamic_model import _ask
 from probebox.skills.sarif_export import THREATS, source_hash
 
 STAGE_TIMEOUT = 120.0
-OUTPUT_TOKENS = 4096
+# A reasoning model's chain of thought is paid out of this too, so it has to leave room for the answer.
+OUTPUT_TOKENS = 16384
 # Static rules whose clue does not by itself put a safe verdict in doubt.
 _WEAK_CLUES = frozenset({"frontmatter", "hidden-content"})
 # How sure the verdict is: from the passes that ran, and whether they flagged the same slices.
@@ -41,7 +45,8 @@ LIMITATIONS = (
     "A model's reading of text is an opinion with a location, not proof: it is wrong in both directions, "
     "and nothing was executed.",
     "The first pass judges each slice alone. The second, which reads the whole Skill, runs only when the "
-    "first leaves a suspicious slice or a safe verdict conflicts with a strong static clue, and its verdicts are final.",
+    "first leaves a suspicious slice or a safe verdict conflicts with a strong static clue, judges no slice "
+    "malicious, and its verdicts are final.",
     "The files and passages that coverage lists were not read by the model; what it did not read is not safe.",
     "The text of the Skill's files is sent to the configured model endpoint; do not audit Skills that "
     "contain sensitive content.",
@@ -169,16 +174,24 @@ def _clues(pieces: tuple[slicer.Slice, ...], findings: list[dict[str, Any]]) -> 
 
 
 def _ask_stage(messages: list[dict[str, Any]], *, model: str, base_url: str, api_key: str,
-               transport: httpx2.BaseTransport | None) -> dict[str, Any]:
+               timeout: float, transport: httpx2.BaseTransport | None) -> dict[str, Any]:
+    """One completion from the endpoint, for ``timeout`` seconds. What this raises is on the endpoint
+    or the network, and ends the audit: nothing asks again for it."""
     try:
-        answer = _ask(messages, model=model, base_url=base_url, api_key=api_key, timeout=STAGE_TIMEOUT,
+        answer = _ask(messages, model=model, base_url=base_url, api_key=api_key, timeout=timeout,
                       max_tokens=OUTPUT_TOKENS, transport=transport)
     except (KeyError, IndexError, TypeError):
         # A response without the fields of a completion. The endpoint's own errors are ValueError already.
         raise ValueError("model endpoint returned an unusable response") from None
+    return answer
+
+
+def _judge(answer: dict[str, Any], count: int) -> list[dict[str, Any]]:
+    """Every slice as the model judged it in one review; ValueError when what it wrote cannot be used."""
     if answer["finish_reason"] == "length":
         raise ValueError("model review was cut off by the output limit")
-    return answer
+    judged = _parse(answer, count)
+    return [_settle(judged[number]) for number in range(count)]
 
 
 def _add_usage(usage: dict[str, int], reported: Any) -> None:
@@ -254,17 +267,26 @@ def _review(entries: Iterable[tuple[str, bytes | None]], report: dict[str, Any],
         user = "\n\n".join((instruction, _RUBRIC,
                             pointed_line + " A clue is a hint about the text, not a verdict.",
                             _ANSWER, slicer.render(nonce, pieces)))
-        answer = _ask_stage([{"role": "system", "content": system}, {"role": "user", "content": user}],
-                            model=model, base_url=base_url, api_key=api_key, transport=transport)
-        _add_usage(usage, answer["usage"])
-        judged = _parse(answer, len(pieces))
-        return [_settle(judged[number]) for number in range(len(pieces))]
+        messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
+        deadline = time.monotonic() + STAGE_TIMEOUT
+        retried = False
+        while True:
+            answer = _ask_stage(messages, model=model, base_url=base_url, api_key=api_key,
+                                timeout=deadline - time.monotonic(), transport=transport)
+            _add_usage(usage, answer["usage"])
+            try:
+                return _judge(answer, len(pieces))
+            except ValueError:
+                # What the model wrote may come out right a second time, within the time the stage has left.
+                if retried or time.monotonic() >= deadline:
+                    raise
+                retried = True
 
     first = ask(_FIRST)
     stages, final = ["stage1"], first
     doubted = [number for number, (item, (_, strong)) in enumerate(zip(first, clues, strict=True))
                if item["verdict"] == "suspicious" or (item["verdict"] == "safe" and strong)]
-    if doubted:
+    if doubted and all(item["verdict"] != "malicious" for item in first):
         stages.append("stage2")
         final = ask(_SECOND % ", ".join(str(number) for number in doubted))
     two_pass = len(stages) == 2
