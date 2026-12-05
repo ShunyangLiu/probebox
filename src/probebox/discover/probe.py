@@ -5,7 +5,8 @@ transport, origin and path as they resolve at the time, and the variables whose 
 with the request. Only HTTP is used; a stdio server is never started, because starting one runs
 whatever its command is. The server is asked to list its tools and nothing else; no tool is
 called. Descriptions are not recorded, being untrusted text that would otherwise travel inside
-the report; names and the shape of schemas are.
+the report; names and the shape of schemas are. A caller may still compare them in memory
+(see ``_description_sink``); the probe's own result says only how long each one is.
 
 What the server sends back is taken only within limits that are enforced where the bytes arrive,
 before anything is decoded or parsed: no redirect is followed, not even one to the same origin,
@@ -17,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import logging
 import re
 import threading
@@ -45,7 +47,12 @@ MAX_TOOLS = 200
 MAX_PAGES = 10
 MAX_PROPERTY_NAMES = 40
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+MAX_DESCRIPTION_CHARS = 8192
 CAPABILITIES = ("file_read", "file_write", "network", "command")
+# Set by a caller that compares what tools say about each other while the probe runs. The result
+# the probe returns never holds a description: only its length is kept there.
+_description_sink: contextvars.ContextVar[dict[str, str] | None] = contextvars.ContextVar(
+    "tool_descriptions", default=None)
 REDIRECTS = frozenset({301, 302, 303, 307, 308})
 # The loggers of the client library and of everything it uses. Their records carry endpoints,
 # response headers, bodies and exception messages, and are dropped for as long as a probe runs.
@@ -330,6 +337,8 @@ async def _tools(read: Any, write: Any, deadline: float, budget: _Budget) -> dic
                     truncated = budget.exhausted = True
                     break
                 tools.append(_describe_tool(tool))
+                if (sink := _description_sink.get()) is not None and isinstance(tool.description, str):
+                    sink[sanitize.variable_name(tool.name)] = tool.description[:MAX_DESCRIPTION_CHARS]
                 for capability in tool_capabilities(tool.name):
                     basis.setdefault(capability, f"tool-name: {sanitize.variable_name(tool.name)}")
             pages += 1

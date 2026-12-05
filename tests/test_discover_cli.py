@@ -78,9 +78,11 @@ def test_discover_prints_pure_json_and_writes_every_export(tmp_path, world):
     assert levels["credential-location-with-reader-and-egress"] == "error"
     assert levels["discover/project-scoped-server"] == "note"
     reader = next(item for item in run["results"] if item["ruleId"] == "credential-location-with-file-reader")
-    # A SARIF location is a URI, so the label arrives percent-encoded.
-    assert unquote(reader["locations"][0]["physicalLocation"]["artifactLocation"]["uri"]) == (
-        "$HOME/.claude/skills/deploy-helper/SKILL.md")
+    # SARIF 2.1.0 resolves $HOME/... through originalUriBaseIds rather than literal "$HOME" in uri. The
+    # base states no URI, so the home directory's path is not revealed; the working directory has no base.
+    art = reader["locations"][0]["physicalLocation"]["artifactLocation"]
+    assert art["uriBaseId"] == "HOME" and unquote(art["uri"]) == ".claude/skills/deploy-helper/SKILL.md"
+    assert run["originalUriBaseIds"] == {"HOME": {"description": {"text": "the user's home directory"}}}
     config = next(item for item in run["results"] if item["ruleId"] == "discover/unpinned-server-code")
     assert config["locations"][0]["logicalLocations"] == [{"fullyQualifiedName": "mcpServers[0]", "kind": "resource"}]
     # A rule describes itself the same way whichever of its results is met first.
@@ -130,7 +132,7 @@ def test_markdown_and_html_show_a_name_as_text_however_it_is_spelled(tmp_path, m
     shown = render._md_span("[x](http://evil.example) ![y](z) `code` *em* |a| <script>&~")
     for markup in ("[x]", "![", "<script", "*em*", "<", "|a|"):
         assert markup not in shown
-    assert "\\[x\\](http://evil.example)" in shown and "\\`code\\`" in shown
+    assert "\\[x\\](http&#58;//evil.example)" in shown and "\\`code\\`" in shown
     assert render._md("a\u202eb\x00c") == "abc"
 
 @pytest.mark.parametrize(("arguments", "message"), [

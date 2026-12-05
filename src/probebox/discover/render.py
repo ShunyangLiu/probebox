@@ -1,28 +1,36 @@
-"""Markdown, HTML and SARIF views of a discovery report.
+"""Markdown and HTML views of a discovery report.
 
 Every value in a report is already sanitized, and every view escapes it again on the way out:
 the same text may end up in a terminal, in a browser and in a code scanner, and none of those
-should ever receive markup from a configuration file.
+should ever receive markup from a configuration file. Markdown is also kept from making a link of
+text on its own: an address in a suppression reason, in what a hook runs or in a drift entry stays
+text, and nothing in a rendered report leads anywhere.
+
+The SARIF view lives in ``probebox.discover.sarif`` and is re-exported here as ``discover_sarif``,
+where the generic SARIF exporter of the package looks for it.
 """
 
 from __future__ import annotations
 
 import html
 import re
-from collections import Counter
 from typing import Any
-from urllib.parse import quote
 
-from probebox.discover import cross_asset, servers
+from probebox.discover.sarif import discover_sarif as discover_sarif
 
-_SARIF_SCHEMA = "https://json.schemastore.org/sarif-2.1.0.json"
-_LEVELS = {"critical": "error", "high": "error", "medium": "warning", "low": "note"}
 _ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3}
+_DRIFT_SECTIONS = (("servers", "MCP servers"), ("assets", "Skills and rule files"), ("hooks", "Hooks"),
+                   ("findings", "Findings"))
 # What Markdown gives a meaning to, inside text as well as at the start of a line.
 _MARKDOWN = re.compile(r"[`*_\[\]!|<>&\\~]")
 # Invisible and directional characters, and every control character: none has a place in a report.
-_FORMAT = re.compile("[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]")
+_FORMAT = re.compile("[​-‏‪-‮⁠-⁯﻿]")
 _CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
+# What GitHub-flavoured Markdown turns into a link without being asked to, wherever it is written: an
+# address with a scheme, one that starts with www., and one of mail. Written with an entity in place of
+# one character, each reads the same and is no longer a link.
+_AUTOLINK = re.compile(r"(?<![\w+.@-])[A-Za-z][A-Za-z0-9+.-]*://|(?<![\w.])www\.|(?<=\w)@(?=\w)")
+_ENTITY = str.maketrans({":": "&#58;", ".": "&#46;", "@": "&#64;"})
 
 
 def _text(value: Any) -> str:
@@ -40,7 +48,8 @@ def _md_span(value: Any) -> str:
     escaped, control and invisible characters are removed, and newlines are collapsed so untrusted
     text cannot break out of a list item or heading."""
     text = re.sub(r"[\r\n]+", " ", _CONTROL.sub("", _FORMAT.sub("", _text(value))))
-    return _MARKDOWN.sub(lambda match: "\\" + match.group(0), html.escape(text, quote=False)) or "—"
+    escaped = _MARKDOWN.sub(lambda match: "\\" + match.group(0), html.escape(text, quote=False))
+    return _AUTOLINK.sub(lambda match: match.group(0).translate(_ENTITY), escaped) or "—"
 
 
 def _md(value: Any) -> str:
@@ -60,8 +69,51 @@ def _shared_placements(asset: dict[str, Any]) -> str:
     )
 
 
+def _clients(server: dict[str, Any]) -> list[str]:
+    """The client a server is configured for, and any other that reads the same file."""
+    return list(dict.fromkeys([str(server.get("client")), *map(str, server.get("shared_clients") or ())]))
+
+
+def _runs(hook: dict[str, Any]) -> str:
+    """What a hook runs, as its sanitized description states it: a program, or where a request goes."""
+    launch, url = hook.get("launch") or {}, hook.get("url") or {}
+    if launch:
+        return str(launch.get("program") or "—") + (" (shell)" if launch.get("shell") else "")
+    if url:
+        port = f":{url['port']}" if url.get("port") else ""
+        return "-> " + (f"{url.get('scheme')}://{url.get('host')}{port}" if url.get("host") else "<destination not shown>")
+    return "—"
+
+
 def _sorted_findings(report: dict[str, Any]) -> list[dict[str, Any]]:
     return sorted(report.get("findings") or [], key=lambda item: (_ORDER.get(item.get("severity"), 9), item["rule_id"]))
+
+
+def _sorted_suppressed(report: dict[str, Any]) -> list[dict[str, Any]]:
+    return sorted(_rows(report, "suppressed"), key=lambda item: (_ORDER.get(item.get("severity"), 9),
+                                                                  str(item.get("rule_id"))))
+
+
+def _drift(report: dict[str, Any]) -> list[tuple[str, str]]:
+    """What differs from the baseline, section by section: how many of each kind of change, and the
+    first few names."""
+    drift = report.get("drift")
+    if not isinstance(drift, dict):
+        return []
+    lines = [("Compared with", f"the baseline generated {_text(drift.get('baseline_generated_at') or '—')}: "
+                               f"{drift.get('total_changes', 0)} change(s)")]
+    for key, label in _DRIFT_SECTIONS:
+        section = drift.get(key) or {}
+        parts = []
+        for change in ("added", "removed", "changed", "updated"):
+            if not isinstance(section.get(change), list):
+                continue
+            items, count = section[change], len(section[change]) + section.get(f"{change}_omitted", 0)
+            names = [item if isinstance(item, str) else str(item.get("id") or item.get("finding_id")) for item in items[:5]]
+            parts.append(f"{count} {change}" + (f": {', '.join(names)}{', ...' if count > len(names) else ''}"
+                                                if count else ""))
+        lines.append((label, "; ".join(parts)))
+    return lines
 
 
 def _headings(report: dict[str, Any]) -> list[tuple[str, str]]:
@@ -70,17 +122,30 @@ def _headings(report: dict[str, Any]) -> list[tuple[str, str]]:
     generated = report.get("generated_by") or {}
     platform = report.get("platform") or {}
     scope = report.get("scope") or {}
+    findings = (f"{summary.get('findings', 0)}: "
+                + ", ".join(f"{level} {by_severity.get(level, 0)}" for level in ("critical", "high", "medium", "low")))
+    if summary.get("suppressed_findings"):
+        findings += f"; {summary['suppressed_findings']} suppressed"
     return [
         ("Generated", f"{_text(report.get('generated_at'))} by ProbeBox {_text(generated.get('version'))} "
                       f"on {_text(platform.get('system'))} {_text(platform.get('release'))}"),
         ("Scope", f"roots: {_text(scope.get('roots'))}; clients: {_text(scope.get('clients'))}; "
-                  f"--no-home: {'yes' if scope.get('no_home') else 'no'}; --probe-tools: "
+                  f"--no-home: {'yes' if scope.get('no_home') else 'no'}; "
+                  f"--no-system: {'yes' if scope.get('no_system') else 'no'}; "
+                  f"--no-extensions: {'yes' if scope.get('no_extensions') else 'no'}; --probe-tools: "
                   f"{_text(scope.get('probe_tools')) or 'not used'}"),
-        ("Assets", f"MCP servers {summary.get('mcp_servers', 0)}, Skills {summary.get('skills', 0)}, "
-                   f"rule files {summary.get('rule_files', 0)}"),
-        ("Findings", f"{summary.get('findings', 0)}: "
-                     + ", ".join(f"{level} {by_severity.get(level, 0)}" for level in ("critical", "high", "medium", "low"))),
+        ("Assets", f"MCP servers {summary.get('mcp_servers', 0)}, hooks {summary.get('hooks', 0)}, "
+                   f"Skills {summary.get('skills', 0)}, rule files {summary.get('rule_files', 0)}"),
+        ("Findings", findings),
     ]
+
+
+def _hook_table(report: dict[str, Any]) -> list[list[Any]]:
+    return [[hook.get("id"), _clients(hook), hook.get("scope"), hook.get("event"), hook.get("matcher"),
+             hook.get("type"), _runs(hook), hook.get("rules"), hook.get("source")] for hook in _rows(report, "hooks")]
+
+
+_HOOK_HEADINGS = ["Hook", "Client", "Scope", "Event", "Matcher", "Type", "Runs", "Rules", "Source"]
 
 
 def render_markdown(report: dict[str, Any]) -> str:
@@ -97,7 +162,7 @@ def render_markdown(report: dict[str, Any]) -> str:
         probed = (server.get("probed") or {}).get("status") or (
             f"listed {len(server['tools'])} tools" if server.get("tools") else "not probed")
         out.append("| {name} | {client} | {scope} | {transport} | {caps} | {basis} | {probed} |".format(
-            name=_md(server.get("id")), client=_md(server.get("client")), scope=_md(server.get("scope")),
+            name=_md(server.get("id")), client=_md(_clients(server)), scope=_md(server.get("scope")),
             transport=_md(server.get("transport")), caps=_md(server.get("capabilities")),
             basis=_md(server.get("basis_kind")), probed=_md(probed)))
     if not _rows(report, "mcp_servers"):
@@ -118,9 +183,12 @@ def render_markdown(report: dict[str, Any]) -> str:
     if not _rows(report, "instruction_assets"):
         out.append("| — | — | — | — | none found | — | — | — | — |")
 
+    if hooks := _hook_table(report):
+        out += ["", "## Hooks", "", "| " + " | ".join(_HOOK_HEADINGS) + " |", "|" + "---|" * len(_HOOK_HEADINGS)]
+        out += ["| " + " | ".join(_md(cell) for cell in row) + " |" for row in hooks]
+
     out += ["", "## Findings", ""]
-    if not report.get("findings"):
-        out.append("None.")
+    out += ["None."] if not report.get("findings") else []
     for item in _sorted_findings(report):
         location = item.get("location") or {}
         where = location.get("path") or _text(item.get("metadata", {}).get("server")) or "—"
@@ -131,6 +199,18 @@ def render_markdown(report: dict[str, Any]) -> str:
                    f"{_md_span(item.get('summary'))}")
         for line in item.get("evidence") or []:
             out.append(f"  - {_md_span(line)}")
+
+    if suppressed := _sorted_suppressed(report):
+        out += ["", "## Suppressed findings", ""]
+        for item in suppressed:
+            why = (item.get("suppression") or {}).get("reason") or "Suppressed"
+            where = (item.get("location") or {}).get("path") or "—"
+            out.append(f"- **[{_md_span(item.get('severity')).upper()}] {_md_span(item.get('rule_id'))}** "
+                       f"({_md_span(where)}): {_md_span(item.get('summary'))} *(suppressed: {_md_span(why)})*")
+
+    if drift := _drift(report):
+        out += ["", "## Baseline drift", ""]
+        out += [f"- **{label}**: {_md_span(value)}" for label, value in drift]
 
     coverage = report.get("coverage") or {}
     out += ["", "## Coverage", ""]
@@ -180,7 +260,7 @@ def render_html(report: dict[str, Any]) -> str:
     servers = _rows(report, "mcp_servers")
     parts.append(_table(
         ["Server", "Client", "Scope", "Transport", "Capabilities", "Basis", "Probed"],
-        [[_cell(server.get("id"), True), _cell(server.get("client")), _cell(server.get("scope")),
+        [[_cell(server.get("id"), True), _cell(_clients(server)), _cell(server.get("scope")),
           _cell(server.get("transport")), _cell(server.get("capabilities")), _cell(server.get("basis_kind")),
           _cell((server.get("probed") or {}).get("status") or
                 ("listed tools" if server.get("tools") else "not probed"))] for server in servers]
@@ -198,6 +278,11 @@ def render_html(report: dict[str, Any]) -> str:
          for asset in _rows(report, "instruction_assets")]
         or [[_cell("none found"), "", "", "", "", "", "", "", ""]]))
 
+    if hooks := _hook_table(report):
+        parts.append("<h2>Hooks</h2>")
+        parts.append(_table(_HOOK_HEADINGS, [[_cell(cell, index in (0, 8)) for index, cell in enumerate(row)]
+                                              for row in hooks]))
+
     parts.append("<h2>Findings</h2>")
     rows = []
     for item in _sorted_findings(report):
@@ -211,6 +296,20 @@ def render_html(report: dict[str, Any]) -> str:
                      + "".join(f"<div class='meta'>{html.escape(_text(line))}</div>" for line in item.get("evidence") or []),
                      _cell(item.get("rule_id"), True), _cell(item.get("source")), _cell(where, True)])
     parts.append(_table(["Severity", "Finding", "Rule", "Source", "Where"], rows or [[_cell("none"), "", "", "", ""]]))
+
+    if suppressed := _sorted_suppressed(report):
+        parts.append("<h2>Suppressed findings</h2>")
+        parts.append(_table(
+            ["Severity", "Rule", "Finding", "Where", "Suppressed by"],
+            [[_severity_badge(item.get("severity")), _cell(item.get("rule_id"), True),
+              html.escape(_text(item.get("summary"))), _cell((item.get("location") or {}).get("path"), True),
+              html.escape(_text((item.get("suppression") or {}).get("reason") or "Suppressed"))]
+             for item in suppressed]))
+
+    if drift := _drift(report):
+        parts.append("<h2>Baseline drift</h2>")
+        parts.append('<div class="meta">' + " | ".join(
+            f"{html.escape(label)}: {html.escape(value)}" for label, value in drift) + "</div>")
 
     coverage = report.get("coverage") or {}
     parts.append("<h2>Coverage</h2>")
@@ -235,76 +334,3 @@ def render_html(report: dict[str, Any]) -> str:
     parts.append("<h2>Limitations</h2><ul>" + "".join(
         f"<li>{html.escape(_text(line))}</li>" for line in report.get("limitations") or []) + "</ul>")
     return "\n".join(parts)
-
-
-def _rule_metadata(rule_id: str, item: dict[str, Any]) -> dict[str, Any]:
-    """What a rule says about itself: the same for every result of the rule, whichever result is
-    met first. Rules whose description is fixed take it from there; the others have one title."""
-    from probebox.sarif import _security_score
-
-    fixed = {**servers.RULES, **cross_asset.RULES}.get(rule_id)
-    if fixed is not None:
-        title, description, severity = fixed
-    else:
-        title, description, severity = str(item.get("title")), "", item.get("severity")
-    return {
-        "id": rule_id, "name": rule_id, "shortDescription": {"text": title},
-        "properties": {"security-severity": _security_score(severity)},
-        **({"help": {"text": description}} if description else {}),
-    }
-
-
-def discover_sarif(report: dict[str, Any]) -> dict[str, Any]:
-    """A discovery report as a SARIF 2.1.0 log with one result per finding it holds. The run's
-    properties say how many were produced in all, which a gate goes by."""
-    # Imported here: the SARIF module calls into this one for discovery reports.
-    from probebox import __version__
-    from probebox.sarif import (
-        PROBEBOX_REPO_URL,
-        SARIF_SCHEMA_URL,
-        SARIF_VERSION,
-        _sarif_level,
-    )
-
-    results: list[dict[str, Any]] = []
-    rules: dict[str, dict[str, Any]] = {}
-    for item in _sorted_findings(report):
-        location = item.get("location") or {}
-        metadata = item.get("metadata") or {}
-        if location.get("kind") == "file":
-            uri, region, logical = quote(str(location.get("path") or ""), safe="/"), location, None
-        else:
-            # A configuration file: the position within it is by index, not by line.
-            uri = quote(str(location.get("path") or ""), safe="/$")
-            region, logical = {}, {"fullyQualifiedName": _text(metadata.get("pointer")) or "file", "kind": "resource"}
-        physical: dict[str, Any] = {"artifactLocation": {"uri": uri}}
-        if region.get("start_line"):
-            physical["region"] = {"startLine": region["start_line"], "endLine": region.get("end_line")}
-        place: dict[str, Any] = {"physicalLocation": physical}
-        if logical:
-            place["logicalLocations"] = [logical]
-        rule_id = str(item["rule_id"])
-        rules.setdefault(rule_id, _rule_metadata(rule_id, item))
-        results.append({
-            "ruleId": rule_id, "level": _sarif_level(item.get("severity")),
-            "message": {"text": _text(item.get("summary"))},
-            "partialFingerprints": {"probebox/v1": str(item.get("finding_id"))},
-            "locations": [place],
-            "properties": {"source": item.get("source"), "evidence_level": item.get("evidence_level"),
-                           "evidence": list(item.get("evidence") or []), "detail": metadata},
-        })
-    counts = Counter(item.get("severity") for item in report.get("findings") or [])
-    every = (report.get("summary") or {}).get("findings_by_severity") or {}
-    return {
-        "$schema": SARIF_SCHEMA_URL, "version": SARIF_VERSION,
-        "runs": [{
-            "tool": {"driver": {"name": "ProbeBox", "version": __version__, "informationUri": PROBEBOX_REPO_URL,
-                                "rules": [rules[rule_id] for rule_id in sorted(rules)]}},
-            "results": results,
-            "properties": {"report_type": report.get("report_type"), "scope": report.get("scope"),
-                           "summary": report.get("summary"),
-                           "resultsBySeverity": {level: counts.get(level, 0) for level in _ORDER},
-                           "findingsBySeverity": {level: every.get(level, 0) for level in _ORDER},
-                           "coverage": report.get("coverage"), "limitations": list(report.get("limitations") or [])},
-        }],
-    }
