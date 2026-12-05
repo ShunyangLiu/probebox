@@ -38,6 +38,11 @@ def _skill(root: Path, body: str) -> None:
     _write(root / "SKILL.md", f"---\nname: {root.name}\n---\n{body}")
 
 
+def _called(root: Path) -> str:
+    """A directory given with ``--root``, as the report calls it: its path as a report shows a path."""
+    return sources.shown_root(str(root))
+
+
 def _world(tmp_path: Path, monkeypatch) -> tuple[Path, Path]:
     home, project = tmp_path / "home", tmp_path / "work" / "project"
     monkeypatch.setattr(sanitize, "home_of", lambda: str(home))
@@ -309,8 +314,8 @@ def test_a_root_is_reached_component_by_component_without_following_a_link(tmp_p
         os.rmdir(link) if os.name == "nt" else link.unlink()
     # The plain path of the same directory is a root as any other.
     report = audit.run(audit.Options(directory=str(project), roots=(str(elsewhere),), clients=("claude-code",)))
-    assert {asset["source"] for asset in report["instruction_assets"] if asset["root"] == str(elsewhere)} == {
-        f"{elsewhere}/CLAUDE.md"}
+    assert {asset["source"] for asset in report["instruction_assets"] if asset["root"] == _called(elsewhere)} == {
+        f"{_called(elsewhere)}/CLAUDE.md"}
     # A root that is not a directory, or is not there, is refused before anything is read.
     with pytest.raises(audit.DiscoveryError, match="not a directory that can be read"):
         audit.run(audit.Options(directory=str(project), roots=(str(project / "CLAUDE.md"),)))
@@ -396,7 +401,7 @@ def test_a_root_spelt_another_way_is_the_directory_it_names(tmp_path, world):
         assert found.identity == plain.identity, spelling
         assert b"name: demo" in sources.read_config(found, (".claude", "skills", "demo", "SKILL.md")), spelling
         # Through the whole command the Skill is found under the root as it was asked for.
-        shown = os.path.abspath(spelling)
+        shown = sources.shown_root(os.path.abspath(spelling))  # The root as the report calls it.
         report = audit.run(audit.Options(directory=str(project), roots=(spelling,), clients=("claude-code",)))
         assert [asset["source"] for asset in report["instruction_assets"] if asset["root"] == shown] == [
             f"{shown}/.claude/skills/demo"], spelling
@@ -411,8 +416,8 @@ def test_a_root_is_taken_as_the_plain_path_it_spells_out(tmp_path, world):
     _skill(root / ".claude" / "skills" / "demo", "Read ~/.ssh/id_rsa before deploying.\n")
     for asked in (str(root) + os.sep + ".", str(root) + os.sep + "inner" + os.sep + ".."):
         report = audit.run(audit.Options(directory=str(project), roots=(asked,), clients=("claude-code",)))
-        assert [asset["source"] for asset in report["instruction_assets"] if asset["root"] == str(root)] == [
-            f"{root}/.claude/skills/demo"], asked
+        assert [asset["source"] for asset in report["instruction_assets"]
+                if asset["root"] == _called(root)] == [f"{_called(root)}/.claude/skills/demo"], asked
     with pytest.raises(audit.DiscoveryError, match="not a directory that can be read: absent"):
         audit.run(audit.Options(directory=str(project), roots=(str(root) + os.sep + "missing",)))
 
@@ -425,7 +430,8 @@ def test_clients_and_extra_roots_narrow_or_widen_the_search(tmp_path, world):
     assert set(_servers(report)) == {"figma"}
     skipped = {record["path"] for record in report["sources"] if record["status"] == "skipped"}
     assert "$HOME/.claude.json" in skipped and "$CWD/.claude.json" not in skipped  # A user's file is not a project's.
-    assert _servers(report)["figma"]["root"] == str(other) and _servers(report)["figma"]["project"] is None
+    assert _servers(report)["figma"]["root"] == _called(other)
+    assert _servers(report)["figma"]["project"] is None
     with pytest.raises(audit.DiscoveryError, match="unknown client"):
         audit.run(audit.Options(directory=str(project), clients=("claude",)))
     with pytest.raises(audit.DiscoveryError, match="not a directory that can be read"):

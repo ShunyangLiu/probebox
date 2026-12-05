@@ -45,6 +45,16 @@ _STAND_INS = (re.compile(r"<name-[0-9a-f]{12}>\Z"), re.compile(re.escape(sanitiz
 # A word of a sentence. A reason is prose: a word with any other character in it, of an address, an
 # assignment or a reference, is withheld.
 _PROSE = re.compile(r"[\w.,;:!()\[\]'\"’\-–—/]+\Z")
+# How a header, a variable or an assignment is written after its name.
+_NAMED = r"[\"']?\s*[:=：＝]\s*[\"']?"
+# A reference to a variable gives no credential, as the scheme of one is not: neither is withheld here.
+_NO_REFERENCE = r"(?!\$|\{\{|<|%|env\.|[^\s\"']+\s+(?:\$|\{\{|<|%|env\.))"
+# An authorization as it is written whole: after ``Authorization``, under whatever name, a scheme and the
+# credentials after it, in two words; after another credential-named word, a scheme and what follows it.
+_AUTHORIZATION = re.compile(
+    rf"\b(?:[a-z0-9]+[_-])*(?:authorization[a-z0-9_-]*{_NAMED}{_NO_REFERENCE}(?:[^\s\"']+\s+)?"
+    rf"|(?:api[-_]?key|token|secret|passw(?:or)?d|credential)[a-z0-9_-]*{_NAMED}"
+    rf"(?:bearer|basic|token|digest)\s+{_NO_REFERENCE})[^\s\"']+", re.I)
 _WILDCARDS = re.compile(r"([*?\[\]])")
 _LEVELS = get_args(SeverityLevel)
 # What a server's description holds that one run to the next may differ in without the server changing.
@@ -118,10 +128,12 @@ def _reason(raw: Any, where: str) -> str:
     """A reason as one line of plain text: it is written into every export of the report. A reason is
     prose, so a word is kept when it is written like a word; one shaped like a credential, with a
     character of an address or an assignment in it, or written as the value of a credential-named
-    word or header, is withheld."""
+    word or header, is withheld. An authorization is withheld whole first, its scheme with its
+    credentials: read as an assignment of one word, it left the credential after ``Bearer`` behind."""
     if not isinstance(raw, str) or not raw.strip():
         raise BaselineError(f"{where} must state a reason")
-    text = hooks._INLINE_CREDENTIAL.sub(sanitize.REDACTED, "".join(char if char.isprintable() else " " for char in raw))
+    text = "".join(char if char.isprintable() else " " for char in raw)
+    text = hooks._INLINE_CREDENTIAL.sub(sanitize.REDACTED, _AUTHORIZATION.sub(sanitize.REDACTED, text))
     return " ".join(sanitize.REDACTED if sanitize.secret_like(word) or not _PROSE.fullmatch(word) else word
                     for word in text.split())[:MAX_REASON].rstrip()
 
