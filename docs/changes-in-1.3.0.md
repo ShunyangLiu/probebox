@@ -29,7 +29,7 @@ All existing offline defaults are unchanged: `probebox scan-skill` without flags
 - **Two-pass model review (`probebox scan-skill --semantic`)**:
   - Reads the Skill directory or ZIP once, orders files deterministically by `(is_manifest, path)`, and cuts prose and code into bounded slices (up to 24 slices, 4,096 B each), adaptively merging prose and packing same-file neighbours when a Skill would otherwise exceed the 24-slice budget.
   - Wraps every untrusted slice in a per-audit random-nonce XML fence (`<untrusted_slice_<nonce>>`) to isolate Skill text from review instructions.
-  - **Stage 1** reviews every slice individually alongside manifest claims and static clues; if any slice is judged `malicious`, the audit finishes immediately without a Stage 2 call. **Stage 2** reads the whole Skill as one document only when Stage 1 leaves doubts (`suspicious` slices, or `safe` slices conflicting with strong static clues).
+  - **Stage 1** reviews every slice individually alongside manifest claims and static clues; if any slice is judged `malicious`, the audit finishes immediately without a Stage 2 call. **Stage 2** re-evaluates all sent slices together as one combined context (using the same bounded slice set from Stage 1) only when Stage 1 leaves doubts (`suspicious` slices, or `safe` slices conflicting with strong static clues).
   - **Structured-only reporting**: No model free text enters JSON or SARIF reports. Verdicts (`safe`, `suspicious`, `malicious`, `inconclusive`) and threat codes (`T01`–`T09`, mapped to OWASP `ASI01`–`ASI10`) come from closed sets validated with Pydantic; findings carry locally assembled structured evidence.
   - **Fail-closed coverage & retry**: Uninspected non-text files (such as `.pdf` or binaries), unsupported script types, and hidden files/directories are recorded in `semantic.coverage.not_sent` with `incomplete: true`. When coverage is incomplete and no slice is `malicious`, the overall verdict is `inconclusive` rather than `safe`. Truncated or malformed model responses are retried at most once within the stage timeout (`OUTPUT_TOKENS = 16384`).
 - **Unified SARIF 2.1.0 & CI gates**:
@@ -50,7 +50,7 @@ All existing offline defaults are unchanged: `probebox scan-skill` without flags
   - Audits hook definitions for **Claude Code, Codex CLI, Cursor, Windsurf, GitHub Copilot and Gemini CLI** without executing them.
   - Detects project-scoped hooks, download-and-execute pipelines, inline credentials (keeping the highest severity across platform variants), sensitive-event egress, unpinned package/image fetchers, and Claude Code permission relaxations (`bypassPermissions`, `enableAllProjectMcpServers`).
 - **Offline baseline drift & auditable suppressions**:
-  - `--baseline PATH` computes offline drift across MCP servers, instruction assets, hooks and findings without fetching or executing anything; `--fail-on-drift` exits `1` on changes (or `3` if coverage is incomplete with no drift/findings).
+  - `--baseline PATH` computes offline drift across MCP servers, instruction assets, hooks and findings without fetching or executing anything; `--fail-on-drift` (requires `--baseline`) exits `1` when drift or any enabled `--fail-on` severity gate matches, and exits `3` when no enabled gate matches but coverage is incomplete.
   - `--ignore-rule RULE` and `--suppress-file PATH` (YAML/JSON with required `reason` and optional `expires` date) move matched findings into `suppressed` with audit metadata rather than deleting them, keeping them out of `--fail-on` counts and exporting them as accepted external suppressions in SARIF.
   - Under `--no-home`, `--baseline` and `--suppress-file` paths under or linked through `$HOME` are also refused.
 - **Server-level L4 composition**:
@@ -63,16 +63,16 @@ All existing offline defaults are unchanged: `probebox scan-skill` without flags
 
 ## Recorded calibration snapshot
 
-Evaluated offline on 352 real-world Skills across three public benchmarks using `deepseek-flash` (`--semantic`, `--fail-on high` / `malicious`-only gate; full methodology and breakdown in [docs/recorded-results.md](recorded-results.md)):
+Evaluated on 352 real-world Skills across three public benchmarks by calling the configured `deepseek-flash` model endpoint (`--semantic`, executed with `--fail-on medium`; the table reports the `malicious`-only verdict gate, which matches the report-derived `--fail-on high` counts; full methodology and breakdown in [docs/recorded-results.md](recorded-results.md)):
 
-| Benchmark (malicious / benign) | Static strong rules Recall / FPR | `--semantic` (`malicious`-only) Recall / Recall\* | Precision / FPR | Incomplete |
+| Benchmark (malicious / benign) | Static strong rules Recall / FPR | `--semantic` (`malicious`-only) Recall / Recall\* | Precision / FPR | Inconclusive |
 |---|---:|---:|---:|---:|
 | SkillFortifyBench (90 / 90) | 36.7% / 0.0% | **94.4% / 94.4%** | **100.0% / 0.0%** | 0 |
 | ATR (32 / 68) | 25.0% / 7.3% | **100.0% / 100.0%** | **100.0% / 0.0%** | 0 |
-| SkillHarm FPP (72 / 0) | 0.0% / — | **84.5% / 68.1%** | n/a | 14 (12 `.pdf` + 2 >128 KB) |
+| SkillHarm FPP (72 / 0) | 0.0% / — | **84.5% / 68.1%** | n/a | 14 (12 uninspected `.pdf` + 2 >128 KiB unread) |
 | **Combined (194 / 158)** | **21.5% / 3.2%** | **92.2% / 85.6%** | **100.0% / 0.0%** | **14 (4.0%)** |
 
-Median wall time was **6.80 s** per Skill with **0** output truncations and **38.0%** Stage 2 invocation rate.
+Median wall time was **6.80 s** per Skill with **0** output truncations and **38.0%** Stage 2 invocation rate. Six additional SkillHarm samples hit the 24-slice cap yet were already judged `malicious`, so they are counted as detections rather than inconclusive.
 
 ---
 
@@ -80,4 +80,4 @@ Median wall time was **6.80 s** per Skill with **0** output truncations and **38
 
 - A semantic LLM review is an opinion with a location, not proof: results depend on the configured model and can still vary across runs or produce false negatives/positives. It does not execute the Skill.
 - Uninspected binary or document payloads (such as `.pdf` attachments in SkillHarm) are deliberately reported as `not_sent` / `inconclusive` (fail-closed) rather than silently marked `safe` or counted as detections.
-- `discover` baselines from 1.2.0 remain readable, but adding `github-copilot`, system-managed scopes, extensions and hooks means the first 1.3.0 comparison against a 1.2.0 baseline will report newly visible assets as drift unless `--no-system` / `--no-extensions` match the earlier scope.
+- `discover` baselines from 1.2.0 remain readable, but adding `github-copilot` (user/project configs and Skills), system-managed scopes, extensions and user/project hooks across 6 clients means the first 1.3.0 comparison against a 1.2.0 baseline can still report newly visible assets as drift even with both `--no-system` and `--no-extensions` enabled. Review the newly discovered entries and generate a fresh 1.3.0 baseline using your target flags.

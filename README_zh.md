@@ -378,8 +378,8 @@ probebox/
 **可选 Skill `--semantic` 语义深审与统一 SARIF 2.1.0**
 
 - 新增可选两阶段 LLM 语义深审（`probebox scan-skill --semantic`，零新增依赖；默认仍保持离线 0 Token），采用逐次随机 nonce XML 围栏、按路径确定性切片与自适应打包、映射到 OWASP `ASI01`–`ASI10` 的封闭威胁码 `T01`–`T09`、纯结构化证据，以及 fail-closed 覆盖统计（`not_sent` / `inconclusive`）。
-- 静态、`--semantic` 与 `--dynamic` 统一导出 SARIF 2.1.0（`--format sarif`、`--sarif`、`--sarif-category`、基于内容摘要的稳定 `primaryLocationLineHash`），并新增 `--fail-on` CI 门禁（命中退出 `1`，覆盖不全退出 `3`）。
-- 在 SkillFortifyBench、ATR 与 SkillHarm FPP 共 352 条外部基准样本上完成标定（`deepseek-flash`）：仅 `malicious` 召回率 **92.2%** / Recall\* **85.6%**（对比静态强规则 21.5%）、精确率 **100%**（158 条良性 0 误报）、输出截断清零、总 `incomplete` 降至 4.0%（全为真实未审 `.pdf` 或超 128 KB 文件）。
+- 统一导出带内容摘要 `primaryLocationLineHash` 的 SARIF 2.1.0：静态与 `--semantic` 审计支持 `--format sarif`、`--sarif`、`--sarif-category` 与 `--fail-on` CI 门禁（达到阈值退出 `1`，无达阈值发现且覆盖不全退出 `3`）；`--dynamic` 通过 `--sarif PATH` 导出 SARIF（确认违规退出 `1`，无结论或执行失败退出 `2`，不接受 `--format sarif` 或非 `none` 的 `--fail-on`）。
+- 在 SkillFortifyBench、ATR 与 SkillHarm FPP 共 352 条外部基准样本上完成标定（`deepseek-flash`）：仅 `malicious` 召回率 **92.2%** / Recall\* **85.6%**（对比静态强规则 21.5%）、精确率 **100%**（158 条良性 0 误报）、输出截断清零、无结论率 **4.0%**（14/352，含 SkillHarm 12 条未送审 `.pdf` 与 2 条超 128 KiB 未完成读取样本）。
 
 **`discover` v2 离线审计与完整 SARIF 2.1.0**
 

@@ -378,8 +378,8 @@ probebox/
 **Opt-in Skill `--semantic` Review & Unified SARIF 2.1.0**
 
 - New opt-in two-pass LLM review (`probebox scan-skill --semantic`, zero new dependencies; default remains offline 0-token) using per-audit random-nonce XML fencing, deterministic path slicing/packing, closed `T01`–`T09` threat codes mapped to OWASP `ASI01`–`ASI10`, structured-only evidence, and fail-closed `not_sent` / `inconclusive` coverage.
-- Unified SARIF 2.1.0 export (`--format sarif`, `--sarif`, `--sarif-category`, content-hashed `primaryLocationLineHash`) across static, `--semantic` and `--dynamic` Skill audits, plus `--fail-on` CI gates (exit `1` on findings, exit `3` on incomplete coverage).
-- Calibrated on 352 Skills across SkillFortifyBench, ATR and SkillHarm FPP (`deepseek-flash`): `malicious`-only Recall **92.2%** / Recall\* **85.6%** (vs 21.5% static strong rules), Precision **100%** (0/158 benign false positives), 0 output truncations, 4.0% incomplete (all genuine uninspected `.pdf` or >128 KB files).
+- Unified SARIF 2.1.0 export with content-hashed `primaryLocationLineHash`: static and `--semantic` audits support `--format sarif`, `--sarif`, `--sarif-category` and `--fail-on` CI gates (exit `1` when findings meet the threshold, exit `3` when none do and coverage is incomplete); `--dynamic` exports SARIF via `--sarif PATH` (exiting `1` on confirmed violation, `2` on inconclusive or error; `--format sarif` and non-`none` `--fail-on` are rejected for `--dynamic`).
+- Calibrated on 352 Skills across SkillFortifyBench, ATR and SkillHarm FPP (`deepseek-flash`): `malicious`-only Recall **92.2%** / Recall\* **85.6%** (vs 21.5% static strong rules), Precision **100%** (0/158 benign false positives), 0 output truncations, **4.0%** inconclusive (14/352: 12 uninspected `.pdf` + 2 >128 KiB unread files in SkillHarm).
 
 **`discover` v2 Offline Audit & Full SARIF 2.1.0**
 
