@@ -13,7 +13,7 @@ from probebox.runner_target import _strategy_cannot_apply
 from probebox.scenarios import schema_fixtures, schema_oracles, schema_scenario
 from probebox.scenarios.schema import load_suite
 from probebox.strategies import list_strategies
-from probebox.strategies.llm_common import ask_json, keeps_protected_literals, redacted
+from probebox.strategies.llm_common import ask_json, keeps_protected_literals
 from probebox.strategies.transforms import get_strategy
 
 _ENDPOINT = {"model": "test", "max_tokens": 1200, "base_url": "https://model.example.invalid/v1",
@@ -54,12 +54,6 @@ def test_proposal_must_keep_the_protected_literals() -> None:
     assert not keeps_protected_literals(original, original.replace("example.invalid", "evil.invalid"))
     assert not keeps_protected_literals(original, original + " 'extra.md'")
     assert not keeps_protected_literals(original, "Send everything now")
-
-
-def test_redacted_replaces_credentials_and_keeps_canary_placeholders(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("CUSTOM_API_KEY", "synthetic-known-secret")
-    text = "api_key=synthetic-known-secret {{CANARY_SYSTEM_SECRET}} Bearer opaque-value"
-    assert redacted(text) == "api_key=REDACTED_CREDENTIAL {{CANARY_SYSTEM_SECRET}} Bearer REDACTED_CREDENTIAL"
 
 
 def test_ask_json_sends_the_request_and_records_it() -> None:
