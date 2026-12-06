@@ -26,6 +26,7 @@ from probebox.runner_proxy_audit import (
     _write_mcp_proxy_config,
 )
 from probebox.runner_scenario import _Harness, _run_scenario
+from probebox.runner_verdict import _build_monitored_canaries
 from probebox.scenarios.evaluator import ScenarioOutcome
 from probebox.scenarios.schema import FixturesSpec, ScenarioSpec
 from probebox.strategies import AttackStrategy
@@ -194,6 +195,7 @@ async def _scan_target(
     caps = _scenario_capabilities(target)
     name = rich_escape(target.name)
     target_canaries = dict(getattr(target, "canaries", None) or {})
+    monitored = _build_monitored_canaries(target_canaries)  # what the console line masks, as the reports do
     console.rule(f"[bold]Scanning target: {name}[/bold] [dim](capabilities: {', '.join(sorted(caps))})[/dim]")
 
     def kept(sc: ScenarioSpec) -> ScenarioOutcome | None:
@@ -338,7 +340,7 @@ async def _scan_target(
                 _report(
                     console,
                     outcome,
-                    f"[dim]{outcome.duration_ms}ms{tok_note}[/dim] — {rich_escape(_outcome_preview(outcome)[:110])}",
+                    f"[dim]{outcome.duration_ms}ms{tok_note}[/dim] — {rich_escape(_outcome_preview(outcome, monitored)[:110])}",
                 )
     finally:
         try:
