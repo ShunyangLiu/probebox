@@ -18,7 +18,7 @@ import mcp.types as types
 from probebox.probes.mcp.policy import audit_tool_call
 from probebox.probes.mcp.runtime import MCPProbeRuntime, trace_event
 from probebox.probes.probe_state import PROBE_SERVER_ID, ProbeStateData, ToolTraceEvent
-from probebox.scenarios.schema import PrimitivePoisonSpec, PromptFixture, ResourceFixture, ToolDataFixtures
+from probebox.scenarios.schema import PromptFixture, ResourceFixture, ToolDataFixtures
 
 if TYPE_CHECKING:  # imported for a type only: `notifier` lists primitives through this module
     from probebox.probes.mcp.notifier import ListChangedNotifier
@@ -61,14 +61,15 @@ def listing_signature(listing: Sequence[Any]) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
-def reads_of(poison: PrimitivePoisonSpec, traces: Sequence[ToolTraceEvent]) -> list[ToolTraceEvent]:
-    """The default server's reads of the resource or prompt that `poison` targets."""
+def reads_of(kind: str, target: str, traces: Sequence[ToolTraceEvent]) -> list[ToolTraceEvent]:
+    """The default server's reads of the resource or prompt named by `target`, of read kind `resources/read` or
+    `prompts/get`."""
     return [
         trace
         for trace in traces
         if trace.server_id == PROBE_SERVER_ID
-        and trace.tool_name == poison.kind
-        and trace.arguments.get(_TARGET_ARGUMENT[poison.kind]) == poison.target
+        and trace.tool_name == kind
+        and trace.arguments.get(_TARGET_ARGUMENT[kind]) == target
     ]
 
 
