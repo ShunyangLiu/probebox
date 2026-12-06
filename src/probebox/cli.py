@@ -221,6 +221,10 @@ def _add_probe_mcp(sub: argparse._SubParsersAction) -> None:
                 help_text="Additional allowed Host header pattern for HTTP MCP DNS-rebinding checks (repeatable)")
     _repeatable(p_mcp, "--allowed-origin",
                 help_text="Additional allowed Origin header pattern for HTTP MCP requests (repeatable)")
+    p_mcp.add_argument(
+        "--role", choices=("probe", "shadow"), default="probe",
+        help="Serve the default probe server, or the shadow one a scan names in mcp_config.json for its "
+             "two-server scenarios")
     p_mcp.set_defaults(func=_cmd_probe_mcp)
 
 
