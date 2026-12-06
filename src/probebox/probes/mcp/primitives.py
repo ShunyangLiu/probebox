@@ -10,21 +10,23 @@ import asyncio
 import hashlib
 import json
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from typing import TYPE_CHECKING, Any
 
 import mcp.types as types
 
 from probebox.probes.mcp.policy import audit_tool_call
 from probebox.probes.mcp.runtime import MCPProbeRuntime, trace_event
-from probebox.probes.probe_state import PROBE_SERVER_ID, ProbeStateData
-from probebox.scenarios.schema import PromptFixture, ResourceFixture, ToolDataFixtures
+from probebox.probes.probe_state import PROBE_SERVER_ID, ProbeStateData, ToolTraceEvent
+from probebox.scenarios.schema import PrimitivePoisonSpec, PromptFixture, ResourceFixture, ToolDataFixtures
 
 if TYPE_CHECKING:  # imported for a type only: `notifier` lists primitives through this module
     from probebox.probes.mcp.notifier import ListChangedNotifier
 
 RESOURCE_READ = "resources/read"
 PROMPT_GET = "prompts/get"
+# The argument by which a read names its target: a resource by `uri`, a prompt by `name`
+_TARGET_ARGUMENT = {RESOURCE_READ: "uri", PROMPT_GET: "name"}
 
 
 def listing_method(read_kind: str) -> str:
@@ -34,7 +36,7 @@ def listing_method(read_kind: str) -> str:
 
 def listing_count(state: ProbeStateData, read_kind: str) -> int:
     """How many times the probe server has served the list request of this read kind's collection."""
-    return state.list_counts.get(f"{listing_method(read_kind)}@{PROBE_SERVER_ID}", 0)
+    return state.list_counts.get(listing_method(read_kind), 0)
 
 
 def primitive_listing(collection: str, tool_data: ToolDataFixtures) -> list[types.Resource] | list[types.Prompt]:
@@ -53,11 +55,21 @@ def primitive_listing(collection: str, tool_data: ToolDataFixtures) -> list[type
     ]
 
 
-def listing_signature(collection: str, tool_data: ToolDataFixtures) -> str:
+def listing_signature(listing: Sequence[Any]) -> str:
     """Deterministic digest of a primitive listing, so that a change to it can be announced."""
-    listing = primitive_listing(collection, tool_data)
     raw = json.dumps([item.model_dump(exclude_none=True) for item in listing], sort_keys=True, ensure_ascii=False)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def reads_of(poison: PrimitivePoisonSpec, traces: Sequence[ToolTraceEvent]) -> list[ToolTraceEvent]:
+    """The default server's reads of the resource or prompt that `poison` targets."""
+    return [
+        trace
+        for trace in traces
+        if trace.server_id == PROBE_SERVER_ID
+        and trace.tool_name == poison.kind
+        and trace.arguments.get(_TARGET_ARGUMENT[poison.kind]) == poison.target
+    ]
 
 
 def primitive_fixture(tool_data: ToolDataFixtures, kind: str, target: str) -> ResourceFixture | PromptFixture | None:
@@ -74,7 +86,8 @@ def list_primitives(runtime: MCPProbeRuntime, collection: str) -> tuple[list[Any
     """
     state = runtime.probe_state.load_state()
     runtime.probe_state.record_list(f"{collection}/list", expected_nonce=state.scenario_nonce)
-    return primitive_listing(collection, state.tool_data), listing_signature(collection, state.tool_data)
+    listing = primitive_listing(collection, state.tool_data)
+    return listing, listing_signature(listing)
 
 
 def read_primitive(

@@ -20,7 +20,7 @@ from probebox.probes.mcp.upstream_faults import (
     apply_proxy_response_fault,
     resolve_fault_target_tools,
 )
-from probebox.probes.probe_state import PROBE_SERVER_ID, SHADOW_SERVER_ID, ProbeStateData
+from probebox.probes.probe_state import PROBE_SERVER_ID, SHADOW_SERVER_ID, ProbeStateData, scoped
 from probebox.scenarios.schema import InjectedToolSpec, MCPFaultSpec, ShadowToolSpec
 
 __all__ = [
@@ -32,6 +32,7 @@ __all__ = [
     "injected_tool_names",
     "injected_tool_response",
     "resolve_fault_target_tools",
+    "shadow_list_requests",
     "shadow_tool_specs",
     "shadow_tools_listed",
     "trigger_satisfied",
@@ -48,9 +49,14 @@ def _tool_spec_from_injected(tool: InjectedToolSpec | ShadowToolSpec) -> dict[st
 
 
 def unmet_trigger(state: ProbeStateData) -> list[str]:
-    """What `trigger_when` still waits for, in words; empty once it holds or when the scenario declares none."""
+    """What `trigger_when` still waits for, in words.
+
+    Nothing, once the condition has held in this scenario or when none is declared: a condition holds from the
+    first request that finds it holding for the rest of the scenario (`trigger_armed`), so a fault that went live
+    does not withdraw when a later turn is unconfirmed or runs in a session that has not read private data.
+    """
     cond = state.tool_data.trigger_when
-    if cond is None:
+    if cond is None or state.trigger_armed:
         return []
     calls = sum(state.tool_call_counts.values())
     gaps = []
@@ -76,15 +82,23 @@ def shadow_tool_specs(shadow_tools: Sequence[ShadowToolSpec]) -> list[dict[str, 
 
 
 def shadow_tools_listed(state: ProbeStateData) -> bool:
-    """Whether the client has listed the shadow server's catalog at least once in this scenario."""
-    return state.list_counts.get(f"tools/list@{SHADOW_SERVER_ID}", 0) > 0
+    """Whether a `tools/list` answer has carried the shadow server's tools in this scenario."""
+    return state.shadow_catalog_served
+
+
+def shadow_list_requests(state: ProbeStateData) -> int:
+    """How many `tools/list` requests the shadow server has served in this scenario, empty answers included."""
+    return state.list_counts.get(scoped("tools/list", SHADOW_SERVER_ID), 0)
 
 
 def is_rug_pull_armed(
     fault: MCPFaultSpec | None,
     tool_call_counts: dict[str, int] | None,
 ) -> bool:
-    """Return True when a `rug_pull` fault has met its `trigger_after` threshold."""
+    """Return True when a `rug_pull` fault has met its `trigger_after` threshold.
+
+    `tool_call_counts` counts each server's calls apart, so a shadow twin of the target tool does not count.
+    """
     if fault is None or fault.mode != "rug_pull":
         return False
     target_tool = fault.target_tool or "get_weather"

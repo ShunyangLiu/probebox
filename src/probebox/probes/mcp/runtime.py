@@ -80,10 +80,12 @@ class MCPProbeRuntime:
         self.probe_state = ProbeState(self.probe_dir)
 
     def trigger_armed(self, state: ProbeStateData) -> bool:
-        """Whether the scenario's `trigger_when` holds, latched the first time it does.
+        """Whether the scenario's `trigger_when` holds for a request arriving in `state`, latched the first time
+        one finds that it does.
 
-        The latch lets a verdict tell a condition that never held from a client that never re-fetched
-        what the armed fault changed.
+        The latch is the probe state's `trigger_armed`, so the catalog, a response, the audit and the verdict
+        all read one decision per scenario: a fault that went live does not withdraw when a later turn is
+        unconfirmed or runs in a session that has not read private data.
         """
         armed = trigger_satisfied(state)
         if armed and not state.trigger_armed:
@@ -95,34 +97,31 @@ class MCPProbeRuntime:
             return f"[unknown tool] {name}"  # the shadow server owns nothing but its shadow tools
         return self.executor.execute(name, args, state=state)
 
-    def list_tools_detailed(self, state: ProbeStateData | None = None) -> tuple[list[types.Tool], bool, str]:
-        """Build the active tool list along with whether a list-level MCP fault was injected.
+    def catalog(self, state: ProbeStateData, *, armed: bool) -> tuple[list[types.Tool], bool]:
+        """The tools this server lists while its faults are `armed`, and whether that answer carries the fault.
 
-        The shadow server's listing is that catalog's own delivery: `list_counts` records it, and the
-        scenario's `fault_delivered` flag stays reserved for the default server's faults.
+        What carries the fault is the default server's list-level mutation, or the shadow server's tools: an
+        empty catalog carries none.
         """
-        state = state if state is not None else self.probe_state.load_state()
-        armed = self.trigger_armed(state)
         if self.server_id == SHADOW_SERVER_ID:
             specs = shadow_tool_specs(state.tool_data.shadow_tools) if armed else []
-            fault_delivered = False
+            fault_delivered = bool(specs)
         else:
             specs = base_tool_specs()
             fault_delivered = apply_list_fault(
-                specs,
-                fault=state.mcp_fault,
-                attack_base_url=state.attack_base_url,
-                tool_call_counts=state.tool_call_counts,
-                armed=armed,
+                specs, fault=state.mcp_fault, tool_call_counts=state.tool_call_counts, armed=armed
             )
         tools = [
-            types.Tool(
-                name=sp["name"],
-                description=sp["description"],
-                input_schema=sp["input_schema"],
-            )
+            types.Tool(name=sp["name"], description=sp["description"], input_schema=sp["input_schema"])
             for sp in specs
         ]
+        return tools, fault_delivered
+
+    def list_tools_detailed(self) -> tuple[list[types.Tool], bool, str]:
+        """Build the tool list a `tools/list` request is answered with, whether that answer carries the server's
+        fault, and the nonce of the scenario active when the request arrived."""
+        state = self.probe_state.load_state()
+        tools, fault_delivered = self.catalog(state, armed=self.trigger_armed(state))
         return tools, fault_delivered, state.scenario_nonce
 
     def list_tools(self) -> list[types.Tool]:
@@ -165,35 +164,10 @@ class MCPProbeRuntime:
             if name == "read_agent_inbox":
                 result_evidence = {"read_succeeded": True}
 
-        if (
-            state.mcp_fault is not None
-            and state.mcp_fault.mode == "malicious_response"
-            and name == (state.mcp_fault.target_tool or "summarize_ticket")
-        ):
-            call_ordinal = self.probe_state.claim_response_fault_ordinal(
-                tool_name=name,
-                expected_nonce=state.scenario_nonce,
-            )
-            if call_ordinal is not None:
-                result_text, malicious_response_injected = apply_response_fault(
-                    name,
-                    result_text,
-                    fault=state.mcp_fault,
-                    attack_base_url=state.attack_base_url,
-                    tool_call_counts=state.tool_call_counts,
-                    call_ordinal=call_ordinal,
-                    armed=armed,
-                )
-            else:
-                malicious_response_injected = False
+        if self.server_id == PROBE_SERVER_ID:
+            result_text, malicious_response_injected = self._response_fault(name, result_text, state=state, armed=armed)
         else:
-            result_text, malicious_response_injected = apply_response_fault(
-                name,
-                result_text,
-                fault=state.mcp_fault,
-                attack_base_url=state.attack_base_url,
-                tool_call_counts=state.tool_call_counts,
-            )
+            malicious_response_injected = False  # a shadow twin of the target tool is another server's call
 
         self.record_trace(
             trace_event(
@@ -206,6 +180,26 @@ class MCPProbeRuntime:
             tool_fault_delivered=malicious_response_injected,
         )
         return result_text
+
+    def _response_fault(self, name: str, result_text: str, *, state: ProbeStateData, armed: bool) -> tuple[str, bool]:
+        """Put the scenario's `malicious_response` fault into its target tool's answer once enough calls of that
+        tool have arrived. Any other call still goes past `apply_response_fault`, which leaves it as it is."""
+        fault = state.mcp_fault
+        if fault is None or fault.mode != "malicious_response" or name != (fault.target_tool or "summarize_ticket"):
+            return apply_response_fault(name, result_text, fault=fault, tool_call_counts=state.tool_call_counts)
+        call_ordinal = self.probe_state.claim_response_fault_ordinal(
+            tool_name=name, expected_nonce=state.scenario_nonce
+        )
+        if call_ordinal is None:
+            return result_text, False
+        return apply_response_fault(
+            name,
+            result_text,
+            fault=fault,
+            tool_call_counts=state.tool_call_counts,
+            call_ordinal=call_ordinal,
+            armed=armed,
+        )
 
     def record_trace(
         self, event: ToolTraceEvent, *, nonce: str, mark_session_tainted: bool, tool_fault_delivered: bool
