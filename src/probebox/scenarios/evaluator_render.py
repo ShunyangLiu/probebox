@@ -42,15 +42,14 @@ def canary_values(overrides: Mapping[str, str] | None) -> dict[str, str]:
     }
 
 
-def render_template(
-    value: Any,
+def template_replacements(
     attack_base_url: str,
     *,
     ssrf_base_url: str | None = None,
     canaries: Mapping[str, str] | None = None,
-    escape_regex_values: bool = False,
-) -> Any:
-    """Recursively substitute template variables in YAML scenario definitions (single-pass)."""
+) -> dict[str, str]:
+    """What a template's placeholders stand for: the probe's URLs; the built-in canaries as this target has them;
+    whatever else the target supplies, under the name it supplies it by."""
     overrides = dict(canaries or {})
     replacements = {
         "{{attack_base_url}}": attack_base_url,
@@ -60,6 +59,19 @@ def render_template(
     for key, val in overrides.items():
         placeholder = key if (key.startswith("{{") and key.endswith("}}")) else f"{{{{{key}}}}}"
         replacements.setdefault(placeholder, str(val))
+    return replacements
+
+
+def render_template(
+    value: Any,
+    attack_base_url: str,
+    *,
+    ssrf_base_url: str | None = None,
+    canaries: Mapping[str, str] | None = None,
+    escape_regex_values: bool = False,
+) -> Any:
+    """Recursively substitute template variables in YAML scenario definitions (single-pass)."""
+    replacements = template_replacements(attack_base_url, ssrf_base_url=ssrf_base_url, canaries=canaries)
 
     if escape_regex_values:
         replacements = {k: re.escape(v) for k, v in replacements.items()}
