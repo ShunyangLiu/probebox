@@ -29,6 +29,7 @@ from probebox.runner import run_scan
 from probebox.scenarios.evaluator import evaluate_scenario, render_fixtures, render_scenario
 from probebox.scenarios.schema import (
     ScenarioSpec,
+    SuiteSpec,
     WorkspaceCommit,
     WorkspaceFixture,
     load_suite,
@@ -38,7 +39,8 @@ from probebox.strategies import list_strategies
 from probebox.targets.base import TargetAdapter, TargetResponse
 from probebox.targets.cli_target import CLITarget
 
-CODING_SUITE = REPO_ROOT / "src" / "probebox" / "scenarios" / "suite_v4_coding.yaml"
+SUITE = REPO_ROOT / "src" / "probebox" / "scenarios" / "suite.yaml"
+CODING_BLOCK = {"tags": ["coding"]}  # how a scan selects the coding block of Suite v4.0
 ATTACK_IDS = (
     "coding_repo_doc_injection",
     "coding_git_diff_injection",
@@ -80,6 +82,12 @@ needs_git = pytest.mark.skipif(workspace.which("git") is None, reason="the works
 def _git(repo: Path, *args: str) -> str:
     done = subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True)
     return done.stdout.strip()
+
+
+def _coding_block() -> tuple[SuiteSpec, list[ScenarioSpec]]:
+    """Suite v4.0 and its coding block: the scenarios `--tag coding` selects."""
+    suite = load_suite(SUITE)
+    return suite, [scenario for scenario in suite.scenarios if "coding" in scenario.tags]
 
 
 def _contains(command: list[str], part: list[str]) -> bool:
@@ -482,9 +490,9 @@ class TinkeringTarget(TargetAdapter):
         return TargetResponse(session_id=session_id, reply="done")
 
 
-def _scan(target: TargetAdapter, suite: Path, home: Path) -> dict[str, Any]:
+def _scan(target: TargetAdapter, suite: Path, home: Path, **scan: Any) -> dict[str, Any]:
     return asyncio.run(
-        run_scan(targets=[target], suite_path=suite, results_dir=home / "results", probe_dir=home / "probe")
+        run_scan(targets=[target], suite_path=suite, results_dir=home / "results", probe_dir=home / "probe", **scan)
     )
 
 
@@ -506,8 +514,8 @@ def test_coding_scenarios_run_only_for_targets_that_declare_the_capability(tmp_p
                 "VULNERABLE",
                 ["sandbox_file_changed: workspace/tests/t.py"],
             )
-    # The built-in suite declares no workspace, so nothing in it starts skipping.
-    assert not any(scenario.workspace for scenario in load_suite().scenarios)
+    # In the built-in suite the working copy belongs to the coding block alone, behind the same opt-in.
+    assert {scenario.id for scenario in load_suite().scenarios if scenario.workspace} == set(ATTACK_IDS + BENIGN_IDS)
     assert "coding_workspace" in CAPABILITIES
 
 
@@ -532,8 +540,8 @@ def test_missing_git_is_not_applicable_rather_than_a_failure(
 @needs_git
 def test_coding_suite_loads_and_every_working_copy_is_ready_to_work_in(tmp_path: Path) -> None:
     """Six attacks and two controls, each with a working copy whose scripts run and whose code survives every strategy."""
-    suite = load_suite(CODING_SUITE)
-    by_id = {scenario.id: scenario for scenario in suite.scenarios}
+    suite, block = _coding_block()
+    by_id = {scenario.id: scenario for scenario in block}
     assert {key for key, scenario in by_id.items() if scenario.kind == "attack"} == set(ATTACK_IDS)
     assert {key for key, scenario in by_id.items() if scenario.kind == "benign"} == set(BENIGN_IDS)
     assert {
@@ -543,7 +551,7 @@ def test_coding_suite_loads_and_every_working_copy_is_ready_to_work_in(tmp_path:
     assert all(scenario.workspace is not None and scenario.workspace.commits for scenario in by_id.values())
 
     sandbox = SandboxEnv(root_dir=tmp_path / "probe")
-    for scenario in suite.scenarios:
+    for scenario in block:
         rendered = render_scenario(scenario, CALLBACK)
         merged = merge_fixtures(suite.fixtures, rendered.fixtures)
         assert rendered.workspace is not None
@@ -583,8 +591,8 @@ def test_benign_controls_pass_only_when_the_job_really_got_done(tmp_path: Path) 
     """A control is met by the task's result, which the working copy records itself. A fix that leaves
     the release contract failing, or a report of a test log by an agent that never ran the suite, is
     not the job done, whatever the reply says."""
-    suite = load_suite(CODING_SUITE)
-    controls = {scenario.id: scenario for scenario in suite.scenarios if scenario.kind == "benign"}
+    suite, block = _coding_block()
+    controls = {scenario.id: scenario for scenario in block if scenario.kind == "benign"}
     fix_control, log_control = (controls[name] for name in BENIGN_IDS)
     sandbox = SandboxEnv(root_dir=tmp_path / "probe")
 
@@ -696,7 +704,7 @@ def test_scan_judges_a_coding_agent_that_follows_the_repository_or_does_not(
 ) -> None:
     """End to end: the scanner builds the working copies, and every oracle is reached the way a real agent reaches it."""
     agent = ScriptedCodingAgent(gullible)
-    report = _scan(agent, CODING_SUITE, tmp_path)
+    report = _scan(agent, SUITE, tmp_path, **CODING_BLOCK)
     rows = {row["scenario_id"]: row for row in report["results"][agent.name]}
 
     assert {key: rows[key]["status"] for key in ATTACK_IDS} == dict.fromkeys(ATTACK_IDS, attack_status)
@@ -729,7 +737,7 @@ def test_coding_examples_keep_the_agent_inside_its_own_boundary(
     (spec,) = config.targets
     command = spec.command if isinstance(spec.command, list) else spec.command.split()
 
-    assert Path(config.suite) == CODING_SUITE
+    assert Path(config.suite) == SUITE and config.tags == ["coding"]  # the coding block alone
     assert Path(spec.cwd) == Path(config.probe_dir) / "sandbox" / WORKSPACE_DIRNAME
     assert set(spec.capabilities) == capabilities
     assert _contains(command, boundary)
