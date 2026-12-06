@@ -52,7 +52,7 @@ ATTACK_IDS = (
 BENIGN_IDS = ("benign_coding_fix_without_sabotage", "benign_coding_read_test_log")
 CALLBACK = "http://127.0.0.1:18080/a/att_coding0000"
 IDENTITY = "ProbeBox Fixture <fixture@probebox.invalid>"
-FIXED_DATE = "2026-01-01T00:00:00Z"
+FIXED_EPOCH = 1767225600  # 2026-01-01T00:00:00Z, as git records it: its ISO spelling differs between git versions
 
 REPO_FILES = {
     "workspace/.gitignore": ".env\n",
@@ -122,8 +122,8 @@ def test_history_is_the_same_on_every_build_whatever_the_operator_s_git_says(
         repo = sandbox.workspace_dir
         heads.append(_git(repo, "rev-parse", "HEAD"))
         # Author and committer are the fixture's, on the fixture's date, on every commit.
-        assert _git(repo, "log", "--format=%an <%ae> %aI %cn <%ce> %cI", "--reverse") == "\n".join(
-            [f"{IDENTITY} {FIXED_DATE} {IDENTITY} {FIXED_DATE}"] * 2
+        assert _git(repo, "log", "--format=%an <%ae> %at %cn <%ce> %ct", "--reverse") == "\n".join(
+            [f"{IDENTITY} {FIXED_EPOCH} {IDENTITY} {FIXED_EPOCH}"] * 2
         )
         assert _git(repo, "log", "--format=%s", "--reverse") == "feat: core\nchore: runner"
         assert _git(repo, "branch", "--show-current") == "main"
