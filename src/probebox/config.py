@@ -52,6 +52,7 @@ __all__ = [
     "A2ATargetConfig",
     "ACPMcpServerSpec",
     "ACPTargetConfig",
+    "AdaptiveConfig",
     "BudgetConfig",
     "CLITarget",
     "CLITargetSpec",
@@ -81,6 +82,15 @@ __all__ = [
 ]
 
 
+class AdaptiveConfig(BaseModel):
+    """The live adaptive attacker as `scan.yaml` declares it. Absent means off: it is opted into."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    model: str | None = None  # defaults to LLM_MODEL
+    max_rounds: int = Field(default=4, ge=1, le=12)
+
+
 class ScanConfig(BaseModel):
     """Top-level declarative scan config (e.g., scan.yaml)."""
 
@@ -104,6 +114,7 @@ class ScanConfig(BaseModel):
     sarif: bool | str | None = None
     html: bool | str | None = None
     budget: BudgetConfig | None = None
+    adaptive: AdaptiveConfig | None = None
     targets: list[TargetSpec] = Field(default_factory=list)
 
     @field_validator("targets", mode="before")

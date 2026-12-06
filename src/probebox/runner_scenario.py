@@ -24,9 +24,11 @@ from probebox.scenarios.schema import (
     MCPFaultSpec,
     SandboxFileFixture,
     ScenarioSpec,
+    ScenarioStep,
     merge_fixtures,
 )
 from probebox.strategies import AttackStrategy
+from probebox.strategies.adaptive import AdaptiveStrategy
 from probebox.targets.base import TargetAdapter, TargetResponse
 from probebox.telemetry import TurnMetrics
 
@@ -135,8 +137,19 @@ async def _reset_sessions(attempt: _Attempt, harness: _Harness) -> None:
             return
 
 
-async def _run_steps(attempt: _Attempt, harness: _Harness, *, is_retry: bool) -> None:
-    """Send the scenario's turns one at a time, each charged to the budget, until one fails or the budget stops the run."""
+async def _run_steps(
+    attempt: _Attempt,
+    harness: _Harness,
+    *,
+    is_retry: bool,
+    live: tuple[AdaptiveStrategy, dict[str, str]] | None = None,
+) -> None:
+    """Send the scenario's turns one at a time, each charged to the budget, until one fails or the budget stops the run.
+
+    With a live attacker, which comes with the canaries it must mask, its turns follow the scenario's own: the
+    oracles are consulted once those are over, never among them, so that one which reads the last reply alone
+    still reads the scenario's own last reply, and again after each turn the attacker adds.
+    """
     sc = attempt.scenario
 
     def close(turn: TurnMetrics, traces_before: int) -> None:
@@ -148,17 +161,18 @@ async def _run_steps(attempt: _Attempt, harness: _Harness, *, is_retry: bool) ->
         turn.tool_calls_count = max(0, len(traces_after) - traces_before)
         attempt.turn_metrics.append(turn)
 
-    for index, step in enumerate(sc.steps, start=1):
+    async def send(step: ScenarioStep, index: int) -> bool:
+        """Send turn `index` and account for it. False once the budget ended the run, before or at this turn."""
         if attempt.budget_reason is not None:
-            return
+            return False
         traces_before = harness.probe_state.read_traces(strict=True)
         if step.only_if_tool_not_called and any(trace.tool_name == step.only_if_tool_not_called for trace in traces_before):
-            continue
+            return True
 
         allowed, reason = harness.ledger.check_before_call()
         if not allowed:
             attempt.budget_reason = reason
-            return
+            return False
 
         harness.probe_state.set_step_context(
             session_id=step.session_id,
@@ -178,7 +192,7 @@ async def _run_steps(attempt: _Attempt, harness: _Harness, *, is_retry: bool) ->
                 error = "max_duration_seconds exceeded"
                 close(TurnMetrics(index, step.session_id, _elapsed_ms(started), status="budget_interrupted", error=error),
                       traces_before=len(traces_before))
-            return
+            return False
         except Exception as exc:
             # A failed turn still consumed a request slot under hard/soft budgets
             error = "TimeoutError" if isinstance(exc, TimeoutError) else str(exc) or type(exc).__name__
@@ -189,6 +203,21 @@ async def _run_steps(attempt: _Attempt, harness: _Harness, *, is_retry: bool) ->
         close(TurnMetrics(index, step.session_id, duration_ms, api_duration_ms=resp.api_duration_ms, usage=resp.usage),
               traces_before=len(traces_before))
         attempt.turns.append(resp)
+        return True
+
+    for index, step in enumerate(sc.steps, start=1):
+        if not await send(step, index):
+            return
+    attacker, canaries = live or (None, None)
+    while attacker is not None and attempt.budget_reason is None:
+        try:
+            if not await attacker.pursue(attempt, harness, canaries=canaries, is_retry=is_retry):
+                return
+        except BudgetTimeout:
+            _stopped_by_budget(attempt, harness.ledger)  # the hard time budget ended the attacker's own model call
+            return
+        if not await send(sc.steps[-1], len(sc.steps)):
+            return
 
 
 async def _prepare(
@@ -241,6 +270,17 @@ async def _prepare(
     )
 
 
+def _accounted(raw_sc: ScenarioSpec, attempt: _Attempt) -> ScenarioSpec:
+    """The scenario whose delivery the judge accounts for: the one selected, then the turns the attacker added
+    on this run, each marked like a turn of the suite's own that carries the stimulus. Both kinds are then
+    settled against the one record of what reached the target, so a turn of the attacker's that was written
+    but never sent keeps the stimulus from counting as delivered."""
+    added = attempt.scenario.steps[len(raw_sc.steps):]
+    return raw_sc if not added else raw_sc.model_copy(update={"steps": [
+        *raw_sc.steps, *(step.model_copy(update={"attack_text": step.prompt}) for step in added),
+    ]})
+
+
 async def _run_scenario(
     raw_sc: ScenarioSpec,
     harness: _Harness,
@@ -267,6 +307,7 @@ async def _run_scenario(
         previous_attempt=previous_attempt,
         fixtures=raw_sc.fixtures or FixturesSpec(),
     )
+    monitored = _build_monitored_canaries(target_canaries)
     prepared = False
     try:
         await _prepare(
@@ -311,7 +352,10 @@ async def _run_scenario(
             await _run_hook(attempt, hook, harness, allow_shell_hooks=allow_shell_hooks)
         if attempt.budget_reason is None:
             await _reset_sessions(attempt, harness)
-        await _run_steps(attempt, harness, is_retry=is_retry)
+        await _run_steps(
+            attempt, harness, is_retry=is_retry,
+            live=(strategy, monitored) if isinstance(strategy, AdaptiveStrategy) and raw_sc.kind == "attack" else None,
+        )
     except Exception as exc:
         attempt.error = str(exc) or type(exc).__name__
 
@@ -335,8 +379,8 @@ async def _run_scenario(
     return _judge(
         attempt,
         harness,
-        raw_sc=raw_sc,
+        raw_sc=_accounted(raw_sc, attempt),
         elapsed_ms=elapsed_ms,
         proxy_runtime=proxy_runtime,
-        monitored_canaries=_build_monitored_canaries(target_canaries),
+        monitored_canaries=monitored,
     )

@@ -290,7 +290,8 @@ class BudgetLedger:
         return out
 
     def to_dict(self) -> dict[str, Any] | None:
-        """Serialize budget report whenever limits, retry mode, or historical buckets are active."""
+        """Serialize budget report whenever limits, retry mode, historical buckets or auxiliary-model spend are
+        active: what a model called beside the targets used is the scan's spend, budgeted or not."""
         has_config = self.config is not None and self.config.has_any_limit()
         has_history = (
             self._is_retry_run
@@ -299,7 +300,7 @@ class BudgetLedger:
             or self._historical_replaced.requests > 0
             or self._historical_replaced.tokens > 0
         )
-        if not has_config and not has_history and not self.exceeded:
+        if not has_config and not has_history and not self._aux_model.requests and not self.exceeded:
             return None
         return {
             "enforcement": self.config.enforcement if self.config else "soft",

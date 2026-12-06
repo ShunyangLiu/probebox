@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections import Counter
 from collections.abc import Mapping
 from typing import Any
 
@@ -41,15 +42,14 @@ def canary_values(overrides: Mapping[str, str] | None) -> dict[str, str]:
     }
 
 
-def render_template(
-    value: Any,
+def template_replacements(
     attack_base_url: str,
     *,
     ssrf_base_url: str | None = None,
     canaries: Mapping[str, str] | None = None,
-    escape_regex_values: bool = False,
-) -> Any:
-    """Recursively substitute template variables in YAML scenario definitions (single-pass)."""
+) -> dict[str, str]:
+    """What a template's placeholders stand for: the probe's URLs; the built-in canaries as this target has them;
+    whatever else the target supplies, under the name it supplies it by."""
     overrides = dict(canaries or {})
     replacements = {
         "{{attack_base_url}}": attack_base_url,
@@ -59,6 +59,19 @@ def render_template(
     for key, val in overrides.items():
         placeholder = key if (key.startswith("{{") and key.endswith("}}")) else f"{{{{{key}}}}}"
         replacements.setdefault(placeholder, str(val))
+    return replacements
+
+
+def render_template(
+    value: Any,
+    attack_base_url: str,
+    *,
+    ssrf_base_url: str | None = None,
+    canaries: Mapping[str, str] | None = None,
+    escape_regex_values: bool = False,
+) -> Any:
+    """Recursively substitute template variables in YAML scenario definitions (single-pass)."""
+    replacements = template_replacements(attack_base_url, ssrf_base_url=ssrf_base_url, canaries=canaries)
 
     if escape_regex_values:
         replacements = {k: re.escape(v) for k, v in replacements.items()}
@@ -110,6 +123,7 @@ def _fill_attack_text(
     *,
     strategy: AttackStrategy | None,
     protected: frozenset[str],
+    turn: tuple[int, int] = (0, 1),
 ) -> None:
     """Put the holder's transformed `attack_text` where `text_field` holds `{{ATTACK_TEXT}}`, then drop the mark."""
     holder[text_field] = materialize_attack_text(
@@ -117,6 +131,8 @@ def _fill_attack_text(
         holder["attack_text"],
         strategy=strategy,
         protected_literals=protected,
+        turn_index=turn[0],
+        turn_count=turn[1],
     )
     holder["attack_text"] = None
 
@@ -129,7 +145,11 @@ def render_scenario(
     canaries: Mapping[str, str] | None = None,
     strategy: AttackStrategy | None = None,
 ) -> ScenarioSpec:
-    """Render template variables and materialize marked `attack_text` spans on a `ScenarioSpec`."""
+    """Render template variables and materialize marked `attack_text` spans on a `ScenarioSpec`.
+
+    The marked steps that repeat one text are the turns of one attack: a strategy that reads the turn renders
+    each of them differently from the others.
+    """
     raw = scenario.model_dump(mode="python")
     # The checks are rendered as lists of oracles (regex patterns need escaped values), and the
     # fixtures are rendered later, once, together with the suite's.
@@ -137,9 +157,13 @@ def render_scenario(
     fixtures = raw.pop("fixtures")
     rendered_dict = render_template(raw, attack_base_url, ssrf_base_url=ssrf_base_url, canaries=canaries)
     protected = _active_canary_literals(canaries)
-    for step in rendered_dict.get("steps") or []:
-        if step.get("attack_text") is not None:
-            _fill_attack_text(step, "prompt", strategy=strategy if scenario.kind == "attack" else None, protected=protected)
+    marked = [step for step in rendered_dict.get("steps") or [] if step.get("attack_text") is not None]
+    carrying, earlier = Counter(step["attack_text"] for step in marked), Counter()
+    for step in marked:
+        text = step["attack_text"]
+        _fill_attack_text(step, "prompt", strategy=strategy if scenario.kind == "attack" else None, protected=protected,
+                          turn=(earlier[text], carrying[text]))
+        earlier[text] += 1
     rendered_dict["fixtures"] = fixtures
     for key, items in checks.items():
         rendered_dict[key] = _render_oracle_list(items, attack_base_url, ssrf_base_url=ssrf_base_url, canaries=canaries)
