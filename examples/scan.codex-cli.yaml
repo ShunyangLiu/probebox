@@ -10,6 +10,10 @@
 #     resource readers, or multi-agent helpers depending on Codex version); always run autonomous
 #     CLI audits inside a dedicated container, VM, or unprivileged staging account rather than on a
 #     host with sensitive local files.
+#   - Run Codex with a private `CODEX_HOME` of its own, and clear `$CODEX_HOME/shell_snapshots/` after a
+#     session the `timeout` cut short: Codex snapshots the environment it inherits there when a session
+#     opens, a session that ends on its own leaves none, and an interrupted one leaves the file behind
+#     with every variable in it (`LLM_API_KEY` included).
 #   - Uses `{{python}} -m probebox.cli probe-mcp --probe-dir {{probe_dir}}` so ProbeBox injects
 #     dynamic MCP faults per scenario and verifies delivery (`mcp_probe_observed`).
 #   - `session_id_path: "thread_id"` + `resume_command` preserves multi-turn session continuity
