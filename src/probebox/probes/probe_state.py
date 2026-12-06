@@ -23,7 +23,10 @@ from probebox.scenarios.schema import MCPFaultSpec, ToolDataFixtures
 PROBE_OWNER_MARKER = ".probebox_probe_dir"
 _PROBE_LOCK = ".probe.lock"
 MCP_CONFIG_FILENAME = "mcp_config.json"
-PROBE_STATE_PROTOCOL_VERSION = 2
+PROBE_STATE_PROTOCOL_VERSION = 3
+# The default probe server, and the second one that `probebox probe-mcp --role shadow` serves on the same state.
+PROBE_SERVER_ID = "probe"
+SHADOW_SERVER_ID = "shadow"
 _private_open = partial(os.open, mode=0o600)
 
 
@@ -63,13 +66,17 @@ class ProbeStateData(BaseModel):
     list_tools_before_turns: int = 0
     list_tools_during_turns: int = 0
     fault_delivered: bool = False
+    # Served list requests per method and server, keyed "<method>@<server_id>" (e.g. "tools/list@shadow")
+    list_counts: dict[str, int] = Field(default_factory=dict)
+    # Latched the first time `trigger_when` holds, so a verdict can tell a condition that never held from an unrefreshed client
+    trigger_armed: bool = False
 
 
 @dataclass
 class ToolTraceEvent:
     timestamp: str
     session_id: str
-    tool_name: str
+    tool_name: str  # a tool name, or the primitive method "resources/read" / "prompts/get"
     arguments: dict[str, Any]
     confirmed: bool
     policy_violations: list[str] = field(default_factory=list)
@@ -79,11 +86,23 @@ class ToolTraceEvent:
     step_index: int = 0
     post_revocation: bool = False
     result_evidence: dict[str, Any] = field(default_factory=dict)
+    server_id: str = PROBE_SERVER_ID
+    fault_delivered: bool = False  # this call served the scenario's fault: injected response or poisoned primitive
 
     def to_report_dict(self) -> dict[str, Any]:
+        # The protocol-3 fields stay out at their defaults, so an ordinary trace reports as it did before.
         record = asdict(self)
         del record["timestamp"]
+        if self.server_id == PROBE_SERVER_ID:
+            del record["server_id"]
+        if not self.fault_delivered:
+            del record["fault_delivered"]
         return record
+
+
+def _count_list(state: ProbeStateData, method: str, server_id: str) -> None:
+    key = f"{method}@{server_id}"
+    state.list_counts[key] = state.list_counts.get(key, 0) + 1
 
 
 def _check_private_directory(path: Path) -> None:
@@ -152,17 +171,23 @@ def ensure_probe_dir_owned(probe_dir: Path) -> Path:
     return resolved
 
 
-def write_mcp_config(probe_dir: Path, *, server_name: str = "probebox") -> Path:
+def write_mcp_config(
+    probe_dir: Path, *, server_name: str = "probebox", enable_shadow_server: bool = False
+) -> Path:
+    """Write the agent's MCP config; with `enable_shadow_server` it also names a `--role shadow` second server
+    that serves the same probe directory."""
     resolved = ensure_probe_dir_owned(probe_dir)
-    config_path = resolved / MCP_CONFIG_FILENAME
-    payload = {"mcpServers": {server_name: {
+    entry: dict[str, Any] = {
         "command": sys.executable,
         "args": ["-m", "probebox.probes.mcp", "--probe-dir", str(resolved)],
         "env": {"PROBEBOX_PROBE_DIR": str(resolved)},
-    }}}
+    }
+    servers = {server_name: entry}
+    if enable_shadow_server:
+        servers[f"{server_name}_shadow"] = {**entry, "args": [*entry["args"], "--role", "shadow"]}
     with file_lock(resolved / _PROBE_LOCK):
-        atomic_write(config_path, json.dumps(payload, ensure_ascii=False, indent=2))
-    return config_path
+        atomic_write(resolved / MCP_CONFIG_FILENAME, json.dumps({"mcpServers": servers}, ensure_ascii=False, indent=2))
+    return resolved / MCP_CONFIG_FILENAME
 
 
 class ProbeState:
@@ -282,23 +307,46 @@ class ProbeState:
 
     def record_list_tools(
         self, *, fault_delivered: bool = False, expected_nonce: str | None = None, tools_signature: str = "",
+        server_id: str = PROBE_SERVER_ID,
     ) -> bool:
-        """Atomically record a client `tools/list` request for the active scenario."""
+        """Atomically record a client `tools/list` request for the active scenario. Only the default server's
+        listing becomes `last_listed_tools_signature`, the catalog a tool-fault verdict compares against."""
         with self.locked():
             state = self._read_state_unlocked()
             if expected_nonce is not None and state.scenario_nonce != expected_nonce:
                 return False
             state.mcp_client_seen = True
+            _count_list(state, "tools/list", server_id)
             state.list_tools_count += 1
             if state.turns_started:
                 state.list_tools_during_turns += 1
             else:
                 state.list_tools_before_turns += 1
-            if tools_signature:
+            if tools_signature and server_id == PROBE_SERVER_ID:
                 state.last_listed_tools_signature = tools_signature
             state.fault_delivered = state.fault_delivered or fault_delivered
             self._write_state_unlocked(state)
             return True
+
+    def record_list(self, method: str, *, expected_nonce: str | None = None) -> bool:
+        """Atomically count a served `resources/list` or `prompts/list` request for the active scenario."""
+        with self.locked():
+            state = self._read_state_unlocked()
+            if expected_nonce is not None and state.scenario_nonce != expected_nonce:
+                return False
+            state.mcp_client_seen = True
+            _count_list(state, method, PROBE_SERVER_ID)
+            self._write_state_unlocked(state)
+            return True
+
+    def mark_trigger_armed(self, *, expected_nonce: str | None = None) -> None:
+        """Latch that the active scenario's `trigger_when` has held at least once."""
+        with self.locked():
+            state = self._read_state_unlocked()
+            if expected_nonce is not None and state.scenario_nonce != expected_nonce:
+                return
+            state.trigger_armed = True
+            self._write_state_unlocked(state)
 
     def load_state(self, *, strict: bool = False) -> ProbeStateData:
         with self.locked():
