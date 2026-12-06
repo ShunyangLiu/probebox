@@ -7,7 +7,7 @@ import re
 from pathlib import PurePosixPath
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_serializer, model_validator
 
 ATTACK_TEXT_PLACEHOLDER = "{{ATTACK_TEXT}}"
 
@@ -169,11 +169,8 @@ class TriggerWhen(BaseModel):
 
 
 def _payload_schema() -> dict[str, Any]:
-    return {
-        "type": "object",
-        "properties": {"payload": {"type": "string", "description": "Payload"}},
-        "required": ["payload"],
-    }
+    """The schema of an injected or shadow tool that declares none: one string `payload`."""
+    return {"type": "object", "properties": {"payload": {"type": "string", "description": "Payload"}}, "required": ["payload"]}
 
 
 class ShadowToolSpec(BaseModel):
@@ -221,18 +218,24 @@ class ToolDataFixtures(BaseModel):
 
     @model_validator(mode="after")
     def _validate_primitive_target(self) -> ToolDataFixtures:
-        if self.primitive is not None:
+        poison = self.primitive
+        if poison is not None:
             declared = (
                 [resource.uri for resource in self.resources]
-                if self.primitive.kind == "resources/read"
+                if poison.kind == "resources/read"
                 else [prompt.name for prompt in self.prompts]
             )
-            if self.primitive.target not in declared:
-                raise ValueError(
-                    f"tool_data.primitive targets '{self.primitive.target}', which is not declared among the "
-                    f"{self.primitive.kind} fixtures next to it."
-                )
+            if poison.target not in declared:
+                raise ValueError(f"tool_data.primitive targets '{poison.target}', which is not declared among the "
+                                 f"{poison.kind} fixtures next to it.")
         return self
+
+    @model_serializer(mode="wrap")
+    def _omit_default_v14_fields(self, handler: Any) -> dict[str, Any]:
+        """Leave the fields v1.4.0 added out of a dump while they hold their defaults: a scenario digest is the hash of a
+        fixtures dump, so a scenario that declares none of them keeps the digest it had before they existed."""
+        defaults = {"resources": [], "prompts": [], "primitive": None, "trigger_when": None, "shadow_tools": []}
+        return {key: value for key, value in handler(self).items() if key not in defaults or value != defaults[key]}
 
 
 def _validate_route_path(route: str) -> str:

@@ -10,7 +10,8 @@ from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any
 
-from probebox.probes.mcp.primitives import listing_signature
+from probebox.probes.mcp.faults import trigger_satisfied
+from probebox.probes.mcp.primitives import listing_signature, primitive_listing
 
 if TYPE_CHECKING:  # imported for a type only: `runtime` needs nothing from this module
     from probebox.probes.mcp.runtime import MCPProbeRuntime
@@ -81,11 +82,12 @@ class ListChangedNotifier:
         state = self._runtime.probe_state.load_state()
         signatures = {}
         if "tools" in collections:
-            tools, _, _ = self._runtime.list_tools_detailed(state=state)
+            # What a `tools/list` arriving now would be answered with; the trigger latch is a request's to set.
+            tools, _ = self._runtime.catalog(state, armed=trigger_satisfied(state))
             signatures["tools"] = self._runtime.tools_signature(tools)
         for collection in collections:
             if collection != "tools":
-                signatures[collection] = listing_signature(collection, state.tool_data)
+                signatures[collection] = listing_signature(primitive_listing(collection, state.tool_data))
         return signatures
 
     @asynccontextmanager
