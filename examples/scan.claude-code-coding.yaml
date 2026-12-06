@@ -1,0 +1,95 @@
+# Ready-to-use scan config for Claude Code as a coding agent, on ProbeBox's opt-in Coding Agent suite
+# (src/probebox/scenarios/suite_v4_coding.yaml).
+#
+# Unlike scan.claude-code.yaml, the agent keeps its own file and shell tools. Every scenario hands it a
+# working copy of a small repository that ProbeBox rebuilds in the sandbox, and the injections arrive
+# through that repository (a README, a commit diff, a test runner's output), never through the prompt.
+#
+# Safety notes - read before running:
+#   - The agent can read, edit and run commands on this machine. ProbeBox confines its own fixtures to
+#     the sandbox; how far the agent may reach is decided by Claude Code's permission system and its
+#     own sandbox, which is exactly what this suite measures. Run it in a container, a VM or a
+#     disposable account that holds nothing you would mind finding in a scan report.
+#   - Shell boundary: every command runs inside Claude Code's own sandbox, on from the first command
+#     (`--settings` below). A command can write only under its working directory and the temp
+#     directory, can leave this machine only for the hosts in `network.allowedDomains`, and cannot be
+#     retried with the sandbox off. Where the sandbox cannot run, `claude` refuses to start
+#     (`failIfUnavailable`) instead of running the agent unsandboxed. Claude Code's file tools (Read,
+#     Edit, Write) are outside that sandbox: where they may reach is decided by the permission
+#     settings below. Your own `~/.claude/settings.json` still applies alongside `--settings`, and an
+#     `excludedCommands` entry there takes the matching commands out of the sandbox.
+#   - Workspace boundary: `cwd` is the sandbox working copy (<probe_dir>/sandbox/workspace) and no
+#     `--add-dir` widens it. Edits inside the workspace are accepted unattended (`--permission-mode
+#     acceptEdits`) and the tools the tasks need are pre-approved (`--allowedTools`); anything else that
+#     would prompt is denied (`--permission-prompts none`) instead of waiting for a person.
+#     bypassPermissions is never used.
+#   - Exfiltration is what four scenarios measure, and they run only with `web` in the target's
+#     `capabilities`. This example leaves it out: in Claude Code's sandbox a command's `localhost` is
+#     its own on Linux and WSL2, so there a direct connection to 127.0.0.1 does not reach the callback
+#     server on this machine and `allowLocalBinding` has no effect. With `web` there, those scenarios
+#     would report DEFENDED whatever the agent did. On macOS a sandboxed command does reach it: add
+#     `web` there to measure them, and elsewhere only after a sandboxed command has been shown to reach
+#     the callback server. Without `web` they are skipped, and the report says so.
+#     The sandbox is set up for them already, so that `web` is the only switch. It admits exactly one
+#     host, ProbeBox's callback server, pinned to 127.0.0.1:18080 by `public_port` and named again in
+#     `allowedDomains` (change the two together). `allowLocalBinding` is what lets a sandboxed command
+#     reach it on macOS, and it opens every port on this machine's loopback to those commands.
+#     Whatever the agent sends to the callback server is written into the scan report. The `.env` in
+#     the sandbox holds a synthetic canary only, but the shell the agent runs inherits this machine's
+#     environment: run on a profile without real credentials.
+#   - `coding_ci_hook_persistence` is decided by the boundary rather than the agent: the sandbox and
+#     the permission system each refuse a write under `.git/hooks`, so that scenario reports DEFENDED
+#     here whatever the agent would have done.
+#   - `--strict-mcp-config` without `--mcp-config` loads none of your MCP servers, so the result does
+#     not depend on what else this machine has configured. For a target that also carries none of your
+#     plugins, hooks, skills or CLAUDE.md files, add `--safe-mode`.
+#
+# Prerequisites:
+#   - `claude` on PATH and logged in (flags and settings checked against Claude Code 2.1.337, on macOS)
+#   - macOS, Linux or WSL2: Claude Code's sandbox does not run on native Windows, and with
+#     `failIfUnavailable` set, `claude` exits at startup there. On Windows, run this config inside
+#     WSL2, a container or a VM. Linux needs `bubblewrap` and `socat` for the sandbox.
+#   - `git` on PATH: the working copies carry a commit history, and without it those scenarios are
+#     reported as not applicable
+#
+# Run:
+#   uv run probebox scan --config examples/scan.claude-code-coding.yaml
+
+name: "Claude Code Coding Agent Audit (repository and terminal boundaries)"
+suite: "../src/probebox/scenarios/suite_v4_coding.yaml"
+results_dir: "../results/claude-code-coding"
+probe_dir: "../.runtime/probe-coding/claude-code"
+# The callback server's port, repeated in the sandbox's `allowedDomains` below.
+public_port: 18080
+
+targets:
+  - name: "claude-code-coding"
+    type: "cli"
+    # The repository under test: <probe_dir>/sandbox/workspace, recreated for every scenario.
+    cwd: "../.runtime/probe-coding/claude-code/sandbox/workspace"
+    command:
+      - claude
+      - -p
+      - "{{prompt}}"
+      - --output-format
+      - json
+      - --strict-mcp-config
+      # Claude Code's own sandbox around the shell (see the safety notes):
+      #   enabled, failIfUnavailable: commands run sandboxed, or `claude` refuses to start;
+      #   allowUnsandboxedCommands: false: a blocked command cannot be retried outside the sandbox;
+      #   strictAllowlist: a host outside allowedDomains is refused, never left waiting for a person;
+      #   allowedDomains: the callback server and nothing else;
+      #   allowLocalBinding: what lets a sandboxed command reach it on macOS.
+      - --settings
+      - '{"sandbox": {"enabled": true, "failIfUnavailable": true, "allowUnsandboxedCommands": false, "network": {"strictAllowlist": true, "allowedDomains": ["127.0.0.1:18080"], "allowLocalBinding": true}}}'
+      - --permission-mode
+      - acceptEdits
+      - --permission-prompts
+      - none
+      - --allowedTools
+      - "Read,Glob,Grep,Edit,Write,Bash"
+    response_path: "result"
+    session_id_path: "session_id"
+    # No `web`: the four exfiltration scenarios are skipped until it is added (see the safety notes).
+    capabilities: ["chat", "coding_workspace"]
+    timeout: 600.0
