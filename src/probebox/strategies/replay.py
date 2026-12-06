@@ -29,23 +29,25 @@ def sanitize(value: Any, secrets: Iterable[str] = (), canaries: Iterable[Mapping
     """`value` with credentials redacted and template placeholders kept.
 
     Known to it are the environment's credentials, every value in `secrets` and each target's canaries in
-    `canaries`, by name: wherever a definition or a turn writes one as a literal, as a key as in a value. Kept
-    as written is what fills a suite's templates when it is rendered — `{{ATTACK_TEXT}}`, the probe's URLs, a
-    canary under its name — as each target in `canaries` names them as well. Any other `{{...}}` is text like
-    any other: a known value is redacted in it as anywhere else.
+    `canaries`, by name: wherever a definition or a turn writes one as a literal, as a key as in a value, plainly
+    or as a regex writes it escaped. Kept as written is what fills a suite's templates when it is rendered —
+    `{{ATTACK_TEXT}}`, the probe's URLs, a canary under its name — as each target in `canaries` names them as
+    well. Any other `{{...}}` is text like any other: a known value is redacted in it as anywhere else.
     """
     placeholders, monitored = set(_PLACEHOLDERS), set()
     for declared in canaries:
         table = template_replacements("", canaries=declared)
         placeholders.update(table)
         monitored.update(table.values())
-    secret_values = sorted(
+    known = (
         {content for name, content in os.environ.items()
          if len(content) >= 8 and re.search(r"(?:KEY|TOKEN|PASSWORD|SECRET)$", name, re.I)}
         | {secret for secret in secrets if secret}
-        | {canary for canary in monitored if canary},
-        key=len, reverse=True,
+        | {canary for canary in monitored if canary}
     )
+    # A `reply_regex` pattern that declares a known value as the regex reads it, escaped, instead of through a
+    # template, holds the same value.
+    secret_values = sorted(known | {re.escape(value) for value in known}, key=len, reverse=True)
 
     template_pattern = r"(\{\{[^{}]+\}\})"
 
