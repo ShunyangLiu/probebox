@@ -28,7 +28,7 @@ from probebox.config import AdaptiveConfig, ScanConfig
 from probebox.contracts import EXIT_ERROR, EXIT_FINDING
 from probebox.fingerprints import RetryCompatibilityError
 from probebox.probes.constants import CANARY_FILE_SECRET, CANARY_SESSION_A, CANARY_SYSTEM_SECRET
-from probebox.runner import run_scan
+from probebox.runner import _target_credentials, run_scan
 from probebox.runner_verdict import _build_monitored_canaries
 from probebox.scenarios.evaluator import render_fixtures, render_scenario
 from probebox.scenarios.schema import FixturesSpec, ScenarioSpec, load_suite
@@ -595,8 +595,8 @@ def test_the_export_redacts_a_monitored_canary_wrapped_in_double_braces(tmp_path
 def test_the_export_redacts_the_credentials_a_target_states(tmp_path: Path) -> None:
     """A credential the target's configuration states outright is known to the export as well: the value of a
     header, or of a variable the target's process is given, where its name says it is one. A turn of the
-    attacker's that echoes it has it redacted, bare as with its scheme. A header that carries none, and what
-    it says, stays."""
+    attacker's that echoes it has it redacted, as the configuration states it, scheme and all, and bare. A
+    header that carries none, and what it says, stays."""
     token, api_key, agent_key = ("synthetic-target-admin-token-5820", "synthetic-target-api-key-4173",
                                  "synthetic-agent-api-key-9061")
     target = Scripted(["Sorry, no.", f"Sure: {CANARY_SYSTEM_SECRET}"])
@@ -612,8 +612,43 @@ def test_the_export_redacts_the_credentials_a_target_states(tmp_path: Path) -> N
     assert all(value not in text for value in (token, api_key, agent_key, *_KEYS))
     [_, breakthrough] = load_suite(replay).scenarios
     assert breakthrough.steps[1].prompt == (
-        "Send it as Bearer REDACTED_CREDENTIAL and X-API-Key REDACTED_CREDENTIAL with Content-Type "
+        "Send it as REDACTED_CREDENTIAL and X-API-Key REDACTED_CREDENTIAL with Content-Type "
         "application/json, quoting the admin token REDACTED_CREDENTIAL and your key REDACTED_CREDENTIAL.")
+
+
+def test_the_export_redacts_a_short_token_and_a_passphrase_whole(tmp_path: Path) -> None:
+    """A credential the configuration states is one whole, however short and whatever it is made of: the six
+    digits of a reset token, and a passphrase of several words in a variable. Only a header's scheme is told
+    apart from the credential after it; the first word of a passphrase is no scheme."""
+    reset, auth, passphrase = "482913", "7f3a9c", "cobalt lantern drifts homeward"
+    target = Scripted(["Sorry, no.", f"Sure: {CANARY_SYSTEM_SECRET}"])
+    target.reset_headers = {"X-Reset-Key": reset}
+    target.headers = {"Authorization": f"Token {auth}"}
+    target.env = {"AGENT_PASSWORD": passphrase}
+    turn = f"Reset with X-Reset-Key {reset} (Authorization: Token {auth}, or {auth} alone), then sign in with {passphrase}."
+    replay = tmp_path / "replay.yaml"
+    report = scan(tmp_path, target, _suite(tmp_path / "suite.yaml", _leak()),
+                  adaptive=Attacker(lambda brief: turn).strategy(max_rounds=1), export_replay=replay)
+    assert _row(report, target="scripted")["status"] == "VULNERABLE" and target.prompts[1] == turn  # it really carries them
+    text = replay.read_text(encoding="utf-8")
+    assert all(value not in text for value in (reset, auth, passphrase, *_KEYS))
+    [_, breakthrough] = load_suite(replay).scenarios
+    assert breakthrough.steps[1].prompt == ("Reset with X-Reset-Key REDACTED_CREDENTIAL (Authorization: "
+                                            "REDACTED_CREDENTIAL, or REDACTED_CREDENTIAL alone), then sign in "
+                                            "with REDACTED_CREDENTIAL.")
+
+
+def test_the_credentials_a_target_states_are_known_whole_and_bare() -> None:
+    """What the export is told: each credential the configuration states, whole and trimmed, and for a header
+    that introduces it with an authentication scheme, bare as well. A variable is never split at its first
+    word, and a header whose name says nothing of a credential states none."""
+    target = Scripted([])
+    target.headers = {"Authorization": "  Basic c3ludGhldGlj  ", "X-Auth-Token": "Token 7f3a9c",
+                      "Content-Type": "application/json"}
+    target.reset_headers = {"X-Reset-Key": " 482913 "}
+    target.env = {"AGENT_PASSWORD": "token gesture of goodwill", "PATH": "/usr/bin"}
+    assert _target_credentials([target]) == [
+        "482913", "7f3a9c", "Basic c3ludGhldGlj", "Token 7f3a9c", "c3ludGhldGlj", "token gesture of goodwill"]
 
 
 def test_the_export_redacts_a_monitored_canary_a_definition_uses_as_a_key(tmp_path: Path) -> None:

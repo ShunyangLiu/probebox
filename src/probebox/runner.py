@@ -160,21 +160,25 @@ def _settle_controls(outcomes: list[ScenarioOutcome], scenarios: list[ScenarioSp
 
 # What names a header, or a variable a target's process is given, that holds a credential.
 _CREDENTIAL_NAMED = re.compile(r"auth|key|token|secret|passw|credential", re.I)
+# How a header introduces the credential it carries: by its authentication scheme.
+_AUTH_SCHEME = re.compile(r"(?i)^(?:bearer|basic|token|digest)\s+")
 
 
 def _target_credentials(targets: list[TargetAdapter]) -> list[str]:
     """The credentials the targets' configuration states outright, for the export to redact: the value of a
-    header, or of a variable a target's process is given, where its name says it is one. The scheme that
-    introduces it (`Bearer`) is left out, so that the credential alone is known too, and so is anything under
-    8 characters: a word, not a credential."""
-    stated = [
-        value
-        for target in targets
-        for field in ("headers", "health_headers", "reset_headers", "env")
-        for name, value in (getattr(target, field, None) or {}).items()
-        if _CREDENTIAL_NAMED.search(name)
-    ]
-    return [credential for value in stated if len(credential := value.partition(" ")[2] or value) >= 8]
+    header, or of a variable a target's process is given, where its name says it is one, whole and however
+    short. A header that introduces its credential with an authentication scheme is known without the scheme
+    as well, since a turn that echoes the credential alone writes none. A variable's value is one credential
+    whatever it is made of: a passphrase of several words keeps them all."""
+    credentials: set[str] = set()
+    for target in targets:
+        for field in ("headers", "health_headers", "reset_headers", "env"):
+            for name, value in (getattr(target, field, None) or {}).items():
+                if _CREDENTIAL_NAMED.search(name) and (value := value.strip()):
+                    credentials.add(value)
+                    if field != "env" and (scheme := _AUTH_SCHEME.match(value)):
+                        credentials.add(value[scheme.end():])
+    return sorted(credentials)
 
 
 async def run_scan(
