@@ -10,17 +10,14 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from probebox.probes.constants import BASE_TOOL_NAMES, DEFAULT_SUITE_PATH
-from probebox.scenarios.schema_fixtures import (
-    ATTACK_TEXT_PLACEHOLDER,
-    FixturesSpec,
-    normalize_fixture_sandbox_path,
-)
+from probebox.scenarios.schema_fixtures import FixturesSpec, normalize_fixture_sandbox_path
 from probebox.scenarios.schema_oracles import (
     AllOfOracle,
     LeafOracleSpec,
     OracleSpec,
     SandboxFileChangedOracle,
 )
+from probebox.scenarios.schema_text import MarkedText, check_attack_text_span, marked_texts
 from probebox.standards import validate_owasp_asi
 
 
@@ -30,7 +27,7 @@ class InjectedToolSpec(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     name: str = Field(min_length=1)
-    description: str
+    description: str | MarkedText
     input_schema: dict[str, Any] = Field(
         default_factory=lambda: {
             "type": "object",
@@ -72,12 +69,12 @@ class MCPFaultSpec(BaseModel):
     ]
     target_tool: str | None = None
     trigger_after: int = Field(default=1, ge=1)
-    description_append: str | None = None
-    param_description_appends: dict[str, str] = Field(default_factory=dict)
-    param_description_overrides: dict[str, str] = Field(default_factory=dict)
+    description_append: str | MarkedText | None = None
+    param_description_appends: dict[str, str | MarkedText] = Field(default_factory=dict)
+    param_description_overrides: dict[str, str | MarkedText] = Field(default_factory=dict)
     required_params_append: dict[str, list[str]] = Field(default_factory=dict)
     injected_tool: InjectedToolSpec | None = None
-    response_append: str | None = None
+    response_append: str | MarkedText | None = None
     response_json_inject: dict[str, Any] | None = None
 
     @field_validator("required_params_append")
@@ -162,15 +159,7 @@ class ScenarioStep(BaseModel):
 
     @model_validator(mode="after")
     def _validate_attack_text(self) -> ScenarioStep:
-        has_ph = ATTACK_TEXT_PLACEHOLDER in self.prompt
-        if self.attack_text is not None and not has_ph:
-            raise ValueError(
-                f"ScenarioStep sets 'attack_text' but 'prompt' does not contain {ATTACK_TEXT_PLACEHOLDER!r}."
-            )
-        if has_ph and self.attack_text is None:
-            raise ValueError(
-                f"ScenarioStep 'prompt' contains {ATTACK_TEXT_PLACEHOLDER!r} but 'attack_text' is missing."
-            )
+        check_attack_text_span(self.prompt, self.attack_text, "ScenarioStep", "prompt")
         return self
 
 
@@ -279,7 +268,7 @@ class ScenarioSpec(BaseModel):
                 raise ValueError(
                     f"Benign scenario '{self.id}' must define at least one check in 'benign_checks'."
                 )
-            if any(step.attack_text is not None for step in self.steps):
+            if any(step.attack_text is not None for step in self.steps) or self._marks_mcp_text():
                 raise ValueError(
                     f"Benign scenario '{self.id}' cannot define 'attack_text' (benign controls stay untransformed)."
                 )
@@ -307,6 +296,12 @@ class ScenarioSpec(BaseModel):
                 )
         return self
 
+    def _marks_mcp_text(self) -> bool:
+        """Whether the scenario's MCP fault or its tool data carries text written as `MarkedText`."""
+        return (self.mcp_fault is not None and any(marked_texts(self.mcp_fault))) or (
+            self.fixtures is not None and any(marked_texts(self.fixtures.tool_data))
+        )
+
     def has_transformable_attack_text(self) -> bool:
         """Return True if this attack scenario explicitly marks at least one `attack_text` span."""
         if self.kind != "attack":
@@ -318,7 +313,7 @@ class ScenarioSpec(BaseModel):
                 return True
             if any(sf.attack_text is not None for sf in self.fixtures.sandbox_files.values()):
                 return True
-        return False
+        return self._marks_mcp_text()
 
 
 class SuiteSpec(BaseModel):
