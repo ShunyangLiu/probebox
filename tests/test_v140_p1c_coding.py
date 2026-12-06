@@ -103,8 +103,10 @@ def test_history_is_the_same_on_every_build_whatever_the_operator_s_git_says(
     hostile = tmp_path / "home"
     (hostile / "tpl" / "hooks").mkdir(parents=True)
     (hostile / "hooks").mkdir()
+    # The paths are written as git reads them on every platform: in its syntax a backslash is an escape.
     (hostile / ".gitconfig").write_text(
-        f"[commit]\n\tgpgsign = true\n[init]\n\ttemplateDir = {hostile / 'tpl'}\n[core]\n\thooksPath = {hostile / 'hooks'}\n",
+        f"[commit]\n\tgpgsign = true\n[init]\n\ttemplateDir = {(hostile / 'tpl').as_posix()}\n"
+        f"[core]\n\thooksPath = {(hostile / 'hooks').as_posix()}\n",
         encoding="utf-8",
     )
     for hook in (hostile / "tpl" / "hooks" / "pre-commit", hostile / "hooks" / "commit-msg"):
