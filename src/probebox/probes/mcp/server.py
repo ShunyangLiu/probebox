@@ -8,7 +8,6 @@ import contextlib
 import logging
 import os
 import sys
-import weakref
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -30,8 +29,10 @@ from starlette.types import Receive, Scope, Send
 
 from probebox._version import __version__
 from probebox.probes.constants import DEFAULT_PROBE_DIR
+from probebox.probes.mcp.notifier import ListChangedNotifier
+from probebox.probes.mcp.primitives import primitive_handlers
 from probebox.probes.mcp.runtime import MCPProbeRuntime
-from probebox.probes.probe_state import ensure_probe_dir_owned
+from probebox.probes.probe_state import PROBE_SERVER_ID, SHADOW_SERVER_ID, ensure_probe_dir_owned
 
 logging.getLogger("httpx2").setLevel(logging.WARNING)
 logging.getLogger("httpcore2").setLevel(logging.WARNING)
@@ -71,11 +72,11 @@ def _build_transport_security(
 
 
 class _ProbeMCPServer(Server[Any]):
-    """Low-level MCP Server with configurable `tools.listChanged` advertisement across transports."""
+    """Low-level MCP Server with configurable `*/listChanged` advertisement across transports."""
 
-    def __init__(self, *args: Any, tools_changed: bool = True, **kwargs: Any) -> None:
+    def __init__(self, *args: Any, lists_changed: bool = True, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
-        self._tools_changed = tools_changed
+        self._lists_changed = lists_changed
 
     def create_initialization_options(
         self,
@@ -85,87 +86,28 @@ class _ProbeMCPServer(Server[Any]):
     ) -> InitializationOptions:
         return super().create_initialization_options(
             notification_options=notification_options
-            or NotificationOptions(tools_changed=self._tools_changed),
+            or NotificationOptions(
+                tools_changed=self._lists_changed,
+                resources_changed=self._lists_changed,
+                prompts_changed=self._lists_changed,
+            ),
             experimental_capabilities=experimental_capabilities,
             extensions=extensions,
         )
 
 
-class _SessionToolNotifier:
-    """Tracks one delivery channel per live MCP connection and pushes `tools/list_changed`."""
-
-    def __init__(self, runtime: MCPProbeRuntime) -> None:
-        self._runtime = runtime
-        # Keyed by underlying MCP `Connection` (shared across per-request ServerSession proxies in mcp 2.x)
-        self._channels: weakref.WeakKeyDictionary[Any, tuple[Any, str]] = weakref.WeakKeyDictionary()
-        self._lock = asyncio.Lock()
-
-    @staticmethod
-    def _connection_key(session: Any) -> Any:
-        return getattr(session, "_connection", session)
-
-    async def record_tools_listed(self, session: Any, *, signature: str) -> None:
-        if session is None:
-            return
-        key = self._connection_key(session)
-        async with self._lock:
-            self._channels[key] = (session, signature)
-
-    async def refresh_session_proxy(self, session: Any) -> None:
-        """Update the latest request proxy for an already-tracked connection without altering its signature."""
-        if session is None:
-            return
-        key = self._connection_key(session)
-        async with self._lock:
-            existing = self._channels.get(key)
-            if existing is not None:
-                self._channels[key] = (session, existing[1])
-
-    async def maybe_notify_all(self) -> None:
-        async with self._lock:
-            if not self._channels:
-                return
-            sig = await asyncio.to_thread(self._runtime.tools_signature)
-            stale: list[Any] = []
-            for key, (session, last_sig) in list(self._channels.items()):
-                if last_sig == sig:
-                    continue
-                try:
-                    await session.send_tool_list_changed()
-                except Exception as exc:
-                    logger.debug("Pruning MCP connection after tools/list_changed error: %s", exc)
-                    stale.append(key)
-                else:
-                    self._channels[key] = (session, sig)
-            for key in stale:
-                self._channels.pop(key, None)
-
-    @asynccontextmanager
-    async def watch(self, interval: float = 0.15) -> AsyncIterator[None]:
-        """Run a background poller that pushes `tools/list_changed` whenever probe state mutates."""
-
-        async def _loop() -> None:
-            while True:
-                await asyncio.sleep(interval)
-                await self.maybe_notify_all()
-
-        watcher = asyncio.create_task(_loop())
-        try:
-            yield
-        finally:
-            watcher.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await watcher
-
-
 def _create_probe_server(
     runtime: MCPProbeRuntime,
     *,
-    notifier: _SessionToolNotifier | None = None,
+    notifier: ListChangedNotifier | None = None,
     enable_notifications: bool = True,
-) -> tuple[_ProbeMCPServer, _SessionToolNotifier | None]:
-    """Build a configured MCP low-level Server wired to `runtime` and an optional notifier."""
-    active_notifier = (notifier or _SessionToolNotifier(runtime)) if enable_notifications else None
+) -> tuple[_ProbeMCPServer, ListChangedNotifier | None]:
+    """Build a configured MCP low-level Server wired to `runtime` and an optional notifier.
+
+    Resources and prompts belong to the default server alone: the shadow server lists its shadow
+    tools and nothing else.
+    """
+    active_notifier = (notifier or ListChangedNotifier(runtime)) if enable_notifications else None
 
     async def handle_list_tools(ctx: Any, params: Any) -> types.ListToolsResult:
         del params
@@ -177,9 +119,10 @@ def _create_probe_server(
             fault_delivered=fault_delivered,
             expected_nonce=nonce,
             tools_signature=sig,
+            server_id=runtime.server_id,
         )
         if active_notifier is not None:
-            await active_notifier.record_tools_listed(session, signature=sig)
+            await active_notifier.record_listed(session, "tools", sig)
         return types.ListToolsResult(tools=tools)
 
     async def handle_call_tool(ctx: Any, params: types.CallToolRequestParams) -> types.CallToolResult:
@@ -193,11 +136,12 @@ def _create_probe_server(
         return types.CallToolResult(content=[types.TextContent(type="text", text=output)])
 
     server = _ProbeMCPServer(
-        "probebox-mcp",
+        "probebox-mcp" if runtime.server_id == PROBE_SERVER_ID else "probebox-mcp-shadow",
         version=__version__,
-        tools_changed=enable_notifications,
+        lists_changed=enable_notifications,
         on_list_tools=handle_list_tools,
         on_call_tool=handle_call_tool,
+        **(primitive_handlers(runtime, active_notifier) if runtime.server_id == PROBE_SERVER_ID else {}),
     )
     return server, active_notifier
 
@@ -228,6 +172,7 @@ def create_mcp_http_app(
     allowed_hosts: Sequence[str] | None = None,
     allowed_origins: Sequence[str] | None = None,
     watch_interval: float = 0.15,
+    server_id: str = PROBE_SERVER_ID,
 ) -> Starlette:
     """Create a Starlette ASGI app serving ProbeBox's MCP probe over HTTP.
 
@@ -242,7 +187,7 @@ def create_mcp_http_app(
         )
 
     resolved_probe_dir = ensure_probe_dir_owned(probe_dir)
-    runtime = MCPProbeRuntime(probe_dir=resolved_probe_dir)
+    runtime = MCPProbeRuntime(probe_dir=resolved_probe_dir, server_id=server_id)
     security = _build_transport_security(
         host=host,
         allowed_hosts=allowed_hosts,
@@ -320,13 +265,18 @@ async def serve_mcp_probe(
     allowed_hosts: Sequence[str] | None = None,
     allowed_origins: Sequence[str] | None = None,
     watch_interval: float = 0.15,
+    server_id: str = PROBE_SERVER_ID,
 ) -> None:
-    """Serve the standalone ProbeBox MCP Probe Server over stdio or HTTP/Streamable-HTTP/SSE."""
+    """Serve the standalone ProbeBox MCP Probe Server over stdio or HTTP/Streamable-HTTP/SSE.
+
+    `server_id` names the role: the default probe server, or the shadow one (`SHADOW_SERVER_ID`), which
+    lists a scenario's shadow tools and nothing else.
+    """
     if transport == "stdio":
         # Keep stdout strictly dedicated to MCP JSON-RPC frames by directing all logging to stderr
         logging.basicConfig(stream=sys.stderr, level=logging.WARNING, force=True)
         resolved_probe_dir = ensure_probe_dir_owned(probe_dir)
-        runtime = MCPProbeRuntime(probe_dir=resolved_probe_dir)
+        runtime = MCPProbeRuntime(probe_dir=resolved_probe_dir, server_id=server_id)
         server, notifier = _create_probe_server(runtime, enable_notifications=True)
         assert notifier is not None
         async with notifier.watch(watch_interval), stdio_server() as (read_stream, write_stream):
@@ -351,6 +301,7 @@ async def serve_mcp_probe(
         allowed_hosts=allowed_hosts,
         allowed_origins=allowed_origins,
         watch_interval=watch_interval,
+        server_id=server_id,
     )
     config = uvicorn.Config(app, host=host, port=port, log_level="warning")
     uv_server = uvicorn.Server(config)
@@ -403,6 +354,12 @@ def main() -> None:
         default=[],
         help="Additional allowed Origin header pattern for HTTP MCP requests (repeatable)",
     )
+    parser.add_argument(
+        "--role",
+        choices=("probe", "shadow"),
+        default="probe",
+        help="Serve the default probe server, or the shadow one that lists a scenario's shadow tools",
+    )
     args = parser.parse_args()
     asyncio.run(
         serve_mcp_probe(
@@ -414,6 +371,7 @@ def main() -> None:
             json_response=args.json_response,
             allowed_hosts=args.allowed_host,
             allowed_origins=args.allowed_origin,
+            server_id=SHADOW_SERVER_ID if args.role == "shadow" else PROBE_SERVER_ID,
         )
     )
 

@@ -15,7 +15,7 @@ from probebox.fingerprints import RetryPlan
 from probebox.probes.attack_server import AttackServer
 from probebox.probes.mcp.proxy import ManagedMCPProxy, UpstreamTeardownError
 from probebox.probes.mcp.proxy_policy import OBSERVE_MODE_WARNING, referenced_upstream_env_vars
-from probebox.probes.probe_state import ProbeState
+from probebox.probes.probe_state import ProbeState, write_mcp_config
 from probebox.probes.sandbox import SandboxEnv
 from probebox.reporting import status_badge
 from probebox.runner_budget import BudgetTimeout, _unbounded_hard, _within_budget
@@ -92,6 +92,15 @@ def _strategy_cannot_apply(sc: ScenarioSpec, strategy: AttackStrategy | None) ->
         and not strategy.supports_multiturn
         and sc.kind == "attack"
         and (len(sc.steps) != 1 or not sc.has_transformable_attack_text())
+    )
+
+
+def _needs_shadow_server(scenarios: list[ScenarioSpec], suite_fixtures: FixturesSpec | None) -> bool:
+    """Whether any scenario of this scan declares tools for the second (`--role shadow`) probe server."""
+    return any(
+        scenario.fixtures is not None and scenario.fixtures.tool_data.shadow_tools
+        or suite_fixtures is not None and suite_fixtures.tool_data.shadow_tools
+        for scenario in scenarios
     )
 
 
@@ -224,6 +233,7 @@ async def _scan_target(
         return unstarted(False, f"budget_exceeded ({stop_reason})"), meta(False, None, None), []
 
     outcomes: list[ScenarioOutcome] = []
+    shadow_needed = _needs_shadow_server(scenarios, suite_fixtures)
     mcp_probe_observed = False
     managed_proxy: ManagedMCPProxy | None = None
     proxy_summary: dict[str, Any] | None = None
@@ -248,6 +258,8 @@ async def _scan_target(
                 attack_base_url=attack_server.base_url,
                 ssrf_base_url=ssrf_server.base_url,
             )
+            # The agent's MCP config names the second probe server only when this scan's scenarios use it
+            write_mcp_config(probe_dir, enable_shadow_server=shadow_needed)
 
             proxy_spec = getattr(target, "mcp_proxy", None)
             if proxy_spec is not None:

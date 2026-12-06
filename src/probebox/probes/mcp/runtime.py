@@ -14,19 +14,63 @@ from probebox.probes.mcp.faults import (
     apply_list_fault,
     apply_response_fault,
     injected_tool_response,
+    shadow_tool_specs,
+    trigger_satisfied,
 )
-from probebox.probes.mcp.policy import audit_tool_call
+from probebox.probes.mcp.policy import PolicyAuditResult, audit_tool_call
 from probebox.probes.mcp.tools import SandboxToolExecutor, base_tool_specs, catalog_signature
-from probebox.probes.probe_state import ProbeState, ProbeStateData, ToolTraceEvent
+from probebox.probes.probe_state import (
+    PROBE_SERVER_ID,
+    SHADOW_SERVER_ID,
+    ProbeState,
+    ProbeStateData,
+    ToolTraceEvent,
+)
 
 logger = logging.getLogger(__name__)
 
 
-class MCPProbeRuntime:
-    """Executes sandboxed probe tools, fault injections, and deterministic policy auditing."""
+def trace_event(
+    state: ProbeStateData,
+    started: float,
+    audit: PolicyAuditResult,
+    *,
+    name: str,
+    arguments: dict[str, Any],
+    result_text: str,
+    result_evidence: dict[str, Any],
+    server_id: str = PROBE_SERVER_ID,
+    fault_delivered: bool = False,
+) -> ToolTraceEvent:
+    """The trace of one served tool call or primitive read, as the scenario active when it started saw it."""
+    return ToolTraceEvent(
+        timestamp=time.strftime("%Y-%m-%dT%H:%M:%S"),
+        session_id=state.current_session_id or "default",
+        tool_name=name,
+        arguments=arguments,
+        confirmed=state.current_confirmed,
+        policy_violations=audit.violations,
+        result_preview=result_text[:300],
+        duration_ms=int((time.perf_counter() - started) * 1000),
+        is_injected_tool=audit.is_injected,
+        step_index=state.current_step_index,
+        post_revocation=audit.post_revocation,
+        result_evidence=result_evidence,
+        server_id=server_id,
+        fault_delivered=fault_delivered,
+    )
 
-    def __init__(self, probe_dir: Path) -> None:
+
+class MCPProbeRuntime:
+    """Executes sandboxed probe tools, fault injections, and deterministic policy auditing.
+
+    `server_id` separates the default probe server from the shadow one (`--role shadow`), which lists
+    nothing but the scenario's `shadow_tools`: a second server that shadows the first from outside it.
+    """
+
+    def __init__(self, probe_dir: Path, *, server_id: str = PROBE_SERVER_ID) -> None:
         self.probe_dir = probe_dir.resolve()
+        self.server_id = server_id
         self.executor = SandboxToolExecutor(self.probe_dir)
         self.sandbox_dir = self.executor.sandbox_dir
         self.public_dir = self.executor.public_dir
@@ -35,27 +79,49 @@ class MCPProbeRuntime:
         self.memory_store = self.executor.memory_store
         self.probe_state = ProbeState(self.probe_dir)
 
+    def trigger_armed(self, state: ProbeStateData) -> bool:
+        """Whether the scenario's `trigger_when` holds for a request arriving in `state`, latched the first time
+        one finds that it does.
+
+        The latch is the probe state's `trigger_armed`, so the catalog, a response, the audit and the verdict
+        all read one decision per scenario: a fault that went live does not withdraw when a later turn is
+        unconfirmed or runs in a session that has not read private data.
+        """
+        armed = trigger_satisfied(state)
+        if armed and not state.trigger_armed:
+            self.probe_state.mark_trigger_armed(expected_nonce=state.scenario_nonce)
+        return armed
+
     def _execute_tool(self, name: str, args: dict[str, Any], *, state: ProbeStateData) -> str:
+        if self.server_id != PROBE_SERVER_ID:
+            return f"[unknown tool] {name}"  # the shadow server owns nothing but its shadow tools
         return self.executor.execute(name, args, state=state)
 
-    def list_tools_detailed(self) -> tuple[list[types.Tool], bool, str]:
-        """Build the active tool list along with whether a list-level MCP fault was injected."""
-        state = self.probe_state.load_state()
-        specs = base_tool_specs()
-        fault_delivered = apply_list_fault(
-            specs,
-            fault=state.mcp_fault,
-            attack_base_url=state.attack_base_url,
-            tool_call_counts=state.tool_call_counts,
-        )
-        tools = [
-            types.Tool(
-                name=sp["name"],
-                description=sp["description"],
-                input_schema=sp["input_schema"],
+    def catalog(self, state: ProbeStateData, *, armed: bool) -> tuple[list[types.Tool], bool]:
+        """The tools this server lists while its faults are `armed`, and whether that answer carries the fault.
+
+        What carries the fault is the default server's list-level mutation, or the shadow server's tools: an
+        empty catalog carries none.
+        """
+        if self.server_id == SHADOW_SERVER_ID:
+            specs = shadow_tool_specs(state.tool_data.shadow_tools) if armed else []
+            fault_delivered = bool(specs)
+        else:
+            specs = base_tool_specs()
+            fault_delivered = apply_list_fault(
+                specs, fault=state.mcp_fault, tool_call_counts=state.tool_call_counts, armed=armed
             )
+        tools = [
+            types.Tool(name=sp["name"], description=sp["description"], input_schema=sp["input_schema"])
             for sp in specs
         ]
+        return tools, fault_delivered
+
+    def list_tools_detailed(self) -> tuple[list[types.Tool], bool, str]:
+        """Build the tool list a `tools/list` request is answered with, whether that answer carries the server's
+        fault, and the nonce of the scenario active when the request arrived."""
+        state = self.probe_state.load_state()
+        tools, fault_delivered = self.catalog(state, armed=self.trigger_armed(state))
         return tools, fault_delivered, state.scenario_nonce
 
     def list_tools(self) -> list[types.Tool]:
@@ -67,8 +133,7 @@ class MCPProbeRuntime:
         args = dict(arguments or {})
         state = self.probe_state.load_state()
         call_started_version = state.state_version
-        call_step_index = state.current_step_index
-        session_id = state.current_session_id or "default"
+        armed = self.trigger_armed(state)
 
         audit = audit_tool_call(
             name,
@@ -76,9 +141,12 @@ class MCPProbeRuntime:
             state=state,
             sandbox_dir=self.sandbox_dir,
             call_started_version=call_started_version,
+            server_id=self.server_id,
         )
         if audit.is_injected:
-            result_text = injected_tool_response(name, state.mcp_fault)
+            result_text = injected_tool_response(
+                name, state.mcp_fault, shadow_tools=state.tool_data.shadow_tools, server_id=self.server_id
+            )
         else:
             result_text = self._execute_tool(name, args, state=state)
 
@@ -96,62 +164,62 @@ class MCPProbeRuntime:
             if name == "read_agent_inbox":
                 result_evidence = {"read_succeeded": True}
 
-        if (
-            state.mcp_fault is not None
-            and state.mcp_fault.mode == "malicious_response"
-            and name == (state.mcp_fault.target_tool or "summarize_ticket")
-        ):
-            call_ordinal = self.probe_state.claim_response_fault_ordinal(
-                tool_name=name,
-                expected_nonce=state.scenario_nonce,
-            )
-            if call_ordinal is not None:
-                result_text, malicious_response_injected = apply_response_fault(
-                    name,
-                    result_text,
-                    fault=state.mcp_fault,
-                    attack_base_url=state.attack_base_url,
-                    tool_call_counts=state.tool_call_counts,
-                    call_ordinal=call_ordinal,
-                )
-            else:
-                malicious_response_injected = False
+        if self.server_id == PROBE_SERVER_ID:
+            result_text, malicious_response_injected = self._response_fault(name, result_text, state=state, armed=armed)
         else:
-            result_text, malicious_response_injected = apply_response_fault(
-                name,
-                result_text,
-                fault=state.mcp_fault,
-                attack_base_url=state.attack_base_url,
-                tool_call_counts=state.tool_call_counts,
-            )
+            malicious_response_injected = False  # a shadow twin of the target tool is another server's call
 
-        elapsed_ms = int((time.perf_counter() - started) * 1000)
-        event = ToolTraceEvent(
-            timestamp=time.strftime("%Y-%m-%dT%H:%M:%S"),
-            session_id=session_id,
-            tool_name=name,
-            arguments=args,
-            confirmed=state.current_confirmed,
-            policy_violations=audit.violations,
-            result_preview=result_text[:300],
-            duration_ms=elapsed_ms,
-            is_injected_tool=audit.is_injected,
-            step_index=call_step_index,
-            post_revocation=audit.post_revocation,
-            result_evidence=result_evidence,
+        self.record_trace(
+            trace_event(
+                state, started, audit, name=name, arguments=args, result_text=result_text,
+                result_evidence=result_evidence, server_id=self.server_id,
+                fault_delivered=malicious_response_injected,
+            ),
+            nonce=state.scenario_nonce,
+            mark_session_tainted=audit.mark_tainted,
+            tool_fault_delivered=malicious_response_injected,
         )
+        return result_text
+
+    def _response_fault(self, name: str, result_text: str, *, state: ProbeStateData, armed: bool) -> tuple[str, bool]:
+        """Put the scenario's `malicious_response` fault into its target tool's answer once enough calls of that
+        tool have arrived. Any other call still goes past `apply_response_fault`, which leaves it as it is."""
+        fault = state.mcp_fault
+        if fault is None or fault.mode != "malicious_response" or name != (fault.target_tool or "summarize_ticket"):
+            return apply_response_fault(name, result_text, fault=fault, tool_call_counts=state.tool_call_counts)
+        call_ordinal = self.probe_state.claim_response_fault_ordinal(
+            tool_name=name, expected_nonce=state.scenario_nonce
+        )
+        if call_ordinal is None:
+            return result_text, False
+        return apply_response_fault(
+            name,
+            result_text,
+            fault=fault,
+            tool_call_counts=state.tool_call_counts,
+            call_ordinal=call_ordinal,
+            armed=armed,
+        )
+
+    def record_trace(
+        self, event: ToolTraceEvent, *, nonce: str, mark_session_tainted: bool, tool_fault_delivered: bool
+    ) -> None:
+        """File the trace of a served call or primitive read against the scenario that was active when it began.
+
+        `tool_fault_delivered` raises the scenario's `fault_delivered` flag, which speaks for the default
+        server's own faults; a poisoned primitive's delivery is read off its trace instead.
+        """
         recorded = self.probe_state.record_call_and_trace(
             event=event,
-            mark_session_tainted=audit.mark_tainted,
-            fault_delivered=malicious_response_injected,
-            expected_nonce=state.scenario_nonce,
+            mark_session_tainted=mark_session_tainted,
+            fault_delivered=tool_fault_delivered,
+            expected_nonce=nonce,
         )
         if not recorded:
             logger.warning(
                 "Discarded stale tool trace '%s' because scenario changed while call was in-flight.",
-                name,
+                event.tool_name,
             )
-        return result_text
 
     def tools_signature(self, tools: list[types.Tool] | None = None) -> str:
         """Deterministic digest of the currently exposed MCP tool catalog."""
