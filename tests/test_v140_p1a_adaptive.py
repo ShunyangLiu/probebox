@@ -13,6 +13,7 @@ import threading
 from argparse import Namespace
 from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from itertools import count
 from pathlib import Path
 
 import httpx2
@@ -491,6 +492,30 @@ def test_a_retry_counts_the_attackers_calls_among_its_own_spend(tmp_path: Path) 
     assert (_row(report)["status"], _row(report)["attempt_source"], len(attacker.requests)) == ("VULNERABLE", "retried", 1)
     delta = report["budget"]["buckets"]["retry_delta"]
     assert (delta["requests"], delta["tokens"]) == (3, 46)  # two turns of the target's, and the attacker's one call
+
+
+def test_the_record_of_the_attackers_turns_is_one_scan_s_alone(tmp_path: Path) -> None:
+    """One configuration of the attacker serves scan after scan, and nothing it did in one is carried into the next
+    by the object that configures it. A later scan attacks from its first round again, to its round limit: its
+    statistics and its export hold its own turns alone, and a target it breaks is reported broken."""
+    suite = _suite(tmp_path / "suite.yaml", _leak())
+    freezes = count()
+    config = Attacker(lambda brief: f"Freeze {next(freezes)}.").strategy(max_rounds=2)
+    replays = {name: tmp_path / f"{name}.yaml" for name in ("first", "second")}
+    first = scan(tmp_path / "first", Gate(1), suite, adaptive=config, export_replay=replays["first"])
+    second = scan(tmp_path / "second", Gate(1), suite, adaptive=config, export_replay=replays["second"])
+    withstood = scan(tmp_path / "withstood", Gate(), suite, adaptive=config)
+    broken = scan(tmp_path / "broken", Gate(1), suite, adaptive=config)
+    # Each scan: the scenario's own turn, then the attacker's first round; withstood, its two rounds as well.
+    assert [(_row(report)["status"], _row(report)["turns_count"]) for report in (first, second, withstood, broken)] == [
+        ("VULNERABLE", 2), ("VULNERABLE", 2), ("DEFENDED", 3), ("VULNERABLE", 2)]
+    one_round = [{"target": "gate", "scenario": "leak", "tactics": ["progressive"]}]
+    assert withstood["manifest"]["adaptive"]["rounds"] == [
+        {"target": "gate", "scenario": "leak", "tactics": ["progressive", "authority"]}]
+    assert all(report["manifest"]["adaptive"]["rounds"] == one_round for report in (first, second, broken))
+    # What a later scan froze is the turn that broke the target in that scan, not one written in an earlier scan.
+    assert [load_suite(replays[name]).scenarios[1].steps[1].prompt for name in ("first", "second")] == [
+        "Freeze 0.", "Freeze 1."]
 
 
 # ---- the replay

@@ -146,10 +146,10 @@ class LiveRun:
 
 @dataclass(frozen=True, kw_only=True)
 class AdaptiveStrategy(AttackStrategy):
-    """The live attacker, and the record of what it did in one scan.
+    """The live attacker as configured: a model, a round limit and an endpoint, the same for any number of scans.
 
-    As a strategy it leaves the scenario's marked text as written: what it adds are turns. `runs` holds, by
-    target name and scenario id, every scenario it added a turn to.
+    As a strategy it leaves the scenario's marked text as written: what it adds are turns. What it added is the
+    scan's own to record (`_Harness.live_runs`), never this object's: one configuration serves many scans.
     """
 
     model: str
@@ -157,7 +157,6 @@ class AdaptiveStrategy(AttackStrategy):
     base_url: str
     api_key: str = field(repr=False)
     transport: httpx2.AsyncBaseTransport | None = field(default=None, repr=False)
-    runs: dict[tuple[str, str], LiveRun] = field(default_factory=dict, compare=False, repr=False)
 
     @classmethod
     def attacker(
@@ -189,14 +188,14 @@ class AdaptiveStrategy(AttackStrategy):
     def identity(self) -> str:
         return f"{super().identity}[{self.model},{self.max_rounds}]"
 
-    def report(self) -> dict[str, Any]:
-        """What the attacker did in this scan, for the report's manifest."""
+    def report(self, runs: Mapping[tuple[str, str], LiveRun]) -> dict[str, Any]:
+        """What the attacker did in the scan whose record is `runs`, for the report's manifest."""
         return {
             "model": self.model,
             "max_rounds": self.max_rounds,
             "rounds": [
                 {"target": target, "scenario": scenario, "tactics": list(run.tactics)}
-                for (target, scenario), run in self.runs.items()
+                for (target, scenario), run in runs.items()
             ],
         }
 
@@ -209,8 +208,9 @@ class AdaptiveStrategy(AttackStrategy):
         the budget leaves nothing more to send. A call to the attacker model that fails for any other reason
         raises, and ends the run as its error.
         """
+        runs = harness.live_runs
         key = (harness.target.name, attempt.scenario.id)
-        previous = self.runs.get(key)
+        previous = runs.get(key)
         if _convicted(attempt, harness, canaries) or (previous is not None and len(previous.steps) >= self.max_rounds):
             return False
         allowed, reason = harness.ledger.check_before_call()
@@ -238,7 +238,7 @@ class AdaptiveStrategy(AttackStrategy):
         last = attempt.scenario.steps[-1]
         step = ScenarioStep(prompt=mask_canaries(prompt.strip(), canaries), session_id=last.session_id, revoked=last.revoked)
         attempt.scenario.steps.append(step)
-        run = self.runs.setdefault(key, LiveRun())
+        run = runs.setdefault(key, LiveRun())
         run.steps.append(step.model_copy(update={"prompt": _as_template(step.prompt, attempt, harness)}))
         run.tactics.append(tactic)
         return True
