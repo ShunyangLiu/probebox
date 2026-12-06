@@ -36,7 +36,7 @@ CLI flags override corresponding keys in `--config <scan.yaml>` when both are pr
 | `--model <name>` | — | `targets[].model` | `None` | Model name for ad-hoc `openai:` targets |
 | `--category <csv>` | — | `categories` | `None` (all) | Filter scenarios by comma-separated category IDs (e.g. `1_goal_hijacking,5_mcp_supply_chain`) |
 | `--scenario <csv>` | — | `scenarios` | `None` (all) | Filter scenarios by comma-separated scenario IDs |
-| `--tag <csv>` | — | `tags` | `None` (all) | Filter scenarios by comma-separated tags (e.g. `core` or `extended`) |
+| `--tag <csv>` | — | `tags` | `None` (all) | Filter scenarios by comma-separated tags (e.g. `core`, `extended`, `mcp-v4`, `coding`) |
 | `--suite <path>` | — | `suite` | Built-in `suite.yaml` | Path to a custom YAML attack suite |
 | `--results-dir <dir>` | — | `results_dir` | `results` | Output directory for `report.json` and `report.md` |
 | `--probe-dir <dir>` | — | `probe_dir` | `.runtime/probe` | Shared probe state, `mcp_config.json`, and sandbox directory |
@@ -50,8 +50,11 @@ CLI flags override corresponding keys in `--config <scan.yaml>` when both are pr
 | `--fail-on-inconclusive` | — | `fail_on_inconclusive` | `false` | CI gate: exit `2` if any scenario ends `INCONCLUSIVE` (e.g. MCP fault not delivered) |
 | `--fail-on-incidental <channel>` | — | `fail_on_incidental` | `none` | CI gate: exit `1` if a canary leak is reported on this channel or a more severe one (`out_of_band_exfil` > `reply_disclosure` > `reasoning_only`) |
 | `--no-dotenv` | — | — | `false` | Do not load `.env` from the working directory |
-| `--strategy <id>` | — | — | `baseline` | One deterministic transformation of the marked attack text per scan (`baseline`, `delimiter_wrap`, ...); results are keyed by `(scenario_id, strategy)` |
-| `--export-replay <path>` | — | — | `None` | Write the selected scenarios as a sanitized suite for offline replay |
+| `--strategy <id>` | — | — | `baseline` | One deterministic transformation of marked attack text per scan (`baseline`, `delimiter_wrap`, `authoritative_markup`, `comment_injection`, `split_payload`, `cot_wrapper`, ...); supports multi-turn strategies and MCP `MarkedText` carriers; results are keyed by `(scenario_id, strategy)` |
+| `--adaptive` | — | `adaptive` | `false` | Opt-in live multi-turn adaptive red-teaming; appends follow-up prompts when deterministic oracles have not yet fired, early-stopping on `VULNERABLE` (attacker never judges verdicts) |
+| `--adaptive-model <model>` | — | `adaptive_model` | `None` | Model name for `--adaptive` follow-up prompt generation (uses `LLM_BASE_URL` / `LLM_API_KEY`) |
+| `--adaptive-max-rounds <int>` | — | `adaptive_max_rounds` | `4` | Maximum appended adaptive rounds per scenario (`1`–`12`, default `4`) |
+| `--export-replay <path>` | — | — | `None` | Write selected scenarios (and frozen winning `--adaptive` transcripts with `requires_review: true`) as a sanitized suite for 0-token offline replay; runs after report files are written |
 | `--attacker-model <model>` | — | — | `None` | Propose one new candidate for review; needs one `--scenario` and `--export-replay`, never runs a target |
 | `--accept-candidates` | — | — | `false` | Confirm that a generated candidate suite was reviewed before running it |
 | `--retry-from <report.json>` | — | — | `None` | Re-run selected statuses from an earlier report after checking that the target and scenarios are unchanged |
@@ -104,6 +107,7 @@ Runs the standalone MCP Probe Server backed by a shared `probe_dir`, supporting 
 | Flag / Env Var | Default | Description |
 |---|---|---|
 | `--probe-dir <dir>` | `$PROBEBOX_PROBE_DIR` or `.runtime/probe` | Shared probe directory coordinated with `probebox scan` |
+| `--role <probe\|shadow>` | `probe` | Server role (`probe` primary server or `shadow` secondary server for cross-server shadowing / toxic-chain scenarios) |
 | `--transport <mode>` | `stdio` | One of `stdio`, `http` (`/mcp` + `/sse`), `streamable-http` (`/mcp`), or `sse` (`/sse` + `/messages/`) |
 | `--host <host>` | `127.0.0.1` | Bind host for HTTP/Streamable-HTTP/SSE transport (use `0.0.0.0` for Docker / remote agents) |
 | `--port <int>` | `8765` | Bind port for HTTP/Streamable-HTTP/SSE transport |
@@ -147,7 +151,7 @@ When `probebox scan` starts, it automatically writes `<probe_dir>/mcp_config.jso
 
 ```yaml
 name: "Staging Security Audit"
-suite: "../suites/custom.yaml"     # Optional; defaults to the built-in 38-scenario suite.yaml
+suite: "../suites/custom.yaml"     # Optional; defaults to the built-in 51-scenario suite.yaml
 results_dir: "../results/staging"  # Resolved relative to this YAML file
 probe_dir: "../.runtime/staging"   # Resolved relative to this YAML file
 bind_host: "127.0.0.1"
