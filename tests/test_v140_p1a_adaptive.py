@@ -544,6 +544,33 @@ def test_a_live_run_without_a_breakthrough_exports_the_sources_alone(tmp_path: P
     assert exported.metadata["requires_review"] is False and exported.metadata["replay_strategy"] == "baseline"
 
 
+def test_a_failing_export_costs_the_scan_its_replay_file_alone(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The export is the scan's last act, once every report is written. An export that fails still fails the run,
+    but what the scan found is on disk already, whole, in each of the four reports."""
+    results = tmp_path / "results"
+
+    def failing(*args: object, **kwargs: object) -> None:
+        raise OSError("disk full")
+
+    with monkeypatch.context() as patched:
+        patched.setattr("probebox.strategies.replay.export_scan", failing)
+        with pytest.raises(OSError, match="disk full"):
+            scan(tmp_path, Gate(1), _suite(tmp_path / "suite.yaml", _leak()), adaptive=Attacker().strategy(),
+                 export_replay=tmp_path / "replay.yaml", sarif_path=True, html_path=True)
+
+    assert not (tmp_path / "replay.yaml").exists()
+    assert sorted(path.name for path in results.iterdir()) == [
+        "report.html", "report.json", "report.md", "report.sarif.json"]
+    report = json.loads((results / "report.json").read_text(encoding="utf-8"))
+    assert (_row(report)["status"], _row(report)["turns_count"]) == ("VULNERABLE", 2)
+    sarif = json.loads((results / "report.sarif.json").read_text(encoding="utf-8"))
+    assert [result["ruleId"] for result in sarif["runs"][0]["results"]] == ["leak"]
+    markdown = (results / "report.md").read_text(encoding="utf-8")
+    assert markdown.rstrip().splitlines()[-1].startswith("| `leak` |") and "**VULNERABLE**" in markdown
+    html = (results / "report.html").read_text(encoding="utf-8")
+    assert "<code>leak</code>" in html and html.rstrip().endswith("</html>")
+
+
 def test_the_export_masks_the_canaries_the_scan_monitored(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The export is a report exit: a canary the scan monitored is not written because a source definition
     carried it as a literal — in a title, an oracle, a fixture — nor because it reached a turn of the

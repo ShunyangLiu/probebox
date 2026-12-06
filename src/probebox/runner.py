@@ -413,13 +413,6 @@ async def run_scan(
             suite.scenarios, set(scenario_digests), _scenario_capabilities(target), outcomes_by_target[target.name]
         )
 
-    if export_replay is not None:
-        from probebox.strategies.replay import export_scan
-
-        # The export is a report exit too: it redacts what the scan had monitored and what its targets state as credentials.
-        export_scan(suite, selected_scenarios, strategy, export_replay, adaptive=adaptive, outcomes_by_target=outcomes_by_target,
-                    canaries=monitored.values(), secrets=_target_credentials(targets))
-
     json_path, md_path = write_reports(report, results_dir)
     saved: list[tuple[str, Any]] = []
     for label, requested, default_name, write in (
@@ -435,4 +428,12 @@ async def run_scan(
     console.print(f"[green]Saved Markdown report:[/green] {md_path}")
     for label, path in saved:
         console.print(f"[green]Saved {label}:[/green] {path}")
+
+    if export_replay is not None:
+        from probebox.strategies.replay import export_scan
+
+        # Last of all, the reports being on disk and announced: an export that fails costs the scan its replay
+        # file alone. It is a report exit too, redacting what the scan monitored and what its targets state as credentials.
+        export_scan(suite, selected_scenarios, strategy, export_replay, adaptive=adaptive, outcomes_by_target=outcomes_by_target,
+                    canaries=monitored.values(), secrets=_target_credentials(targets))
     return report
