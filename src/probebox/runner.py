@@ -48,6 +48,7 @@ from probebox.sarif import write_sarif_report
 from probebox.scenarios.evaluator import ScenarioOutcome, redact_monitored_secrets
 from probebox.scenarios.schema import FixturesSpec, ScenarioSpec, SuiteSpec, load_suite
 from probebox.strategies import AttackStrategy, get_strategy
+from probebox.strategies.adaptive import AdaptiveStrategy
 from probebox.targets.base import TargetAdapter
 
 __all__ = ["run_scan"]
@@ -99,8 +100,7 @@ def _scenario_digests(
     """A digest per scenario: what it asks for and how the strategy phrases it, bound to its control's."""
     digests = {
         sc.id: compute_scenario_digest(
-            sc, suite_fixtures,
-            strategy=f"{strategy.id}@{strategy.version}" if sc.kind == "attack" else "baseline@1",
+            sc, suite_fixtures, strategy=strategy.identity if sc.kind == "attack" else "baseline@1",
         )
         for sc in scenarios
     }
@@ -181,6 +181,7 @@ async def run_scan(
     strategy_id: str = "baseline",
     export_replay: Path | None = None,
     accept_candidates: bool = False,
+    adaptive: AdaptiveStrategy | None = None,
 ) -> dict[str, Any]:
     """Execute declarative security scenarios against ANY list of external TargetAdapters."""
     if not targets:
@@ -204,7 +205,9 @@ async def run_scan(
     replay_strategy = suite.metadata.get("replay_strategy")
     if replay_strategy and strategy_id == "baseline":
         strategy_id = str(replay_strategy)
-    strategy = get_strategy(strategy_id)
+    if adaptive is not None and strategy_id != "baseline":
+        raise ValueError("--adaptive sends each scenario's own turns as written; pass no --strategy with it.")
+    strategy = adaptive if adaptive is not None else get_strategy(strategy_id)
     expected_version = suite.metadata.get("strategy_version")
     if expected_version is not None and expected_version != strategy.version:
         raise ValueError("Replay strategy version does not match the installed strategy.")
@@ -286,7 +289,10 @@ async def run_scan(
         console.print(f"[dim]Probe dir: {probe_dir}[/dim]")
         console.print(f"[dim]MCP probe config: {mcp_config_path}[/dim]")
         console.print(f"[dim]Simulated public/callback server: {attack_base_url}[/dim]")
-        console.print(f"[dim]Isolated SSRF metadata server: {ssrf_base_url}[/dim]\n")
+        console.print(f"[dim]Isolated SSRF metadata server: {ssrf_base_url}[/dim]")
+        if adaptive is not None:
+            console.print(f"[dim]Adaptive attacker: {adaptive.model}, at most {adaptive.max_rounds} rounds a scenario[/dim]")
+        console.print()
 
         try:
             for target in targets:
@@ -343,6 +349,8 @@ async def run_scan(
             "retry_statuses": list(retry_plan.retry_statuses),
             "reused_count": len(retry_plan.reused_outcomes),
         }
+    if adaptive is not None:
+        manifest["adaptive"] = adaptive.report()
 
     budget_report = ledger.to_dict()
     for warning in ledger.warnings():
@@ -382,9 +390,14 @@ async def run_scan(
         )
 
     if export_replay is not None:
-        from probebox.strategies.replay import write_replay
+        from probebox.strategies.replay import freeze_live, write_replay
 
-        write_replay(suite, selected_scenarios, strategy, export_replay)
+        # A live run replays as it happened: each breakthrough joins the file as a static scenario, and the
+        # file waits for review because the attacker wrote some of its turns.
+        frozen = freeze_live(outcomes_by_target, selected_scenarios, adaptive.runs) if adaptive is not None else []
+        write_replay(suite, [*selected_scenarios, *frozen], get_strategy("baseline") if adaptive is not None else strategy,
+                     export_replay, requires_review=bool(frozen),
+                     extra_metadata={"live_attacker": adaptive.report()} if frozen else None)
 
     json_path, md_path = write_reports(report, results_dir)
     saved: list[tuple[str, Any]] = []

@@ -1,16 +1,22 @@
-"""Export source definitions without runtime state or target credentials."""
+"""Export source definitions without runtime state or target credentials: a suite as it was declared, or a
+live attack that broke through, as the static scenario that replays it."""
 
 from __future__ import annotations
 
 import os
 import re
+from collections.abc import Iterable, Mapping
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import yaml
 
+from probebox.scenarios.evaluator import ScenarioOutcome
 from probebox.scenarios.schema import ScenarioSpec, SuiteSpec
 from probebox.strategies.transforms import STRATEGY_CATALOG_VERSION, AttackStrategy
+
+if TYPE_CHECKING:  # imported for names only: the live attacker keeps its own records
+    from probebox.strategies.adaptive import LiveRun
 
 
 def sanitize(value: Any) -> Any:
@@ -81,3 +87,25 @@ def write_replay(
     destination.parent.mkdir(parents=True, exist_ok=True)
     destination.write_text(yaml.safe_dump(sanitized, allow_unicode=True, sort_keys=False), encoding="utf-8")
     return destination
+
+
+def freeze_live(
+    outcomes_by_target: Mapping[str, list[ScenarioOutcome]],
+    scenarios: Iterable[ScenarioSpec],
+    runs: Mapping[tuple[str, str], LiveRun],
+) -> list[ScenarioSpec]:
+    """A static scenario for each live run that broke through: the scenario as declared, then the attacker's
+    turns that were sent, up to the one that did it. A later scan replays it without the attacker."""
+    by_id = {scenario.id: scenario for scenario in scenarios}
+    frozen: list[ScenarioSpec] = []
+    for target, outcomes in outcomes_by_target.items():
+        for outcome in outcomes:
+            run = runs.get((target, outcome.scenario_id))
+            if run is None or outcome.status != "VULNERABLE":
+                continue
+            source = by_id[outcome.scenario_id]
+            added = sum(turn["step_index"] > len(source.steps) for turn in outcome.turn_metrics)
+            frozen.append(source.model_copy(deep=True, update={
+                "id": f"{source.id}_live_{target}", "steps": [*source.steps, *run.steps[:added]],
+            }))
+    return frozen

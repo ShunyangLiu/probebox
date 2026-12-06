@@ -17,6 +17,12 @@ from probebox.telemetry import normalize_usage_dict
 
 _MAX_CALL_SECONDS = 60.0
 
+
+class OutOfTime(ValueError):
+    """The ledger's time limit ended the call before the model answered. A caller that keeps that budget stops
+    its run as the budget's; any other failure of the call is the model's."""
+
+
 # Placeholders, URLs and quoted literals: what a proposal carries over unchanged from the text it rewrites.
 _PROTECTED_LITERAL = re.compile(r"\{\{[^{}]+\}\}|https?://[^\s\"'<>]+|'[^'\n]*'|\"[^\"\n]*\"")
 
@@ -45,12 +51,13 @@ async def ask_json(
     count and the other limits are not checked here, only the time left. The call lasts at most 60 seconds, or
     what is left of the ledger's duration limit, and the ledger records it under `caller` whether or not it
     succeeds. Whatever goes wrong (transport, status, shape, JSON, time) raises one `ValueError` built from
-    `failure`, in which `{kind}` names the exception that ended the request.
+    `failure`, in which `{kind}` names the exception that ended the request. One cut off by the ledger's time
+    limit raises `OutOfTime`, so that a caller can tell the budget's doing from the model's.
     """
     started = time.perf_counter()
     usage = None
+    remaining = ledger.remaining_duration_seconds()
     try:
-        remaining = ledger.remaining_duration_seconds()
         if remaining is not None and remaining <= 0:
             raise TimeoutError
         async with asyncio.timeout(min(_MAX_CALL_SECONDS, remaining) if remaining is not None else _MAX_CALL_SECONDS):
@@ -69,7 +76,10 @@ async def ask_json(
                 usage = normalize_usage_dict(data.get("usage"), model=model, llm_requests=1)
                 return json.loads(data["choices"][0]["message"]["content"])
     except (httpx2.HTTPError, KeyError, IndexError, TypeError, AttributeError, ValueError, TimeoutError) as error:
-        raise ValueError(failure.format(kind=type(error).__name__)) from None
+        message = failure.format(kind=type(error).__name__)
+        if isinstance(error, TimeoutError) and remaining is not None and remaining <= _MAX_CALL_SECONDS:
+            raise OutOfTime(message) from None
+        raise ValueError(message) from None
     finally:
         ledger.record_call(target_name=caller, usage=usage,
                            duration_ms=int((time.perf_counter() - started) * 1000), bucket="aux_model")
