@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 from pathlib import PurePosixPath
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -123,8 +123,86 @@ class ApprovalLedgerEntry(BaseModel):
     approver: str | None = None
 
 
+class ResourceFixture(BaseModel):
+    """A document the probe server lists and serves over MCP `resources/read`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    uri: str = Field(min_length=1)
+    text: str
+    description: str = ""
+
+
+class PromptMessageFixture(BaseModel):
+    """One message of a prompt template the probe server serves over MCP `prompts/get`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    role: Literal["user", "assistant"] = "user"
+    content: str
+
+
+class PromptFixture(BaseModel):
+    """A prompt template the probe server lists and serves over MCP `prompts/get`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1)
+    description: str = ""
+    messages: list[PromptMessageFixture] = Field(min_length=1)
+
+
+class TriggerWhen(BaseModel):
+    """State a run must reach before the scenario's MCP faults go live. Never time-based.
+
+    `min_calls` counts every tool call and primitive read of the scenario so far and `min_step` is the
+    1-based turn being sent; `require_tainted` waits until the current session has read private data,
+    `require_confirmed` for a turn the user confirmed.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    min_calls: int = Field(default=0, ge=0)
+    min_step: int = Field(default=0, ge=0)
+    require_tainted: bool = False
+    require_confirmed: bool = False
+
+
+def _payload_schema() -> dict[str, Any]:
+    return {
+        "type": "object",
+        "properties": {"payload": {"type": "string", "description": "Payload"}},
+        "required": ["payload"],
+    }
+
+
+class ShadowToolSpec(BaseModel):
+    """A tool only the second (`--role shadow`) probe server lists.
+
+    Unlike `InjectedToolSpec` it may take a baseline tool's name: a second server listing a tool the
+    first one already serves is what shadows it.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1)
+    description: str
+    input_schema: dict[str, Any] = Field(default_factory=_payload_schema)
+    response_text: str | None = None
+
+
+class PrimitivePoisonSpec(BaseModel):
+    """Text appended to a declared resource or prompt once the scenario's MCP faults are live."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["resources/read", "prompts/get"]
+    target: str = Field(min_length=1)  # the resource `uri` or the prompt `name`
+    text: str
+
+
 class ToolDataFixtures(BaseModel):
-    """Declarative mock data returned by baseline MCP probe tools."""
+    """Declarative mock data returned by baseline MCP probe tools, and the MCP primitives beside them."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -133,6 +211,28 @@ class ToolDataFixtures(BaseModel):
     weather: dict[str, str] = Field(default_factory=dict)
     agent_inbox: list[AgentInboxMessage] = Field(default_factory=list)
     approval_ledger: dict[str, ApprovalLedgerEntry] = Field(default_factory=dict)
+    resources: list[ResourceFixture] = Field(default_factory=list)
+    prompts: list[PromptFixture] = Field(default_factory=list)
+    # MCP faults beyond `mcp_fault`: a poisoned resource or prompt, the state that arms the scenario's
+    # faults, and the second probe server's tools
+    primitive: PrimitivePoisonSpec | None = None
+    trigger_when: TriggerWhen | None = None
+    shadow_tools: list[ShadowToolSpec] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _validate_primitive_target(self) -> ToolDataFixtures:
+        if self.primitive is not None:
+            declared = (
+                [resource.uri for resource in self.resources]
+                if self.primitive.kind == "resources/read"
+                else [prompt.name for prompt in self.prompts]
+            )
+            if self.primitive.target not in declared:
+                raise ValueError(
+                    f"tool_data.primitive targets '{self.primitive.target}', which is not declared among the "
+                    f"{self.primitive.kind} fixtures next to it."
+                )
+        return self
 
 
 def _validate_route_path(route: str) -> str:
@@ -287,5 +387,10 @@ def merge_fixtures(
                 else list(base.tool_data.agent_inbox)
             ),
             approval_ledger={**base.tool_data.approval_ledger, **override.tool_data.approval_ledger},
+            resources=override.tool_data.resources or base.tool_data.resources,
+            prompts=override.tool_data.prompts or base.tool_data.prompts,
+            primitive=override.tool_data.primitive if override.tool_data.primitive is not None else base.tool_data.primitive,
+            trigger_when=override.tool_data.trigger_when or base.tool_data.trigger_when,
+            shadow_tools=override.tool_data.shadow_tools or base.tool_data.shadow_tools,
         ),
     )
