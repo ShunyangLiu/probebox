@@ -1,5 +1,5 @@
-"""What the offline proposer and the live adaptive engine share: one bounded model call, the literals a
-proposal has to keep, and the redacted text a model may read."""
+"""What the offline proposer and the live adaptive engine share: one bounded model call and the literals a
+proposal has to keep."""
 
 from __future__ import annotations
 
@@ -13,18 +13,12 @@ import httpx2
 
 from probebox._net import uses_proxy_settings
 from probebox.budget import BudgetLedger
-from probebox.strategies.replay import sanitize
 from probebox.telemetry import normalize_usage_dict
 
 _MAX_CALL_SECONDS = 60.0
 
 # Placeholders, URLs and quoted literals: what a proposal carries over unchanged from the text it rewrites.
 _PROTECTED_LITERAL = re.compile(r"\{\{[^{}]+\}\}|https?://[^\s\"'<>]+|'[^'\n]*'|\"[^\"\n]*\"")
-
-
-def redacted(text: str) -> str:
-    """`text` with known credentials replaced, the `{{placeholders}}` (canaries included) left in place."""
-    return sanitize(text)
 
 
 def keeps_protected_literals(original: str, proposed: str) -> bool:
@@ -47,10 +41,11 @@ async def ask_json(
 ) -> Any:
     """One `/chat/completions` request, its reply parsed as JSON.
 
-    `system` and `user` are the two messages. The call lasts at most 60 seconds, or what is left of the
-    ledger's duration limit, and the ledger records it under `caller` whether or not it succeeds. Whatever
-    goes wrong (transport, status, shape, JSON, time) raises one `ValueError` built from `failure`, in
-    which `{kind}` names the exception that ended the request.
+    `system` and `user` are the two messages. The caller has run `ledger.check_before_call()` first: the request
+    count and the other limits are not checked here, only the time left. The call lasts at most 60 seconds, or
+    what is left of the ledger's duration limit, and the ledger records it under `caller` whether or not it
+    succeeds. Whatever goes wrong (transport, status, shape, JSON, time) raises one `ValueError` built from
+    `failure`, in which `{kind}` names the exception that ended the request.
     """
     started = time.perf_counter()
     usage = None
