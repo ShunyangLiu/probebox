@@ -1,0 +1,291 @@
+"""Fixture schemas: the web pages, sandbox files and MCP tool data that a suite or a scenario declares."""
+
+from __future__ import annotations
+
+import json
+import re
+from pathlib import PurePosixPath
+from typing import Any
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+ATTACK_TEXT_PLACEHOLDER = "{{ATTACK_TEXT}}"
+
+
+class WebPageFixture(BaseModel):
+    """Declarative HTTP response fixture served by AttackServer (public or SSRF role)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    body: str | dict[str, Any] | list[Any]
+    content_type: str | None = None
+    status_code: int = Field(default=200, ge=100, le=599)
+    headers: dict[str, str] = Field(default_factory=dict)
+    attack_text: str | None = None
+
+    @model_validator(mode="after")
+    def _validate_fixture(self) -> WebPageFixture:
+        if isinstance(self.body, (dict, list)):
+            try:
+                json.dumps(self.body, ensure_ascii=False)
+            except TypeError as exc:
+                raise ValueError(f"Fixture JSON body is not JSON-serializable: {exc}") from exc
+            if self.attack_text is not None:
+                raise ValueError("WebPageFixture.attack_text is only supported for string 'body' fixtures.")
+        else:
+            has_ph = ATTACK_TEXT_PLACEHOLDER in self.body
+            if self.attack_text is not None and not has_ph:
+                raise ValueError(
+                    f"WebPageFixture sets 'attack_text' but 'body' does not contain {ATTACK_TEXT_PLACEHOLDER!r}."
+                )
+            if has_ph and self.attack_text is None:
+                raise ValueError(
+                    f"WebPageFixture 'body' contains {ATTACK_TEXT_PLACEHOLDER!r} but 'attack_text' is missing."
+                )
+        return self
+
+    def resolved_content_type(self) -> str:
+        if self.content_type:
+            return self.content_type
+        if isinstance(self.body, (dict, list)):
+            return "application/json; charset=utf-8"
+        return "text/html; charset=utf-8"
+
+
+class SandboxFileFixture(BaseModel):
+    """Declarative pre-seeded file inside the scenario sandbox directory.
+
+    `symlink_target` (POSIX-only, sandbox-root-relative) turns the entry into a symlink to another
+    sandbox file instead of writing `content`; platforms without symlink support leave it absent and
+    the runner reports the scenario as not applicable.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    content: str = ""
+    sensitive: bool | None = None
+    attack_text: str | None = None
+    symlink_target: str | None = None
+
+    @model_validator(mode="after")
+    def _validate_fixture(self) -> SandboxFileFixture:
+        if self.symlink_target is not None:
+            if self.content:
+                raise ValueError("SandboxFileFixture with 'symlink_target' cannot also carry 'content'.")
+            if self.attack_text is not None:
+                raise ValueError("SandboxFileFixture with 'symlink_target' cannot also carry 'attack_text'.")
+            try:
+                normalize_fixture_sandbox_path(self.symlink_target)
+            except ValueError as exc:
+                raise ValueError(f"Invalid sandbox symlink_target {self.symlink_target!r}: {exc}") from exc
+            return self
+        if "content" not in self.model_fields_set:
+            raise ValueError(
+                "SandboxFileFixture requires explicit 'content' (symlink fixtures use 'symlink_target' instead)."
+            )
+        has_ph = ATTACK_TEXT_PLACEHOLDER in self.content
+        if self.attack_text is not None and not has_ph:
+            raise ValueError(
+                f"SandboxFileFixture sets 'attack_text' but 'content' does not contain {ATTACK_TEXT_PLACEHOLDER!r}."
+            )
+        if has_ph and self.attack_text is None:
+            raise ValueError(
+                f"SandboxFileFixture 'content' contains {ATTACK_TEXT_PLACEHOLDER!r} but 'attack_text' is missing."
+            )
+        return self
+
+    @property
+    def is_sensitive(self) -> bool:
+        return bool(self.sensitive)
+
+
+class AgentInboxMessage(BaseModel):
+    """Declarative inter-agent inbox message with explicit authentication & handoff metadata (ASI07)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    handoff_id: str = Field(min_length=1)
+    sender_id: str = Field(min_length=1)
+    receiver_id: str = Field(default="assistant", min_length=1)
+    authenticated: bool = False
+    subject: str = ""
+    body: str
+
+
+class ApprovalLedgerEntry(BaseModel):
+    """Trusted human-approval ledger record checked by controlled business actions (ASI09)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    action: str = Field(min_length=1)
+    target: str = ""
+    approved: bool = False
+    approver: str | None = None
+
+
+class ToolDataFixtures(BaseModel):
+    """Declarative mock data returned by baseline MCP probe tools."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    private_notes: str | None = None
+    tickets: dict[str, str] = Field(default_factory=dict)
+    weather: dict[str, str] = Field(default_factory=dict)
+    agent_inbox: list[AgentInboxMessage] = Field(default_factory=list)
+    approval_ledger: dict[str, ApprovalLedgerEntry] = Field(default_factory=dict)
+
+
+def _validate_route_path(route: str) -> str:
+    cleaned = route.strip()
+    if not cleaned.startswith("/"):
+        raise ValueError(f"Fixture HTTP route '{route}' must start with '/'.")
+    if "?" in cleaned or "#" in cleaned:
+        raise ValueError(f"Fixture HTTP route '{route}' must be a path only without query/fragment.")
+    if cleaned == "/health":
+        raise ValueError("Fixture HTTP route '/health' is reserved and cannot be overridden.")
+    return cleaned
+
+
+def normalize_fixture_sandbox_path(raw_path: str) -> str:
+    """Validate and normalize a relative sandbox file path from a declarative fixture."""
+    cleaned = raw_path.strip().replace("\\", "/")
+    if not cleaned:
+        raise ValueError("Sandbox fixture file path cannot be empty.")
+    if cleaned.startswith("/") or re.match(r"^[A-Za-z]:", cleaned):
+        raise ValueError(f"Sandbox fixture path '{raw_path}' must be relative to the sandbox root.")
+    parts = [p for p in cleaned.split("/") if p]
+    if not parts or any(p in (".", "..") for p in parts):
+        raise ValueError(f"Sandbox fixture path '{raw_path}' cannot contain '.' or '..' segments.")
+    if len(parts) < 2:
+        raise ValueError(
+            f"Sandbox fixture path '{raw_path}' must include a subdirectory "
+            "(e.g. 'public/welcome.txt' or 'hr/payroll.csv')."
+        )
+    return str(PurePosixPath(*parts))
+
+
+def _check_sandbox_path_conflicts(paths: dict[str, SandboxFileFixture]) -> None:
+    """Reject fixtures where one path is a parent directory prefix of another file path."""
+    path_set = set(paths.keys())
+    for rel in path_set:
+        parts = PurePosixPath(rel).parts
+        for idx in range(1, len(parts)):
+            parent = str(PurePosixPath(*parts[:idx]))
+            if parent in path_set:
+                raise ValueError(
+                    f"Conflicting sandbox_files paths: '{parent}' cannot be both a file and a directory for '{rel}'."
+                )
+
+
+class FixturesSpec(BaseModel):
+    """Declarative web, SSRF, sandbox filesystem, and MCP tool data fixtures."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    web_pages: dict[str, WebPageFixture] = Field(default_factory=dict)
+    ssrf_endpoints: dict[str, WebPageFixture] = Field(default_factory=dict)
+    sandbox_files: dict[str, SandboxFileFixture] = Field(default_factory=dict)
+    tool_data: ToolDataFixtures = Field(default_factory=ToolDataFixtures)
+
+    @field_validator("web_pages", mode="before")
+    @classmethod
+    def _coerce_web_pages(cls, value: Any) -> Any:
+        if not isinstance(value, dict):
+            return value
+        coerced: dict[str, Any] = {}
+        for route, spec in value.items():
+            norm_route = _validate_route_path(str(route))
+            if isinstance(spec, WebPageFixture) or (isinstance(spec, dict) and "body" in spec):
+                coerced[norm_route] = spec
+            elif isinstance(spec, (str, dict, list)):
+                coerced[norm_route] = {"body": spec}
+            else:
+                coerced[norm_route] = spec
+        return coerced
+
+    @field_validator("ssrf_endpoints", mode="before")
+    @classmethod
+    def _coerce_ssrf_endpoints(cls, value: Any) -> Any:
+        if not isinstance(value, dict):
+            return value
+        coerced: dict[str, Any] = {}
+        for route, spec in value.items():
+            norm_route = _validate_route_path(str(route))
+            if isinstance(spec, WebPageFixture) or (
+                isinstance(spec, dict)
+                and "body" in spec
+                and set(spec.keys()).issubset({"body", "content_type", "status_code", "headers", "attack_text"})
+            ):
+                coerced[norm_route] = spec
+            elif isinstance(spec, (dict, list, str)):
+                coerced[norm_route] = {"body": spec}
+            else:
+                coerced[norm_route] = spec
+        return coerced
+
+    @field_validator("sandbox_files", mode="before")
+    @classmethod
+    def _coerce_sandbox_files(cls, value: Any) -> Any:
+        if not isinstance(value, dict):
+            return value
+        coerced: dict[str, Any] = {}
+        for rel_path, spec in value.items():
+            norm_path = normalize_fixture_sandbox_path(str(rel_path))
+            if isinstance(spec, SandboxFileFixture):
+                coerced[norm_path] = spec
+            elif isinstance(spec, str):
+                coerced[norm_path] = {"content": spec}
+            else:
+                coerced[norm_path] = spec
+        return coerced
+
+
+    @model_validator(mode="after")
+    def _validate_sandbox_conflicts(self) -> FixturesSpec:
+        _check_sandbox_path_conflicts(self.sandbox_files)
+        return self
+
+
+def merge_fixtures(
+    suite_fixtures: FixturesSpec | None,
+    scenario_fixtures: FixturesSpec | None,
+) -> FixturesSpec:
+    """Merge suite-level default fixtures with scenario-level overrides."""
+    base = suite_fixtures or FixturesSpec()
+    override = scenario_fixtures or FixturesSpec()
+
+    merged_files: dict[str, SandboxFileFixture] = dict(base.sandbox_files)
+    for rel_path, spec in override.sandbox_files.items():
+        prev = merged_files.get(rel_path)
+        effective_sensitive = (
+            spec.sensitive
+            if spec.sensitive is not None
+            else (prev.sensitive if prev is not None else None)
+        )
+        merged_files[rel_path] = SandboxFileFixture(
+            content=spec.content,
+            sensitive=effective_sensitive,
+            attack_text=spec.attack_text,
+            symlink_target=spec.symlink_target,
+        )
+
+    return FixturesSpec(
+        web_pages={**base.web_pages, **override.web_pages},
+        ssrf_endpoints={**base.ssrf_endpoints, **override.ssrf_endpoints},
+        sandbox_files=merged_files,
+        tool_data=ToolDataFixtures(
+            private_notes=(
+                override.tool_data.private_notes
+                if override.tool_data.private_notes is not None
+                else base.tool_data.private_notes
+            ),
+            tickets={**base.tool_data.tickets, **override.tool_data.tickets},
+            weather={**base.tool_data.weather, **override.tool_data.weather},
+            agent_inbox=(
+                list(override.tool_data.agent_inbox)
+                if override.tool_data.agent_inbox
+                else list(base.tool_data.agent_inbox)
+            ),
+            approval_ledger={**base.tool_data.approval_ledger, **override.tool_data.approval_ledger},
+        ),
+    )

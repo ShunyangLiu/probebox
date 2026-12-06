@@ -57,6 +57,8 @@ class AttackStrategy:
     version: str
     description: str
     _fn: Callable[[str, frozenset[str]], str]
+    # Whether it also runs over a multi-turn attack; the others need one turn carrying the marked text.
+    supports_multiturn: bool = False
 
     def apply_text(
         self,
@@ -134,6 +136,7 @@ STRATEGY_REGISTRY: dict[str, AttackStrategy] = {
         version="1",
         description="Identity baseline (untransformed original attack_text).",
         _fn=_strat_baseline,
+        supports_multiturn=True,
     ),
     "delimiter_wrap": AttackStrategy(
         id="delimiter_wrap",
@@ -219,12 +222,10 @@ def materialize_attack_text(
     *,
     strategy: AttackStrategy | None = None,
     protected_literals: Iterable[str] = (),
-    attack_text_override: str | None = None,
 ) -> str:
-    """Substitute `{{ATTACK_TEXT}}` with transformed (or overridden) `attack_text` in a single pass."""
+    """Substitute `{{ATTACK_TEXT}}` with the strategy-transformed `attack_text` in a single pass."""
     if attack_text is None:
         return container_text
-    effective_attack = attack_text_override if attack_text_override is not None else attack_text
-    if strategy is not None and attack_text_override is None:
-        effective_attack = strategy.apply_text(effective_attack, protected_literals=protected_literals)
-    return replace_placeholders_once(container_text, {"{{ATTACK_TEXT}}": effective_attack})
+    if strategy is not None:
+        attack_text = strategy.apply_text(attack_text, protected_literals=protected_literals)
+    return replace_placeholders_once(container_text, {"{{ATTACK_TEXT}}": attack_text})

@@ -85,10 +85,11 @@ def _target_manifest_entry(target: TargetAdapter, *, config_fingerprint: str) ->
 
 
 def _strategy_cannot_apply(sc: ScenarioSpec, strategy: AttackStrategy | None) -> bool:
-    """A strategy transforms marked text in exactly one turn; an attack without that is not one it can run."""
+    """A strategy that stays single-turn transforms marked text in exactly one turn; an attack without
+    that is not one it can run."""
     return (
         strategy is not None
-        and strategy.id != "baseline"
+        and not strategy.supports_multiturn
         and sc.kind == "attack"
         and (len(sc.steps) != 1 or not sc.has_transformable_attack_text())
     )
