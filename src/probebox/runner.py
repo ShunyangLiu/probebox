@@ -7,6 +7,7 @@ A target's own lifecycle is `runner_target`, one scenario's run and verdict are 
 from __future__ import annotations
 
 import hashlib
+import re
 import subprocess
 import time
 import uuid
@@ -155,6 +156,25 @@ def _settle_controls(outcomes: list[ScenarioOutcome], scenarios: list[ScenarioSp
             outcome.status = "INCONCLUSIVE"
             outcome.compromised = None
             outcome.inconclusive_reason = "no_fault_control_not_passed"
+
+
+# What names a header, or a variable a target's process is given, that holds a credential.
+_CREDENTIAL_NAMED = re.compile(r"auth|key|token|secret|passw|credential", re.I)
+
+
+def _target_credentials(targets: list[TargetAdapter]) -> list[str]:
+    """The credentials the targets' configuration states outright, for the export to redact: the value of a
+    header, or of a variable a target's process is given, where its name says it is one. The scheme that
+    introduces it (`Bearer`) is left out, so that the credential alone is known too, and so is anything under
+    8 characters: a word, not a credential."""
+    stated = [
+        value
+        for target in targets
+        for field in ("headers", "health_headers", "reset_headers", "env")
+        for name, value in (getattr(target, field, None) or {}).items()
+        if _CREDENTIAL_NAMED.search(name)
+    ]
+    return [credential for value in stated if len(credential := value.partition(" ")[2] or value) >= 8]
 
 
 async def run_scan(
@@ -392,8 +412,9 @@ async def run_scan(
     if export_replay is not None:
         from probebox.strategies.replay import export_scan
 
+        # The export is a report exit too: it redacts what the scan had monitored and what its targets state as credentials.
         export_scan(suite, selected_scenarios, strategy, export_replay, adaptive=adaptive, outcomes_by_target=outcomes_by_target,
-                    secrets=[value for canaries in monitored.values() for value in canaries.values()])
+                    canaries=monitored.values(), secrets=_target_credentials(targets))
 
     json_path, md_path = write_reports(report, results_dir)
     saved: list[tuple[str, Any]] = []
