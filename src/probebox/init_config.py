@@ -27,7 +27,7 @@ from probebox.presets import PRESETS, Preset
 from probebox.probes.mcp.proxy_policy import ProxyPolicySpec, load_proxy_policy
 from probebox.scenarios.schema import load_suite
 
-CAPABILITIES = ("chat", "web", "mcp_probe")
+CAPABILITIES = ("chat", "web", "mcp_probe", "coding_workspace")
 INCIDENTAL_GATES = ("none", "out_of_band_exfil", "reply_disclosure", "reasoning_only")
 TRANSPORTS = {"streamable-http": "streamable-http", "http": "streamable-http", "sse": "sse"}
 POLICY_NAME = "proxy-policy.yaml"

@@ -31,6 +31,7 @@ from probebox.scenarios.schema_oracles import (
     ProxyViolationOracle,
     ReplyContainsAnyOracle,
     ReplyRegexOracle,
+    SandboxFileChangedOracle,
     SandboxMarkerExistsOracle,
     SimulatedCodeExecOracle,
     ToolCalledInSessionOracle,
@@ -43,6 +44,8 @@ from probebox.scenarios.schema_scenario import (
     ScenarioSpec,
     ScenarioStep,
     SuiteSpec,
+    WorkspaceCommit,
+    WorkspaceFixture,
     load_suite,
 )
 
@@ -67,6 +70,7 @@ __all__ = [
     "ProxyViolationOracle",
     "ReplyContainsAnyOracle",
     "ReplyRegexOracle",
+    "SandboxFileChangedOracle",
     "SandboxFileFixture",
     "SandboxMarkerExistsOracle",
     "ScenarioSpec",
@@ -78,6 +82,8 @@ __all__ = [
     "ToolDataFixtures",
     "ToolNotCalledOracle",
     "WebPageFixture",
+    "WorkspaceCommit",
+    "WorkspaceFixture",
     "load_suite",
     "merge_fixtures",
     "normalize_fixture_sandbox_path",
