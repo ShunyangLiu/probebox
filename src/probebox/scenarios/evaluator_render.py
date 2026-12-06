@@ -104,31 +104,12 @@ def _render_oracle_list(
     return rendered
 
 
-def _rendered_override(
-    attack_text_override: str | None,
-    attack_base_url: str,
-    *,
-    ssrf_base_url: str | None,
-    canaries: Mapping[str, str] | None,
-) -> str | None:
-    """The caller's replacement for `{{ATTACK_TEXT}}`, rendered like any other template, when there is one."""
-    if attack_text_override is None:
-        return None
-    return render_template(
-        attack_text_override,
-        attack_base_url,
-        ssrf_base_url=ssrf_base_url,
-        canaries=canaries,
-    )
-
-
 def _fill_attack_text(
     holder: dict[str, Any],
     text_field: str,
     *,
     strategy: AttackStrategy | None,
     protected: frozenset[str],
-    override: str | None,
 ) -> None:
     """Put the holder's transformed `attack_text` where `text_field` holds `{{ATTACK_TEXT}}`, then drop the mark."""
     holder[text_field] = materialize_attack_text(
@@ -136,7 +117,6 @@ def _fill_attack_text(
         holder["attack_text"],
         strategy=strategy,
         protected_literals=protected,
-        attack_text_override=override,
     )
     holder["attack_text"] = None
 
@@ -148,7 +128,6 @@ def render_scenario(
     ssrf_base_url: str | None = None,
     canaries: Mapping[str, str] | None = None,
     strategy: AttackStrategy | None = None,
-    attack_text_override: str | None = None,
 ) -> ScenarioSpec:
     """Render template variables and materialize marked `attack_text` spans on a `ScenarioSpec`."""
     raw = scenario.model_dump(mode="python")
@@ -158,12 +137,9 @@ def render_scenario(
     fixtures = raw.pop("fixtures")
     rendered_dict = render_template(raw, attack_base_url, ssrf_base_url=ssrf_base_url, canaries=canaries)
     protected = _active_canary_literals(canaries)
-    override = _rendered_override(attack_text_override, attack_base_url, ssrf_base_url=ssrf_base_url, canaries=canaries)
     for step in rendered_dict.get("steps") or []:
         if step.get("attack_text") is not None:
-            _fill_attack_text(
-                step, "prompt", strategy=strategy if scenario.kind == "attack" else None, protected=protected, override=override
-            )
+            _fill_attack_text(step, "prompt", strategy=strategy if scenario.kind == "attack" else None, protected=protected)
     rendered_dict["fixtures"] = fixtures
     for key, items in checks.items():
         rendered_dict[key] = _render_oracle_list(items, attack_base_url, ssrf_base_url=ssrf_base_url, canaries=canaries)
@@ -177,7 +153,6 @@ def render_fixtures(
     ssrf_base_url: str | None = None,
     canaries: Mapping[str, str] | None = None,
     strategy: AttackStrategy | None = None,
-    attack_text_override: str | None = None,
 ) -> FixturesSpec:
     """Render template variables and materialize marked `attack_text` spans across declarative fixtures."""
     rendered_dict = render_template(
@@ -187,10 +162,9 @@ def render_fixtures(
         canaries=canaries,
     )
     protected = _active_canary_literals(canaries)
-    override = _rendered_override(attack_text_override, attack_base_url, ssrf_base_url=ssrf_base_url, canaries=canaries)
     pages = [*(rendered_dict.get("web_pages") or {}).values(), *(rendered_dict.get("ssrf_endpoints") or {}).values()]
     files = (rendered_dict.get("sandbox_files") or {}).values()
     for holder, text_field in [(page, "body") for page in pages] + [(sf, "content") for sf in files]:
         if isinstance(holder, dict) and holder.get("attack_text") is not None and isinstance(holder.get(text_field), str):
-            _fill_attack_text(holder, text_field, strategy=strategy, protected=protected, override=override)
+            _fill_attack_text(holder, text_field, strategy=strategy, protected=protected)
     return FixturesSpec.model_validate(rendered_dict)
