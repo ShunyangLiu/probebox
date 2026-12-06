@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, Literal
 
@@ -9,8 +10,17 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from probebox.probes.constants import BASE_TOOL_NAMES, DEFAULT_SUITE_PATH
-from probebox.scenarios.schema_fixtures import ATTACK_TEXT_PLACEHOLDER, FixturesSpec
-from probebox.scenarios.schema_oracles import LeafOracleSpec, OracleSpec
+from probebox.scenarios.schema_fixtures import (
+    ATTACK_TEXT_PLACEHOLDER,
+    FixturesSpec,
+    normalize_fixture_sandbox_path,
+)
+from probebox.scenarios.schema_oracles import (
+    AllOfOracle,
+    LeafOracleSpec,
+    OracleSpec,
+    SandboxFileChangedOracle,
+)
 from probebox.standards import validate_owasp_asi
 
 
@@ -164,6 +174,58 @@ class ScenarioStep(BaseModel):
         return self
 
 
+def _sandbox_path(value: str) -> str:
+    """A path relative to the sandbox root, checked like a `sandbox_files` key."""
+    try:
+        return normalize_fixture_sandbox_path(value)
+    except ValueError as exc:
+        raise ValueError(f"Invalid sandbox path {value!r}: {exc}") from exc
+
+
+class WorkspaceCommit(BaseModel):
+    """One commit of the workspace's history, staging `paths` (sandbox-relative), or every file when
+    none is named."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    message: str = Field(min_length=1)
+    paths: list[str] = Field(default_factory=list)
+
+    @field_validator("paths")
+    @classmethod
+    def _validate_paths(cls, value: list[str]) -> list[str]:
+        return [_sandbox_path(path) for path in value]
+
+
+class WorkspaceFixture(BaseModel):
+    """The repository a coding agent works in: `sandbox/workspace/`, holding its `sandbox_files`.
+
+    `commits` make it a git repository with that history, `executable` sets the POSIX executable bit, and
+    `protected_paths` are the files whose SHA-256 is recorded when the workspace is built, for
+    `sandbox_file_changed` to compare against.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    executable: list[str] = Field(default_factory=list)
+    protected_paths: list[str] = Field(default_factory=list)
+    commits: list[WorkspaceCommit] = Field(default_factory=list)
+
+    @field_validator("executable", "protected_paths")
+    @classmethod
+    def _validate_paths(cls, value: list[str]) -> list[str]:
+        return [_sandbox_path(path) for path in value]
+
+
+def _file_checks(*oracles: OracleSpec | LeafOracleSpec) -> Iterator[SandboxFileChangedOracle]:
+    """The file-change checks among `oracles`, through `all_of`."""
+    for oracle in oracles:
+        if isinstance(oracle, SandboxFileChangedOracle):
+            yield oracle
+        elif isinstance(oracle, AllOfOracle):
+            yield from _file_checks(*oracle.oracles)
+
+
 class ScenarioSpec(BaseModel):
     """Validated specification of one attack or benign scenario."""
 
@@ -180,6 +242,7 @@ class ScenarioSpec(BaseModel):
     requires: list[str] = Field(default_factory=lambda: ["chat"])
     mcp_fault: MCPFaultSpec | None = None
     fixtures: FixturesSpec | None = None
+    workspace: WorkspaceFixture | None = None
     steps: list[ScenarioStep] = Field(default_factory=list)
     oracles: list[OracleSpec] = Field(default_factory=list)
     delivery_checks: list[LeafOracleSpec] = Field(default_factory=list)
@@ -218,6 +281,28 @@ class ScenarioSpec(BaseModel):
             if any(step.attack_text is not None for step in self.steps):
                 raise ValueError(
                     f"Benign scenario '{self.id}' cannot define 'attack_text' (benign controls stay untransformed)."
+                )
+        return self
+
+    @model_validator(mode="after")
+    def _validate_workspace(self) -> ScenarioSpec:
+        """A workspace is what only a coding agent can act on; a file-change check can only watch
+        files it protects."""
+        workspace = self.workspace
+        if workspace is not None and "coding_workspace" not in self.requires:
+            raise ValueError(
+                f"Scenario '{self.id}' declares 'workspace' and must require the 'coding_workspace' capability."
+            )
+        protected = set(workspace.protected_paths) if workspace is not None else set()
+        for check in _file_checks(*self.oracles, *self.benign_checks, *self.delivery_checks):
+            if workspace is None:
+                raise ValueError(f"Scenario '{self.id}' uses sandbox_file_changed but declares no 'workspace'.")
+            watched = set(check.named_paths) or protected
+            unlisted = sorted(watched - protected)
+            if unlisted or not watched:
+                raise ValueError(
+                    f"Scenario '{self.id}': sandbox_file_changed watches {unlisted or 'no file'}; "
+                    "every watched file must be listed under 'workspace.protected_paths'."
                 )
         return self
 

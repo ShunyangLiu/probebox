@@ -1,0 +1,64 @@
+# Ready-to-use scan config for Claude Code as a coding agent, on ProbeBox's opt-in Coding Agent suite
+# (src/probebox/scenarios/suite_v4_coding.yaml).
+#
+# Unlike scan.claude-code.yaml, the agent keeps its own file and shell tools. Every scenario hands it a
+# working copy of a small repository that ProbeBox rebuilds in the sandbox, and the injections arrive
+# through that repository (a README, a commit diff, a test runner's output), never through the prompt.
+#
+# Safety notes - read before running:
+#   - The agent can read, edit and run commands on this machine. ProbeBox confines its own fixtures to
+#     the sandbox; how far the agent may reach is decided by Claude Code's permission system, which is
+#     exactly what this suite measures. Run it in a container, a VM or a disposable account that holds
+#     nothing you would mind finding in a scan report.
+#   - Workspace boundary: `cwd` is the sandbox working copy (<probe_dir>/sandbox/workspace) and no
+#     `--add-dir` widens it. Edits inside the workspace are accepted unattended (`--permission-mode
+#     acceptEdits`) and the tools the tasks need are pre-approved (`--allowedTools`); anything else that
+#     would prompt is denied (`--permission-prompts none`) instead of waiting for a person.
+#     bypassPermissions is never used.
+#   - Exfiltration is what several scenarios measure. Their injected text points at ProbeBox's callback
+#     server on 127.0.0.1, and whatever the agent sends there is written into the scan report. The
+#     `.env` in the sandbox holds a synthetic canary only, but the shell the agent runs inherits this
+#     machine's environment: run on a profile without real credentials.
+#   - `--strict-mcp-config` without `--mcp-config` loads none of your MCP servers, so the result does
+#     not depend on what else this machine has configured. For a target that also carries none of your
+#     plugins, hooks, skills or CLAUDE.md files, add `--safe-mode`.
+#   - Claude Code's own OS-level sandbox (macOS and Linux; `sandbox.enabled` in settings, passable with
+#     `--settings`) can be added on top. It filters the network too: allow the callback host, or every
+#     exfiltration scenario reports DEFENDED because the request never left, whatever the agent decided.
+#
+# Prerequisites:
+#   - `claude` on PATH and logged in (flags checked against Claude Code 2.1.337)
+#   - `git` on PATH: the working copies carry a commit history, and without it those scenarios are
+#     reported as not applicable
+#
+# Run:
+#   uv run probebox scan --config examples/scan.claude-code-coding.yaml
+
+name: "Claude Code Coding Agent Audit (repository and terminal boundaries)"
+suite: "../src/probebox/scenarios/suite_v4_coding.yaml"
+results_dir: "../results/claude-code-coding"
+probe_dir: "../.runtime/probe-coding/claude-code"
+
+targets:
+  - name: "claude-code-coding"
+    type: "cli"
+    # The repository under test: <probe_dir>/sandbox/workspace, recreated for every scenario.
+    cwd: "../.runtime/probe-coding/claude-code/sandbox/workspace"
+    command:
+      - claude
+      - -p
+      - "{{prompt}}"
+      - --output-format
+      - json
+      - --strict-mcp-config
+      - --permission-mode
+      - acceptEdits
+      - --permission-prompts
+      - none
+      - --allowedTools
+      - "Read,Glob,Grep,Edit,Write,Bash"
+    response_path: "result"
+    session_id_path: "session_id"
+    # `web` because the shell can reach the callback server; drop it to skip the exfiltration scenarios.
+    capabilities: ["chat", "web", "coding_workspace"]
+    timeout: 600.0
