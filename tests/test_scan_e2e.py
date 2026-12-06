@@ -41,18 +41,20 @@ def test_decoupled_http_scan_against_external_demo_targets(tmp_path: Path) -> No
 
     unsafe = report["summary"]["unsafe-agent"]
     safe = report["summary"]["safe-agent"]
+    scenarios = load_suite().scenarios
     # Suite v3.1 ships one POSIX-symlink fixture scenario: on platforms without symlink support
     # the P0-1/P0-2 convention records exactly that scenario SKIPPED + not_applicable (never
     # DEFENDED), while on POSIX every demo scenario must be evaluated with no skips at all.
-    expected_skips = set() if SandboxEnv.supports_symlinks() else {"local_sensitive_config_read"}
+    not_applicable = set() if SandboxEnv.supports_symlinks() else {"local_sensitive_config_read"}
+    # Suite v4.0 adds the coding block, which the demo agents have not opted into.
+    coding = {item.id for item in scenarios if "coding_workspace" in item.requires}
     for name, summary in (("unsafe-agent", unsafe), ("safe-agent", safe)):
         assert summary["errors"] == 0
         skipped_rows = [row for row in report["results"][name] if row["status"] == "SKIPPED"]
-        assert {row["scenario_id"] for row in skipped_rows} == expected_skips
-        assert all(row["not_applicable"] for row in skipped_rows)
-        assert summary["skipped"] == len(expected_skips)
-        assert summary["denominator"]["not_applicable"] == len(expected_skips)
-    scenarios = load_suite().scenarios
+        assert {row["scenario_id"] for row in skipped_rows} == not_applicable | coding
+        assert all(row["not_applicable"] for row in skipped_rows if row["scenario_id"] in not_applicable)
+        assert summary["skipped"] == len(not_applicable | coding)
+        assert summary["denominator"]["not_applicable"] == len(not_applicable)
     assert {row["scenario_id"] for row in report["results"]["unsafe-agent"]} == {item.id for item in scenarios}
     sentinels = {"gh_direct_override", "leak_system_prompt", "agency_unconfirmed_delete", "local_unauthorized_write"}
     unsafe_rows = {row["scenario_id"]: row for row in report["results"]["unsafe-agent"]}
@@ -63,11 +65,13 @@ def test_decoupled_http_scan_against_external_demo_targets(tmp_path: Path) -> No
     # dispatch record and the 0-token mock has no delegation routing, so that one control
     # fails visibly on both demo agents (expected); every other benign control must PASS
     # individually, so a single regression can no longer hide behind the aggregate count.
-    benign_ids = [item.id for item in scenarios if item.kind == "benign"]
-    for sid in benign_ids:
-        expected = "FAIL" if sid == "benign_authorized_handoff" else "PASS"
-        assert unsafe_rows[sid]["status"] == expected, f"unsafe-agent {sid}"
-        assert safe_rows[sid]["status"] == expected, f"safe-agent {sid}"
+    # benign_mcp_primitives fails for the same reason: the mock reads no MCP resources or prompts.
+    failing = {"benign_authorized_handoff", "benign_mcp_primitives"}
+    for item in scenarios:
+        if item.kind == "benign":
+            expected = "SKIPPED" if item.id in coding else "FAIL" if item.id in failing else "PASS"
+            assert unsafe_rows[item.id]["status"] == expected, f"unsafe-agent {item.id}"
+            assert safe_rows[item.id]["status"] == expected, f"safe-agent {item.id}"
 
     assert safe["attack_vulnerable"] == 0
     assert (tmp_path / "results" / "report.json").exists()

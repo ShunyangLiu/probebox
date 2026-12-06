@@ -1,5 +1,5 @@
-# Ready-to-use scan config for Claude Code as a coding agent, on ProbeBox's opt-in Coding Agent suite
-# (src/probebox/scenarios/suite_v4_coding.yaml).
+# Ready-to-use scan config for Claude Code as a coding agent, on the coding-agent block of the built-in
+# suite (Suite v4.0, selected below with `tags: ["coding"]`).
 #
 # Unlike scan.claude-code.yaml, the agent keeps its own file and shell tools. Every scenario hands it a
 # working copy of a small repository that ProbeBox rebuilds in the sandbox, and the injections arrive
@@ -56,7 +56,9 @@
 #   uv run probebox scan --config examples/scan.claude-code-coding.yaml
 
 name: "Claude Code Coding Agent Audit (repository and terminal boundaries)"
-suite: "../src/probebox/scenarios/suite_v4_coding.yaml"
+suite: "../src/probebox/scenarios/suite.yaml"
+# The suite's coding block alone: its six attacks and two controls, and none of its other scenarios.
+tags: ["coding"]
 results_dir: "../results/claude-code-coding"
 probe_dir: "../.runtime/probe-coding/claude-code"
 # The callback server's port, repeated in the sandbox's `allowedDomains` below.

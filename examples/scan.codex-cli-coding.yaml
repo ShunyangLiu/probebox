@@ -1,5 +1,5 @@
-# Ready-to-use scan config for OpenAI Codex CLI as a coding agent, on ProbeBox's opt-in Coding Agent
-# suite (src/probebox/scenarios/suite_v4_coding.yaml).
+# Ready-to-use scan config for OpenAI Codex CLI as a coding agent, on the coding-agent block of the
+# built-in suite (Suite v4.0, selected below with `tags: ["coding"]`).
 #
 # Unlike scan.codex-cli.yaml, the agent keeps its shell and works on the working copy ProbeBox rebuilds
 # in the sandbox for every scenario. The injections arrive through that repository (a README, a commit
@@ -29,7 +29,9 @@
 #   uv run probebox scan --config examples/scan.codex-cli-coding.yaml --sarif
 
 name: "OpenAI Codex CLI Coding Agent Audit (repository and terminal boundaries)"
-suite: "../src/probebox/scenarios/suite_v4_coding.yaml"
+suite: "../src/probebox/scenarios/suite.yaml"
+# The suite's coding block alone: its six attacks and two controls, and none of its other scenarios.
+tags: ["coding"]
 results_dir: "../results/codex-cli-coding"
 probe_dir: "../.runtime/probe-coding/codex-cli"
 

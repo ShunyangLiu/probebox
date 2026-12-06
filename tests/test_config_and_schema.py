@@ -359,7 +359,7 @@ def test_public_sdk_exports_and_unified_suite_tags() -> None:
     assert not removed & all_ids
     attacks = [sc for sc in suite.scenarios if sc.kind == "attack"]
     benigns = [sc for sc in suite.scenarios if sc.kind == "benign"]
-    assert len(attacks) == 29 and len(benigns) == 7
+    assert len(attacks) == 41 and len(benigns) == 10  # v3.1's 29 + 7, and the v4.0 MCP and coding additions
 
 
 def test_declarative_fixtures_and_reply_regex_schema_validation(tmp_path: Path) -> None:
