@@ -33,9 +33,11 @@ def test_schema_facade_exports_what_each_part_defines(part: ModuleType) -> None:
             "normalize_fixture_sandbox_path"} <= set(schema.__all__)
 
 
-def test_only_baseline_runs_over_several_turns() -> None:
-    """The gate reads the strategy's own capability, and only the identity baseline has it."""
-    assert {strategy.id for strategy in list_strategies() if strategy.supports_multiturn} == {"baseline"}
+def test_which_strategies_run_over_several_turns() -> None:
+    """The gate reads the strategy's own capability: the identity baseline and the four turn-aware strategies have it."""
+    assert {strategy.id for strategy in list_strategies() if strategy.supports_multiturn} == {
+        "baseline", "authoritative_markup", "comment_injection", "split_payload", "cot_wrapper",
+    }
     scenarios = {scenario.id: scenario for scenario in load_suite().scenarios}
     for strategy in list_strategies():
         assert _strategy_cannot_apply(scenarios["leak_system_prompt"], strategy) is False

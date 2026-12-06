@@ -7,7 +7,7 @@ import asyncio
 import json
 import sys
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import TYPE_CHECKING, Any, NoReturn
 
 from probebox.contracts import (
     EXIT_BUDGET_EXCEEDED,
@@ -17,6 +17,10 @@ from probebox.contracts import (
     INCIDENTAL_CHANNEL_RANK,
     normalize_incidental_finding,
 )
+
+if TYPE_CHECKING:  # imported for names only: the scan keeps its imports lazy
+    from probebox.config import ScanConfig
+    from probebox.strategies.adaptive import AdaptiveStrategy
 
 
 def _refuse(message: object) -> None:
@@ -48,6 +52,21 @@ def _resolve_budget_config(args: argparse.Namespace, cfg_budget: Any) -> Any:
     }
     base = {**(cfg_budget.model_dump() if cfg_budget is not None else {}), **{k: v for k, v in given.items() if v is not None}}
     return BudgetConfig.model_validate(base) if base else None
+
+
+def _adaptive(args: argparse.Namespace, cfg: ScanConfig) -> AdaptiveStrategy | None:
+    """The live attacker when the command line or `scan.yaml` opted in; its options are the command line's first."""
+    from probebox.config import AdaptiveConfig
+    from probebox.strategies.adaptive import AdaptiveStrategy
+
+    if not args.adaptive and cfg.adaptive is None:
+        if args.adaptive_model or args.adaptive_max_rounds is not None:
+            raise ValueError("--adaptive-model and --adaptive-max-rounds need --adaptive.")
+        return None
+    declared = cfg.adaptive or AdaptiveConfig()
+    return AdaptiveStrategy.attacker(
+        model=args.adaptive_model or declared.model, max_rounds=args.adaptive_max_rounds or declared.max_rounds
+    )
 
 
 def _incidental_gate_triggered(report: dict[str, Any], threshold: str) -> bool:
@@ -173,6 +192,8 @@ def _cmd_scan(args: argparse.Namespace) -> None:
                 raise ValueError("--attacker-model requires one --scenario and --export-replay output YAML.")
             if args.target or args.retry_from:
                 raise ValueError("Offline candidate generation cannot be combined with targets or retry feedback.")
+            if args.adaptive:
+                raise ValueError("--attacker-model writes a candidate offline; --adaptive attacks live. Pass one of them.")
             result = asyncio.run(propose_candidate(
                 suite_path=Path(args.suite or cfg.suite), scenario_id=args.scenario,
                 model=args.attacker_model, destination=Path(args.export_replay),
@@ -221,6 +242,7 @@ def _cmd_scan(args: argparse.Namespace) -> None:
         html_path = _output_path(args.html, cfg.html)
         budget_cfg = _resolve_budget_config(args, cfg.budget)
         retry_statuses = [s.upper() for s in _csv(args.retry_statuses)] if args.retry_statuses else None
+        adaptive = _adaptive(args, cfg)
 
         adapters = [instantiate_target(spec) for spec in cfg.targets]
         report = asyncio.run(
@@ -246,6 +268,7 @@ def _cmd_scan(args: argparse.Namespace) -> None:
                 strategy_id=args.strategy,
                 export_replay=Path(args.export_replay) if args.export_replay else None,
                 accept_candidates=args.accept_candidates,
+                adaptive=adaptive,
             )
         )
     except (ValueError, RuntimeError, OSError) as exc:

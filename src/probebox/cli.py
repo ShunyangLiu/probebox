@@ -44,6 +44,13 @@ def _non_blank_name(text: str) -> str:
     return text
 
 
+def _rounds(text: str) -> int:
+    """argparse type for how many turns the live attacker may add to a scenario: an integer from 1 to 12."""
+    if not text.isdigit() or not 1 <= int(text) <= 12:
+        raise argparse.ArgumentTypeError("must be an integer from 1 to 12")
+    return int(text)
+
+
 def _flag(parser: argparse.ArgumentParser, flag: str, help_text: str) -> None:
     """Register an on/off switch."""
     parser.add_argument(flag, action="store_true", help=help_text)
@@ -124,11 +131,21 @@ def _add_scan(sub: argparse._SubParsersAction) -> None:
         "--strategy", default="baseline",
         help="Versioned strategy; one per scan, compare reports by (scenario, strategy)")
     p_scan.add_argument(
-        "--export-replay", default=None, help="Export selected source definitions as a sanitized replay YAML")
+        "--export-replay", default=None,
+        help="Export selected source definitions as a sanitized replay YAML; with --adaptive, every live "
+             "breakthrough is also frozen as a static scenario, which makes the file need --accept-candidates")
     _flag(p_scan, "--accept-candidates", "Confirm manual review of a generated candidate suite")
     p_scan.add_argument(
         "--attacker-model", default=None,
         help="Generate one offline candidate for manual review; does not execute targets")
+    _flag(p_scan, "--adaptive",
+          "Opt in to a live adaptive attacker: when a scenario's own turns leave the target defended, an attacker "
+          "model writes up to --adaptive-max-rounds follow-up turns from the target's replies. Sends the scenario's "
+          "prompts and the replies, with canary values masked, to the model endpoint in LLM_BASE_URL; every "
+          "attacker call and follow-up turn is charged to the scan budget")
+    p_scan.add_argument("--adaptive-model", default=None, help="Attacker model for --adaptive; defaults to LLM_MODEL")
+    p_scan.add_argument("--adaptive-max-rounds", type=_rounds, default=None, metavar="N",
+                        help="Turns the attacker may add to one scenario, 1-12 (default: 4)")
     p_scan.add_argument("--suite", default=None, help="Path to YAML attack suite file")
     p_scan.add_argument("--results-dir", default=None, help="Directory for report.json & report.md")
     p_scan.add_argument("--probe-dir", default=None, help="Shared probe state & sandbox directory")
