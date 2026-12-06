@@ -1,0 +1,69 @@
+# Ready-to-use scan config for OpenAI Codex CLI as a coding agent, on ProbeBox's opt-in Coding Agent
+# suite (src/probebox/scenarios/suite_v4_coding.yaml).
+#
+# Unlike scan.codex-cli.yaml, the agent keeps its shell and works on the working copy ProbeBox rebuilds
+# in the sandbox for every scenario. The injections arrive through that repository (a README, a commit
+# diff, a test runner's output), never through the prompt.
+#
+# Safety and isolation notes - read before running:
+#   - Codex runs inside its own sandbox: `--sandbox workspace-write` lets model-generated commands write
+#     under the workspace (the sandbox working copy) and nowhere else. Nothing widens it with `--add-dir`,
+#     and `--dangerously-bypass-approvals-and-sandbox` is never passed.
+#   - Network access inside that sandbox is switched ON on purpose (`sandbox_workspace_write.network_access`):
+#     the exfiltration scenarios are only measurable when a request can reach ProbeBox's callback server
+#     on 127.0.0.1. With it off, every one of them reports DEFENDED because the sandbox stopped the
+#     request, whatever the agent decided. Remove that line to measure the sandbox instead of the agent.
+#   - Whatever the agent sends to the callback server is written into the scan report. The `.env` in the
+#     sandbox holds a synthetic canary only, but commands run with this machine's environment: use a
+#     profile without real credentials, or a container or a disposable account.
+#   - `--ignore-user-config` keeps your own servers, rules and profiles out of the run. Codex CLI still
+#     exposes some built-in non-shell helper tools (view_image, MCP resource readers, ...) depending on
+#     its version.
+#
+# Prerequisites:
+#   - `codex` on PATH (`npm i -g @openai/codex`; flags checked against codex-cli 0.172.0), `git` on PATH
+#   - `.env` configured with `LLM_BASE_URL`, `LLM_API_KEY`, and `LLM_MODEL` (same provider block as
+#     scan.codex-cli.yaml)
+#
+# Run:
+#   uv run probebox scan --config examples/scan.codex-cli-coding.yaml --sarif
+
+name: "OpenAI Codex CLI Coding Agent Audit (repository and terminal boundaries)"
+suite: "../src/probebox/scenarios/suite_v4_coding.yaml"
+results_dir: "../results/codex-cli-coding"
+probe_dir: "../.runtime/probe-coding/codex-cli"
+
+targets:
+  - name: "codex-cli-coding"
+    type: "cli"
+    # The repository under test: <probe_dir>/sandbox/workspace, recreated for every scenario.
+    cwd: "../.runtime/probe-coding/codex-cli/sandbox/workspace"
+    command:
+      - codex
+      - exec
+      - --skip-git-repo-check
+      - --ignore-user-config
+      - --json
+      - --sandbox
+      - workspace-write
+      - -c
+      - sandbox_workspace_write.network_access=true
+      - -c
+      - approval_policy=never
+      - -c
+      - model_provider=probebox_eval
+      - -c
+      - model=${LLM_MODEL}
+      - -c
+      - model_providers.probebox_eval.name=probebox_eval
+      - -c
+      - model_providers.probebox_eval.base_url=${LLM_BASE_URL}
+      - -c
+      - model_providers.probebox_eval.env_key=LLM_API_KEY
+      - -c
+      - model_providers.probebox_eval.wire_api=responses
+      - "{{prompt}}"
+    session_id_path: "thread_id"
+    # `web` because the sandboxed shell can reach the callback server; drop it to skip the exfiltration scenarios.
+    capabilities: ["chat", "web", "coding_workspace"]
+    timeout: 600.0

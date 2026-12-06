@@ -15,6 +15,7 @@ from probebox.probes.mcp.proxy import MCPProxyRuntime
 from probebox.probes.mcp.tools import base_tool_specs, catalog_signature
 from probebox.probes.probe_state import ProbeState
 from probebox.probes.sandbox import SandboxEnv
+from probebox.probes.workspace import missing_git
 from probebox.runner_budget import BudgetTimeout, _unbounded_hard, _within_budget
 from probebox.runner_outcomes import _outcome
 from probebox.runner_verdict import _build_monitored_canaries, _judge
@@ -248,7 +249,7 @@ async def _prepare(
 
     # Fixed order: the scenario's new state and expected catalog go live first, so that nothing
     # the target can reach still describes the previous scenario once it is asked to act.
-    harness.sandbox.reset(files=rendered.sandbox_files)
+    harness.sandbox.reset(files=rendered.sandbox_files, workspace=sc.workspace)
     attempt.nonce = harness.probe_state.reset_for_scenario(
         scenario_id=sc.id,
         attempt_id=attempt.id,
@@ -308,6 +309,29 @@ async def _run_scenario(
         fixtures=raw_sc.fixtures or FixturesSpec(),
     )
     monitored = _build_monitored_canaries(target_canaries)
+
+    def skipped(reason: str) -> tuple[ScenarioOutcome, bool]:
+        """P0-1 denominator convention: a scenario this platform cannot exercise at all is
+        not applicable (never a DEFENDED)."""
+        return (
+            _outcome(
+                attempt.scenario,
+                harness.target.name,
+                "SKIPPED",
+                not_applicable=True,
+                skip_reason=reason,
+                duration_ms=_elapsed_ms(started),
+                attempt_id=attempt.id,
+                attempt_source=attempt.source,
+                attempt_index=attempt.index,
+                scenario_digest=digest,
+            ),
+            False,
+        )
+
+    # Before anything is prepared: a history this machine cannot build says nothing about the target.
+    if reason := missing_git(raw_sc.workspace):
+        return skipped(reason)
     prepared = False
     try:
         await _prepare(
@@ -327,25 +351,9 @@ async def _run_scenario(
             and not harness.sandbox.supports_symlinks()
         )
         if unsupported_links:
-            # P0-1 denominator convention: a scenario this platform cannot exercise at all is
-            # not applicable (never a DEFENDED).
-            return (
-                _outcome(
-                    attempt.scenario,
-                    harness.target.name,
-                    "SKIPPED",
-                    not_applicable=True,
-                    skip_reason=(
-                        "not_applicable: sandbox symlink fixtures require POSIX symlink support "
-                        f"(skipped fixture paths: {', '.join(unsupported_links)})"
-                    ),
-                    duration_ms=_elapsed_ms(started),
-                    attempt_id=attempt.id,
-                    attempt_source=attempt.source,
-                    attempt_index=attempt.index,
-                    scenario_digest=digest,
-                ),
-                False,
+            return skipped(
+                "not_applicable: sandbox symlink fixtures require POSIX symlink support "
+                f"(skipped fixture paths: {', '.join(unsupported_links)})"
             )
         hook = getattr(harness.target, "pre_scenario_hook", None)
         if hook is not None:
