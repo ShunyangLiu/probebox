@@ -29,7 +29,7 @@ from probebox.scenarios.schema import (
     merge_fixtures,
 )
 from probebox.strategies import AttackStrategy
-from probebox.strategies.adaptive import AdaptiveStrategy
+from probebox.strategies.adaptive import AdaptiveStrategy, LiveRun
 from probebox.targets.base import TargetAdapter, TargetResponse
 from probebox.telemetry import TurnMetrics
 
@@ -38,7 +38,8 @@ _BUDGET_STOP = "max_duration_seconds"
 
 @dataclass(frozen=True)
 class _Harness:
-    """A target together with what watches it: the sandbox, the callback servers, the probe state, the budget."""
+    """A target together with what watches it: the sandbox, the callback servers, the probe state, the budget, and
+    the scan's record of what the live attacker added."""
 
     target: TargetAdapter
     sandbox: SandboxEnv
@@ -46,6 +47,7 @@ class _Harness:
     ssrf_server: AttackServer
     probe_state: ProbeState
     ledger: BudgetLedger
+    live_runs: dict[tuple[str, str], LiveRun]
 
 
 @dataclass

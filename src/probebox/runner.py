@@ -49,7 +49,7 @@ from probebox.sarif import write_sarif_report
 from probebox.scenarios.evaluator import ScenarioOutcome, redact_monitored_secrets
 from probebox.scenarios.schema import FixturesSpec, ScenarioSpec, SuiteSpec, load_suite
 from probebox.strategies import AttackStrategy, get_strategy
-from probebox.strategies.adaptive import AdaptiveStrategy
+from probebox.strategies.adaptive import AdaptiveStrategy, LiveRun
 from probebox.targets.base import TargetAdapter
 
 __all__ = ["run_scan"]
@@ -263,6 +263,9 @@ async def run_scan(
         digests=scenario_digests,
     )
 
+    # What the live attacker adds, by target and scenario: this scan's record alone. The attacker's configuration
+    # is the caller's, free to serve another scan.
+    live_runs: dict[tuple[str, str], LiveRun] = {}
     ledger = BudgetLedger(budget, is_retry_run=(retry_plan is not None))
     if retry_plan is not None:
         ledger.record_historical_reused(retry_plan.reused_outcomes.values())
@@ -331,6 +334,7 @@ async def run_scan(
                     attack_server=attack_server,
                     ssrf_server=ssrf_server,
                     ledger=ledger,
+                    live_runs=live_runs,
                     retry_plan=retry_plan,
                     allow_shell_hooks=allow_shell_hooks,
                     run_id=run_id,
@@ -374,7 +378,7 @@ async def run_scan(
             "reused_count": len(retry_plan.reused_outcomes),
         }
     if adaptive is not None:
-        manifest["adaptive"] = adaptive.report()
+        manifest["adaptive"] = adaptive.report(live_runs)
 
     budget_report = ledger.to_dict()
     for warning in ledger.warnings():
@@ -434,6 +438,6 @@ async def run_scan(
 
         # Last of all, the reports being on disk and announced: an export that fails costs the scan its replay
         # file alone. It is a report exit too, redacting what the scan monitored and what its targets state as credentials.
-        export_scan(suite, selected_scenarios, strategy, export_replay, adaptive=adaptive, outcomes_by_target=outcomes_by_target,
-                    canaries=monitored.values(), secrets=_target_credentials(targets))
+        export_scan(suite, selected_scenarios, strategy, export_replay, adaptive=adaptive, runs=live_runs,
+                    outcomes_by_target=outcomes_by_target, canaries=monitored.values(), secrets=_target_credentials(targets))
     return report

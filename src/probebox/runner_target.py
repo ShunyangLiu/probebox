@@ -29,6 +29,7 @@ from probebox.runner_scenario import _Harness, _run_scenario
 from probebox.scenarios.evaluator import ScenarioOutcome
 from probebox.scenarios.schema import FixturesSpec, ScenarioSpec
 from probebox.strategies import AttackStrategy
+from probebox.strategies.adaptive import LiveRun
 from probebox.targets.base import TargetAdapter
 
 _STRATEGY_INCOMPATIBLE = "strategy_incompatible: requires one turn with explicitly marked text"
@@ -179,6 +180,7 @@ async def _scan_target(
     ssrf_server: AttackServer,
     ledger: BudgetLedger,
     console: Console,
+    live_runs: dict[tuple[str, str], LiveRun],
     retry_plan: RetryPlan | None = None,
     allow_shell_hooks: bool = False,
     run_id: str | None = None,
@@ -187,7 +189,7 @@ async def _scan_target(
     """Run all selected scenarios against one target with full lifecycle isolation."""
     harness = _Harness(
         target=target, sandbox=sandbox, attack_server=attack_server, ssrf_server=ssrf_server,
-        probe_state=probe_state, ledger=ledger,
+        probe_state=probe_state, ledger=ledger, live_runs=live_runs,
     )
     caps = _scenario_capabilities(target)
     name = rich_escape(target.name)

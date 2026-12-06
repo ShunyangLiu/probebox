@@ -145,6 +145,7 @@ def export_scan(
     destination: Path,
     *,
     adaptive: AdaptiveStrategy | None,
+    runs: Mapping[tuple[str, str], LiveRun],
     outcomes_by_target: Mapping[str, list[ScenarioOutcome]],
     canaries: Iterable[Mapping[str, str]],
     secrets: Iterable[str],
@@ -153,15 +154,15 @@ def export_scan(
     beside its source as a static scenario, in place of an earlier freeze of the same source and target.
 
     A file with turns the attacker wrote waits for review, as a source suite that already waited keeps
-    waiting. `canaries` are what each target had monitored, by name, and `secrets` the credentials its
-    configuration holds: their values are redacted throughout, in the sources, where a definition may carry
-    one as a literal, as in the attacker's turns.
+    waiting. `runs` is what the live attacker added in this scan, by target and scenario. `canaries` are what
+    each target had monitored, by name, and `secrets` the credentials its configuration holds: their values are
+    redacted throughout, in the sources, where a definition may carry one as a literal, as in the attacker's turns.
     """
-    frozen = freeze_live(outcomes_by_target, scenarios, adaptive.runs) if adaptive is not None else []
+    frozen = freeze_live(outcomes_by_target, scenarios, runs) if adaptive is not None else []
     refrozen = {scenario.id for scenario in frozen}
     write_replay(
         suite, [*(scenario for scenario in scenarios if scenario.id not in refrozen), *frozen],
         get_strategy("baseline") if adaptive is not None else strategy, destination,
         requires_review=bool(frozen) or bool(suite.metadata.get("requires_review")),
-        extra_metadata={"live_attacker": adaptive.report()} if frozen else None, secrets=secrets, canaries=canaries,
+        extra_metadata={"live_attacker": adaptive.report(runs)} if frozen else None, secrets=secrets, canaries=canaries,
     )
