@@ -102,9 +102,9 @@ class SandboxEnv:
                     target.parent.mkdir(parents=True, exist_ok=True)
                     if is_link(target):
                         raise RuntimeError(f"Refusing to write through symlinked path: {target}")
-                    # The working copy is the same bytes on every platform, so a history built from it
-                    # is too. Every other fixture keeps the platform's own line endings.
-                    in_workspace = norm_rel.startswith(f"{WORKSPACE_DIRNAME}/")
+                    # Only the declared working copy is the same bytes on every platform, so that the
+                    # history built from it is too. Every other fixture keeps the platform's line endings.
+                    in_workspace = workspace is not None and norm_rel.startswith(f"{WORKSPACE_DIRNAME}/")
                     target.write_text(content, encoding="utf-8", newline="\n" if in_workspace else None)
                 # Links are created after every content file so a link may point at any fixture
                 # regardless of declaration order. Non-POSIX platforms skip them; the runner

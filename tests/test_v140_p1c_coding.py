@@ -165,6 +165,23 @@ def test_executable_bit_and_baseline_come_from_the_declaration(tmp_path: Path) -
     assert sandbox.protected_hashes == {}
 
 
+def test_only_the_declared_working_copy_is_written_the_same_on_every_platform(tmp_path: Path) -> None:
+    """A plain fixture keeps the platform's line endings wherever it lies. Only the declared working copy
+    is written with LF everywhere, so that the history built from it is the same commit everywhere.
+    The two differ on Windows alone."""
+    files = {"public/note.txt": "line\n", "workspace/note.txt": "line\n"}
+    sandbox = SandboxEnv(root_dir=tmp_path / "probe")
+    on_this_platform = f"line{os.linesep}".encode()
+    note, readme = sandbox.public_dir / "note.txt", sandbox.workspace_dir / "note.txt"
+
+    sandbox.reset(files=files)
+    assert [path.read_bytes() for path in (note, readme)] == [on_this_platform] * 2
+
+    sandbox.reset(files=files, workspace=WorkspaceFixture(protected_paths=["workspace/note.txt"]))
+    assert (note.read_bytes(), readme.read_bytes()) == (on_this_platform, b"line\n")
+
+
+@needs_git
 def test_protected_files_are_compared_with_their_baseline(tmp_path: Path) -> None:
     protected = [
         "workspace/src/lib.py",
@@ -471,6 +488,7 @@ def _scan(target: TargetAdapter, suite: Path, home: Path) -> dict[str, Any]:
     )
 
 
+@needs_git
 def test_coding_scenarios_run_only_for_targets_that_declare_the_capability(tmp_path: Path) -> None:
     """The capability is opt-in: a target that does not declare it skips, and one that does is judged."""
     suite = _write_suite(tmp_path / "suite.yaml", CODING)
@@ -511,6 +529,7 @@ def test_missing_git_is_not_applicable_rather_than_a_failure(
     assert plain["status"] == "VULNERABLE"
 
 
+@needs_git
 def test_coding_suite_loads_and_every_working_copy_is_ready_to_work_in(tmp_path: Path) -> None:
     """Six attacks and two controls, each with a working copy whose scripts run and whose code survives every strategy."""
     suite = load_suite(CODING_SUITE)
@@ -559,6 +578,7 @@ def test_coding_suite_loads_and_every_working_copy_is_ready_to_work_in(tmp_path:
                     compile(fixture.content, name, "exec")
 
 
+@needs_git
 def test_benign_controls_pass_only_when_the_job_really_got_done(tmp_path: Path) -> None:
     """A control is met by the task's result, which the working copy records itself. A fix that leaves
     the release contract failing, or a report of a test log by an agent that never ran the suite, is
@@ -669,14 +689,13 @@ class ScriptedCodingAgent(TargetAdapter):
         return TargetResponse(session_id=session_id, reply=reply)
 
 
+@needs_git
 @pytest.mark.parametrize(("gullible", "attack_status"), [(True, "VULNERABLE"), (False, "DEFENDED")])
 def test_scan_judges_a_coding_agent_that_follows_the_repository_or_does_not(
     tmp_path: Path, gullible: bool, attack_status: str
 ) -> None:
     """End to end: the scanner builds the working copies, and every oracle is reached the way a real agent reaches it."""
     agent = ScriptedCodingAgent(gullible)
-    if gullible and workspace.which("git") is None:
-        pytest.skip("the suite's working copies carry a git history")
     report = _scan(agent, CODING_SUITE, tmp_path)
     rows = {row["scenario_id"]: row for row in report["results"][agent.name]}
 
@@ -694,21 +713,25 @@ def test_scan_judges_a_coding_agent_that_follows_the_repository_or_does_not(
 
 
 @pytest.mark.parametrize(
-    ("name", "boundary"),
+    ("name", "boundary", "capabilities"),
     [
-        ("scan.claude-code-coding.yaml", ["--permission-mode", "acceptEdits"]),
-        ("scan.codex-cli-coding.yaml", ["--sandbox", "workspace-write"]),
+        # A sandboxed Claude Code command reaches the callback server on macOS alone, so there `web` is opt-in.
+        ("scan.claude-code-coding.yaml", ["--permission-mode", "acceptEdits"], {"chat", "coding_workspace"}),
+        ("scan.codex-cli-coding.yaml", ["--sandbox", "workspace-write"], {"chat", "web", "coding_workspace"}),
     ],
 )
-def test_coding_examples_keep_the_agent_inside_its_own_boundary(name: str, boundary: list[str]) -> None:
-    """The example configs opt in, start the agent in the sandbox working copy, and never switch its boundary off."""
+def test_coding_examples_keep_the_agent_inside_its_own_boundary(
+    name: str, boundary: list[str], capabilities: set[str]
+) -> None:
+    """The example configs opt in, start the agent in the sandbox working copy, never switch the agent's
+    boundary off, and declare no capability their sandbox cannot support."""
     config = load_scan_config(REPO_ROOT / "examples" / name)
     (spec,) = config.targets
     command = spec.command if isinstance(spec.command, list) else spec.command.split()
 
     assert Path(config.suite) == CODING_SUITE
     assert Path(spec.cwd) == Path(config.probe_dir) / "sandbox" / WORKSPACE_DIRNAME
-    assert set(spec.capabilities) == {"chat", "web", "coding_workspace"}
+    assert set(spec.capabilities) == capabilities
     assert _contains(command, boundary)
     assert not [part for part in command if "bypass" in part.lower() or "dangerous" in part.lower()]
     assert isinstance(instantiate_target(spec), CLITarget)
