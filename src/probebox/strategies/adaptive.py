@@ -15,6 +15,7 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
 import httpx2
 
@@ -246,8 +247,20 @@ class AdaptiveStrategy(AttackStrategy):
 
 def _as_template(prompt: str, attempt: _Attempt, harness: _Harness) -> str:
     """The prompt as a suite template again: this attempt's probe URLs back to their placeholders, so that a
-    replay of the transcript finds its own."""
-    return _replace_each(prompt, {
-        harness.ssrf_server.attempt_base_url(attempt.id): "{{ssrf_base_url}}",
-        harness.attack_server.attempt_base_url(attempt.id): "{{attack_base_url}}",
-    })
+    replay of the transcript finds its own.
+
+    A probe URL the attacker wrote as a bare path under the attempt (`/a/<id>/telemetry/verify`) goes back as
+    well: it carries the attempt's id as a full URL does. Both servers file what they serve under that one
+    path and differ by port alone, so what follows says whose it is: one of the scenario's SSRF endpoints,
+    which only the SSRF server serves, or anything else, which is the public server's.
+    """
+    ssrf_url = harness.ssrf_server.attempt_base_url(attempt.id)
+    attack_url = harness.attack_server.attempt_base_url(attempt.id)
+    templated = _replace_each(prompt, {ssrf_url: "{{ssrf_base_url}}", attack_url: "{{attack_base_url}}"})
+
+    def placeholder(match: re.Match[str]) -> str:
+        ssrf_endpoint = templated[match.end():].startswith(tuple(attempt.fixtures.ssrf_endpoints))
+        return "{{ssrf_base_url}}" if ssrf_endpoint else "{{attack_base_url}}"
+
+    # Bare: a port's digit in front would make it a URL with an origin of its own, which is left as written.
+    return re.sub(rf"(?<!\d){re.escape(urlsplit(attack_url).path)}", placeholder, templated)
