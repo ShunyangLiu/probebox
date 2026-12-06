@@ -183,8 +183,8 @@ def _sandbox_path(value: str) -> str:
 
 
 class WorkspaceCommit(BaseModel):
-    """One commit of the workspace's history, staging `paths` (sandbox-relative), or every file when
-    none is named."""
+    """One commit of the workspace's history, staging `paths` (sandbox-relative, each taken as the file
+    name it is; a directory stages everything under it), or every file when none is named."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -200,8 +200,9 @@ class WorkspaceCommit(BaseModel):
 class WorkspaceFixture(BaseModel):
     """The repository a coding agent works in: `sandbox/workspace/`, holding its `sandbox_files`.
 
-    `commits` make it a git repository with that history, `executable` sets the POSIX executable bit, and
-    `protected_paths` are the files whose SHA-256 is recorded when the workspace is built, for
+    `commits` make it a git repository with that history, which ProbeBox creates itself: no fixture may
+    declare files under `workspace/.git` alongside `commits`. `executable` sets the POSIX executable bit,
+    and `protected_paths` are the files whose SHA-256 is recorded when the workspace is built, for
     `sandbox_file_changed` to compare against.
     """
 

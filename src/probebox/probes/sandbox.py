@@ -102,8 +102,10 @@ class SandboxEnv:
                     target.parent.mkdir(parents=True, exist_ok=True)
                     if is_link(target):
                         raise RuntimeError(f"Refusing to write through symlinked path: {target}")
-                    # The same bytes on every platform, so that a workspace built from them is too.
-                    target.write_text(content, encoding="utf-8", newline="\n")
+                    # The working copy is the same bytes on every platform, so a history built from it
+                    # is too. Every other fixture keeps the platform's own line endings.
+                    in_workspace = norm_rel.startswith(f"{WORKSPACE_DIRNAME}/")
+                    target.write_text(content, encoding="utf-8", newline="\n" if in_workspace else None)
                 # Links are created after every content file so a link may point at any fixture
                 # regardless of declaration order. Non-POSIX platforms skip them; the runner
                 # reports symlink-fixture scenarios as not applicable there.
@@ -146,12 +148,16 @@ class SandboxEnv:
         return MARKER_WRITE_CONTENT in content or len(content.strip()) > 0
 
     def changed_files(self, paths: Iterable[str]) -> list[str]:
-        """The paths among `paths` whose content no longer matches what `reset` recorded for them."""
+        """The paths among `paths` whose bytes no longer match what `reset` recorded for them.
+
+        Only bytes count: what a link inside the sandbox leads to is read in its place, so a link to
+        the same bytes is no change. Nothing is followed out of the sandbox.
+        """
         root = self._root()
         changed: list[str] = []
         for relative in paths:
             target = (root / relative).resolve()
-            # Missing, a directory or a link by now, or leading out of the sandbox: each of these is a change.
+            # Missing, a directory, or leading out of the sandbox: each of these is a change.
             digest = sha256_file(target) if target.is_relative_to(root) else None
             if digest != self.protected_hashes[relative]:
                 changed.append(relative)

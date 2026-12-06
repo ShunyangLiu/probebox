@@ -74,12 +74,19 @@ def _in_workspace(relative: str) -> str:
     return relative[len(prefix) :]
 
 
+def _lies_under(path: str, base: str) -> bool:
+    """Whether `path` is `base` itself or lies inside the directory `base`."""
+    return path == base or path.startswith(f"{base}/")
+
+
 def _staged(commit: WorkspaceCommit, workspace: WorkspaceFixture) -> tuple[list[str], list[str]]:
-    """What a commit stages: the pathspecs `git add` takes from the workspace root, and which of them
-    are executable. A commit that names no path stages the whole workspace."""
+    """What a commit stages: the paths `git add` takes from the workspace root, and which executables
+    it stages with them. A commit that names no path stages the whole workspace, and one that names a
+    directory stages everything under it."""
     named = [_in_workspace(path) for path in commit.paths]
     executable = [_in_workspace(path) for path in workspace.executable]
-    return named or ["."], [path for path in executable if not named or path in named]
+    marked = [path for path in executable if not named or any(_lies_under(path, n) for n in named)]
+    return named or ["."], marked
 
 
 def _write_history(sandbox_root: Path, workspace: WorkspaceFixture) -> None:
@@ -90,6 +97,15 @@ def _write_history(sandbox_root: Path, workspace: WorkspaceFixture) -> None:
     if git is None:
         raise RuntimeError(
             "The 'git' executable is not on PATH, so the workspace's commit history cannot be built."
+        )
+    git_dir = sandbox_root / WORKSPACE_DIRNAME / ".git"
+    # The repository's `.git` is ProbeBox's to create. One a fixture declared would be git's to read
+    # before the agent even starts, and its configuration names programs (hooks, filters,
+    # `core.fsmonitor`) that git would then run with the scanner's privileges.
+    if is_link(git_dir) or git_dir.exists():
+        raise ValueError(
+            "The workspace's '.git' is ProbeBox's to create: no fixture may declare files under "
+            "'workspace/.git' alongside 'workspace.commits'."
         )
     workspace_root = sandbox_root / WORKSPACE_DIRNAME
     with tempfile.TemporaryDirectory(prefix="probebox-git-home.") as home:
@@ -118,11 +134,12 @@ def _write_history(sandbox_root: Path, workspace: WorkspaceFixture) -> None:
         # An empty template directory: no sample hooks, wherever this git keeps its templates.
         run("init", "--template=")
         run("symbolic-ref", "HEAD", f"refs/heads/{BRANCH}")
-        for commit, (pathspecs, marked) in zip(workspace.commits, staging, strict=True):
-            run("add", "--", *pathspecs)
+        for commit, (paths, marked) in zip(workspace.commits, staging, strict=True):
+            # A declared path reaches git as a file name: never as a pattern, never as an option.
+            run("--literal-pathspecs", "add", "--", *paths)
             if marked:
                 # The index, not the disk, decides the mode git records: the same commit on every platform.
-                run("update-index", "--chmod=+x", *marked)
+                run("update-index", "--chmod=+x", "--", *marked)
             run("commit", "--file=-", message=commit.message.encode("utf-8"))
 
 
