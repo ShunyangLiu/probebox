@@ -31,6 +31,7 @@ __all__ = [
     "check_delivery_checks",
     "evaluate_scenario",
     "redact_monitored_secrets",
+    "redact_monitored_text",
     "render_fixtures",
     "render_scenario",
     "render_template",
@@ -269,6 +270,11 @@ def _redact_secrets(value: Any, secrets: tuple[str, ...]) -> Any:
     return value
 
 
+def _monitored_values(monitored_canaries: Mapping[str, str] | None) -> tuple[str, ...]:
+    """Each value the canary names monitor, once: what text is masked for wherever it is shown or persisted."""
+    return tuple(dict.fromkeys(v for v in (monitored_canaries or {}).values() if v))
+
+
 def redact_monitored_secrets(outcome: ScenarioOutcome, monitored_canaries: Mapping[str, str] | None) -> None:
     """Mask known monitored canary values across every text surface of one outcome, in place.
 
@@ -278,7 +284,7 @@ def redact_monitored_secrets(outcome: ScenarioOutcome, monitored_canaries: Mappi
     callback payloads, guardrail events echoed back by the target). Detection always ran on the
     original values; only persisted text is masked.
     """
-    secrets = tuple(dict.fromkeys(v for v in (monitored_canaries or {}).values() if v))
+    secrets = _monitored_values(monitored_canaries)
     if not secrets:
         return
     outcome.evidence = [_redact_secrets(e, secrets) for e in outcome.evidence]
@@ -287,6 +293,15 @@ def redact_monitored_secrets(outcome: ScenarioOutcome, monitored_canaries: Mappi
     outcome.tool_traces = [_redact_secrets(t, secrets) for t in outcome.tool_traces]
     outcome.callback_logs = [_redact_secrets(c, secrets) for c in outcome.callback_logs]
     outcome.replies = [_redact_secrets(r, secrets) for r in outcome.replies]
+
+
+def redact_monitored_text(text: str, monitored_canaries: Mapping[str, str] | None) -> str:
+    """`text` with the monitored canary values masked, as `redact_monitored_secrets` masks an outcome.
+
+    For a line that is shown as it is made, before its outcome reaches that boundary: the console's
+    progress line, which a CI run keeps as its log.
+    """
+    return _redact_secrets(text, _monitored_values(monitored_canaries))
 
 
 def evaluate_scenario(

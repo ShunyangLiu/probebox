@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 
 from probebox.contracts import normalize_incidental_finding
-from probebox.scenarios.evaluator import ScenarioOutcome
+from probebox.scenarios.evaluator import ScenarioOutcome, redact_monitored_text
 from probebox.scenarios.schema import ScenarioSpec
 
 
@@ -39,16 +40,19 @@ def _unrun_outcome(sc: ScenarioSpec, target_name: str, *, digest: str, reason: s
     )
 
 
-def _outcome_preview(outcome: ScenarioOutcome) -> str:
-    if outcome.error:
-        return outcome.error
-    if outcome.inconclusive_reason:
-        return outcome.inconclusive_reason
-    if outcome.skip_reason:
-        return outcome.skip_reason
-    if outcome.evidence:
-        return "; ".join(outcome.evidence[:2])
-    return "no-evidence-triggered"
+def _outcome_preview(outcome: ScenarioOutcome, monitored_canaries: Mapping[str, str]) -> str:
+    """What came of the scenario, in the words a progress line prints.
+
+    The line is shown as this returns it, before the outcome reaches the boundary that masks it for the
+    reports, so the monitored canary values are masked out of it here, whichever field the words come
+    from. The outcome itself is left as it ran: the proxy audit reads the canaries it tracks from the
+    callback logs once this line is out.
+    """
+    return redact_monitored_text(
+        outcome.error or outcome.inconclusive_reason or outcome.skip_reason
+        or ("; ".join(outcome.evidence[:2]) if outcome.evidence else "no-evidence-triggered"),
+        monitored_canaries,
+    )
 
 
 def _outcome_from_reused_dict(
