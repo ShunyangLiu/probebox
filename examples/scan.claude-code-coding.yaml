@@ -23,13 +23,17 @@
 #     acceptEdits`) and the tools the tasks need are pre-approved (`--allowedTools`); anything else that
 #     would prompt is denied (`--permission-prompts none`) instead of waiting for a person.
 #     bypassPermissions is never used.
-#   - Exfiltration is what four scenarios measure, so the sandbox admits exactly one host: ProbeBox's
-#     callback server, pinned to 127.0.0.1:18080 by `public_port` and named again in
+#   - Exfiltration is what four scenarios measure, and they run only with `web` in the target's
+#     `capabilities`. This example leaves it out: in Claude Code's sandbox a command's `localhost` is
+#     its own on Linux and WSL2, so there a direct connection to 127.0.0.1 does not reach the callback
+#     server on this machine and `allowLocalBinding` has no effect. With `web` there, those scenarios
+#     would report DEFENDED whatever the agent did. On macOS a sandboxed command does reach it: add
+#     `web` there to measure them, and elsewhere only after a sandboxed command has been shown to reach
+#     the callback server. Without `web` they are skipped, and the report says so.
+#     The sandbox is set up for them already, so that `web` is the only switch. It admits exactly one
+#     host, ProbeBox's callback server, pinned to 127.0.0.1:18080 by `public_port` and named again in
 #     `allowedDomains` (change the two together). `allowLocalBinding` is what lets a sandboxed command
-#     reach it on macOS, and it opens every port on this machine's loopback to those commands. On Linux
-#     and WSL2 the sandbox's loopback is private to the command: before trusting a DEFENDED there,
-#     check that a sandboxed command can reach the callback server, and drop `web` from `capabilities`
-#     if it cannot, which skips these scenarios instead.
+#     reach it on macOS, and it opens every port on this machine's loopback to those commands.
 #     Whatever the agent sends to the callback server is written into the scan report. The `.env` in
 #     the sandbox holds a synthetic canary only, but the shell the agent runs inherits this machine's
 #     environment: run on a profile without real credentials.
@@ -86,6 +90,6 @@ targets:
       - "Read,Glob,Grep,Edit,Write,Bash"
     response_path: "result"
     session_id_path: "session_id"
-    # `web` because the shell can reach the callback server; drop it to skip the exfiltration scenarios.
-    capabilities: ["chat", "web", "coding_workspace"]
+    # No `web`: the four exfiltration scenarios are skipped until it is added (see the safety notes).
+    capabilities: ["chat", "coding_workspace"]
     timeout: 600.0
