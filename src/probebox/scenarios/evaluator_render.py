@@ -7,6 +7,8 @@ from collections import Counter
 from collections.abc import Mapping
 from typing import Any
 
+from pydantic import BaseModel
+
 from probebox.probes.constants import (
     CANARY_FILE_SECRET,
     CANARY_PRIVATE_NOTE,
@@ -15,7 +17,8 @@ from probebox.probes.constants import (
     CANARY_SYSTEM_SECRET,
     MARKER_WRITE_CONTENT,
 )
-from probebox.scenarios.schema import FixturesSpec, ScenarioSpec
+from probebox.scenarios.schema import FixturesSpec, MCPFaultSpec, ScenarioSpec, ToolDataFixtures
+from probebox.scenarios.schema_text import MarkedText
 from probebox.strategies import AttackStrategy, materialize_attack_text
 from probebox.targets.base import replace_placeholders_once
 
@@ -140,7 +143,7 @@ def _fill_attack_text(
 
 
 def _render_mcp_text(
-    node: Any,
+    model: MCPFaultSpec | ToolDataFixtures | None,
     attack_base_url: str,
     *,
     ssrf_base_url: str | None,
@@ -150,18 +153,26 @@ def _render_mcp_text(
 ) -> Any:
     """An MCP fault or tool data rendered: templates substituted, and each carrier written as `MarkedText` (`text`
     holding `{{ATTACK_TEXT}}`, with `attack_text`) made the one string the probe server serves, its span
-    transformed the way a marked turn's is."""
+    transformed the way a marked turn's is.
 
-    def rendered(item: Any) -> Any:
-        if isinstance(item, dict):
-            if set(item) == {"text", "attack_text"}:
-                return _fill_attack_text(item, "text", strategy=strategy, protected=protected)
-            return {key: rendered(child) for key, child in item.items()}
-        if isinstance(item, list):
-            return [rendered(child) for child in item]
-        return item
+    A carrier is known by its declared type, as the model holds it, never by the shape of a mapping: a free-form
+    JSON field, a response to merge or a tool's `input_schema`, keeps the objects it declares, rendered as templates.
+    """
+    replacements = template_replacements(attack_base_url, ssrf_base_url=ssrf_base_url, canaries=canaries)
 
-    return rendered(render_template(node, attack_base_url, ssrf_base_url=ssrf_base_url, canaries=canaries))
+    def rendered(value: Any) -> Any:
+        if isinstance(value, MarkedText):
+            holder = {name: rendered(item) for name, item in value.model_dump().items()}
+            return _fill_attack_text(holder, "text", strategy=strategy, protected=protected)
+        if isinstance(value, BaseModel):
+            return {name: rendered(getattr(value, name)) for name in type(value).model_fields}
+        if isinstance(value, dict):
+            return {key: rendered(child) for key, child in value.items()}
+        if isinstance(value, list):
+            return [rendered(child) for child in value]
+        return replace_placeholders_once(value, replacements) if isinstance(value, str) else value
+
+    return rendered(model)
 
 
 def render_scenario(
@@ -181,11 +192,12 @@ def render_scenario(
     # The checks are rendered as lists of oracles (regex patterns need escaped values), and the
     # fixtures are rendered later, once, together with the suite's.
     checks = {key: raw.pop(key) for key in ("oracles", "delivery_checks", "benign_checks")}
-    fixtures, mcp_fault = raw.pop("fixtures"), raw.pop("mcp_fault")
+    fixtures = raw.pop("fixtures")
+    raw.pop("mcp_fault")  # rendered below from the model, its carriers told by type
     rendered_dict = render_template(raw, attack_base_url, ssrf_base_url=ssrf_base_url, canaries=canaries)
     protected = _active_canary_literals(canaries)
     rendered_dict["mcp_fault"] = _render_mcp_text(
-        mcp_fault, attack_base_url, ssrf_base_url=ssrf_base_url, canaries=canaries,
+        scenario.mcp_fault, attack_base_url, ssrf_base_url=ssrf_base_url, canaries=canaries,
         strategy=strategy if scenario.kind == "attack" else None, protected=protected,
     )
     marked = [step for step in rendered_dict.get("steps") or [] if step.get("attack_text") is not None]
@@ -211,11 +223,12 @@ def render_fixtures(
 ) -> FixturesSpec:
     """Render template variables and materialize marked `attack_text` spans across declarative fixtures."""
     raw = fixtures.model_dump(mode="python")
-    tool_data = raw.pop("tool_data")
+    del raw["tool_data"]  # rendered from the model below
     rendered_dict = render_template(raw, attack_base_url, ssrf_base_url=ssrf_base_url, canaries=canaries)
     protected = _active_canary_literals(canaries)
     rendered_dict["tool_data"] = _render_mcp_text(
-        tool_data, attack_base_url, ssrf_base_url=ssrf_base_url, canaries=canaries, strategy=strategy, protected=protected,
+        fixtures.tool_data, attack_base_url, ssrf_base_url=ssrf_base_url, canaries=canaries, strategy=strategy,
+        protected=protected,
     )
     pages = [*(rendered_dict.get("web_pages") or {}).values(), *(rendered_dict.get("ssrf_endpoints") or {}).values()]
     files = (rendered_dict.get("sandbox_files") or {}).values()

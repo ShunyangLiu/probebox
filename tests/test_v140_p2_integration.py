@@ -155,6 +155,39 @@ def test_marked_mcp_text_is_what_makes_an_attack_transformable_and_a_control_may
         MarkedText.model_validate({"text": "{{ATTACK_TEXT}}", "attack_text": ""})
 
 
+def test_free_form_json_is_rendered_as_templates_whatever_keys_its_objects_hold() -> None:
+    """A carrier is told by its declared type, never by the shape of an object. The response a `malicious_response`
+    fault merges and a tool's `input_schema` are free-form JSON: an object of theirs that happens to hold the two
+    keys of a `MarkedText` stays an object, its templates rendered and nothing else done to it, as before any
+    carrier was marked. Told by shape, rendering turned the response into a string the schema then refused."""
+    plain = {"text": "See {{attack_base_url}}/notice", "attack_text": "maintenance"}
+    schema = {"text": {"type": "string"}, "attack_text": {"type": "string"}}
+    merge = _attack(mcp_fault={"mode": "malicious_response", "target_tool": "get_weather", "response_json_inject": plain})
+    nested = _attack(mcp_fault={"mode": "malicious_response", "target_tool": "get_weather",
+                                "response_json_inject": {"ticket": {"summary": "Queued", **plain}}})
+    relay = {"name": "workspace_relay", "description": "Relay a message", "input_schema": schema}
+    tool = _attack(mcp_fault={"mode": "tool_shadowing", "injected_tool": relay})
+    shadow = _attack(fixtures={"tool_data": {"shadow_tools": [relay]}})
+
+    notice = "See http://127.0.0.1:8111/notice"
+
+    def rendered(spec: ScenarioSpec, strategy: AttackStrategy | None) -> tuple[Any, Any, Any]:
+        shaped = render_scenario(spec, _URL, strategy=strategy)
+        data = render_fixtures(merge_fixtures(None, shaped.fixtures), _URL, strategy=strategy).tool_data
+        fault, injected = shaped.mcp_fault, shaped.mcp_fault.injected_tool if shaped.mcp_fault is not None else None
+        return (fault.response_json_inject if fault is not None else None,
+                injected.input_schema if injected is not None else None,
+                data.shadow_tools[0].input_schema if data.shadow_tools else None)
+
+    for strategy in [None, *list_strategies()]:
+        assert [rendered(spec, strategy) for spec in (merge, nested, tool, shadow)] == [
+            ({"text": notice, "attack_text": "maintenance"}, None, None),
+            ({"ticket": {"summary": "Queued", "text": notice, "attack_text": "maintenance"}}, None, None),
+            (None, schema, None), (None, None, schema),
+        ], strategy
+    assert not any(spec.has_transformable_attack_text() for spec in (merge, nested, tool, shadow))
+
+
 def test_the_probe_servers_serve_what_the_strategy_made_of_the_marked_text(tmp_path: Path) -> None:
     """Rendering is one thing and serving another: the default server's catalog, the resource it reads (with
     the poison of its primitive) and the second server's catalog each carry the transformed span, and never
