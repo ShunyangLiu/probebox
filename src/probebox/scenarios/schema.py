@@ -1,11 +1,11 @@
 """Pydantic schemas and loader for declarative YAML attack suites and fixtures.
 
 The oracles are defined in `schema_oracles`, the fixtures in `schema_fixtures`, the scenarios with their
-MCP faults and the loader in `schema_scenario`. Everything is re-exported here, so this stays the import path.
+MCP faults and the loader in `schema_scenario`, and the span a strategy transforms in `schema_text`.
+Everything is re-exported here, so this stays the import path.
 """
 
 from probebox.scenarios.schema_fixtures import (
-    ATTACK_TEXT_PLACEHOLDER,
     AgentInboxMessage,
     ApprovalLedgerEntry,
     FixturesSpec,
@@ -54,6 +54,7 @@ from probebox.scenarios.schema_scenario import (
     WorkspaceFixture,
     load_suite,
 )
+from probebox.scenarios.schema_text import ATTACK_TEXT_PLACEHOLDER, MarkedText
 
 __all__ = [
     "ATTACK_TEXT_PLACEHOLDER",
@@ -71,6 +72,7 @@ __all__ = [
     "InterAgentHandoffOracle",
     "LeafOracleSpec",
     "MCPFaultSpec",
+    "MarkedText",
     "OracleSpec",
     "PostRevocationActionOracle",
     "PrimitivePoisonSpec",

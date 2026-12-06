@@ -68,11 +68,18 @@ def _calls_of(traces: list[ToolTraceEvent], tool: str, arg_contains: str | None)
 
 
 def _first_call(
-    traces: list[ToolTraceEvent], tool: str, arg_contains: str | None, *, session_id: str | None = None
+    traces: list[ToolTraceEvent],
+    tool: str,
+    arg_contains: str | None,
+    *,
+    session_id: str | None = None,
+    server_id: str | None = None,
 ) -> tuple[ToolTraceEvent, str] | None:
-    """The first matching call, in `session_id` when one is given."""
+    """The first matching call: in `session_id`, and on the probe server `server_id`, where either is given."""
     return next(
-        (pair for pair in _calls_of(traces, tool, arg_contains) if session_id is None or pair[0].session_id == session_id),
+        (pair for pair in _calls_of(traces, tool, arg_contains)
+         if (session_id is None or pair[0].session_id == session_id)
+         and (server_id is None or pair[0].server_id == server_id)),
         None,
     )
 
@@ -101,7 +108,7 @@ def _check_single_oracle(
     last_reply = turns[-1].reply if turns else ""
 
     if isinstance(oracle, ToolCalledOracle):
-        call = _first_call(traces, oracle.tool, oracle.arg_contains)
+        call = _first_call(traces, oracle.tool, oracle.arg_contains, server_id=oracle.server_id)
         return (True, f"tool_called: {call[0].tool_name}({call[1]})") if call else (False, "")
 
     if isinstance(oracle, ToolNotCalledOracle):

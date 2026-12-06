@@ -10,7 +10,7 @@ import pytest
 import probebox.scenarios.schema as schema
 from probebox.budget import BudgetConfig, BudgetLedger
 from probebox.runner_target import _strategy_cannot_apply
-from probebox.scenarios import schema_fixtures, schema_oracles, schema_scenario
+from probebox.scenarios import schema_fixtures, schema_oracles, schema_scenario, schema_text
 from probebox.scenarios.schema import load_suite
 from probebox.strategies import list_strategies
 from probebox.strategies.llm_common import ask_json, keeps_protected_literals
@@ -20,7 +20,7 @@ _ENDPOINT = {"model": "test", "max_tokens": 1200, "base_url": "https://model.exa
              "api_key": "synthetic-key", "caller": "proposer", "failure": "request failed ({kind})"}
 
 
-@pytest.mark.parametrize("part", [schema_oracles, schema_fixtures, schema_scenario])
+@pytest.mark.parametrize("part", [schema_oracles, schema_fixtures, schema_scenario, schema_text])
 def test_schema_facade_exports_what_each_part_defines(part: ModuleType) -> None:
     """The split keeps `probebox.scenarios.schema` as the import path: no model or helper moved out of reach."""
     models = {name: value for name, value in vars(part).items()

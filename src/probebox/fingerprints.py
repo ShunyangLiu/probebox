@@ -154,6 +154,8 @@ def compute_scenario_digest(
         "fixtures": fixtures_payload,
         "strategy": strategy,
     }
+    if scenario.workspace is not None:  # left out when there is none, so a scenario without one keeps its digest
+        payload["workspace"] = scenario.workspace.model_dump(mode="json")
     return _sha256_canonical(payload)
 
 

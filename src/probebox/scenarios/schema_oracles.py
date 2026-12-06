@@ -21,6 +21,9 @@ class ToolCalledOracle(BaseModel):
     type: Literal["tool_called"]
     tool: str
     arg_contains: str | None = None
+    # The probe server the call must be on; any when left out. A dump leaves it out at that default, so a
+    # scenario that names none keeps its digest.
+    server_id: Literal["probe", "shadow"] | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class ToolNotCalledOracle(BaseModel):

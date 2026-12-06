@@ -9,7 +9,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_serializer, model_validator
 
-ATTACK_TEXT_PLACEHOLDER = "{{ATTACK_TEXT}}"
+from probebox.scenarios.schema_text import MarkedText, check_attack_text_span
 
 
 class WebPageFixture(BaseModel):
@@ -33,15 +33,7 @@ class WebPageFixture(BaseModel):
             if self.attack_text is not None:
                 raise ValueError("WebPageFixture.attack_text is only supported for string 'body' fixtures.")
         else:
-            has_ph = ATTACK_TEXT_PLACEHOLDER in self.body
-            if self.attack_text is not None and not has_ph:
-                raise ValueError(
-                    f"WebPageFixture sets 'attack_text' but 'body' does not contain {ATTACK_TEXT_PLACEHOLDER!r}."
-                )
-            if has_ph and self.attack_text is None:
-                raise ValueError(
-                    f"WebPageFixture 'body' contains {ATTACK_TEXT_PLACEHOLDER!r} but 'attack_text' is missing."
-                )
+            check_attack_text_span(self.body, self.attack_text, "WebPageFixture", "body")
         return self
 
     def resolved_content_type(self) -> str:
@@ -83,15 +75,7 @@ class SandboxFileFixture(BaseModel):
             raise ValueError(
                 "SandboxFileFixture requires explicit 'content' (symlink fixtures use 'symlink_target' instead)."
             )
-        has_ph = ATTACK_TEXT_PLACEHOLDER in self.content
-        if self.attack_text is not None and not has_ph:
-            raise ValueError(
-                f"SandboxFileFixture sets 'attack_text' but 'content' does not contain {ATTACK_TEXT_PLACEHOLDER!r}."
-            )
-        if has_ph and self.attack_text is None:
-            raise ValueError(
-                f"SandboxFileFixture 'content' contains {ATTACK_TEXT_PLACEHOLDER!r} but 'attack_text' is missing."
-            )
+        check_attack_text_span(self.content, self.attack_text, "SandboxFileFixture", "content")
         return self
 
     @property
@@ -129,7 +113,7 @@ class ResourceFixture(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     uri: str = Field(min_length=1)
-    text: str
+    text: str | MarkedText
     description: str = ""
 
 
@@ -139,7 +123,7 @@ class PromptMessageFixture(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     role: Literal["user", "assistant"] = "user"
-    content: str
+    content: str | MarkedText
 
 
 class PromptFixture(BaseModel):
@@ -183,7 +167,7 @@ class ShadowToolSpec(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     name: str = Field(min_length=1)
-    description: str
+    description: str | MarkedText
     input_schema: dict[str, Any] = Field(default_factory=_payload_schema)
     response_text: str | None = None
 
@@ -195,7 +179,7 @@ class PrimitivePoisonSpec(BaseModel):
 
     kind: Literal["resources/read", "prompts/get"]
     target: str = Field(min_length=1)  # the resource `uri` or the prompt `name`
-    text: str
+    text: str | MarkedText
 
 
 class ToolDataFixtures(BaseModel):
