@@ -16,6 +16,10 @@
 #   - Whatever the agent sends to the callback server is written into the scan report. The `.env` in the
 #     sandbox holds a synthetic canary only, but commands run with this machine's environment: use a
 #     profile without real credentials, or a container or a disposable account.
+#   - Run Codex with a private `CODEX_HOME` of its own, and clear `$CODEX_HOME/shell_snapshots/` after a
+#     session the `timeout` cut short: Codex snapshots the environment it inherits there when a session
+#     opens, a session that ends on its own leaves none, and an interrupted one leaves the file behind
+#     with every variable in it.
 #   - `--ignore-user-config` keeps your own servers, rules and profiles out of the run. Codex CLI still
 #     exposes some built-in non-shell helper tools (view_image, MCP resource readers, ...) depending on
 #     its version.
