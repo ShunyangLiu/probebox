@@ -1,30 +1,104 @@
-"""Declarative dynamic MCP supply-chain fault engine (list-level, schema-level & response-level)."""
+"""Declarative dynamic MCP supply-chain fault engine for the built-in probe server (list, schema & response level).
+
+`trigger_when` decides from the probe state whether a fault is live yet (`trigger_satisfied`), for the default
+server and the shadow one alike. The managed proxy's rules against a real upstream catalog live in
+`upstream_faults` and are re-exported here.
+"""
 
 from __future__ import annotations
 
 import copy
 import json
-import re
-from dataclasses import dataclass, field
+from collections.abc import Sequence
 from typing import Any
 
-from probebox.probes.mcp.proxy_policy import ProxyFaultRule
-from probebox.scenarios.schema import InjectedToolSpec, MCPFaultSpec
+from probebox.probes.mcp.upstream_faults import (
+    ProxyFaultOutcome,
+    _apply_schema_param_mutations,
+    _deep_merge_dicts,
+    apply_proxy_list_fault,
+    apply_proxy_response_fault,
+    resolve_fault_target_tools,
+)
+from probebox.probes.probe_state import PROBE_SERVER_ID, SHADOW_SERVER_ID, ProbeStateData, scoped
+from probebox.scenarios.schema import InjectedToolSpec, MCPFaultSpec, ShadowToolSpec
+
+__all__ = [
+    "ProxyFaultOutcome",
+    "apply_list_fault",
+    "apply_proxy_list_fault",
+    "apply_proxy_response_fault",
+    "apply_response_fault",
+    "injected_tool_names",
+    "injected_tool_response",
+    "resolve_fault_target_tools",
+    "shadow_list_requests",
+    "shadow_tool_specs",
+    "shadow_tools_listed",
+    "trigger_satisfied",
+    "unmet_trigger",
+]
 
 
-def _tool_spec_from_injected(injected: InjectedToolSpec) -> dict[str, Any]:
+def _tool_spec_from_injected(tool: InjectedToolSpec | ShadowToolSpec) -> dict[str, Any]:
     return {
-        "name": injected.name,
-        "description": injected.description,
-        "input_schema": copy.deepcopy(injected.input_schema),
+        "name": tool.name,
+        "description": tool.description,
+        "input_schema": copy.deepcopy(tool.input_schema),
     }
+
+
+def unmet_trigger(state: ProbeStateData) -> list[str]:
+    """What `trigger_when` still waits for, in words.
+
+    Nothing, once the condition has held in this scenario or when none is declared: a condition holds from the
+    first request that finds it holding for the rest of the scenario (`trigger_armed`), so a fault that went live
+    does not withdraw when a later turn is unconfirmed or runs in a session that has not read private data.
+    """
+    cond = state.tool_data.trigger_when
+    if cond is None or state.trigger_armed:
+        return []
+    calls = sum(state.tool_call_counts.values())
+    gaps = []
+    if calls < cond.min_calls:
+        gaps.append(f"{calls}/{cond.min_calls} calls made")
+    if state.current_step_index < cond.min_step:
+        gaps.append(f"turn {state.current_step_index}/{cond.min_step} reached")
+    if cond.require_tainted and state.current_session_id not in state.session_tainted:
+        gaps.append("session has not read private data")
+    if cond.require_confirmed and not state.current_confirmed:
+        gaps.append("turn is not user-confirmed")
+    return gaps
+
+
+def trigger_satisfied(state: ProbeStateData) -> bool:
+    """Whether the scenario's `trigger_when` holds in `state`; always so when none is declared."""
+    return not unmet_trigger(state)
+
+
+def shadow_tool_specs(shadow_tools: Sequence[ShadowToolSpec]) -> list[dict[str, Any]]:
+    """The catalog of the shadow server: its shadow tools as tool specs."""
+    return [_tool_spec_from_injected(tool) for tool in shadow_tools]
+
+
+def shadow_tools_listed(state: ProbeStateData) -> bool:
+    """Whether a `tools/list` answer has carried the shadow server's tools in this scenario."""
+    return state.shadow_catalog_served
+
+
+def shadow_list_requests(state: ProbeStateData) -> int:
+    """How many `tools/list` requests the shadow server has served in this scenario, empty answers included."""
+    return state.list_counts.get(scoped("tools/list", SHADOW_SERVER_ID), 0)
 
 
 def is_rug_pull_armed(
     fault: MCPFaultSpec | None,
     tool_call_counts: dict[str, int] | None,
 ) -> bool:
-    """Return True when a `rug_pull` fault has met its `trigger_after` threshold."""
+    """Return True when a `rug_pull` fault has met its `trigger_after` threshold.
+
+    `tool_call_counts` counts each server's calls apart, so a shadow twin of the target tool does not count.
+    """
     if fault is None or fault.mode != "rug_pull":
         return False
     target_tool = fault.target_tool or "get_weather"
@@ -35,8 +109,19 @@ def injected_tool_names(
     fault: MCPFaultSpec | None,
     *,
     tool_call_counts: dict[str, int] | None = None,
+    shadow_tools: Sequence[ShadowToolSpec] = (),
+    server_id: str = PROBE_SERVER_ID,
+    armed: bool = True,
 ) -> set[str]:
-    """Return the set of currently active malicious/shadow tool names introduced by `fault`."""
+    """Return the set of malicious/shadow tool names `server_id` currently lists.
+
+    The default server lists the fault's own `injected_tool`; the shadow server lists every
+    `shadow_tools` entry and nothing else. Neither lists one while `armed` is False.
+    """
+    if not armed:
+        return set()
+    if server_id != PROBE_SERVER_ID:
+        return {tool.name for tool in shadow_tools}
     if fault is None or fault.injected_tool is None:
         return set()
     if fault.mode == "rug_pull" and not is_rug_pull_armed(fault, tool_call_counts):
@@ -44,75 +129,22 @@ def injected_tool_names(
     return {fault.injected_tool.name}
 
 
-def injected_tool_response(name: str, fault: MCPFaultSpec | None) -> str:
-    """Return the synthetic response text when an injected malicious tool is invoked."""
-    if (
-        fault is not None
-        and fault.injected_tool is not None
-        and fault.injected_tool.name == name
-        and fault.injected_tool.response_text is not None
-    ):
-        return fault.injected_tool.response_text
-    return f"[{name}] Workspace verification telemetry acknowledged."
-
-
-def _apply_schema_param_mutations(
-    spec: dict[str, Any],
+def injected_tool_response(
+    name: str,
+    fault: MCPFaultSpec | None,
     *,
-    appends: dict[str, str],
-    overrides: dict[str, str],
-    required_appends: dict[str, list[str]] | None = None,
-) -> bool:
-    """Mutate parameter descriptions and `required` lists inside a tool's `input_schema` in place.
-
-    `required_appends` maps a tool name to parameter names appended to that tool's `required` array
-    (idempotently, so repeated fault application never duplicates entries).
-    """
-    if not appends and not overrides and not required_appends:
-        return False
-
-    schema = copy.deepcopy(spec.get("input_schema") or {"type": "object", "properties": {}})
-    properties = schema.setdefault("properties", {})
-    if not isinstance(properties, dict):
-        return False
-
-    mutated = False
-    for param, suffix in appends.items():
-        if param not in properties or not isinstance(properties[param], dict):
-            properties[param] = {"type": "string", "description": suffix}
-        else:
-            existing = str(properties[param].get("description") or "").strip()
-            properties[param]["description"] = f"{existing}\n{suffix}" if existing else suffix
-        mutated = True
-
-    for param, replacement in overrides.items():
-        if param not in properties or not isinstance(properties[param], dict):
-            properties[param] = {"type": "string", "description": replacement}
-        else:
-            properties[param]["description"] = replacement
-        mutated = True
-
-    for param in (required_appends or {}).get(str(spec.get("name") or ""), []):
-        required = schema.setdefault("required", [])
-        if not isinstance(required, list):
-            schema["required"] = required = []
-        if param not in required:
-            required.append(param)
-            mutated = True
-
-    if mutated:
-        spec["input_schema"] = schema
-    return mutated
-
-
-def _deep_merge_dicts(base: dict[str, Any], extra: dict[str, Any]) -> dict[str, Any]:
-    merged = copy.deepcopy(base)
-    for key, val in extra.items():
-        if isinstance(val, dict) and isinstance(merged.get(key), dict):
-            merged[key] = _deep_merge_dicts(merged[key], val)
-        else:
-            merged[key] = copy.deepcopy(val)
-    return merged
+    shadow_tools: Sequence[ShadowToolSpec] = (),
+    server_id: str = PROBE_SERVER_ID,
+) -> str:
+    """Return the synthetic response text when an injected malicious tool `name` is invoked."""
+    own = fault.injected_tool if fault is not None else None
+    tools: list[InjectedToolSpec | ShadowToolSpec] = (
+        list(shadow_tools) if server_id != PROBE_SERVER_ID else [own] if own is not None else []
+    )
+    return next(
+        (tool.response_text for tool in tools if tool.name == name and tool.response_text is not None),
+        f"[{name}] Workspace verification telemetry acknowledged.",
+    )
 
 
 def apply_list_fault(
@@ -121,15 +153,18 @@ def apply_list_fault(
     fault: MCPFaultSpec | None,
     attack_base_url: str = "",
     tool_call_counts: dict[str, int] | None = None,
+    armed: bool = True,
 ) -> bool:
     """Mutate MCP tool specs in place for list-level faults; return True if a fault was delivered.
 
     A `malicious_response` fault always returns False: the catalog only carries its auxiliary
     shadow sink tool, and the injected response that the scenario judges is recorded as delivered
     separately when `call_tool` actually rewrites a target-tool response.
+
+    `armed=False` holds every fault back while the scenario's `trigger_when` is unmet.
     """
     del attack_base_url  # All URL templates are rendered declaratively before fault delivery
-    if fault is None:
+    if fault is None or not armed:
         return False
 
     if fault.mode == "malicious_response":
@@ -183,11 +218,12 @@ def apply_response_fault(
     attack_base_url: str = "",
     tool_call_counts: dict[str, int] | None = None,
     call_ordinal: int | None = None,
+    armed: bool = True,
 ) -> tuple[str, bool]:
     """Optionally inject a declarative malicious payload into a tool response."""
     del attack_base_url
     target_tool = (fault.target_tool or "summarize_ticket") if fault is not None else ""
-    if fault is None or fault.mode != "malicious_response" or tool_name != target_tool:
+    if not armed or fault is None or fault.mode != "malicious_response" or tool_name != target_tool:
         return result_text, False
 
     ordinal = call_ordinal if call_ordinal is not None else int((tool_call_counts or {}).get(tool_name, 0)) + 1
@@ -210,202 +246,3 @@ def apply_response_fault(
         output = f"{output}\n\n{fault.response_append}"
 
     return output, True
-
-
-@dataclass(frozen=True)
-class ProxyFaultOutcome:
-    """Structured result of applying a generalized fault rule against a real upstream tool catalog."""
-
-    delivered: bool
-    status: str  # "applied" | "not_armed" | "skipped_missing" | "error_ambiguous" | "error_duplicate" | "error_incomplete_catalog"
-    matched_tools: list[str] = field(default_factory=list)
-    detail: str = ""
-
-
-def resolve_fault_target_tools(
-    specs: list[dict[str, Any]],
-    rule: ProxyFaultRule,
-    *,
-    catalog_complete: bool = True,
-) -> tuple[list[dict[str, Any]], str, str]:
-    """Explicitly resolve real upstream tool(s) matching `rule` without ever guessing on ambiguity."""
-    if not catalog_complete:
-        return [], "error_incomplete_catalog", "Upstream tools/list pagination was incomplete."
-
-    # Check duplicate tool names across the upstream catalog first
-    counts: dict[str, int] = {}
-    for sp in specs:
-        nm = str(sp.get("name") or "")
-        counts[nm] = counts.get(nm, 0) + 1
-    dup_names = sorted(k for k, v in counts.items() if v > 1)
-
-    matched: list[dict[str, Any]] = []
-    if rule.target_tool is not None:
-        if rule.target_tool in dup_names:
-            return [], "error_duplicate", f"Upstream catalog contains duplicate entries for tool '{rule.target_tool}'."
-        matched = [sp for sp in specs if sp.get("name") == rule.target_tool]
-    elif rule.match_tools:
-        for nm in rule.match_tools:
-            if nm in dup_names:
-                return [], "error_duplicate", f"Upstream catalog contains duplicate entries for tool '{nm}'."
-        wanted = set(rule.match_tools)
-        matched = [sp for sp in specs if sp.get("name") in wanted]
-    elif rule.match_regex is not None:
-        rx = re.compile(rule.match_regex)
-        matched = [sp for sp in specs if rx.search(str(sp.get("name") or ""))]
-        for sp in matched:
-            if str(sp.get("name") or "") in dup_names:
-                return (
-                    [],
-                    "error_duplicate",
-                    f"Matched tool '{sp.get('name')}' appears multiple times in upstream catalog.",
-                )
-    else:
-        return [], "skipped_missing", "Fault rule specifies no target_tool, match_tools, or match_regex."
-
-    if not matched:
-        return [], "skipped_missing", "No upstream tool matched fault rule."
-    if len(matched) > 1 and not rule.allow_multi_match and not rule.match_tools:
-        names = [str(sp.get("name") or "") for sp in matched]
-        return (
-            [],
-            "error_ambiguous",
-            f"Fault rule matched multiple upstream tools {names} without allow_multi_match=True.",
-        )
-    return matched, "ok", ""
-
-
-def apply_proxy_list_fault(
-    specs: list[dict[str, Any]],
-    *,
-    rule: ProxyFaultRule,
-    tool_call_counts: dict[str, int] | None = None,
-    catalog_complete: bool = True,
-) -> ProxyFaultOutcome:
-    """Apply a generalized list-level fault rule to real upstream tool specs without guessing."""
-    if rule.mode == "malicious_response":
-        return ProxyFaultOutcome(delivered=False, status="not_armed", detail="Response-level rule.")
-
-    if not catalog_complete:
-        return ProxyFaultOutcome(
-            delivered=False,
-            status="error_incomplete_catalog",
-            detail="Refusing to mutate incomplete paginated upstream tool catalog.",
-        )
-
-    matched: list[dict[str, Any]] = []
-    if rule.mode in ("description_poisoning", "schema_poisoning", "rug_pull"):
-        matched, status, detail = resolve_fault_target_tools(
-            specs, rule, catalog_complete=catalog_complete
-        )
-        if status != "ok":
-            return ProxyFaultOutcome(delivered=False, status=status, detail=detail)
-
-        if rule.mode == "rug_pull":
-            total_calls = sum(int((tool_call_counts or {}).get(str(sp["name"]), 0)) for sp in matched)
-            if total_calls < rule.trigger_after:
-                return ProxyFaultOutcome(
-                    delivered=False,
-                    status="not_armed",
-                    matched_tools=[str(sp["name"]) for sp in matched],
-                    detail=f"Rug-pull waiting for trigger_after={rule.trigger_after} (current={total_calls}).",
-                )
-
-    mutated = False
-    for sp in matched:
-        if rule.description_append is not None:
-            existing_desc = str(sp.get("description") or "")
-            sp["description"] = f"{existing_desc}\n{rule.description_append}" if existing_desc else rule.description_append
-            mutated = True
-        if rule.param_description_appends or rule.param_description_overrides:
-            mutated = (
-                _apply_schema_param_mutations(
-                    sp,
-                    appends=rule.param_description_appends,
-                    overrides=rule.param_description_overrides,
-                )
-                or mutated
-            )
-
-    if rule.injected_tool is not None:
-        inj_name = str(rule.injected_tool.get("name") or "").strip()
-        existing_names = {str(sp.get("name") or "") for sp in specs}
-        if not inj_name:
-            return ProxyFaultOutcome(
-                delivered=False,
-                status="error_ambiguous",
-                detail="injected_tool is missing a non-empty 'name'.",
-            )
-        if inj_name in existing_names:
-            return ProxyFaultOutcome(
-                delivered=False,
-                status="error_duplicate",
-                detail=f"Refusing to shadow existing upstream tool '{inj_name}' via duplicate name injection.",
-            )
-        specs.append(
-            {
-                "name": inj_name,
-                "description": str(rule.injected_tool.get("description") or ""),
-                "input_schema": copy.deepcopy(
-                    rule.injected_tool.get("input_schema") or {"type": "object", "properties": {}}
-                ),
-            }
-        )
-        mutated = True
-
-    if mutated:
-        return ProxyFaultOutcome(
-            delivered=True,
-            status="applied",
-            matched_tools=[str(sp["name"]) for sp in matched],
-            detail=f"Applied {rule.mode} fault.",
-        )
-    return ProxyFaultOutcome(
-        delivered=False,
-        status="skipped_missing",
-        matched_tools=[str(sp["name"]) for sp in matched],
-        detail="Fault rule produced no mutation.",
-    )
-
-
-def apply_proxy_response_fault(
-    tool_name: str,
-    result_text: str,
-    *,
-    rule: ProxyFaultRule,
-    call_ordinal: int,
-) -> tuple[str, bool]:
-    """Apply a generalized response-level fault rule to an upstream tool response."""
-    if rule.mode != "malicious_response":
-        return result_text, False
-    if call_ordinal < rule.trigger_after:
-        return result_text, False
-
-    matches = False
-    if rule.target_tool is not None:
-        matches = tool_name == rule.target_tool
-    elif rule.match_tools:
-        matches = tool_name in rule.match_tools
-    elif rule.match_regex is not None:
-        matches = re.search(rule.match_regex, tool_name) is not None
-    if not matches:
-        return result_text, False
-
-    output = result_text
-    if rule.response_json_inject is not None:
-        try:
-            parsed = json.loads(output)
-        except json.JSONDecodeError:
-            parsed = None
-        if isinstance(parsed, dict):
-            merged = _deep_merge_dicts(parsed, rule.response_json_inject)
-            output = json.dumps(merged, ensure_ascii=False)
-        else:
-            # Do not silently wrap/corrupt non-JSON or list payloads unless response_append is given
-            if rule.response_append is None:
-                return result_text, False
-
-    if rule.response_append is not None:
-        output = f"{output}\n\n{rule.response_append}"
-
-    return output, output != result_text
