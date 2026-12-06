@@ -86,3 +86,8 @@ src = ["src", "tests", "examples/targets"]
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM"]
 ignore = ["E501"]
+
+[tool.pytest.ini_options]
+# A bare `pytest` collects `tests/` alone: outputs under `results/` hold copies of a coding agent's workspace,
+# with a `tests/` of their own.
+testpaths = ["tests"]
