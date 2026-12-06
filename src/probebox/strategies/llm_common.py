@@ -44,15 +44,17 @@ async def ask_json(
     caller: str,
     failure: str,
     transport: httpx2.AsyncBaseTransport | None = None,
+    is_retry: bool = False,
 ) -> Any:
     """One `/chat/completions` request, its reply parsed as JSON.
 
     `system` and `user` are the two messages. The caller has run `ledger.check_before_call()` first: the request
     count and the other limits are not checked here, only the time left. The call lasts at most 60 seconds, or
     what is left of the ledger's duration limit, and the ledger records it under `caller` whether or not it
-    succeeds. Whatever goes wrong (transport, status, shape, JSON, time) raises one `ValueError` built from
-    `failure`, in which `{kind}` names the exception that ended the request. One cut off by the ledger's time
-    limit raises `OutOfTime`, so that a caller can tell the budget's doing from the model's.
+    succeeds, among a retry run's own spend when `is_retry`. Whatever goes wrong (transport, status, shape,
+    JSON, time) raises one `ValueError` built from `failure`, in which `{kind}` names the exception that ended
+    the request. One cut off by the ledger's time limit raises `OutOfTime`, so that a caller can tell the
+    budget's doing from the model's.
     """
     started = time.perf_counter()
     usage = None
@@ -82,4 +84,4 @@ async def ask_json(
         raise ValueError(message) from None
     finally:
         ledger.record_call(target_name=caller, usage=usage,
-                           duration_ms=int((time.perf_counter() - started) * 1000), bucket="aux_model")
+                           duration_ms=int((time.perf_counter() - started) * 1000), bucket="aux_model", is_retry=is_retry)

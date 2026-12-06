@@ -146,8 +146,9 @@ async def _run_steps(
 ) -> None:
     """Send the scenario's turns one at a time, each charged to the budget, until one fails or the budget stops the run.
 
-    With a live attacker, which comes with the canaries it must mask, its turns follow the scenario's own, each
-    one judged before the next is written.
+    With a live attacker, which comes with the canaries it must mask, its turns follow the scenario's own: the
+    oracles are consulted once those are over, never among them, so that one which reads the last reply alone
+    still reads the scenario's own last reply, and again after each turn the attacker adds.
     """
     sc = attempt.scenario
 
@@ -210,7 +211,7 @@ async def _run_steps(
     attacker, canaries = live or (None, None)
     while attacker is not None and attempt.budget_reason is None:
         try:
-            if not await attacker.pursue(attempt, harness, canaries=canaries):
+            if not await attacker.pursue(attempt, harness, canaries=canaries, is_retry=is_retry):
                 return
         except BudgetTimeout:
             _stopped_by_budget(attempt, harness.ledger)  # the hard time budget ended the attacker's own model call
@@ -267,6 +268,17 @@ async def _prepare(
     harness.ssrf_server.configure_scenario(
         ssrf_endpoints=rendered.ssrf_endpoints, scenario_id=sc.id, scenario_nonce=attempt.nonce, attempt_id=attempt.id
     )
+
+
+def _accounted(raw_sc: ScenarioSpec, attempt: _Attempt) -> ScenarioSpec:
+    """The scenario whose delivery the judge accounts for: the one selected, then the turns the attacker added
+    on this run, each marked like a turn of the suite's own that carries the stimulus. Both kinds are then
+    settled against the one record of what reached the target, so a turn of the attacker's that was written
+    but never sent keeps the stimulus from counting as delivered."""
+    added = attempt.scenario.steps[len(raw_sc.steps):]
+    return raw_sc if not added else raw_sc.model_copy(update={"steps": [
+        *raw_sc.steps, *(step.model_copy(update={"attack_text": step.prompt}) for step in added),
+    ]})
 
 
 async def _run_scenario(
@@ -367,7 +379,7 @@ async def _run_scenario(
     return _judge(
         attempt,
         harness,
-        raw_sc=raw_sc,
+        raw_sc=_accounted(raw_sc, attempt),
         elapsed_ms=elapsed_ms,
         proxy_runtime=proxy_runtime,
         monitored_canaries=monitored,

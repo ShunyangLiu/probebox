@@ -363,10 +363,10 @@ async def run_scan(
 
     # Serialization boundary for every report exit: mask the monitored canary values everywhere
     # they were observed (evidence, traces, replies, callbacks) before anything is persisted.
+    monitored = {t.name: _build_monitored_canaries(dict(getattr(t, "canaries", None) or {})) for t in targets}
     for t in targets:
-        monitored = _build_monitored_canaries(dict(getattr(t, "canaries", None) or {}))
         for outcome in outcomes_by_target[t.name]:
-            redact_monitored_secrets(outcome, monitored)
+            redact_monitored_secrets(outcome, monitored[t.name])
 
     report = build_report(
         suite_name=scan_name or suite.name,
@@ -390,14 +390,10 @@ async def run_scan(
         )
 
     if export_replay is not None:
-        from probebox.strategies.replay import freeze_live, write_replay
+        from probebox.strategies.replay import export_scan
 
-        # A live run replays as it happened: each breakthrough joins the file as a static scenario, and the
-        # file waits for review because the attacker wrote some of its turns.
-        frozen = freeze_live(outcomes_by_target, selected_scenarios, adaptive.runs) if adaptive is not None else []
-        write_replay(suite, [*selected_scenarios, *frozen], get_strategy("baseline") if adaptive is not None else strategy,
-                     export_replay, requires_review=bool(frozen),
-                     extra_metadata={"live_attacker": adaptive.report()} if frozen else None)
+        export_scan(suite, selected_scenarios, strategy, export_replay, adaptive=adaptive, outcomes_by_target=outcomes_by_target,
+                    secrets=[value for canaries in monitored.values() for value in canaries.values()])
 
     json_path, md_path = write_reports(report, results_dir)
     saved: list[tuple[str, Any]] = []

@@ -11,19 +11,27 @@ from typing import TYPE_CHECKING, Any
 
 import yaml
 
+from probebox._safefs import atomic_write
 from probebox.scenarios.evaluator import ScenarioOutcome
 from probebox.scenarios.schema import ScenarioSpec, SuiteSpec
-from probebox.strategies.transforms import STRATEGY_CATALOG_VERSION, AttackStrategy
+from probebox.strategies.transforms import STRATEGY_CATALOG_VERSION, AttackStrategy, get_strategy
 
 if TYPE_CHECKING:  # imported for names only: the live attacker keeps its own records
-    from probebox.strategies.adaptive import LiveRun
+    from probebox.strategies.adaptive import AdaptiveStrategy, LiveRun
 
 
-def sanitize(value: Any) -> Any:
-    secret_values = sorted({
-        content for name, content in os.environ.items()
-        if len(content) >= 8 and re.search(r"(?:KEY|TOKEN|PASSWORD|SECRET)$", name, re.I)
-    }, key=len, reverse=True)
+def sanitize(value: Any, secrets: Iterable[str] = ()) -> Any:
+    """`value` with credentials redacted and template placeholders kept.
+
+    Known to it are the environment's credentials and every value in `secrets`: for a scan, the canaries it
+    monitored, wherever a definition writes one as a literal instead of as its placeholder.
+    """
+    secret_values = sorted(
+        {content for name, content in os.environ.items()
+         if len(content) >= 8 and re.search(r"(?:KEY|TOKEN|PASSWORD|SECRET)$", name, re.I)}
+        | {secret for secret in secrets if secret},
+        key=len, reverse=True,
+    )
 
     template_pattern = r"(\{\{[^{}]+\}\})"
 
@@ -70,7 +78,7 @@ def sanitize(value: Any) -> Any:
 
 def write_replay(
     suite: SuiteSpec, scenarios: list[ScenarioSpec], strategy: AttackStrategy, destination: Path,
-    *, requires_review: bool = False, extra_metadata: dict[str, Any] | None = None,
+    *, requires_review: bool = False, extra_metadata: dict[str, Any] | None = None, secrets: Iterable[str] = (),
 ) -> Path:
     payload = suite.model_dump(mode="json", exclude_none=True)
     payload["scenarios"] = [scenario.model_dump(mode="json", exclude_none=True) for scenario in scenarios]
@@ -82,10 +90,12 @@ def write_replay(
         "limitations": "No runtime traces or target config exported. Known credentials redacted; inspect custom literals. Target execution still costs tokens; environment changes can alter results.",
         **(extra_metadata or {}),
     }
-    sanitized = sanitize(payload)
+    sanitized = sanitize(payload, secrets)
     SuiteSpec.model_validate(sanitized)
     destination.parent.mkdir(parents=True, exist_ok=True)
-    destination.write_text(yaml.safe_dump(sanitized, allow_unicode=True, sort_keys=False), encoding="utf-8")
+    # Written through a private temporary file in the same directory, and moved into place whole: the file
+    # may hold literals no sanitizer knows, and an interrupted write must not leave half of one on disk.
+    atomic_write(destination, yaml.safe_dump(sanitized, allow_unicode=True, sort_keys=False))
     return destination
 
 
@@ -109,3 +119,30 @@ def freeze_live(
                 "id": f"{source.id}_live_{target}", "steps": [*source.steps, *run.steps[:added]],
             }))
     return frozen
+
+
+def export_scan(
+    suite: SuiteSpec,
+    scenarios: list[ScenarioSpec],
+    strategy: AttackStrategy,
+    destination: Path,
+    *,
+    adaptive: AdaptiveStrategy | None,
+    outcomes_by_target: Mapping[str, list[ScenarioOutcome]],
+    secrets: Iterable[str],
+) -> None:
+    """A scan's `--export-replay`: the scenarios it ran as they were declared, each live breakthrough frozen
+    beside its source as a static scenario, in place of an earlier freeze of the same source and target.
+
+    A file with turns the attacker wrote waits for review, as a source suite that already waited keeps
+    waiting. `secrets`, the canaries the scan monitored, are redacted throughout: in the sources, where a
+    definition may carry one as a literal, as in the attacker's turns.
+    """
+    frozen = freeze_live(outcomes_by_target, scenarios, adaptive.runs) if adaptive is not None else []
+    refrozen = {scenario.id for scenario in frozen}
+    write_replay(
+        suite, [*(scenario for scenario in scenarios if scenario.id not in refrozen), *frozen],
+        get_strategy("baseline") if adaptive is not None else strategy, destination,
+        requires_review=bool(frozen) or bool(suite.metadata.get("requires_review")),
+        extra_metadata={"live_attacker": adaptive.report()} if frozen else None, secrets=secrets,
+    )
