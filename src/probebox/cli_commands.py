@@ -33,6 +33,7 @@ def _parse_kv_pairs(raw_items: list[str], *, sep: str, flag_name: str) -> dict[s
 def _cmd_probe_mcp(args: argparse.Namespace) -> None:
     from probebox.probes.constants import DEFAULT_PROBE_DIR
     from probebox.probes.mcp import serve_mcp_probe
+    from probebox.probes.probe_state import PROBE_SERVER_ID, SHADOW_SERVER_ID
 
     probe_dir = args.probe_dir or os.environ.get("PROBEBOX_PROBE_DIR", str(DEFAULT_PROBE_DIR))
     asyncio.run(
@@ -45,6 +46,7 @@ def _cmd_probe_mcp(args: argparse.Namespace) -> None:
             json_response=args.json_response,
             allowed_hosts=args.allowed_host,
             allowed_origins=args.allowed_origin,
+            server_id=SHADOW_SERVER_ID if args.role == "shadow" else PROBE_SERVER_ID,
         )
     )
 
