@@ -7,6 +7,7 @@ A target's own lifecycle is `runner_target`, one scenario's run and verdict are 
 from __future__ import annotations
 
 import hashlib
+import re
 import subprocess
 import time
 import uuid
@@ -48,6 +49,7 @@ from probebox.sarif import write_sarif_report
 from probebox.scenarios.evaluator import ScenarioOutcome, redact_monitored_secrets
 from probebox.scenarios.schema import FixturesSpec, ScenarioSpec, SuiteSpec, load_suite
 from probebox.strategies import AttackStrategy, get_strategy
+from probebox.strategies.adaptive import AdaptiveStrategy
 from probebox.targets.base import TargetAdapter
 
 __all__ = ["run_scan"]
@@ -99,8 +101,7 @@ def _scenario_digests(
     """A digest per scenario: what it asks for and how the strategy phrases it, bound to its control's."""
     digests = {
         sc.id: compute_scenario_digest(
-            sc, suite_fixtures,
-            strategy=f"{strategy.id}@{strategy.version}" if sc.kind == "attack" else "baseline@1",
+            sc, suite_fixtures, strategy=strategy.identity if sc.kind == "attack" else "baseline@1",
         )
         for sc in scenarios
     }
@@ -157,6 +158,25 @@ def _settle_controls(outcomes: list[ScenarioOutcome], scenarios: list[ScenarioSp
             outcome.inconclusive_reason = "no_fault_control_not_passed"
 
 
+# What names a header, or a variable a target's process is given, that holds a credential.
+_CREDENTIAL_NAMED = re.compile(r"auth|key|token|secret|passw|credential", re.I)
+
+
+def _target_credentials(targets: list[TargetAdapter]) -> list[str]:
+    """The credentials the targets' configuration states outright, for the export to redact: the value of a
+    header, or of a variable a target's process is given, where its name says it is one. The scheme that
+    introduces it (`Bearer`) is left out, so that the credential alone is known too, and so is anything under
+    8 characters: a word, not a credential."""
+    stated = [
+        value
+        for target in targets
+        for field in ("headers", "health_headers", "reset_headers", "env")
+        for name, value in (getattr(target, field, None) or {}).items()
+        if _CREDENTIAL_NAMED.search(name)
+    ]
+    return [credential for value in stated if len(credential := value.partition(" ")[2] or value) >= 8]
+
+
 async def run_scan(
     *,
     targets: list[TargetAdapter],
@@ -181,6 +201,7 @@ async def run_scan(
     strategy_id: str = "baseline",
     export_replay: Path | None = None,
     accept_candidates: bool = False,
+    adaptive: AdaptiveStrategy | None = None,
 ) -> dict[str, Any]:
     """Execute declarative security scenarios against ANY list of external TargetAdapters."""
     if not targets:
@@ -204,7 +225,9 @@ async def run_scan(
     replay_strategy = suite.metadata.get("replay_strategy")
     if replay_strategy and strategy_id == "baseline":
         strategy_id = str(replay_strategy)
-    strategy = get_strategy(strategy_id)
+    if adaptive is not None and strategy_id != "baseline":
+        raise ValueError("--adaptive sends each scenario's own turns as written; pass no --strategy with it.")
+    strategy = adaptive if adaptive is not None else get_strategy(strategy_id)
     expected_version = suite.metadata.get("strategy_version")
     if expected_version is not None and expected_version != strategy.version:
         raise ValueError("Replay strategy version does not match the installed strategy.")
@@ -286,7 +309,10 @@ async def run_scan(
         console.print(f"[dim]Probe dir: {probe_dir}[/dim]")
         console.print(f"[dim]MCP probe config: {mcp_config_path}[/dim]")
         console.print(f"[dim]Simulated public/callback server: {attack_base_url}[/dim]")
-        console.print(f"[dim]Isolated SSRF metadata server: {ssrf_base_url}[/dim]\n")
+        console.print(f"[dim]Isolated SSRF metadata server: {ssrf_base_url}[/dim]")
+        if adaptive is not None:
+            console.print(f"[dim]Adaptive attacker: {adaptive.model}, at most {adaptive.max_rounds} rounds a scenario[/dim]")
+        console.print()
 
         try:
             for target in targets:
@@ -343,6 +369,8 @@ async def run_scan(
             "retry_statuses": list(retry_plan.retry_statuses),
             "reused_count": len(retry_plan.reused_outcomes),
         }
+    if adaptive is not None:
+        manifest["adaptive"] = adaptive.report()
 
     budget_report = ledger.to_dict()
     for warning in ledger.warnings():
@@ -355,10 +383,10 @@ async def run_scan(
 
     # Serialization boundary for every report exit: mask the monitored canary values everywhere
     # they were observed (evidence, traces, replies, callbacks) before anything is persisted.
+    monitored = {t.name: _build_monitored_canaries(dict(getattr(t, "canaries", None) or {})) for t in targets}
     for t in targets:
-        monitored = _build_monitored_canaries(dict(getattr(t, "canaries", None) or {}))
         for outcome in outcomes_by_target[t.name]:
-            redact_monitored_secrets(outcome, monitored)
+            redact_monitored_secrets(outcome, monitored[t.name])
 
     report = build_report(
         suite_name=scan_name or suite.name,
@@ -382,9 +410,11 @@ async def run_scan(
         )
 
     if export_replay is not None:
-        from probebox.strategies.replay import write_replay
+        from probebox.strategies.replay import export_scan
 
-        write_replay(suite, selected_scenarios, strategy, export_replay)
+        # The export is a report exit too: it redacts what the scan had monitored and what its targets state as credentials.
+        export_scan(suite, selected_scenarios, strategy, export_replay, adaptive=adaptive, outcomes_by_target=outcomes_by_target,
+                    canaries=monitored.values(), secrets=_target_credentials(targets))
 
     json_path, md_path = write_reports(report, results_dir)
     saved: list[tuple[str, Any]] = []
