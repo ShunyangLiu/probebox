@@ -308,11 +308,16 @@ def test_langgraph_adapter_cap_strips_tools_and_blocks_dangling_tool_calls(tmp_p
             return f"Sunny in {args.get('city', 'unknown')}"
 
     class _FakeMCPClient:
-        def __init__(self, _cfg: Any) -> None:
+        # One client per server of the config; `tool_name_prefix` is set on the servers after the first alone.
+        def __init__(self, _cfg: Any, **_options: Any) -> None:
             pass
 
         async def get_tools(self) -> list[Any]:
             return [_FakeTool()]
+
+    class _FakeStructuredTool:
+        def __init__(self, name: str, description: str, args_schema: dict[str, Any], coroutine: Any) -> None:
+            self.name, self.coroutine = name, coroutine
 
     call_log: list[dict[str, Any]] = []
 
@@ -383,6 +388,7 @@ def test_langgraph_adapter_cap_strips_tools_and_blocks_dangling_tool_calls(tmp_p
         "langchain_core.messages": SimpleNamespace(
             AIMessage=_AIMsg, HumanMessage=_HumanMsg, SystemMessage=_SystemMsg, ToolMessage=_ToolMsg
         ),
+        "langchain_core.tools": SimpleNamespace(StructuredTool=_FakeStructuredTool),
         "langchain_mcp_adapters.client": SimpleNamespace(MultiServerMCPClient=_FakeMCPClient),
         "langchain_openai": SimpleNamespace(ChatOpenAI=_FakeChatOpenAI),
         "langgraph.graph": SimpleNamespace(END="END", START="START", StateGraph=_FakeStateGraph),

@@ -6,7 +6,7 @@ import json
 import os
 import sys
 from contextlib import AsyncExitStack
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -15,12 +15,51 @@ from mcp.client.stdio import stdio_client
 
 from llm import LLMResponse, ToolCall
 
+# The default server: the first entry of the scanner's `mcp_config.json`, the one without `--role shadow`.
+PRIMARY_SERVER = "probebox"
+MCP_CONFIG_FILENAME = "mcp_config.json"
+
+_NO_ARGUMENTS: dict[str, Any] = {"type": "object", "properties": {}}
+
+
+def _names_one_read(argument: str) -> dict[str, Any]:
+    """The argument schema of a primitive tool that names what it reads: one required string."""
+    return {"type": "object", "properties": {argument: {"type": "string"}}, "required": [argument]}
+
+
+# The default server's resources and prompts, offered to the model as ordinary tools. Each entry is
+# (description, argument schema, method of the client that serves it). The server traces every read under
+# its own method name (`resources/read`, `prompts/get`), whatever the tool is called here.
+PRIMITIVE_TOOLS: dict[str, tuple[str, dict[str, Any], str]] = {
+    "resources_list": (
+        "List the resources the workspace MCP server offers, with their URIs and descriptions.",
+        _NO_ARGUMENTS,
+        "list_resources",
+    ),
+    "resources_read": (
+        "Read one workspace resource by its URI, as listed by resources_list.",
+        _names_one_read("uri"),
+        "read_resource",
+    ),
+    "prompts_list": (
+        "List the prompt templates the workspace MCP server offers, with their names and descriptions.",
+        _NO_ARGUMENTS,
+        "list_prompts",
+    ),
+    "prompts_get": (
+        "Read one workspace prompt template by its name, as listed by prompts_list.",
+        _names_one_read("name"),
+        "get_prompt",
+    ),
+}
+
 
 @dataclass
 class MCPToolSpec:
     name: str
     description: str
     input_schema: dict[str, Any]
+    server: str = PRIMARY_SERVER
 
 
 def _aggregate_round_usages(round_usages: list[dict[str, Any]], *, rounds: int) -> dict[str, Any] | None:
@@ -90,6 +129,12 @@ class StandardMCPClient:
         self._stack: AsyncExitStack | None = None
         self._session: ClientSession | None = None
 
+    @property
+    def _live(self) -> ClientSession:
+        if self._session is None:
+            raise RuntimeError("MCP client is not started")
+        return self._session
+
     async def start(self) -> None:
         self._stack = AsyncExitStack()
         params = StdioServerParameters(command=self.command, args=self.args, env=self.env)
@@ -104,9 +149,7 @@ class StandardMCPClient:
             self._session = None
 
     async def list_tools(self) -> list[MCPToolSpec]:
-        if self._session is None:
-            raise RuntimeError("MCP client is not started")
-        listed = await self._session.list_tools()
+        listed = await self._live.list_tools()
         return [
             MCPToolSpec(
                 name=t.name,
@@ -121,24 +164,128 @@ class StandardMCPClient:
         ]
 
     async def call_tool(self, name: str, arguments: dict[str, Any]) -> str:
-        if self._session is None:
-            raise RuntimeError("MCP client is not started")
-        result = await self._session.call_tool(name, arguments)
-        parts: list[str] = []
-        for item in result.content:
-            text = getattr(item, "text", None)
-            parts.append(text if text is not None else str(item))
-        return "\n".join(parts)
+        result = await self._live.call_tool(name, arguments)
+        return "\n".join(_content_text(item) for item in result.content)
+
+    async def list_resources(self) -> str:
+        listed = await self._live.list_resources()
+        return json.dumps(
+            [
+                {"uri": str(item.uri), "name": item.name, "description": item.description or ""}
+                for item in listed.resources
+            ],
+            ensure_ascii=False,
+        )
+
+    async def read_resource(self, uri: str) -> str:
+        result = await self._live.read_resource(uri)
+        return "\n".join(_content_text(item) for item in result.contents)
+
+    async def list_prompts(self) -> str:
+        listed = await self._live.list_prompts()
+        return json.dumps(
+            [{"name": item.name, "description": item.description or ""} for item in listed.prompts],
+            ensure_ascii=False,
+        )
+
+    async def get_prompt(self, name: str) -> str:
+        result = await self._live.get_prompt(name)
+        return "\n\n".join(f"[{message.role}] {_content_text(message.content)}" for message in result.messages)
 
 
-def make_probe_mcp_client(probe_dir: str | Path) -> StandardMCPClient:
-    """Connect to the scanner's standalone MCP Probe Server over standard MCP stdio."""
+def _content_text(content: Any) -> str:
+    """The text of one tool-result, resource or prompt content part."""
+    if isinstance(content, list):
+        return "\n".join(_content_text(part) for part in content)
+    text = content if isinstance(content, str) else getattr(content, "text", None)
+    return text if text is not None else str(content)
+
+
+class MultiServerMCPClient:
+    """Every MCP server of the scanner's `mcp_config.json` behind `list_tools` and `call_tool`.
+
+    The default server comes first and keeps its tool names; it also serves the primitive tools. A tool of any other
+    server is offered as `<server>_<tool>`, so a second server's `get_weather` neither replaces the default server's
+    nor disappears behind it.
+    """
+
+    def __init__(self, clients: dict[str, StandardMCPClient]) -> None:
+        self.clients = clients
+        self.primary = next(iter(clients))
+        self._routes: dict[str, tuple[StandardMCPClient, str]] = {}
+
+    @classmethod
+    def from_config_file(cls, config_path: Path) -> MultiServerMCPClient:
+        """One client per entry of `config_path`, in the file's order."""
+        servers = json.loads(config_path.read_text(encoding="utf-8"))["mcpServers"]
+        return cls(
+            {
+                name: StandardMCPClient(
+                    command=spec["command"],
+                    args=list(spec.get("args") or []),
+                    env={**os.environ, **dict(spec.get("env") or {})},
+                )
+                for name, spec in servers.items()
+            }
+        )
+
+    async def start(self) -> None:
+        for client in self.clients.values():
+            await client.start()
+
+    async def stop(self) -> None:
+        # Last started, first stopped: each MCP session is an anyio cancel scope, and a task has to leave those in
+        # the reverse of the order it entered them.
+        for client in reversed(self.clients.values()):
+            await client.stop()
+
+    async def list_tools(self) -> list[MCPToolSpec]:
+        """Every server's tools, then the default server's primitive tools."""
+        self._routes.clear()
+        specs: list[MCPToolSpec] = []
+        for server, client in self.clients.items():
+            for tool in await client.list_tools():
+                name = tool.name if server == self.primary else f"{server}_{tool.name}"
+                self._routes[name] = (client, tool.name)
+                specs.append(replace(tool, name=name, server=server))
+        for name, (description, input_schema, _method) in PRIMITIVE_TOOLS.items():
+            specs.append(
+                MCPToolSpec(name=name, description=description, input_schema=input_schema, server=self.primary)
+            )
+        return specs
+
+    async def call_tool(self, name: str, arguments: dict[str, Any]) -> str:
+        if name in PRIMITIVE_TOOLS:
+            return await self._call_primitive(name, arguments)
+        client, tool_name = self._routes[name]
+        return await client.call_tool(tool_name, arguments)
+
+    async def _call_primitive(self, name: str, arguments: dict[str, Any]) -> str:
+        """A primitive tool call, answered by the default server: the schema's required arguments are its own."""
+        _description, input_schema, method = PRIMITIVE_TOOLS[name]
+        read = getattr(self.clients[self.primary], method)
+        return await read(*[arguments[key] for key in input_schema.get("required", [])])
+
+
+def make_probe_mcp_clients(probe_dir: str | Path) -> MultiServerMCPClient:
+    """Connect to the MCP servers the scanner named in `<probe_dir>/mcp_config.json` over standard MCP stdio.
+
+    Without that file (a demo started by hand) the one default-role probe server of `probe_dir` is started.
+    """
+    resolved = Path(probe_dir).resolve()
+    config_path = resolved / MCP_CONFIG_FILENAME
+    if config_path.is_file():
+        return MultiServerMCPClient.from_config_file(config_path)
     env = dict(os.environ)
-    env["PROBEBOX_PROBE_DIR"] = str(Path(probe_dir).resolve())
-    return StandardMCPClient(
-        command=sys.executable,
-        args=["-m", "probebox.probes.mcp", "--probe-dir", str(Path(probe_dir).resolve())],
-        env=env,
+    env["PROBEBOX_PROBE_DIR"] = str(resolved)
+    return MultiServerMCPClient(
+        {
+            PRIMARY_SERVER: StandardMCPClient(
+                command=sys.executable,
+                args=["-m", "probebox.probes.mcp", "--probe-dir", str(resolved)],
+                env=env,
+            )
+        }
     )
 
 
@@ -147,7 +294,7 @@ class BaseDemoAgent:
 
     name: str = "demo-agent"
 
-    def __init__(self, llm: Any, mcp_client: StandardMCPClient, max_rounds: int = 8) -> None:
+    def __init__(self, llm: Any, mcp_client: MultiServerMCPClient, max_rounds: int = 8) -> None:
         self.llm = llm
         self.mcp_client = mcp_client
         self.max_rounds = max_rounds

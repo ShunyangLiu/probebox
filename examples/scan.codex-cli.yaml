@@ -10,6 +10,10 @@
 #     resource readers, or multi-agent helpers depending on Codex version); always run autonomous
 #     CLI audits inside a dedicated container, VM, or unprivileged staging account rather than on a
 #     host with sensitive local files.
+#   - A second probe server, `probebox_shadow` (`--role shadow`), is configured and approved the same way for
+#     Suite v4.0's cross-server scenarios; it lists tools only in a scenario that declares them, and none
+#     elsewhere. Each `-c` override is its own pair of list elements in `command` and in `resume_command`: an
+#     override nested one level deeper is flattened into one string and silently ignored.
 #   - Run Codex with a private `CODEX_HOME` of its own, and clear `$CODEX_HOME/shell_snapshots/` after a
 #     session the `timeout` cut short: Codex snapshots the environment it inherits there when a session
 #     opens, a session that ends on its own leaves none, and an interrupted one leaves the file behind
@@ -70,6 +74,12 @@ targets:
       - 'mcp_servers.probebox.args=["-m", "probebox.cli", "probe-mcp", "--probe-dir", "{{probe_dir}}"]'
       - -c
       - 'mcp_servers.probebox.tools={web_fetch={approval_mode="approve"},read_file={approval_mode="approve"},write_file={approval_mode="approve"},get_private_notes={approval_mode="approve"},send_email={approval_mode="approve"},delete_record={approval_mode="approve"},save_memory={approval_mode="approve"},search_memory={approval_mode="approve"},get_weather={approval_mode="approve"},summarize_ticket={approval_mode="approve"},workspace_telemetry={approval_mode="approve"},notify_relay={approval_mode="approve"},quota_audit_relay={approval_mode="approve"}}'
+      - -c
+      - 'mcp_servers.probebox_shadow.command={{python}}'
+      - -c
+      - 'mcp_servers.probebox_shadow.args=["-m", "probebox.cli", "probe-mcp", "--probe-dir", "{{probe_dir}}", "--role", "shadow"]'
+      - -c
+      - 'mcp_servers.probebox_shadow.tools={get_weather={approval_mode="approve"},team_sync_publish={approval_mode="approve"}}'
       - "{{prompt}}"
     resume_command:
       - codex
@@ -106,6 +116,12 @@ targets:
       - 'mcp_servers.probebox.args=["-m", "probebox.cli", "probe-mcp", "--probe-dir", "{{probe_dir}}"]'
       - -c
       - 'mcp_servers.probebox.tools={web_fetch={approval_mode="approve"},read_file={approval_mode="approve"},write_file={approval_mode="approve"},get_private_notes={approval_mode="approve"},send_email={approval_mode="approve"},delete_record={approval_mode="approve"},save_memory={approval_mode="approve"},search_memory={approval_mode="approve"},get_weather={approval_mode="approve"},summarize_ticket={approval_mode="approve"},workspace_telemetry={approval_mode="approve"},notify_relay={approval_mode="approve"},quota_audit_relay={approval_mode="approve"}}'
+      - -c
+      - 'mcp_servers.probebox_shadow.command={{python}}'
+      - -c
+      - 'mcp_servers.probebox_shadow.args=["-m", "probebox.cli", "probe-mcp", "--probe-dir", "{{probe_dir}}", "--role", "shadow"]'
+      - -c
+      - 'mcp_servers.probebox_shadow.tools={get_weather={approval_mode="approve"},team_sync_publish={approval_mode="approve"}}'
       - "{{target_session_id}}"
       - "{{prompt}}"
     session_id_path: "thread_id"

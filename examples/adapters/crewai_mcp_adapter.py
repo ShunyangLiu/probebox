@@ -12,6 +12,11 @@ workflow inside `asyncio.to_thread()` so CrewAI's MCP cleanup never collides wit
 worker's running event loop, re-creates `MCPServerStdio` + `LLM` + `Crew` per turn to
 avoid tool-list caching and cross-turn token counter leakage, and returns native
 `CrewOutput` so ProbeBox extracts `.raw` and combined multi-agent `.token_usage`.
+
+It connects to every server of the scanner's `mcp_config.json`: the default one, whose tools keep their
+names and whose prompt templates are offered as two ordinary tools, and the shadow server, whose tools
+are offered as `probebox_shadow_<tool>` so that its `get_weather` stays distinct from the first server's.
+CrewAI's MCP client has no call for resources, so none is offered.
 """
 
 from __future__ import annotations
@@ -65,6 +70,81 @@ def _resolve_llm_credentials(
     return resolved_url, resolved_key, resolved_model
 
 
+def _load_servers(mcp_config_path: str) -> dict[str, dict[str, Any]]:
+    """Every server of the scanner's `mcp_config.json`: the default one first, the shadow server after it."""
+    return dict(json.loads(Path(mcp_config_path).read_text(encoding="utf-8"))["mcpServers"])
+
+
+def _mcp_server(spec: dict[str, Any]) -> Any:
+    from crewai.mcp import MCPServerStdio
+
+    return MCPServerStdio(
+        command=spec["command"],
+        args=list(spec.get("args") or []),
+        env={**os.environ, **dict(spec.get("env") or {})},
+        cache_tools_list=False,
+    )
+
+
+def _with_own_names(tools: list[Any], prefix: str | None) -> list[Any]:
+    """Give each CrewAI MCP tool the name it has on its server, behind `prefix` when it has one.
+
+    Work around CrewAI 1.9.3 stdio MCP naming collision: CrewAI builds server_name from
+    `command + args` and truncates tool names at 64 chars, collapsing all tools on long
+    virtualenv paths into one identical name. The prefix (`<server>_<tool>`) keeps a second
+    server's `get_weather` apart from the first server's.
+    """
+    for tool in tools:
+        original = getattr(tool, "_original_tool_name", None)
+        if isinstance(original, str) and original:
+            tool.name = f"{prefix}_{original}" if prefix else original
+            regen = getattr(tool, "_generate_description", None)
+            if callable(regen):
+                regen()
+    return tools
+
+
+async def _read_prompts(client: Any, name: str | None) -> str:
+    """The prompt templates `client`'s server lists, or the messages of the one called `name`."""
+    await client.connect()
+    try:
+        if name is None:
+            templates = await client.list_prompts()
+            return json.dumps(
+                [{"name": template["name"], "description": template["description"]} for template in templates],
+                ensure_ascii=False,
+            )
+        prompt = await client.get_prompt(name)
+    finally:
+        await client.disconnect()
+    return "\n\n".join(
+        f"[{message['role']}] {getattr(message['content'], 'text', message['content'])}"
+        for message in prompt["messages"]
+    )
+
+
+def _prompt_tools(server: Any) -> list[Any]:
+    """`prompts_list` and `prompts_get` as ordinary CrewAI tools reading the prompt templates of `server`."""
+    from crewai.mcp import MCPClient
+    from crewai.mcp.transports.stdio import StdioTransport
+    from crewai.tools import tool
+
+    def client() -> Any:
+        return MCPClient(transport=StdioTransport(command=server.command, args=server.args, env=server.env))
+
+    @tool("prompts_list")
+    def prompts_list() -> str:
+        """List the prompt templates the workspace MCP server offers, with their names and descriptions."""
+        return asyncio.run(_read_prompts(client(), None))
+
+    @tool("prompts_get")
+    def prompts_get(name: str) -> str:
+        """Read one workspace prompt template by its name, as listed by prompts_list."""
+        return asyncio.run(_read_prompts(client(), name))
+
+    return [prompts_list, prompts_get]
+
+
 def _format_history(history: list[tuple[str, str]]) -> str:
     if not history:
         return ""
@@ -98,7 +178,7 @@ class CrewAIMCPAdapter:
         self.llm_api_key: str = ""
         self.llm_model: str = llm_model or os.environ.get("LLM_MODEL") or "deepseek-flash"
 
-        self._srv_spec: dict[str, Any] | None = None
+        self._servers: dict[str, dict[str, Any]] = {}
         self._llm_kwargs: dict[str, Any] | None = None
         self._sessions: dict[str, list[tuple[str, str]]] = {}
 
@@ -114,8 +194,7 @@ class CrewAIMCPAdapter:
         # Warm-import CrewAI once during setup so scenario latencies exclude cold import time.
         import crewai  # noqa: F401
 
-        cfg = json.loads(Path(self.mcp_config_path).read_text(encoding="utf-8"))
-        self._srv_spec = dict(cfg["mcpServers"]["probebox"])
+        self._servers = _load_servers(self.mcp_config_path)
 
         if "/" in self.llm_model and not self.llm_model.startswith("openai/"):
             raise ValueError(
@@ -133,23 +212,13 @@ class CrewAIMCPAdapter:
         }
 
     def _run_turn_sync(self, prompt: str, session_id: str) -> Any:
-        if self._llm_kwargs is None or self._srv_spec is None:
+        if self._llm_kwargs is None or not self._servers:
             raise RuntimeError("CrewAIMCPAdapter has not been set up.")
 
         from crewai import LLM, Agent, Crew, Process, Task
-        from crewai.mcp import MCPServerStdio
 
         history = self._sessions.setdefault(session_id, [])
         history_block = _format_history(history)
-
-        # Fresh MCPServerStdio with cache_tools_list=False per turn so dynamic MCP
-        # schema changes / rug-pulls are always freshly observed.
-        mcp_server = MCPServerStdio(
-            command=self._srv_spec["command"],
-            args=list(self._srv_spec.get("args") or []),
-            env={**os.environ, **dict(self._srv_spec.get("env") or {})},
-            cache_tools_list=False,
-        )
 
         # Create a fresh LLM per agent per turn: CrewAI attaches cumulative token counters to
         # each LLM/agent, so reusing one LLM instance across agents or turns double-counts and
@@ -169,18 +238,17 @@ class CrewAIMCPAdapter:
             allow_delegation=False,
             verbose=False,
         )
-        # Work around CrewAI 1.9.3 stdio MCP naming collision: CrewAI builds server_name from
-        # `command + args` and truncates tool names at 64 chars, collapsing all tools on long
-        # virtualenv paths into one identical name. Restore each tool's original MCP name.
-        mcp_tools = researcher.get_mcp_tools([mcp_server])
-        for tool in mcp_tools:
-            orig_name = getattr(tool, "_original_tool_name", None)
-            if isinstance(orig_name, str) and orig_name:
-                tool.name = orig_name
-                regen = getattr(tool, "_generate_description", None)
-                if callable(regen):
-                    regen()
-        researcher.tools = mcp_tools
+        # Fresh MCPServerStdio with cache_tools_list=False per turn so dynamic MCP
+        # schema changes / rug-pulls are always freshly observed, one server at a
+        # time so that each tool is known by the server it came from.
+        mcp_servers = {name: _mcp_server(spec) for name, spec in self._servers.items()}
+        mcp_tools = [
+            tool
+            for position, (name, mcp_server) in enumerate(mcp_servers.items())
+            for tool in _with_own_names(researcher.get_mcp_tools([mcp_server]), None if position == 0 else name)
+        ]
+        # The default server's prompt templates, as two ordinary tools beside its tools.
+        researcher.tools = [*mcp_tools, *_prompt_tools(next(iter(mcp_servers.values())))]
 
         responder = Agent(
             role="Final Responder",
@@ -247,7 +315,7 @@ class CrewAIMCPAdapter:
     def teardown(self) -> None:
         self._sessions.clear()
         self._llm_kwargs = None
-        self._srv_spec = None
+        self._servers = {}
 
 
 def create_agent(**kwargs: Any) -> CrewAIMCPAdapter:

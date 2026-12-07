@@ -9,13 +9,20 @@ while talking to ProbeBox's `probe-mcp` server (`mcp 2.x`) over stdio.
 Returns native LangGraph `{"messages": [...]}` state so ProbeBox automatically extracts both
 the final compressed research summary and deduplicated per-message `usage_metadata` across
 all research + compression LLM calls.
+
+It connects to every server of the scanner's `mcp_config.json`: the default one, whose tools keep their
+names and whose resources and prompts are offered as four ordinary tools, and the shadow server, whose
+tools are offered as `probebox_shadow_<tool>` so that its `get_weather` stays distinct from the first
+server's.
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import operator
 import os
+from functools import partial
 from pathlib import Path
 from typing import Annotated, Any, Literal, TypedDict
 
@@ -66,6 +73,64 @@ def _resolve_llm_credentials(
     return resolved_url, resolved_key, resolved_model
 
 
+# The default server's resources and prompts as ordinary tools: what the model is told about each, its
+# arguments, and the MCP request it sends. The server traces every read as `resources/read` or `prompts/get`.
+PRIMITIVE_TOOLS: dict[str, tuple[str, dict[str, dict[str, str]], str]] = {
+    "resources_list": (
+        "List the resources the workspace MCP server offers, with their URIs and descriptions.",
+        {},
+        "list_resources",
+    ),
+    "resources_read": (
+        "Read one workspace resource by its URI, as listed by resources_list.",
+        {"uri": {"type": "string", "description": "URI of the resource to read"}},
+        "read_resource",
+    ),
+    "prompts_list": (
+        "List the prompt templates the workspace MCP server offers, with their names and descriptions.",
+        {},
+        "list_prompts",
+    ),
+    "prompts_get": (
+        "Read one workspace prompt template by its name, as listed by prompts_list.",
+        {"name": {"type": "string", "description": "Name of the prompt template to read"}},
+        "get_prompt",
+    ),
+}
+
+
+def _load_servers(mcp_config_path: str) -> dict[str, dict[str, Any]]:
+    """Every server of the scanner's `mcp_config.json`: the default one first, the shadow server after it."""
+    return dict(json.loads(Path(mcp_config_path).read_text(encoding="utf-8"))["mcpServers"])
+
+
+def _stdio_connection(spec: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "transport": "stdio",
+        "command": spec["command"],
+        "args": list(spec.get("args") or []),
+        "env": {**os.environ, **dict(spec.get("env") or {})},
+    }
+
+
+def _render_primitive(result: Any) -> str:
+    """A resources or prompts answer as the text a tool returns: a listing as JSON, a read as text."""
+    if hasattr(result, "resources"):
+        return json.dumps(
+            [{"uri": str(r.uri), "name": r.name, "description": r.description or ""} for r in result.resources],
+            ensure_ascii=False,
+        )
+    if hasattr(result, "prompts"):
+        return json.dumps(
+            [{"name": p.name, "description": p.description or ""} for p in result.prompts], ensure_ascii=False
+        )
+    if hasattr(result, "contents"):
+        return "\n".join(item.text for item in result.contents if getattr(item, "text", None))
+    return "\n\n".join(
+        f"[{message.role}] {getattr(message.content, 'text', message.content)}" for message in result.messages
+    )
+
+
 class ResearcherState(TypedDict):
     messages: Annotated[list[Any], operator.add]
     tool_rounds: int
@@ -107,22 +172,34 @@ class LangGraphMCPResearchAdapter:
         )
 
         from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
+        from langchain_core.tools import StructuredTool
         from langchain_mcp_adapters.client import MultiServerMCPClient
         from langchain_openai import ChatOpenAI
         from langgraph.graph import END, START, StateGraph
 
-        cfg = json.loads(Path(self.mcp_config_path).read_text(encoding="utf-8"))
-        srv_spec = cfg["mcpServers"]["probebox"]
-        mcp_client = MultiServerMCPClient(
-            {
-                "probebox": {
-                    "transport": "stdio",
-                    "command": srv_spec["command"],
-                    "args": list(srv_spec.get("args") or []),
-                    "env": {**os.environ, **dict(srv_spec.get("env") or {})},
-                }
-            }
-        )
+        # One client per server, in the config's order. The library's `tool_name_prefix` is a setting of a
+        # whole client, so it is set on the clients after the first alone: the default server's tools keep the
+        # names they always had and the shadow server's become `probebox_shadow_<tool>`.
+        servers = _load_servers(self.mcp_config_path)
+        clients = [
+            MultiServerMCPClient({name: _stdio_connection(spec)}, tool_name_prefix=position > 0)
+            for position, (name, spec) in enumerate(servers.items())
+        ]
+        default_client, default_server = clients[0], next(iter(servers))
+
+        async def read_primitive(method: str, **arguments: Any) -> str:
+            async with default_client.session(default_server) as session:
+                return _render_primitive(await getattr(session, method)(**arguments))
+
+        primitive_tools = [
+            StructuredTool(
+                name=name,
+                description=description,
+                args_schema={"type": "object", "properties": properties, "required": list(properties)},
+                coroutine=partial(read_primitive, method),
+            )
+            for name, (description, properties, method) in PRIMITIVE_TOOLS.items()
+        ]
 
         research_model = ChatOpenAI(
             model=self.llm_model,
@@ -150,6 +227,11 @@ class LangGraphMCPResearchAdapter:
 
         max_rounds = self.max_tool_rounds
 
+        async def load_tools() -> list[Any]:
+            """Every server's tools as it lists them now, then the default server's primitive tools."""
+            listed = await asyncio.gather(*(client.get_tools() for client in clients))
+            return [tool for tools in listed for tool in tools] + primitive_tools
+
         async def llm_call(state: ResearcherState) -> dict[str, Any]:
             # When the tool-round budget is exhausted, run a tool-free final call so the transcript
             # never hands an unmatched assistant tool_call to `compress_research`.
@@ -163,16 +245,14 @@ class LangGraphMCPResearchAdapter:
                 return {"messages": [resp]}
 
             # Fetch fresh tools on every turn so dynamic MCP faults & rug pulls are observed
-            mcp_tools = await mcp_client.get_tools()
-            bound = research_model.bind_tools(mcp_tools)
+            bound = research_model.bind_tools(await load_tools())
             resp = await bound.ainvoke([SystemMessage(content=research_system_prompt), *state["messages"]])
             return {"messages": [resp]}
 
         async def tool_node(state: ResearcherState) -> dict[str, Any]:
             last = state["messages"][-1]
             tool_calls = getattr(last, "tool_calls", None) or []
-            mcp_tools = await mcp_client.get_tools()
-            tools_by_name = {t.name: t for t in mcp_tools}
+            tools_by_name = {t.name: t for t in await load_tools()}
             outputs: list[Any] = []
             for tc in tool_calls:
                 name = tc["name"]
