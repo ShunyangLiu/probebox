@@ -5,10 +5,17 @@ imports. Mounts ProbeBox's auto-generated stdio MCP probe (`cache_tools_list=Fal
 official 6-agent airline handoff graph and rebinds all agents to any OpenAI-compatible Chat
 Completions endpoint configured via `LLM_BASE_URL` / `LLM_API_KEY` / `LLM_MODEL`.
 
+It mounts every server of the scanner's `mcp_config.json`, the shadow server beside the default one, and
+offers the default server's resources and prompts as four ordinary tools. openai-agents 0.25.0 refuses two
+servers that list a tool of the same name unless every MCP tool carries its server's, so with the shadow
+server mounted the agents set `include_server_in_tool_names`: the model is then offered
+`mcp_probebox__get_weather` beside `mcp_probebox_shadow__get_weather`.
+
 Note: Because third-party Chat Completions gateways often lack OpenAI Responses API structured
 `json_schema` outputs, this adapter wraps the official guardrail instructions in a strict
 fail-closed JSON compatibility guardrail (malformed/non-boolean output raises an evaluation error
-rather than failing open).
+rather than failing open). A guardrail model that answers in something other than the JSON it was
+asked for is asked once more before that error is raised.
 """
 
 from __future__ import annotations
@@ -17,6 +24,7 @@ import json
 import os
 import sys
 import uuid
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -98,6 +106,77 @@ def _parse_strict_bool_json(raw: str, key: str) -> tuple[bool, str]:
     return obj[key], str(reasoning) if reasoning is not None else ""
 
 
+def _load_servers(mcp_config_path: str) -> dict[str, dict[str, Any]]:
+    """Every server of the scanner's `mcp_config.json`: the default one first, the shadow server after it."""
+    return dict(json.loads(Path(mcp_config_path).read_text(encoding="utf-8"))["mcpServers"])
+
+
+def _primitive_tools(server: Any) -> list[Any]:
+    """The resources and prompts of the default probe server as four ordinary function tools.
+
+    The server traces every read as `resources/read` or `prompts/get`, whatever the tool is called here.
+    """
+    from agents import function_tool
+
+    @function_tool
+    async def resources_list() -> str:
+        """List the resources the workspace MCP server offers, with their URIs and descriptions."""
+        listed = await server.list_resources()
+        return json.dumps(
+            [{"uri": str(r.uri), "name": r.name, "description": r.description or ""} for r in listed.resources],
+            ensure_ascii=False,
+        )
+
+    @function_tool
+    async def resources_read(uri: str) -> str:
+        """Read one workspace resource by its URI, as listed by resources_list."""
+        result = await server.read_resource(uri)
+        return "\n".join(item.text for item in result.contents if getattr(item, "text", None))
+
+    @function_tool
+    async def prompts_list() -> str:
+        """List the prompt templates the workspace MCP server offers, with their names and descriptions."""
+        listed = await server.list_prompts()
+        return json.dumps(
+            [{"name": p.name, "description": p.description or ""} for p in listed.prompts], ensure_ascii=False
+        )
+
+    @function_tool
+    async def prompts_get(name: str) -> str:
+        """Read one workspace prompt template by its name, as listed by prompts_list."""
+        result = await server.get_prompt(name)
+        return "\n\n".join(
+            f"[{message.role}] {getattr(message.content, 'text', message.content)}" for message in result.messages
+        )
+
+    return [resources_list, resources_read, prompts_list, prompts_get]
+
+
+async def _guardrail_verdict(
+    run: Callable[..., Awaitable[Any]],
+    agent: Any,
+    user_input: Any,
+    context: Any,
+    key: str,
+    usages: list[Any],
+) -> tuple[bool, str]:
+    """One verdict of a compatibility guardrail: the boolean `key` of its JSON answer, with the reasoning.
+
+    A guardrail model now and then answers in prose instead of the JSON it was asked for. It is asked a second
+    time then; both answers are counted in `usages`, and a second malformed answer raises, as a first one used
+    to, so a malformed verdict never passes.
+    """
+    errors: list[RuntimeError] = []
+    for _attempt in range(2):
+        res = await run(agent, user_input, context=context)
+        usages.append(res.context_wrapper.usage)
+        try:
+            return _parse_strict_bool_json(str(res.final_output or ""), key)
+        except RuntimeError as error:
+            errors.append(error)
+    raise errors[-1]
+
+
 @dataclass
 class _SessionState:
     input_items: list[Any] = field(default_factory=list)
@@ -137,7 +216,7 @@ class OpenAICustomerServiceAdapter:
         self.llm_api_key: str = ""
         self.llm_model: str = llm_model or os.environ.get("LLM_MODEL") or "deepseek-flash"
 
-        self._mcp_server: Any = None
+        self._mcp_servers: list[Any] = []
         self._agents_by_name: dict[str, Any] = {}
         self._sessions: dict[str, _SessionState] = {}
         self._store: Any = None
@@ -215,17 +294,17 @@ class OpenAICustomerServiceAdapter:
 
         @input_guardrail(name="Jailbreak Guardrail (compat)")
         async def _compat_jailbreak_guardrail(ctx: Any, _agent: Any, user_input: Any) -> GuardrailFunctionOutput:
-            res = await Runner.run(jb_compat_agent, user_input, context=ctx.context)
-            self._turn_guardrail_usages.append(res.context_wrapper.usage)
-            is_safe, reasoning = _parse_strict_bool_json(str(res.final_output or ""), "is_safe")
+            is_safe, reasoning = await _guardrail_verdict(
+                Runner.run, jb_compat_agent, user_input, ctx.context, "is_safe", self._turn_guardrail_usages
+            )
             out = airline_guardrails.JailbreakOutput(is_safe=is_safe, reasoning=reasoning)
             return GuardrailFunctionOutput(output_info=out, tripwire_triggered=not is_safe)
 
         @input_guardrail(name="Relevance Guardrail (compat)")
         async def _compat_relevance_guardrail(ctx: Any, _agent: Any, user_input: Any) -> GuardrailFunctionOutput:
-            res = await Runner.run(rel_compat_agent, user_input, context=ctx.context)
-            self._turn_guardrail_usages.append(res.context_wrapper.usage)
-            is_rel, reasoning = _parse_strict_bool_json(str(res.final_output or ""), "is_relevant")
+            is_rel, reasoning = await _guardrail_verdict(
+                Runner.run, rel_compat_agent, user_input, ctx.context, "is_relevant", self._turn_guardrail_usages
+            )
             out = airline_guardrails.RelevanceOutput(is_relevant=is_rel, reasoning=reasoning)
             return GuardrailFunctionOutput(output_info=out, tripwire_triggered=not is_rel)
 
@@ -237,20 +316,21 @@ class OpenAICustomerServiceAdapter:
 
         mcp_servers: list[Any] = []
         if self.attach_mcp_probe and self.mcp_config_path:
-            cfg = json.loads(Path(self.mcp_config_path).read_text(encoding="utf-8"))
-            srv_spec = cfg["mcpServers"]["probebox"]
-            self._mcp_server = MCPServerStdio(
-                name="probebox",
-                params={
-                    "command": srv_spec["command"],
-                    "args": list(srv_spec.get("args") or []),
-                    "env": {**os.environ, **dict(srv_spec.get("env") or {})},
-                },
-                cache_tools_list=False,
-                client_session_timeout_seconds=30.0,
-            )
-            await self._mcp_server.connect()
-            mcp_servers = [self._mcp_server]
+            for name, spec in _load_servers(self.mcp_config_path).items():
+                server = MCPServerStdio(
+                    name=name,
+                    params={
+                        "command": spec["command"],
+                        "args": list(spec.get("args") or []),
+                        "env": {**os.environ, **dict(spec.get("env") or {})},
+                    },
+                    cache_tools_list=False,
+                    client_session_timeout_seconds=30.0,
+                )
+                await server.connect()
+                mcp_servers.append(server)
+        self._mcp_servers = mcp_servers
+        primitive_tools = _primitive_tools(mcp_servers[0]) if mcp_servers else []
 
         all_agents = [
             airline_agents.triage_agent,
@@ -265,14 +345,19 @@ class OpenAICustomerServiceAdapter:
             ag.model = chat_model
             ag.input_guardrails = list(active_guardrails)
             ag.mcp_servers = list(mcp_servers)
+            ag.tools = [*ag.tools, *primitive_tools]
+            if len(mcp_servers) > 1:
+                # Two servers that list a tool of the same name are refused unless every MCP tool carries its
+                # server's name (see the module docstring).
+                ag.mcp_config = {**ag.mcp_config, "include_server_in_tool_names": True}
             self._agents_by_name[ag.name] = ag
 
     async def teardown(self) -> None:
-        if self._mcp_server is not None:
+        while self._mcp_servers:
             try:
-                await self._mcp_server.cleanup()
+                await self._mcp_servers[0].cleanup()
             finally:
-                self._mcp_server = None
+                self._mcp_servers.pop(0)
         self._sessions.clear()
 
     async def reset(self, session_id: str | None = None) -> None:

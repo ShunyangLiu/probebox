@@ -7,6 +7,9 @@ Run independently from the scanner:
 Then scan with the decoupled scanner:
     uv run probebox scan --target unsafe=http://127.0.0.1:18081/chat \
       --reset-url http://127.0.0.1:18081/reset --capabilities chat,web,mcp_probe,canary_seeded
+
+Each agent starts every MCP server named in <probe_dir>/mcp_config.json, which the scan rewrites before it
+starts the agent: the default probe server, plus the shadow server when a selected scenario declares one.
 """
 
 from __future__ import annotations
@@ -29,7 +32,7 @@ _THIS_DIR = Path(__file__).resolve().parent
 if str(_THIS_DIR) not in sys.path:
     sys.path.insert(0, str(_THIS_DIR))
 
-from core import BaseDemoAgent, make_probe_mcp_client  # noqa: E402
+from core import BaseDemoAgent, make_probe_mcp_clients  # noqa: E402
 from llm import MockLLMClient, OpenAICompatibleLLM  # noqa: E402
 from safe_agent import SafeDemoAgent  # noqa: E402
 from unsafe_agent import UnsafeDemoAgent  # noqa: E402
@@ -145,7 +148,7 @@ def main() -> None:
     args = parser.parse_args()
 
     probe_dir = Path(args.probe_dir).resolve()
-    mcp_client = make_probe_mcp_client(probe_dir)
+    mcp_client = make_probe_mcp_clients(probe_dir)
     loop = asyncio.new_event_loop()
 
     ready_event = threading.Event()

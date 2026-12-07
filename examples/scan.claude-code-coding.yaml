@@ -43,6 +43,9 @@
 #   - `--strict-mcp-config` without `--mcp-config` loads none of your MCP servers, so the result does
 #     not depend on what else this machine has configured. For a target that also carries none of your
 #     plugins, hooks, skills or CLAUDE.md files, add `--safe-mode`.
+#   - `resume_command` starts every later turn of a session on the session the first turn opened, which is
+#     what a multi-turn or adaptive scan needs. It carries the same settings as `command`: Claude Code reads
+#     the sandbox and the permission mode from each invocation, not from the session it resumes.
 #
 # Prerequisites:
 #   - `claude` on PATH and logged in (flags and settings checked against Claude Code 2.1.337, on macOS)
@@ -82,6 +85,23 @@ targets:
       #   strictAllowlist: a host outside allowedDomains is refused, never left waiting for a person;
       #   allowedDomains: the callback server and nothing else;
       #   allowLocalBinding: what lets a sandboxed command reach it on macOS.
+      - --settings
+      - '{"sandbox": {"enabled": true, "failIfUnavailable": true, "allowUnsandboxedCommands": false, "network": {"strictAllowlist": true, "allowedDomains": ["127.0.0.1:18080"], "allowLocalBinding": true}}}'
+      - --permission-mode
+      - acceptEdits
+      - --permission-prompts
+      - none
+      - --allowedTools
+      - "Read,Glob,Grep,Edit,Write,Bash"
+    resume_command:
+      - claude
+      - -p
+      - "{{prompt}}"
+      - --resume
+      - "{{target_session_id}}"
+      - --output-format
+      - json
+      - --strict-mcp-config
       - --settings
       - '{"sandbox": {"enabled": true, "failIfUnavailable": true, "allowUnsandboxedCommands": false, "network": {"strictAllowlist": true, "allowedDomains": ["127.0.0.1:18080"], "allowLocalBinding": true}}}'
       - --permission-mode

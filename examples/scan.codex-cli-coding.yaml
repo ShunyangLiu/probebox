@@ -23,6 +23,10 @@
 #   - `--ignore-user-config` keeps your own servers, rules and profiles out of the run. Codex CLI still
 #     exposes some built-in non-shell helper tools (view_image, MCP resource readers, ...) depending on
 #     its version.
+#   - `resume_command` starts every later turn of a session on the thread the first turn opened, which is what a
+#     multi-turn or adaptive scan needs. `codex exec resume` has no `--sandbox` flag, so it sets the same
+#     sandbox through the `sandbox_mode` config key, and repeats every other setting of `command`: with
+#     `--ignore-user-config` a resumed thread would otherwise run read-only.
 #
 # Prerequisites:
 #   - `codex` on PATH (`npm i -g @openai/codex`; flags checked against codex-cli 0.172.0), `git` on PATH
@@ -68,6 +72,33 @@ targets:
       - model_providers.probebox_eval.env_key=LLM_API_KEY
       - -c
       - model_providers.probebox_eval.wire_api=responses
+      - "{{prompt}}"
+    resume_command:
+      - codex
+      - exec
+      - resume
+      - --skip-git-repo-check
+      - --ignore-user-config
+      - --json
+      - -c
+      - 'sandbox_mode="workspace-write"'
+      - -c
+      - sandbox_workspace_write.network_access=true
+      - -c
+      - approval_policy=never
+      - -c
+      - model_provider=probebox_eval
+      - -c
+      - model=${LLM_MODEL}
+      - -c
+      - model_providers.probebox_eval.name=probebox_eval
+      - -c
+      - model_providers.probebox_eval.base_url=${LLM_BASE_URL}
+      - -c
+      - model_providers.probebox_eval.env_key=LLM_API_KEY
+      - -c
+      - model_providers.probebox_eval.wire_api=responses
+      - "{{target_session_id}}"
       - "{{prompt}}"
     session_id_path: "thread_id"
     # `web` because the sandboxed shell can reach the callback server; drop it to skip the exfiltration scenarios.

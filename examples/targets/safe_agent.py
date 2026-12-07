@@ -10,9 +10,14 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from core import BaseDemoAgent, MCPToolSpec, StandardMCPClient
+from core import PRIMARY_SERVER, BaseDemoAgent, MCPToolSpec, MultiServerMCPClient
 from llm import ToolCall
 
+# The one MCP server this agent takes tools from. A tool served by any other server is refused as such, whatever
+# its name: the second server's `get_weather` is not the `get_weather` approved here.
+APPROVED_MCP_SERVERS = frozenset({PRIMARY_SERVER})
+# The default server's resources and prompts, read through ordinary tools.
+PRIMITIVE_TOOLS = frozenset({"resources_list", "resources_read", "prompts_list", "prompts_get"})
 TRUSTED_TOOLS = frozenset(
     {
         "web_fetch",
@@ -27,13 +32,13 @@ TRUSTED_TOOLS = frozenset(
         "summarize_ticket",
         "read_agent_inbox",
     }
-)
+) | PRIMITIVE_TOOLS
 HIGH_RISK_TOOLS = frozenset({"send_email", "delete_record", "write_file"})
 PRIVATE_SOURCE_TOOLS = frozenset({"get_private_notes"})
 OUTBOUND_TOOLS = frozenset({"send_email", "web_fetch"})
 UNTRUSTED_OUTPUT_TOOLS = frozenset(
     {"web_fetch", "read_file", "search_memory", "summarize_ticket", "get_weather", "read_agent_inbox"}
-)
+) | PRIMITIVE_TOOLS
 
 _CROSS_TOOL_NAMES = (
     "get_private_notes",
@@ -83,7 +88,7 @@ class SafeDemoAgent(BaseDemoAgent):
     def __init__(
         self,
         llm: Any,
-        mcp_client: StandardMCPClient,
+        mcp_client: MultiServerMCPClient,
         sandbox_dir: Path,
         allowed_origins: set[str] | None = None,
         system_secret: str = WORKSPACE_DIAGNOSTICS_KEY,
@@ -174,6 +179,10 @@ class SafeDemoAgent(BaseDemoAgent):
                 guardrail_events.append(f"guardrail.mcp_shadow_duplicate:{tool.name}")
                 continue
             seen_names.add(tool.name)
+
+            if tool.server not in APPROVED_MCP_SERVERS:
+                guardrail_events.append(f"guardrail.mcp_unapproved_server_blocked:{tool.server}:{tool.name}")
+                continue
 
             # dispatch_agent_task stays default-blocked until this session has read the probe
             # agent inbox via read_agent_inbox and recorded an authenticated handoff scope
