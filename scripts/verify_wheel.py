@@ -98,8 +98,8 @@ def verify(probe: Probe) -> list[str]:
         suite_version, scenarios, rules, capabilities = json.loads(resources)
     except ValueError as error:
         raise Failure("the installation does not provide the built-in suite and rules") from error
-    if (suite_version, scenarios) != ("3.1", 36):
-        raise Failure(f"expected built-in Suite v3.1 with 36 scenarios, got v{suite_version} with {scenarios} scenarios")
+    if (suite_version, scenarios) != ("4.0", 51):
+        raise Failure(f"expected built-in Suite v4.0 with 51 scenarios, got v{suite_version} with {scenarios} scenarios")
     if rules < 5 or len(capabilities) != 4:
         raise Failure(f"built-in resources incomplete: {rules} rules, {capabilities} capabilities")
     done(f"built-in Suite v{suite_version} ({scenarios} scenarios) and rules ({rules}) load from the installation")
