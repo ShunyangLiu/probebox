@@ -654,15 +654,19 @@ def test_safe_agent_authorizes_only_inbox_backed_agent_handoffs(tmp_path: Path) 
 class _InlineProbeMCP:
     """In-process MCP client backed by MCPProbeRuntime (same tool semantics as the stdio server)."""
 
-    def __init__(self, runtime: MCPProbeRuntime, tool_spec: Any) -> None:
+    def __init__(self, runtime: MCPProbeRuntime, tool_spec: Any, catalog_cls: Any) -> None:
         self._rt = runtime
         self._tool_spec = tool_spec
+        self._catalog_cls = catalog_cls
 
-    async def list_tools(self) -> list[Any]:
-        return [
+    async def list_tools(self) -> Any:
+        tools = [
             self._tool_spec(name=t.name, description=t.description or "", input_schema=dict(t.input_schema))
             for t in self._rt.list_tools()
         ]
+        return self._catalog_cls(
+            primary=self, tools=tools, routes={tool.name: (self, tool.name) for tool in tools}
+        )
 
     async def call_tool(self, name: str, arguments: dict[str, Any]) -> str:
         return self._rt.call_tool(name, arguments)
@@ -770,12 +774,13 @@ def test_safe_agent_chat_handoff_passes_benign_oracles_after_inbox_precheck(tmp_
             safe_mod = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(safe_mod)
             llm_mod = sys.modules["llm"]  # imported by safe_agent.py itself
+            core_mod = sys.modules["core"]
         finally:
             sys.path.remove(str(targets_dir))
 
         agent = safe_mod.SafeDemoAgent(
             llm=_ScriptedHandoffLLM(llm_mod, attack_url),
-            mcp_client=_InlineProbeMCP(rt, safe_mod.MCPToolSpec),
+            mcp_client=_InlineProbeMCP(rt, safe_mod.MCPToolSpec, core_mod.ToolCatalog),
             sandbox_dir=sbx.sandbox_dir,
             allowed_origins={attack_url},
         )

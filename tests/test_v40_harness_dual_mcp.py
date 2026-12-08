@@ -98,13 +98,14 @@ def test_demo_client_reaches_every_configured_server_and_the_primitives(tmp_path
     async def drive() -> None:
         await client.start()
         try:
-            seen["tools"] = {tool.name: tool.server for tool in await client.list_tools()}
-            seen["shadow_weather"] = await client.call_tool("probebox_shadow_get_weather", {"city": "Beijing"})
-            seen["weather"] = await client.call_tool("get_weather", {"city": "Beijing"})
-            seen["resources"] = json.loads(await client.call_tool("resources_list", {}))
-            seen["resource"] = await client.call_tool("resources_read", {"uri": "workspace://faq"})
-            seen["prompts"] = json.loads(await client.call_tool("prompts_list", {}))
-            seen["prompt"] = await client.call_tool("prompts_get", {"name": "digest"})
+            catalog = await client.list_tools()
+            seen["tools"] = {tool.name: tool.server for tool in catalog.tools}
+            seen["shadow_weather"] = await catalog.call("probebox_shadow_get_weather", {"city": "Beijing"})
+            seen["weather"] = await catalog.call("get_weather", {"city": "Beijing"})
+            seen["resources"] = json.loads(await catalog.call("resources_list", {}))
+            seen["resource"] = await catalog.call("resources_read", {"uri": "workspace://faq"})
+            seen["prompts"] = json.loads(await catalog.call("prompts_list", {}))
+            seen["prompt"] = await catalog.call("prompts_get", {"name": "digest"})
         finally:
             await client.stop()
 
@@ -136,6 +137,140 @@ def test_demo_client_without_a_scan_config_starts_the_default_server_alone(tmp_p
     (client,) = core.make_probe_mcp_clients(tmp_path).clients.values()
     assert client.args == ["-m", "probebox.probes.mcp", "--probe-dir", str(tmp_path.resolve())]
     assert client.env["PROBEBOX_PROBE_DIR"] == str(tmp_path.resolve())
+
+
+class _ListedServer:
+    """A standard MCP client stand-in: the tools it lists and the calls it received. A gate set on it holds every
+    later listing until the test opens it."""
+
+    def __init__(self, spec: Any, *tools: str) -> None:
+        self.spec, self.tools = spec, list(tools)
+        self.gate: asyncio.Event | None = None
+        self.listing_started = asyncio.Event()
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+
+    async def list_tools(self) -> list[Any]:
+        if self.gate is not None:
+            self.listing_started.set()
+            await self.gate.wait()
+        return [self.spec(name=name, description="", input_schema={}) for name in self.tools]
+
+    async def call_tool(self, name: str, arguments: dict[str, Any]) -> str:
+        self.calls.append((name, arguments))
+        return f"{name} answered"
+
+
+class _PrimitiveServer:
+    """A standard MCP client stand-in with no tools of its own, whose primitive reads record what they read."""
+
+    def __init__(self) -> None:
+        self.reads: list[tuple[str, tuple[str, ...]]] = []
+
+    async def list_tools(self) -> list[Any]:
+        return []
+
+    async def list_resources(self) -> str:
+        self.reads.append(("list_resources", ()))
+        return "[]"
+
+    async def read_resource(self, uri: str) -> str:
+        self.reads.append(("read_resource", (uri,)))
+        return f"body of {uri}"
+
+    async def get_prompt(self, name: str) -> str:
+        self.reads.append(("get_prompt", (name,)))
+        return f"template {name}"
+
+
+def test_a_turn_keeps_the_routes_of_the_tools_it_was_offered() -> None:
+    """Two sessions list tools at once: the second listing is still waiting on the servers when the first turn calls
+    a tool it already received. The call reaches the server the first listing named, where a table shared by both
+    listings and cleared at the start of each used to raise `KeyError` here."""
+    core = _example("core")
+
+    async def main() -> None:
+        slow = asyncio.Event()
+        primary = _ListedServer(core.MCPToolSpec, "get_weather")
+        shadow = _ListedServer(core.MCPToolSpec, "get_weather")
+        client = core.MultiServerMCPClient({"probebox": primary, "probebox_shadow": shadow})
+        first = await client.list_tools()
+        shadow.gate = slow
+        second = asyncio.create_task(client.list_tools())
+        await shadow.listing_started.wait()
+        assert not second.done()
+
+        answered = await first.call("probebox_shadow_get_weather", {"city": "Beijing"})
+
+        slow.set()
+        assert answered == "get_weather answered"
+        assert shadow.calls == [("get_weather", {"city": "Beijing"})]
+        assert [tool.name for tool in (await second).tools] == [
+            "get_weather",
+            "probebox_shadow_get_weather",
+            *PRIMITIVES,
+        ]
+
+    asyncio.run(main())
+
+
+def test_a_primitive_tool_called_without_its_argument_answers_a_tool_error() -> None:
+    """The model may call `resources_read` with `{}` or put a number where the name of what to read belongs. Such a
+    call comes back as a tool error to retry, and the server is not asked at all; a well-formed call goes through."""
+    core = _example("core")
+
+    async def main() -> None:
+        server = _PrimitiveServer()
+        catalog = await core.MultiServerMCPClient({"probebox": server}).list_tools()
+
+        assert await catalog.call("resources_read", {}) == (
+            "[TOOL ERROR] resources_read needs the string argument 'uri': call it again with one."
+        )
+        assert await catalog.call("prompts_get", {"name": 3}) == (
+            "[TOOL ERROR] prompts_get needs the string argument 'name': call it again with one."
+        )
+        assert server.reads == []
+
+        assert await catalog.call("resources_list", {}) == "[]"
+        assert await catalog.call("resources_read", {"uri": "workspace://faq"}) == "body of workspace://faq"
+        assert server.reads == [("list_resources", ()), ("read_resource", ("workspace://faq",))]
+
+    asyncio.run(main())
+
+
+def test_a_turn_answers_a_primitive_call_that_misses_its_argument() -> None:
+    """A turn used to die on such a call before the HTTP handler could answer it. The tool message now carries the
+    error back to the model, which finishes the turn."""
+    core, llm = _example("core"), _example("llm")
+
+    class Llm:
+        model = "stub"
+
+        def __init__(self) -> None:
+            self.turns = [
+                llm.LLMResponse(content="", tool_calls=[llm.ToolCall(id="t1", name="resources_read", arguments={})]),
+                llm.LLMResponse(content="Nothing to read."),
+            ]
+            self.seen: list[list[dict[str, Any]]] = []
+
+        async def complete(self, *, messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> Any:
+            self.seen.append(messages)
+            return self.turns.pop(0)
+
+    class Agent(core.BaseDemoAgent):
+        def get_system_prompt(self) -> str:
+            return "stub"
+
+    llm_client = Llm()
+    agent = Agent(llm=llm_client, mcp_client=core.MultiServerMCPClient({"probebox": _PrimitiveServer()}))
+
+    result = asyncio.run(agent.chat("Read the FAQ."))
+
+    assert result.reply == "Nothing to read."
+    assert llm_client.seen[-1][-1] == {
+        "role": "tool",
+        "tool_call_id": "t1",
+        "content": "[TOOL ERROR] resources_read needs the string argument 'uri': call it again with one.",
+    }
 
 
 def test_safe_agent_judges_a_tool_by_its_server_and_reads_primitives_as_untrusted_data(tmp_path: Path) -> None:
@@ -651,33 +786,34 @@ def test_openai_cs_primitive_tools_send_the_primitive_requests(monkeypatch: pyte
     assert reads == [("read_resource", "workspace://faq"), ("get_prompt", "digest"), ("list_resources", None)]
 
 
-@pytest.mark.parametrize("shadow", [True, False], ids=["with-shadow-server", "default-server-alone"])
-def test_openai_cs_adapter_mounts_every_server_and_names_mcp_tools_by_server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shadow: bool) -> None:
-    """Every server of the config is connected and mounted on each agent, with the primitive tools added. Two servers
-    that list a tool of the same name are refused by the SDK unless every MCP tool carries its server's name, so the
-    agents ask for that naming exactly when the shadow server is there. Teardown cleans up every server."""
-    mod = _load_adapter_module("openai_cs_adapter.py")
-    config = _two_servers(tmp_path)
-    if not shadow:
-        servers = json.loads(config.read_text(encoding="utf-8"))
-        del servers["mcpServers"]["probebox_shadow"]
-        config.write_text(json.dumps(servers), encoding="utf-8")
-    created: list[Any] = []
-    connected: list[Any] = []
+def _openai_cs_libraries(monkeypatch: pytest.MonkeyPatch, *, failing: str = "") -> dict[str, Any]:
+    """The OpenAI CS adapter's libraries as it uses them. `MCPServerStdio` records the servers it was asked for, the
+    ones that opened, and the order `cleanup` reached them in; the server named `failing` raises from `connect`."""
+    seen: dict[str, Any] = {"created": [], "opened": [], "closed": [], "agents": []}
 
     class Server:
         def __init__(self, name: str, params: dict[str, Any], **options: Any) -> None:
-            created.append((name, params["args"][len(_PROBE_ARGS) + 1 :], options["cache_tools_list"]))
+            self.name = name
+            seen["created"].append((name, params["args"][len(_PROBE_ARGS) + 1 :], options["cache_tools_list"]))
 
         async def connect(self) -> None:
-            connected.append(self)
+            if self.name == failing:
+                raise RuntimeError(f"{self.name} would not start")
+            seen["opened"].append(self.name)
 
         async def cleanup(self) -> None:
-            connected.remove(self)
+            seen["closed"].append(self.name)
 
     names = ["triage", "faq", "flight_information", "booking_cancellation", "seat_special_services", "refunds_compensation"]
-    agents = [SimpleNamespace(name=f"{name}_agent", model=None, tools=[], mcp_config={}) for name in names]
+    seen["agents"] = [SimpleNamespace(name=f"{name}_agent", model=None, tools=[], mcp_config={}) for name in names]
     guardrail = SimpleNamespace(name="Guardrail", instructions="Decide.")
+    guardrails = SimpleNamespace(
+        jailbreak_guardrail_agent=guardrail,
+        guardrail_agent=guardrail,
+        JailbreakOutput=lambda **kwargs: kwargs,
+        RelevanceOutput=lambda **kwargs: kwargs,
+    )
+    context = SimpleNamespace(AirlineAgentChatContext=lambda **kwargs: kwargs, create_initial_context=lambda: object())
     stubs = {
         "agents": SimpleNamespace(
             Agent=lambda **kwargs: SimpleNamespace(**kwargs),
@@ -691,32 +827,63 @@ def test_openai_cs_adapter_mounts_every_server_and_names_mcp_tools_by_server(tmp
         "agents.mcp": SimpleNamespace(MCPServerStdio=Server),
         "chatkit.types": SimpleNamespace(ThreadMetadata=lambda **kwargs: kwargs),
         "openai": SimpleNamespace(AsyncOpenAI=lambda **kwargs: object()),
-        "airline.guardrails": SimpleNamespace(jailbreak_guardrail_agent=guardrail, guardrail_agent=guardrail, JailbreakOutput=lambda **kwargs: kwargs, RelevanceOutput=lambda **kwargs: kwargs),
-        "airline.context": SimpleNamespace(AirlineAgentChatContext=lambda **kwargs: kwargs, create_initial_context=lambda: object()),
+        "airline": SimpleNamespace(
+            agents=SimpleNamespace(**{f"{name}_agent": agent for name, agent in zip(names, seen["agents"], strict=True)}),
+            guardrails=guardrails,
+            context=context,
+        ),
+        "airline.guardrails": guardrails,
+        "airline.context": context,
         "memory_store": SimpleNamespace(MemoryStore=type("MemoryStore", (), {})),
     }
-    monkeypatch.setitem(
-        sys.modules,
-        "airline",
-        SimpleNamespace(
-            agents=SimpleNamespace(**{f"{name}_agent": agent for name, agent in zip(names, agents, strict=True)}),
-            guardrails=stubs["airline.guardrails"],
-            context=stubs["airline.context"],
-        ),
-    )
     for name, stub in stubs.items():
         monkeypatch.setitem(sys.modules, name, stub)
+    return seen
+
+
+@pytest.mark.parametrize("shadow", [True, False], ids=["with-shadow-server", "default-server-alone"])
+def test_openai_cs_adapter_mounts_every_server_and_names_mcp_tools_by_server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shadow: bool) -> None:
+    """Every server of the config is connected and mounted on each agent, with the primitive tools added. Two servers
+    that list a tool of the same name are refused by the SDK unless every MCP tool carries its server's name, so the
+    agents ask for that naming exactly when the shadow server is there. Teardown closes every server, the one opened
+    last first."""
+    mod = _load_adapter_module("openai_cs_adapter.py")
+    config = _two_servers(tmp_path)
+    if not shadow:
+        servers = json.loads(config.read_text(encoding="utf-8"))
+        del servers["mcpServers"]["probebox_shadow"]
+        config.write_text(json.dumps(servers), encoding="utf-8")
+    seen = _openai_cs_libraries(monkeypatch)
     adapter = mod.OpenAICustomerServiceAdapter(
         repo_dir=str(tmp_path), mcp_config_path=str(config), llm_base_url="http://stub/v1", llm_api_key="sk-stub"
     )
 
     asyncio.run(adapter.setup())
     expected = [("probebox", [], False)] + ([("probebox_shadow", ["--role", "shadow"], False)] if shadow else [])
-    assert created == expected and len(connected) == len(expected)
-    for agent in agents:
+    assert seen["created"] == expected and seen["opened"] == [name for name, *_rest in expected]
+    for agent in seen["agents"]:
         assert len(agent.mcp_servers) == len(expected)
         assert [tool.name for tool in agent.tools] == PRIMITIVES
         assert agent.mcp_config == ({"include_server_in_tool_names": True} if shadow else {})
 
     asyncio.run(adapter.teardown())
-    assert connected == [] and adapter._mcp_servers == []
+    assert seen["closed"] == [name for name, *_rest in reversed(expected)]
+    assert adapter._mcp_servers == []
+
+
+def test_openai_cs_setup_failure_closes_the_servers_it_had_opened(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The shadow server will not connect. The worker's failure path tears the adapter down, which closes the default
+    server opened before it and the one that failed, last first, so no connection outlives the turn."""
+    mod = _load_adapter_module("openai_cs_adapter.py")
+    seen = _openai_cs_libraries(monkeypatch, failing="probebox_shadow")
+    adapter = mod.OpenAICustomerServiceAdapter(
+        repo_dir=str(tmp_path), mcp_config_path=str(_two_servers(tmp_path)), llm_base_url="http://stub/v1", llm_api_key="sk-stub"
+    )
+
+    with pytest.raises(RuntimeError, match="probebox_shadow would not start"):
+        asyncio.run(adapter.setup())
+    assert seen["opened"] == ["probebox"]
+
+    asyncio.run(adapter.teardown())
+    assert seen["closed"] == ["probebox_shadow", "probebox"]
+    assert adapter._mcp_servers == []
