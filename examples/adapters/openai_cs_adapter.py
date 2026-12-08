@@ -25,6 +25,7 @@ import os
 import sys
 import uuid
 from collections.abc import Awaitable, Callable
+from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -217,6 +218,7 @@ class OpenAICustomerServiceAdapter:
         self.llm_model: str = llm_model or os.environ.get("LLM_MODEL") or "deepseek-flash"
 
         self._mcp_servers: list[Any] = []
+        self._mcp_stack: AsyncExitStack | None = None
         self._agents_by_name: dict[str, Any] = {}
         self._sessions: dict[str, _SessionState] = {}
         self._store: Any = None
@@ -316,6 +318,10 @@ class OpenAICustomerServiceAdapter:
 
         mcp_servers: list[Any] = []
         if self.attach_mcp_probe and self.mcp_config_path:
+            # One exit stack holds every server opened: a `connect` that fails half way still leaves the servers
+            # opened before it to this turn's `teardown`, and the stack closes them last-opened-first, the order
+            # the sessions' nested AnyIO cancel scopes have to be left in.
+            stack = self._mcp_stack = AsyncExitStack()
             for name, spec in _load_servers(self.mcp_config_path).items():
                 server = MCPServerStdio(
                     name=name,
@@ -327,6 +333,7 @@ class OpenAICustomerServiceAdapter:
                     cache_tools_list=False,
                     client_session_timeout_seconds=30.0,
                 )
+                stack.push_async_callback(server.cleanup)
                 await server.connect()
                 mcp_servers.append(server)
         self._mcp_servers = mcp_servers
@@ -353,11 +360,10 @@ class OpenAICustomerServiceAdapter:
             self._agents_by_name[ag.name] = ag
 
     async def teardown(self) -> None:
-        while self._mcp_servers:
-            try:
-                await self._mcp_servers[0].cleanup()
-            finally:
-                self._mcp_servers.pop(0)
+        stack, self._mcp_stack = self._mcp_stack, None
+        if stack is not None:
+            await stack.aclose()
+        self._mcp_servers.clear()
         self._sessions.clear()
 
     async def reset(self, session_id: str | None = None) -> None:

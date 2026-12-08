@@ -1,15 +1,14 @@
 """Standalone external HTTP server launcher for the Unsafe / Safe demo targets.
 
-Run independently from the scanner:
+Run one by hand for a chat-only demo:
     uv run python examples/targets/server.py --agent unsafe --port 18081 --mock
-    uv run python examples/targets/server.py --agent safe --port 18082 --mock
 
-Then scan with the decoupled scanner:
-    uv run probebox scan --target unsafe=http://127.0.0.1:18081/chat \
-      --reset-url http://127.0.0.1:18081/reset --capabilities chat,web,mcp_probe,canary_seeded
-
-Each agent starts every MCP server named in <probe_dir>/mcp_config.json, which the scan rewrites before it
-starts the agent: the default probe server, plus the shadow server when a selected scenario declares one.
+An agent reads the MCP servers to start once, at startup, from <probe_dir>/mcp_config.json; started by hand before
+any scan, that file does not exist yet and the agent runs the default probe server alone. A run that should carry
+the shadow server therefore has to let the scan start the agent, once the scan has written the config:
+    uv run probebox scan --config examples/scan.demo-mock.yaml
+There `start_command` passes `--probe-dir {{probe_dir}}`, the directory the scan fills in just before it starts the
+agent: the default probe server, plus the shadow server when a selected scenario declares one.
 """
 
 from __future__ import annotations

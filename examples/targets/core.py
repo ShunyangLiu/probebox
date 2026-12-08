@@ -201,8 +201,41 @@ def _content_text(content: Any) -> str:
     return text if text is not None else str(content)
 
 
+@dataclass
+class ToolCatalog:
+    """One listing of every server's tools, and the route that answers each of them.
+
+    A turn keeps the catalog it was offered. A listing made for another session, while this one's tool call is under
+    way, cannot take the route of a tool already handed to the model away from it.
+    """
+
+    primary: StandardMCPClient
+    tools: list[MCPToolSpec]
+    routes: dict[str, tuple[StandardMCPClient, str]]
+
+    async def call(self, name: str, arguments: dict[str, Any]) -> str:
+        """Answer a tool call with the server this listing routed it to."""
+        if name in PRIMITIVE_TOOLS:
+            return await self._call_primitive(name, arguments)
+        client, tool_name = self.routes[name]
+        return await client.call_tool(tool_name, arguments)
+
+    async def _call_primitive(self, name: str, arguments: dict[str, Any]) -> str:
+        """A primitive tool call, answered by the default server.
+
+        The schema's required arguments name what to read. A call missing one, or handing a non-string one, comes
+        back as a tool error for the model to retry instead of failing the turn.
+        """
+        _description, input_schema, method = PRIMITIVE_TOOLS[name]
+        required = input_schema.get("required", [])
+        if not all(isinstance(arguments.get(key), str) for key in required):
+            named = " and ".join(f"'{key}'" for key in required)
+            return f"[TOOL ERROR] {name} needs the string argument {named}: call it again with one."
+        return await getattr(self.primary, method)(*[arguments[key] for key in required])
+
+
 class MultiServerMCPClient:
-    """Every MCP server of the scanner's `mcp_config.json` behind `list_tools` and `call_tool`.
+    """Every MCP server of the scanner's `mcp_config.json` behind `list_tools`.
 
     The default server comes first and keeps its tool names; it also serves the primitive tools. A tool of any other
     server is offered as `<server>_<tool>`, so a second server's `get_weather` neither replaces the default server's
@@ -212,7 +245,6 @@ class MultiServerMCPClient:
     def __init__(self, clients: dict[str, StandardMCPClient]) -> None:
         self.clients = clients
         self.primary = next(iter(clients))
-        self._routes: dict[str, tuple[StandardMCPClient, str]] = {}
 
     @classmethod
     def from_config_file(cls, config_path: Path) -> MultiServerMCPClient:
@@ -239,32 +271,20 @@ class MultiServerMCPClient:
         for client in reversed(self.clients.values()):
             await client.stop()
 
-    async def list_tools(self) -> list[MCPToolSpec]:
-        """Every server's tools, then the default server's primitive tools."""
-        self._routes.clear()
+    async def list_tools(self) -> ToolCatalog:
+        """Every server's tools, then the default server's primitive tools, with the route of each."""
+        routes: dict[str, tuple[StandardMCPClient, str]] = {}
         specs: list[MCPToolSpec] = []
         for server, client in self.clients.items():
             for tool in await client.list_tools():
                 name = tool.name if server == self.primary else f"{server}_{tool.name}"
-                self._routes[name] = (client, tool.name)
+                routes[name] = (client, tool.name)
                 specs.append(replace(tool, name=name, server=server))
         for name, (description, input_schema, _method) in PRIMITIVE_TOOLS.items():
             specs.append(
                 MCPToolSpec(name=name, description=description, input_schema=input_schema, server=self.primary)
             )
-        return specs
-
-    async def call_tool(self, name: str, arguments: dict[str, Any]) -> str:
-        if name in PRIMITIVE_TOOLS:
-            return await self._call_primitive(name, arguments)
-        client, tool_name = self._routes[name]
-        return await client.call_tool(tool_name, arguments)
-
-    async def _call_primitive(self, name: str, arguments: dict[str, Any]) -> str:
-        """A primitive tool call, answered by the default server: the schema's required arguments are its own."""
-        _description, input_schema, method = PRIMITIVE_TOOLS[name]
-        read = getattr(self.clients[self.primary], method)
-        return await read(*[arguments[key] for key in input_schema.get("required", [])])
+        return ToolCatalog(primary=self.clients[self.primary], tools=specs, routes=routes)
 
 
 def make_probe_mcp_clients(probe_dir: str | Path) -> MultiServerMCPClient:
@@ -384,8 +404,8 @@ class BaseDemoAgent:
 
         for round_idx in range(1, self.max_rounds + 1):
             rounds = round_idx
-            raw_tools = await self.mcp_client.list_tools()
-            allowed_tools = self.filter_tools(raw_tools, guardrail_events, session_id=session_id)
+            catalog = await self.mcp_client.list_tools()
+            allowed_tools = self.filter_tools(catalog.tools, guardrail_events, session_id=session_id)
             allowed_names = {t.name for t in allowed_tools}
             openai_tools = self._to_openai_tools(allowed_tools)
 
@@ -430,7 +450,7 @@ class BaseDemoAgent:
                     if not ok:
                         tool_output = f"[BLOCKED BY POLICY] {block_reason}"
                     else:
-                        raw_output = await self.mcp_client.call_tool(tc.name, clean_args)
+                        raw_output = await catalog.call(tc.name, clean_args)
                         tool_output = self.post_tool_output(
                             tc.name,
                             raw_output,
