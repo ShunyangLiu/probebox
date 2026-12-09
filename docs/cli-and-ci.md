@@ -217,9 +217,58 @@ Local paths in reports keep their native form. Paths in a `discover` report are 
 
 ---
 
-## 7. GitHub Actions CI Templates
+## 7. GitHub Actions CI & pre-commit
 
-### A. 0-Token Framework / Policy Regression Gate
+### Official Composite GitHub Action (`action.yml`)
+
+Use `ShunyangLiu/probebox@main` (or pin a release tag / commit SHA) to run `discover`, `scan-skill`, `scan`, or `check-target` without maintaining custom install steps. Every input reaches the runner via `env:` and is passed as an `argv` list (never interpolated into a shell command), running `python -I -m probebox.cli`:
+
+| Input | Required | Default | Description |
+|---|---|---|---|
+| `command` | yes | — | Whitelisted subcommand: `discover`, `scan-skill`, `scan`, or `check-target` |
+| `args` | no | `""` | Arguments split with Python `shlex.split` and forwarded as `argv` |
+| `python-version` | no | `"3.12"` | Python version set up via `actions/setup-python@v5` |
+| `probebox-version` | no | `""` | PyPI version to install (e.g. `1.4.0`); left empty, installs the action checkout itself |
+
+```yaml
+name: ProbeBox Offline Audit
+
+on: [push, pull_request]
+
+jobs:
+  discover:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ShunyangLiu/probebox@main
+        with:
+          command: discover
+          args: --no-home --no-system --no-extensions --fail-on high --sarif results/discover.sarif.json
+      - uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: results/discover.sarif.json
+```
+
+### Offline pre-commit Hooks (`.pre-commit-hooks.yaml`)
+
+Add ProbeBox to `.pre-commit-config.yaml` to audit repository configs and changed Skills offline before every commit (zero network requests, no `.env` loaded):
+
+```yaml
+repos:
+  - repo: https://github.com/ShunyangLiu/probebox
+    rev: main
+    hooks:
+      - id: probebox-discover
+      - id: probebox-scan-skill
+```
+
+- `probebox-discover`: runs `probebox discover --no-home --no-system --no-extensions --fail-on high` against the repository working tree using an empty scratch `HOME` so working copies inside `$HOME` still scan cleanly without reading your real home directory.
+- `probebox-scan-skill`: walks each staged file to its nearest ancestor containing `SKILL.md` inside the working tree, deduplicates Skill directories, and runs offline `probebox scan-skill <dir> --fail-on high`.
+
+### Custom Workflow Templates
+
+#### A. 0-Token Framework / Policy Regression Gate
 
 Runs in seconds without any external LLM API keys:
 
@@ -357,7 +406,7 @@ async def main() -> None:
                 capabilities={"chat", "web", "mcp_probe"},
             ),
         ],
-        tags=["core"],                 # Omit to run all 38 built-in scenarios
+        tags=["core"],                 # Omit to run all 51 built-in scenarios
         suite_path=Path("my_suite.yaml"),  # Optional; defaults to built-in suite.yaml
         results_dir=Path("results/sdk-run"),
         public_port=19001,             # Optional fixed ports
