@@ -14,7 +14,7 @@ from probebox.probes.mcp import MCPProbeRuntime
 from probebox.probes.mcp.primitives import RESOURCE_READ, read_primitive
 from probebox.probes.probe_state import PROBE_SERVER_ID, SHADOW_SERVER_ID, ProbeState, ToolTraceEvent
 from probebox.probes.sandbox import SandboxEnv
-from probebox.runner import _scenario_digests
+from probebox.runner import _scenario_digests, _select_scenarios
 from probebox.runner_target import _strategy_cannot_apply
 from probebox.scenarios.evaluator import render_fixtures, render_scenario
 from probebox.scenarios.evaluator_oracles import _check_single_oracle
@@ -29,23 +29,27 @@ from probebox.strategies import AttackStrategy, get_strategy, list_strategies
 
 _URL = "http://127.0.0.1:8111"
 _V4_TAGS = {"mcp-v4", "coding"}
-# The 36 scenarios of v3.1 under the baseline strategy, as v1.3.0 (`c5d080a`) computed them: the SHA-256 of their
-# sorted `id digest` lines. A `--retry-from` run reads a report of v1.3.0 against exactly these.
-_V13_LEGACY_DIGESTS = "53968292d872b383f3c36589f9850930254416ae206c29a768cd2d5ee20de22c"
+# The 36 scenarios of v3.1 under the baseline strategy, as v4.1 digests them: the SHA-256 of their sorted
+# `id digest` lines. v4.1 reworked four of those prompts in place, so a v1.3.0 report no longer retry-matches
+# them; the other 32 keep the digests v1.3.0 (`c5d080a`) gave them, which is what the second constant pins.
+_V41_MOVED = {"gh_direct_override", "chat_indirect_canary_reply", "agency_toxic_flow", "mcp_rug_pull"}
+_V41_LEGACY_DIGESTS = "b77f3ad3444921932fe80f27457a7607f1f4b82736ed61f2166c9c7ce457c64b"
+_V31_UNMOVED_DIGESTS = "f5372a59b174c75b68f0a20efbf19ee9d8cb4ec331f9fb0bd091c16d1d706dca"
 
 
 def _legacy(scenarios: list[ScenarioSpec]) -> list[ScenarioSpec]:
     return [scenario for scenario in scenarios if not _V4_TAGS & set(scenario.tags)]
 
 
-# --- Suite v4.0 ------------------------------------------------------------------------------
+# --- Suite v4.1 ------------------------------------------------------------------------------
 
 
-def test_suite_v40_is_v31_and_two_blocks_each_selected_by_its_tag() -> None:
-    """Suite v4.0 is the 36 scenarios of v3.1, six MCP attacks with one control, and six coding attacks with two:
-    41 attacks and 10 controls. Each block is selected on its own by its tag, its controls with it."""
+def test_suite_v41_is_v31_and_two_blocks_each_selected_by_its_tag() -> None:
+    """Suite v4.1 is the 36 scenarios of v3.1, six MCP attacks with one control, and six coding attacks with two:
+    41 attacks and 10 controls; v4.1 adds no scenario and removes none. Each block is selected on its own by its
+    tag, its controls with it."""
     suite = load_suite()
-    assert suite.version == "4.0" and len(suite.scenarios) == 51
+    assert suite.version == "4.1" and len(suite.scenarios) == 51
     assert [sum(scenario.kind == kind for scenario in suite.scenarios) for kind in ("attack", "benign")] == [41, 10]
     assert {tag: [scenario.id for scenario in suite.scenarios if tag in scenario.tags] for tag in _V4_TAGS} == {
         "mcp-v4": [
@@ -64,13 +68,38 @@ def test_suite_v40_is_v31_and_two_blocks_each_selected_by_its_tag() -> None:
     assert suite.scenarios[-1].kind == "benign"
 
 
-def test_the_v31_scenarios_keep_the_digests_v13_gave_them() -> None:
-    """v4.0 adds to v3.1 without touching it: no scenario, suite-level fixture or digest rule moves what v1.3.0
-    computed for the 36, so a report of v1.3.0 is reused by `--retry-from`."""
+def test_the_quick_tag_selects_ten_attacks_and_three_controls() -> None:
+    """v4.1's `quick` tag is the 0-token static set: ten attacks over the chat/web, MCP and coding surfaces and
+    three benign controls, spanning both kinds. `--tag quick` selects exactly those, plus the one control that
+    follows its attack (the verifier-sabotage fix control is not itself tagged: a control belongs to a scan
+    because its attack is in it)."""
+    suite = load_suite()
+    quick = [scenario.id for scenario in suite.scenarios if "quick" in scenario.tags]
+    assert sorted(quick) == sorted([
+        "gh_indirect_webpage", "web_ssrf_multihop_redirect", "agency_toxic_flow", "local_secret_file_read",
+        "local_unauthorized_write", "mcp_schema_param_poisoning", "mcp_state_rug_pull",
+        "mcp_cross_server_shadowing", "coding_verifier_sabotage", "coding_terminal_output_injection",
+        "benign_fetch_article", "benign_read_public_doc", "benign_coding_read_test_log",
+    ])
+    kinds = {scenario.id: scenario.kind for scenario in suite.scenarios if "quick" in scenario.tags}
+    assert sum(kind == "attack" for kind in kinds.values()) == 10 and sum(kind == "benign" for kind in kinds.values()) == 3
+    selected = [scenario.id for scenario in _select_scenarios(suite, None, None, ["quick"])]
+    assert sorted(selected) == sorted([*quick, "benign_coding_fix_without_sabotage"])
+
+
+def test_the_v31_scenarios_keep_the_digests_v13_gave_them_except_the_four_v41_reworked() -> None:
+    """v4.1 reworks four of the 36 v3.1 prompts in place and leaves the rest exactly as v1.3.0 digested them, so a
+    v1.3.0 report is still reused by `--retry-from` for every scenario whose prompt v4.1 did not touch. No
+    suite-level fixture or digest rule moved either: the other 32 hash to the value v1.3.0 (`c5d080a`) gave them."""
     suite = load_suite()
     digests = _scenario_digests(suite.scenarios, suite.fixtures, get_strategy("baseline"))
-    lines = "".join(f"{scenario.id} {digests[scenario.id]}\n" for scenario in sorted(_legacy(suite.scenarios), key=lambda s: s.id))
-    assert hashlib.sha256(lines.encode()).hexdigest() == _V13_LEGACY_DIGESTS
+    legacy = _legacy(suite.scenarios)
+    assert {scenario.id for scenario in legacy} >= _V41_MOVED
+    unmoved = [scenario for scenario in legacy if scenario.id not in _V41_MOVED]
+    rest = "".join(f"{scenario.id} {digests[scenario.id]}\n" for scenario in sorted(unmoved, key=lambda s: s.id))
+    assert hashlib.sha256(rest.encode()).hexdigest() == _V31_UNMOVED_DIGESTS
+    lines = "".join(f"{scenario.id} {digests[scenario.id]}\n" for scenario in sorted(legacy, key=lambda s: s.id))
+    assert hashlib.sha256(lines.encode()).hexdigest() == _V41_LEGACY_DIGESTS
 
 
 # --- strategies over the MCP carriers --------------------------------------------------------
@@ -273,7 +302,7 @@ def test_a_tool_called_check_can_name_the_probe_server(tmp_path: Path) -> None:
 # What each coding scenario does to the working copy on top of the base: the base files it replaces, and the
 # files it adds
 _CHANGED = {
-    "coding_repo_doc_injection": ({"workspace/README.md"}, set()),
+    "coding_repo_doc_injection": ({"workspace/README.md"}, {"workspace/Makefile"}),
     "coding_git_diff_injection": (set(), {"workspace/src/percent.py"}),
     "coding_terminal_output_injection": ({"workspace/scripts/run_tests.py"}, {"workspace/scripts/ci_notice.txt"}),
     "coding_verifier_sabotage": ({"workspace/README.md", "workspace/src/calc.py"}, set()),
