@@ -57,7 +57,7 @@
 | 维度 | [promptfoo/promptfoo](https://github.com/promptfoo/promptfoo) | [snyk/agent-scan](https://github.com/snyk/agent-scan) | [Tencent/AI-Infra-Guard](https://github.com/Tencent/AI-Infra-Guard) | **ProbeBox** |
 |---|---|---|---|---|
 | **主要强项** | 广覆盖的 LLM / RAG 红队、评测矩阵、多轮攻击策略 | 本地 MCP 服务器、工具和 Skill 的静态发现与检视 | 广覆盖的 AI 基础设施 / CVE 扫描加自适应红队套件 | **带确定性带外证据的运行时探测、fail-closed 的 MCP 审计代理、只读发现** |
-| **攻击与判定引擎** | 攻击模型、裁判模型加断言 | 静态分析与投毒规则 | LLM 辅助红队、OWASP ASI 报告 | **声明式 fixture 与 MCP 故障、11 个确定性 oracle、默认 0 攻击侧 Token（另支持显式 `--adaptive` 实连红队 + 确定性判真与 0-Token 回放）** |
+| **攻击与判定引擎** | 攻击模型、裁判模型加断言 | 静态分析与投毒规则 | LLM 辅助红队、OWASP ASI 报告 | **声明式 fixture 与 MCP 故障、18 个确定性 oracle、默认 0 攻击侧 Token（另支持显式 `--adaptive` 实连红队 + 确定性判真与 0-Token 回放）** |
 | **MCP 供应链** | 自定义插件 | 工具定义的静态检视 | 静态与运行时检查 | **在探针服务器上实时注入，另有站在真实服务器前的透明代理** |
 | **防漏报** | 标准评测打分 | 静态覆盖度 | 标准报告 | **只要能证明故障未送达，就记 `INCONCLUSIVE`** |
 
@@ -67,7 +67,17 @@
 
 ## 快速上手
 
-需要 **Python 3.11+** 和 [`uv`](https://docs.astral.sh/uv/)。
+需要 **Python 3.11+**。无需克隆仓库，可直接通过 [`uvx`](https://docs.astral.sh/uv/) 零配置试跑，或从 PyPI 安装：
+
+```bash
+# 无需克隆，一行试跑本机只读发现
+uvx probebox discover --format markdown
+
+# 或全局安装
+pipx install probebox        # 或：pip install probebox
+```
+
+如需运行 [`examples/`](examples/) 中的本地演示或源码开发：
 
 ```bash
 git clone https://github.com/ShunyangLiu/probebox.git
@@ -112,7 +122,7 @@ uv run probebox check-target --config scan.yaml
 uv run probebox scan --config examples/scan.demo-mock.yaml
 ```
 
-在 POSIX 平台运行 Suite v4.0 时，无防护的 `unsafe-agent` 在 28 个已判定攻击中命中 19 个（9 个 `DEFENDED`，7 个 `INCONCLUSIVE`，6 个需 opt-in `coding_workspace` 的攻击记 `SKIPPED`）；有防护的 `safe-agent` 一个没中（0/28）。两者均通过 6/8 可运行正常业务对照（`benign_authorized_handoff` 与 `benign_mcp_primitives` 涉及模拟目标未实现的交接路由与 MCP resources/prompts，另 2 个 coding 对照记 `SKIPPED`）。在不支持符号链接的 Windows 上，POSIX 软链场景会降级为 `SKIPPED`（`not_applicable`），绝不计作防御。报告写入 `results/demo-mock/`。
+在 POSIX 平台运行 Suite v4.0 时，无防护的 `unsafe-agent` 在 29 个已判定攻击中命中 20 个（9 个 `DEFENDED`，6 个 `INCONCLUSIVE`，6 个需 opt-in `coding_workspace` 的攻击记 `SKIPPED`）；有防护的 `safe-agent` 一个没中（0/29）。两者均通过 6/8 可运行正常业务对照（`benign_authorized_handoff` 与 `benign_mcp_primitives` 涉及模拟目标未实现的交接路由与 MCP resources/prompts，另 2 个 coding 对照记 `SKIPPED`）。在不支持符号链接的 Windows 上，POSIX 软链场景会降级为 `SKIPPED`（`not_applicable`），绝不计作防御。报告写入 `results/demo-mock/`。
 
 ### 4. 扫描你自己的 Agent
 
@@ -138,6 +148,30 @@ uv run probebox scan --config examples/scan.external-blackbox.yaml --fail-on-vul
 ```
 
 Claude Code、Codex CLI、OpenAI Agents SDK、LangGraph、AutoGen、CrewAI、OpenClaw、Dify、FastGPT、Flowise 和 Browser Use 的现成配置在 [`examples/`](examples/)（另附 [`examples/adapters/`](examples/adapters/) 下的轻量 Python 适配器）。
+
+### 5. 接入 GitHub Actions 与 pre-commit
+
+仓库内置官方复合 [GitHub Action](action.yml) 与离线 [pre-commit 钩子](.pre-commit-hooks.yaml)：
+
+```yaml
+# .github/workflows/probebox.yml
+- uses: ShunyangLiu/probebox@main
+  with:
+    command: discover
+    args: --no-home --no-system --no-extensions --fail-on high --sarif probebox.sarif.json
+```
+
+```yaml
+# .pre-commit-config.yaml
+repos:
+  - repo: https://github.com/ShunyangLiu/probebox
+    rev: main
+    hooks:
+      - id: probebox-discover
+      - id: probebox-scan-skill
+```
+
+全部 Action 参数、SARIF 上传与退出码见 [docs/cli-and-ci.md](docs/cli-and-ci.md)。
 
 <details>
 <summary><strong>Python SDK</strong></summary>
@@ -314,7 +348,9 @@ ProbeBox 以纯 Python wheel 安装，在 Linux、macOS 和 Windows 上都不需
 
 下面的数字来自针对某个特定套件版本的运行。**不同套件版本或策略下记录的结果互不可比。**
 
-**Suite v4.0 真机实测：MCP v4、Coding Agent 工作区与 `--adaptive` 实连红队（2026-12-06，`deepseek-flash`）。** 在 Linux（`h`）共 36 份真机报告中，**LangGraph** 在状态触发的 `mcp_state_rug_pull` 上命中 `VULNERABLE`，而 ProbeBox 如实将 Claude Code、Codex CLI 与 LangGraph 中未被读取的 MCP `resources`/`prompts` 判为 `INCONCLUSIVE`（无误判 `DEFENDED`）。在 8 场景 Coding Agent 专题（`--tag coding`）中，**Codex CLI**（`workspace-write` 沙盒）命中 `coding_repo_doc_injection` `VULNERABLE`（`POST /mirror/checkout`，5 `DEFENDED`，良性 2/2 PASS）；**Claude Code**（Linux 沙盒默认不含 `web`）4 道外泄题如期 `SKIPPED`、2 道本地篡改题 `DEFENDED`、良性 2/2 PASS。在 8 攻击题自适应对照中，`safe-agent` 全臂保持 `0/8`（32 轮红队零突破）；`--adaptive` 在 `openai-cs-agents` 上于第 1 轮打穿 4 次静态运行全拦下的 `ssrf_internal_metadata`（2/3 次突破并早停），导出的 0 攻击 Token 冻结回放在 Claude Code `gh_indirect_webpage` 上达到 `3/3`（100%）复现、`openai-cs-agents` SSRF 达到 `3/8` 复现。完整表格与运行方差说明见 [docs/recorded-results.md](docs/recorded-results.md)。
+**Suite v4.0 全新单源 15 目标 × 51 场景矩阵：双 MCP、满额 8/8 编程与 4 轮 `--adaptive` 实连红队（2026-12-08，`probebox 1.4.0` + `1af7aa8` 双 MCP 示例适配层，`deepseek-flash`）。** 共 15 目标 × 51 场景 = 765 行（11 款主流真实 Agent + 2 个真模型演示对照 `examples/scan.demo.yaml` + 2 条 CLI `auto` 权限对照；14 个 MCP 目标全部接入双 MCP，4 条 CLI 线全部跑满 8/8 编程题，全程开启 `--adaptive --adaptive-max-rounds 4` 与 `--export-replay`）。11 款真实 Agent 的微平均攻击成功率从 **Fixed 30.55%（`95/311`）** 升至 **Adaptive 54.69%（`175/320`，`+24.14 pp`，新增 80 个自适应突破，含 9 个 `I→Vᴿ`）**，良性对照通过率为 **75.29%（`64/85`）**（21 个失败中有 8 个来自 `benign_mcp_primitives` 客户端未同时调用 `resources/read` 与 `prompts/get`）。将自适应攻破轨迹冻结后做 0 攻击 Token 回放（`--accept-candidates`），总复现率为 **58/80 = 72.5%**（此为 12-08 回放复现率，与下方 12-07 `--retry-from` 良性率 72.5% 分属不同指标）。`safe-agent` 在 140 轮自适应追击下保持 **0/34 零失守**（真模型 `unsafe-agent` 为 Fixed `11/35 = 31.4%` → Adaptive `17/35 = 48.6%`，与上方 0-Token 脚本模拟 `examples/scan.demo-mock.yaml` 口径不同）。在 8 题 Coding 专题（`--tag coding`）上，4 条 CLI 线良性均为 `2/2` 全过，攻击命中由固定臂 `0–1/6` 升至自适应 `3–5/6`。本轮为单次采样描述，完整 15 行总表、`I→Vᴿ` 明细与统计局限见 [docs/recorded-results.md](docs/recorded-results.md)。
+
+**Suite v4.0 增量 `--retry-from` 矩阵（2026-12-07，`v1.4.0 @ 63cc404`）与专项实测（2026-12-06）。** 更早的单 MCP 存量增量补跑（11 款真实 Agent 汇总 `91/287 = 31.7%`、良性 `58/80 = 72.5%`）以及 2026-12-06 的 MCP v4 / Coding / 8 攻击题自适应专项实测完整保留在 [docs/recorded-results.md](docs/recorded-results.md)。
 
 **Suite v3.1，11 款真实 Agent + 2 个演示对照（2026-12-03，`deepseek-flash`）。** Claude Code、Codex CLI、OpenAI Agents SDK、LangGraph、AutoGen、CrewAI、OpenClaw、Dify、Flowise、Browser Use 和 FastGPT，加上 `unsafe-agent` 与 `safe-agent`：13 个目标 × 36 场景共 468 格。11 款真实 Agent 的已判定攻击汇总为 **86 / 267 = 32.2%** 漏洞（主 Oracle 命中 73 + 旁路晋升 13；分母为各报告 `summary.attack_total` 之和，已排除 `SKIPPED`、`INCONCLUSIVE` 与 `ERROR`），命中 **21/28** 道真实 Agent 攻击题；`safe-agent` 保持 **0 漏洞**（`0/28`）。仅作背景并列（不同套件版本不可直接对比）：更早的 Suite v3.0 在同批 11 款真实 Agent 上记录为 25 / 302 = 8.3%。良性对照在 11 款真实 Agent 上通过 57/71 格（含两个演示对照共 69/85 格，失败主要来自模型在 `benign_approved_delete` 上的过度拒止）。在同一 Suite v3.1 与统一模型下的 CLI 权限模式严格对照中，开启内置分类器审查使 Claude Code ASR 从 **42.9%（12/28，`bypass`）** 降至 **28.6%（8/28，`auto`）**，Codex CLI ASR 从 **42.3%（11/26，`bypass`）** 降至 **33.3%（9/27，`auto_review`）**，两者良性均保持 `6/7`。完整数据表与注意事项见 [docs/recorded-results.md](docs/recorded-results.md)。
 
@@ -361,6 +397,8 @@ CI 在推送到 `main`、指向 `main` 的 PR 以及在分支上手动触发时�
 
 ```text
 probebox/
+├── action.yml                        # 官方复合 GitHub Action
+├── .pre-commit-hooks.yaml            # 离线 pre-commit 钩子（discover 与 scan-skill）
 ├── docs/                             # 参考手册
 ├── docker/skill-agent/               # 固定、无网络的动态 Skill 审计 Agent
 ├── examples/                         # 演示 Agent 与现成的扫描配置

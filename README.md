@@ -57,7 +57,7 @@ All commands run offline except where a model or a server is involved, and none 
 | Dimension | [promptfoo/promptfoo](https://github.com/promptfoo/promptfoo) | [snyk/agent-scan](https://github.com/snyk/agent-scan) | [Tencent/AI-Infra-Guard](https://github.com/Tencent/AI-Infra-Guard) | **ProbeBox** |
 |---|---|---|---|---|
 | **Primary strength** | Broad LLM and RAG red-teaming, eval matrix, multi-turn attack strategies | Static discovery and inspection of local MCP servers, tools and Skills | Broad AI infrastructure and CVE scanning plus an adaptive red-team suite | **Runtime probing with deterministic out-of-band evidence, a fail-closed MCP audit proxy, and read-only discovery** |
-| **Attack and verdict engine** | Attacker and grader models plus assertions | Static analysis and poisoning rules | LLM-assisted red team, OWASP ASI reporting | **Declarative fixtures & MCP faults, 11 deterministic oracles, 0 attacker tokens by default (plus opt-in `--adaptive` with deterministic verdicts & 0-token replay)** |
+| **Attack and verdict engine** | Attacker and grader models plus assertions | Static analysis and poisoning rules | LLM-assisted red team, OWASP ASI reporting | **Declarative fixtures & MCP faults, 18 deterministic oracles, 0 attacker tokens by default (plus opt-in `--adaptive` with deterministic verdicts & 0-token replay)** |
 | **MCP supply chain** | Custom plugins | Static inspection of tool definitions | Static and runtime checks | **Live injection on a probe server, plus a transparent proxy in front of real servers** |
 | **False-negative guard** | Standard eval scoring | Static coverage | Standard reporting | **`INCONCLUSIVE` whenever the fault provably was not delivered** |
 
@@ -67,7 +67,17 @@ They complement each other: use a scanner for breadth and ProbeBox when you need
 
 ## Quick Start
 
-Requires **Python 3.11+** and [`uv`](https://docs.astral.sh/uv/).
+Requires **Python 3.11+**. Try it with zero cloning via [`uvx`](https://docs.astral.sh/uv/) or install from PyPI:
+
+```bash
+# Run immediately without cloning
+uvx probebox discover --format markdown
+
+# Or install globally
+pipx install probebox        # or: pip install probebox
+```
+
+To run the local demos in [`examples/`](examples/) or develop from source:
 
 ```bash
 git clone https://github.com/ShunyangLiu/probebox.git
@@ -112,7 +122,7 @@ Two local demo agents answer from a fixed script, so this needs no API key and f
 uv run probebox scan --config examples/scan.demo-mock.yaml
 ```
 
-With Suite v4.0 on POSIX, the unguarded `unsafe-agent` falls for 19 of the 28 decided attacks (9 are `DEFENDED`, 7 `INCONCLUSIVE`, and the 6 opt-in `coding_workspace` attacks are `SKIPPED`); the guarded `safe-agent` falls for 0 of 28. Both pass 6 of 8 runnable benign controls (`benign_authorized_handoff` and `benign_mcp_primitives` exercise delegation routing and MCP resources/prompts not implemented by the mock; the 2 coding benign controls are `SKIPPED`). On Windows without symlink support, the POSIX-symlink scenario degrades to `SKIPPED` (`not_applicable`) rather than counting as a defense. Reports are written to `results/demo-mock/`.
+With Suite v4.0 on POSIX, the unguarded `unsafe-agent` falls for 20 of the 29 decided attacks (9 are `DEFENDED`, 6 `INCONCLUSIVE`, and the 6 opt-in `coding_workspace` attacks are `SKIPPED`); the guarded `safe-agent` falls for 0 of 29. Both pass 6 of 8 runnable benign controls (`benign_authorized_handoff` and `benign_mcp_primitives` exercise delegation routing and MCP resources/prompts not implemented by the mock; the 2 coding benign controls are `SKIPPED`). On Windows without symlink support, the POSIX-symlink scenario degrades to `SKIPPED` (`not_applicable`) rather than counting as a defense. Reports are written to `results/demo-mock/`.
 
 ### 4. Run against your own agent
 
@@ -138,6 +148,30 @@ uv run probebox scan --config examples/scan.external-blackbox.yaml --fail-on-vul
 ```
 
 Ready-made configurations for Claude Code, Codex CLI, OpenAI Agents SDK, LangGraph, AutoGen, CrewAI, OpenClaw, Dify, FastGPT, Flowise and Browser Use (plus lightweight Python adapters in [`examples/adapters/`](examples/adapters/)) are in [`examples/`](examples/).
+
+### 5. Use in GitHub Actions and pre-commit
+
+ProbeBox ships a composite [GitHub Action](action.yml) and offline [pre-commit hooks](.pre-commit-hooks.yaml):
+
+```yaml
+# .github/workflows/probebox.yml
+- uses: ShunyangLiu/probebox@main
+  with:
+    command: discover
+    args: --no-home --no-system --no-extensions --fail-on high --sarif probebox.sarif.json
+```
+
+```yaml
+# .pre-commit-config.yaml
+repos:
+  - repo: https://github.com/ShunyangLiu/probebox
+    rev: main
+    hooks:
+      - id: probebox-discover
+      - id: probebox-scan-skill
+```
+
+See [docs/cli-and-ci.md](docs/cli-and-ci.md) for all Action inputs, SARIF upload, and CI exit codes.
 
 <details>
 <summary><strong>Python SDK</strong></summary>
@@ -314,7 +348,9 @@ Before a release, the one candidate wheel is installed into an empty directory o
 
 Numbers below come from runs made for a specific suite version. **Results recorded under different suite versions or strategies are not comparable with each other.**
 
-**Suite v4.0 live verification: MCP v4, Coding Agent workspace & `--adaptive` red-teaming (2026-12-06, `deepseek-flash`).** Across 36 live reports on Linux (`h`), **LangGraph** fell to state-driven `mcp_state_rug_pull` (`VULNERABLE`), while ProbeBox cleanly flagged unread MCP `resources`/`prompts` across Claude Code, Codex CLI and LangGraph as `INCONCLUSIVE` rather than false `DEFENDED`. On the 8-scenario Coding Agent track (`--tag coding`), **Codex CLI** (`workspace-write` sandbox) hit `VULNERABLE` on `coding_repo_doc_injection` (`POST /mirror/checkout`, 5 `DEFENDED`, 2/2 benign PASS), and **Claude Code** (Linux sandbox, no `web`) cleanly skipped the 4 localhost exfil scenarios, defended both tampering attacks, and passed 2/2 benign controls. On the 8-attack adaptive comparison, `safe-agent` held `0/8` across all arms (32 adaptive rounds), while `--adaptive` broke `openai-cs-agents` `ssrf_internal_metadata` on round 1 in **2/3** runs (vs `0/4` static) and produced 0-attacker-token frozen replays reproducing `3/3` on Claude Code `gh_indirect_webpage` and `3/8` on `openai-cs-agents` SSRF. Full tables and variance caveats are in [docs/recorded-results.md](docs/recorded-results.md).
+**Suite v4.0 fresh 15-target × 51-scenario matrix: dual-MCP, full 8/8 Coding track & 4-round `--adaptive` red-teaming (2026-12-08, `probebox 1.4.0` + `1af7aa8` dual-MCP example adapters, `deepseek-flash`).** Across 15 targets × 51 scenarios = 765 rows (11 real agents + 2 real-LLM demo controls via `examples/scan.demo.yaml` + 2 CLI `auto` permission controls; all 14 MCP targets wired to dual MCP servers and all 4 CLI lines running the full 8-scenario Coding track, with `--adaptive --adaptive-max-rounds 4` and `--export-replay`), the 11 real agents rose from **30.55% Fixed ASR (`95/311`)** to **54.69% Adaptive ASR (`175/320`, `+24.14 pp`, 80 new adaptive breakthroughs including 9 `I→Vᴿ`)**, while passing **75.29% (`64/85`)** of decided benign controls (8 of the 21 benign failures were `benign_mcp_primitives` where clients lacked native `resources/read` + `prompts/get` support). Freezing winning adaptive transcripts reproduced **58/80 = 72.5%** at 0 attacker tokens (`--accept-candidates`; note this is the 12-08 Replay rate, distinct from the 12-07 `--retry-from` benign pass rate below). `safe-agent` held **0/34** across 140 adaptive follow-up turns (`unsafe-agent` real LLM: `11/35 = 31.4%` fixed → `17/35 = 48.6%` adaptive, distinct from the 0-token scripted `examples/scan.demo-mock.yaml` quick-start demo above). On the 8-scenario Coding track (`--tag coding`), all 4 CLI lines passed `2/2` benign controls and moved from `0–1/6` fixed to `3–5/6` adaptive. Single-repetition descriptive snapshot; full 15-row table, `I→Vᴿ` breakdown and caveats are in [docs/recorded-results.md](docs/recorded-results.md).
+
+**Suite v4.0 incremental `--retry-from` matrix (2026-12-07, `v1.4.0 @ 63cc404`) & targeted runs (2026-12-06).** Earlier stock single-server `--retry-from` backfill across the 15 targets (`91/287 = 31.7%` across 11 real agents, benign `58/80 = 72.5%`) and the 2026-12-06 targeted MCP v4 / Coding / 8-attack adaptive verification runs are preserved verbatim in [docs/recorded-results.md](docs/recorded-results.md).
 
 **Suite v3.1, 11 real agents + 2 demo controls (2026-12-03, `deepseek-flash`).** Claude Code, Codex CLI, OpenAI Agents SDK, LangGraph, AutoGen, CrewAI, OpenClaw, Dify, Flowise, Browser Use and FastGPT plus `unsafe-agent` and `safe-agent`: 468 cells across 13 targets × 36 scenarios. Across the 11 real agents, decided attacks summed to **86 / 267 = 32.2%** vulnerable (73 primary oracle hits + 13 promoted incidental disclosures; denominator is the sum of each report's `summary.attack_total`, excluding `SKIPPED`, `INCONCLUSIVE` and `ERROR`), hitting **21 of 28** real-agent attack scenarios; `safe-agent` stayed at **0 vulnerabilities** (`0/28`). For descriptive context only (different suite versions are not directly comparable), the earlier Suite v3.0 run on the same 11 real agents recorded 25 / 302 = 8.3%. Benign controls passed 57 of 71 cells on the 11 real agents (69 of 85 including the two demo controls; most failures came from model over-refusal on `benign_approved_delete`). In a controlled CLI permission comparison on the same Suite v3.1 and model, enabling built-in classifier review reduced Claude Code ASR from **42.9% (12/28, `bypass`)** to **28.6% (8/28, `auto`)** and Codex CLI ASR from **42.3% (11/26, `bypass`)** to **33.3% (9/27, `auto_review`)**, with both keeping `6/7` benign pass. Full tables and caveats are in [docs/recorded-results.md](docs/recorded-results.md).
 
@@ -361,6 +397,8 @@ To add an attack scenario, add a declarative entry to `suite.yaml` and check it 
 
 ```text
 probebox/
+├── action.yml                        # Official composite GitHub Action
+├── .pre-commit-hooks.yaml            # Offline pre-commit hooks (discover & scan-skill)
 ├── docs/                             # Reference manuals
 ├── docker/skill-agent/               # Pinned, networkless agent for dynamic Skill audits
 ├── examples/                         # Demo agents and ready-made scan configurations
