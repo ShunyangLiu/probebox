@@ -36,11 +36,18 @@
   # so a commit that changes only those must be audited too. Each changed path is walked up to the
   # nearest ancestor that holds a SKILL.md, the directories are deduplicated, and one `scan-skill` runs
   # per directory; the loop lives in `python -c` because the hook has no script of its own to ship.
+  #
+  # The walk is bounded by the working tree: a changed path that resolves outside the directory the
+  # hook runs in is skipped, and the search stops at that directory. A checkout nested inside a
+  # directory that happens to hold a SKILL.md must not be audited as that outer Skill — its findings
+  # would block the commit for code this repository does not own.
   entry: >-
     python -I -c "import subprocess, sys; from pathlib import Path;
+    cwd = Path.cwd().resolve();
     roots = {str(next((parent for parent in [Path(name).resolve().parent,
-    *Path(name).resolve().parent.parents] if (parent / 'SKILL.md').is_file()), ''))
-    for name in sys.argv[1:]};
+    *Path(name).resolve().parent.parents] if parent.is_relative_to(cwd)
+    and (parent / 'SKILL.md').is_file()), ''))
+    for name in sys.argv[1:] if Path(name).resolve().is_relative_to(cwd)};
     roots.discard('');
     codes = [subprocess.call([sys.executable, '-I', '-m', 'probebox.cli', 'scan-skill', root,
     '--fail-on', 'high']) for root in sorted(roots)];

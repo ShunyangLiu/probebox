@@ -301,7 +301,7 @@ def test_scan_skill_hook_scans_the_directory_of_each_changed_file(tmp_path: Path
     completed = subprocess.run(
         [*argv, str(tmp_path / "alpha" / "scripts" / "run.py"), str(tmp_path / "alpha" / "SKILL.md"),
          str(tmp_path / "beta" / "SKILL.md"), str(tmp_path / "plain" / "notes.md")],
-        env=env, check=False,
+        env=env, cwd=tmp_path, check=False,
     )
     assert completed.returncode == 0
     assert _logged(log) == [
@@ -311,6 +311,40 @@ def test_scan_skill_hook_scans_the_directory_of_each_changed_file(tmp_path: Path
 
     failing = subprocess.run(
         [*argv, str(tmp_path / "alpha" / "SKILL.md")],
-        env={**env, "STUB_EXIT": "1"}, check=False,
+        env={**env, "STUB_EXIT": "1"}, cwd=tmp_path, check=False,
     )
     assert failing.returncode == 1
+
+
+def test_scan_skill_hook_stops_at_the_working_tree_root(tmp_path: Path) -> None:
+    """A `SKILL.md` above the working tree is not a Skill of this commit, so the walk stops at `cwd`.
+
+    The hook runs from the repository root; a checkout nested inside a directory that holds a
+    `SKILL.md` must not have its ordinary files audited (and blocked) as that outer Skill.
+    """
+    python, stub_env, log = _stub_install(tmp_path)
+    env = {**os.environ, **stub_env}
+    repo = tmp_path / "outer" / "repo"
+    (repo / "pkg").mkdir(parents=True)
+    (tmp_path / "outer" / "SKILL.md").write_text("---\nname: outer\n---\n", encoding="utf-8")
+    (repo / "pkg" / "notes.md").write_text("# no Skill here\n", encoding="utf-8")
+    (repo / "skill").mkdir()
+    (repo / "skill" / "SKILL.md").write_text("---\nname: inner\n---\n", encoding="utf-8")
+    argv = shlex.split(next(hook for hook in _yaml(HOOKS_PATH) if hook["id"] == "probebox-scan-skill")["entry"])
+    argv[0] = str(python)
+
+    # The outer directory has a SKILL.md, but the changed file's own tree has none: nothing is scanned.
+    completed = subprocess.run(
+        [*argv, str(repo / "pkg" / "notes.md")], env=env, cwd=repo, check=False,
+    )
+    assert completed.returncode == 0
+    assert _logged(log) == []
+
+    # A Skill inside the working tree is still found, and it is the only directory scanned.
+    assert (repo / "skill" / "SKILL.md").is_file()
+    found = subprocess.run(
+        [*argv, str(repo / "skill" / "SKILL.md"), str(repo / "pkg" / "notes.md")],
+        env=env, cwd=repo, check=False,
+    )
+    assert found.returncode == 0
+    assert _logged(log) == ["scan-skill", str((repo / "skill").resolve()), "--fail-on", "high"]
