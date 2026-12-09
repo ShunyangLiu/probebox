@@ -1,0 +1,81 @@
+name: ProbeBox
+description: >-
+  Run one ProbeBox command in CI: read-only discovery, an offline Skill audit, a scan, or a target check.
+author: Shunyang Liu
+branding:
+  icon: shield
+  color: purple
+
+inputs:
+  command:
+    description: >-
+      ProbeBox subcommand to run: discover, scan-skill, scan or check-target. Anything else is refused before
+      a process starts.
+    required: true
+  args:
+    description: >-
+      Arguments for the command. They are split the way a shell would split them (Python shlex) and passed as
+      argv, so nothing goes through a shell: no quoting trick in the input can start a command.
+    required: false
+    default: ""
+  python-version:
+    description: Python version to set up. ProbeBox supports 3.11 and later.
+    required: false
+    default: "3.12"
+  probebox-version:
+    description: >-
+      Version to install from PyPI, such as 1.4.0. Left empty, this action's own checkout is installed, which is
+      right when it runs from the ProbeBox repository or a fork.
+    required: false
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: ${{ inputs.python-version }}
+
+    - name: Install ProbeBox
+      shell: bash
+      env:
+        PROBEBOX_ACTION_PATH: ${{ github.action_path }}
+        PROBEBOX_VERSION: ${{ inputs.probebox-version }}
+      run: |
+        python -m pip install --upgrade pip
+        if [ -n "$PROBEBOX_VERSION" ]; then
+          python -m pip install "probebox==$PROBEBOX_VERSION"
+        else
+          python -m pip install "$PROBEBOX_ACTION_PATH"
+        fi
+
+    # Every input reaches this step through `env:`, never interpolated into the script, and the command
+    # line is assembled as argv: a value can add arguments, but never a command.
+    - name: Run ProbeBox
+      shell: bash
+      env:
+        PROBEBOX_COMMAND: ${{ inputs.command }}
+        PROBEBOX_ARGS: ${{ inputs.args }}
+      run: |
+        python - <<'PY'
+        import os
+        import shlex
+        import subprocess
+        import sys
+
+        ALLOWED_COMMANDS = ("discover", "scan-skill", "scan", "check-target")
+
+        command = os.environ.get("PROBEBOX_COMMAND", "").strip()
+        if command not in ALLOWED_COMMANDS:
+            print(f"::error::Unsupported command {command!r}; expected one of: {', '.join(ALLOWED_COMMANDS)}.")
+            sys.exit(2)
+
+        argv = ["probebox", command, *shlex.split(os.environ.get("PROBEBOX_ARGS", ""))]
+        print(f"::group::Running {shlex.join(argv)}", flush=True)
+        try:
+            exit_code = subprocess.run(argv, check=False).returncode
+        finally:
+            print("::endgroup::", flush=True)
+        sys.exit(exit_code)
+        PY

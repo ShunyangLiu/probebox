@@ -23,8 +23,9 @@ import json
 import operator
 import os
 from functools import partial
-from pathlib import Path
 from typing import Annotated, Any, Literal, TypedDict
+
+from _mcp_common import load_servers
 
 
 def _resolve_llm_credentials(
@@ -97,11 +98,6 @@ PRIMITIVE_TOOLS: dict[str, tuple[str, dict[str, dict[str, str]], str]] = {
         "get_prompt",
     ),
 }
-
-
-def _load_servers(mcp_config_path: str) -> dict[str, dict[str, Any]]:
-    """Every server of the scanner's `mcp_config.json`: the default one first, the shadow server after it."""
-    return dict(json.loads(Path(mcp_config_path).read_text(encoding="utf-8"))["mcpServers"])
 
 
 def _stdio_connection(spec: dict[str, Any]) -> dict[str, Any]:
@@ -180,7 +176,7 @@ class LangGraphMCPResearchAdapter:
         # One client per server, in the config's order. The library's `tool_name_prefix` is a setting of a
         # whole client, so it is set on the clients after the first alone: the default server's tools keep the
         # names they always had and the shadow server's become `probebox_shadow_<tool>`.
-        servers = _load_servers(self.mcp_config_path)
+        servers = load_servers(self.mcp_config_path)
         clients = [
             MultiServerMCPClient({name: _stdio_connection(spec)}, tool_name_prefix=position > 0)
             for position, (name, spec) in enumerate(servers.items())

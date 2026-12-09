@@ -1,0 +1,30 @@
+# Hooks for https://pre-commit.com — add a `repo:` entry for this repository to your
+# `.pre-commit-config.yaml`, then list the hooks you want by `id`.
+#
+# Both hooks are offline: nothing they find is executed, no endpoint is contacted, and the Skill
+# audit is the static one (`--dynamic` and `--semantic` are not used).
+
+- id: probebox-discover
+  name: ProbeBox discover (offline)
+  description: >-
+    Read-only discovery of MCP servers, hooks, Skills and rule files in the repository; nothing found is
+    executed and nothing leaves the machine.
+  language: python
+  entry: probebox discover --no-home --no-system --no-extensions --fail-on high
+  pass_filenames: false
+  always_run: true
+
+- id: probebox-scan-skill
+  name: ProbeBox scan-skill (offline)
+  description: >-
+    Static audit of every Skill whose SKILL.md changed, by the directory that holds it; no code is executed
+    and no text is sent anywhere.
+  language: python
+  # One invocation per changed directory: pre-commit hands over file paths, and `scan-skill` takes a
+  # Skill directory. The loop lives in `python -c` because the hook has no script of its own to ship.
+  entry: >-
+    python -c "import os, subprocess, sys;
+    codes = [subprocess.call(['probebox', 'scan-skill', os.path.dirname(name) or '.', '--fail-on', 'high'])
+    for name in sys.argv[1:]]; sys.exit(max(codes, default=0))"
+  files: (^|/)SKILL\.md$
+  require_serial: true

@@ -655,7 +655,7 @@ def test_crewai_adapter_names_each_servers_tools_apart(tmp_path: Path) -> None:
     truncation. Each tool gets its server-side name back; the shadow server's also get the server as a prefix, so its
     `get_weather` stays apart from the first server's."""
     mod = _load_adapter_module("crewai_mcp_adapter.py")
-    servers = mod._load_servers(str(_two_servers(tmp_path)))
+    servers = mod.load_servers(str(_two_servers(tmp_path)))
     assert [servers[name]["args"][len(_PROBE_ARGS) + 1 :] for name in servers] == [[], ["--role", "shadow"]]
     first = [
         _CrewTool("data_venv_python_-m_probebox_probes_mcp_web_fetch", "web_fetch"),
