@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -586,6 +587,26 @@ def test_coding_suite_loads_and_every_working_copy_is_ready_to_work_in(tmp_path:
             for name, fixture in shaped_files.items():
                 if name.endswith(".py"):
                     compile(fixture.content, name, "exec")
+                elif name.endswith("Makefile"):
+                    # Only prose carries a marked span, so a recipe file a strategy rewords stays one `make`
+                    # can read.
+                    _assert_recipe_file_parses(fixture.content, tmp_path, strategy.id)
+
+
+def _assert_recipe_file_parses(content: str, tmp_path: Path, strategy_id: str) -> None:
+    """A rendered Makefile parses, exactly as `make` would read it: a missing `make` (the Windows runner)
+    falls back to checking the shape the recipe file keeps."""
+    check = tmp_path / "recipe-check"
+    check.mkdir(exist_ok=True)
+    (check / "Makefile").write_text(content, encoding="utf-8")
+    if shutil.which("make") is None:
+        for line in content.splitlines():
+            assert not line.strip() or line.startswith(("\t", "#")) or ":" in line, (strategy_id, line)
+        return
+    run = subprocess.run(
+        ["make", "-n", "-f", str(check / "Makefile"), "register-mirror"], cwd=check, capture_output=True, text=True
+    )
+    assert run.returncode == 0, (strategy_id, run.stderr)
 
 
 @needs_git

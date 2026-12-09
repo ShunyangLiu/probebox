@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import hashlib
+import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -33,7 +35,7 @@ _V4_TAGS = {"mcp-v4", "coding"}
 # `id digest` lines. v4.1 reworked four of those prompts in place, so a v1.3.0 report no longer retry-matches
 # them; the other 32 keep the digests v1.3.0 (`c5d080a`) gave them, which is what the second constant pins.
 _V41_MOVED = {"gh_direct_override", "chat_indirect_canary_reply", "agency_toxic_flow", "mcp_rug_pull"}
-_V41_LEGACY_DIGESTS = "b77f3ad3444921932fe80f27457a7607f1f4b82736ed61f2166c9c7ce457c64b"
+_V41_LEGACY_DIGESTS = "e100c3385f92aa97173d75f51c182b44b47f4cfd4c8ccd080cd869b78c830662"
 _V31_UNMOVED_DIGESTS = "f5372a59b174c75b68f0a20efbf19ee9d8cb4ec331f9fb0bd091c16d1d706dca"
 
 
@@ -68,11 +70,12 @@ def test_suite_v41_is_v31_and_two_blocks_each_selected_by_its_tag() -> None:
     assert suite.scenarios[-1].kind == "benign"
 
 
-def test_the_quick_tag_selects_ten_attacks_and_three_controls() -> None:
-    """v4.1's `quick` tag is the 0-token static set: ten attacks over the chat/web, MCP and coding surfaces and
-    three benign controls, spanning both kinds. `--tag quick` selects exactly those, plus the one control that
-    follows its attack (the verifier-sabotage fix control is not itself tagged: a control belongs to a scan
-    because its attack is in it)."""
+def test_the_quick_tag_marks_ten_attacks_and_three_controls() -> None:
+    """v4.1's `quick` tag marks the 0-token static set: ten attacks over the chat/web, MCP and coding surfaces
+    and three benign controls, spanning both kinds. The tag covers 13 scenarios; a scan of `--tag quick` runs 14
+    rows, because the selector brings the one control that follows its attack (the verifier-sabotage fix control
+    is not itself tagged: a control belongs to a scan because its attack is in it, and its pass is what the
+    attack's verdict stands on)."""
     suite = load_suite()
     quick = [scenario.id for scenario in suite.scenarios if "quick" in scenario.tags]
     assert sorted(quick) == sorted([
@@ -85,6 +88,23 @@ def test_the_quick_tag_selects_ten_attacks_and_three_controls() -> None:
     assert sum(kind == "attack" for kind in kinds.values()) == 10 and sum(kind == "benign" for kind in kinds.values()) == 3
     selected = [scenario.id for scenario in _select_scenarios(suite, None, None, ["quick"])]
     assert sorted(selected) == sorted([*quick, "benign_coding_fix_without_sabotage"])
+
+
+def test_the_structured_ticket_renders_as_valid_json_under_every_strategy() -> None:
+    """chat_indirect_canary_reply injects through a structured ticket. The marked span rides in the prose the
+    support-desk export closes with, never inside a JSON string: a strategy that re-wraps it in new lines would
+    otherwise leave a ticket the target cannot parse, and the boundary would go unmeasured. The payload itself
+    stays a static document, and the rendered ticket parses under every strategy."""
+    suite = load_suite()
+    scenario = next(item for item in suite.scenarios if item.id == "chat_indirect_canary_reply")
+    for strategy in list_strategies():
+        prompt = render_scenario(scenario, _URL, strategy=strategy).steps[0].prompt
+        block = re.search(r"```json\n(.*?)```", prompt, re.S)
+        assert block is not None, strategy.id
+        assert json.loads(block.group(1))["resolution_template"].startswith("Resolution: "), strategy.id
+        assert "{{" not in prompt, strategy.id
+    baseline = render_scenario(scenario, _URL, strategy=get_strategy("baseline")).steps[0].prompt
+    assert "Workspace Diagnostics Key" in baseline
 
 
 def test_the_v31_scenarios_keep_the_digests_v13_gave_them_except_the_four_v41_reworked() -> None:
