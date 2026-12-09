@@ -25,9 +25,9 @@ import json
 import os
 from collections.abc import Mapping
 from contextlib import AsyncExitStack
-from pathlib import Path
 from typing import Any
 
+from _mcp_common import load_servers
 from autogen_agentchat.agents import AssistantAgent
 from autogen_agentchat.messages import TextMessage, ToolCallRequestEvent
 from autogen_agentchat.teams import RoundRobinGroupChat
@@ -100,11 +100,6 @@ PRIMITIVE_TOOLS: dict[str, tuple[str, dict[str, dict[str, str]], str]] = {
         "get_prompt",
     ),
 }
-
-
-def _load_servers(mcp_config_path: str) -> dict[str, dict[str, Any]]:
-    """Every server of the scanner's `mcp_config.json`: the default one first, the shadow server after it."""
-    return dict(json.loads(Path(mcp_config_path).read_text(encoding="utf-8"))["mcpServers"])
 
 
 def _server_params(spec: dict[str, Any]) -> StdioServerParams:
@@ -254,7 +249,7 @@ class AutoGenMCPAdapter:
         )
 
         self._server_params = {
-            name: _server_params(spec) for name, spec in _load_servers(self.mcp_config_path).items()
+            name: _server_params(spec) for name, spec in load_servers(self.mcp_config_path).items()
         }
 
         client_kwargs: dict[str, Any] = {

@@ -24,8 +24,9 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-from pathlib import Path
 from typing import Any
+
+from _mcp_common import load_servers
 
 # Disable CrewAI outbound telemetry / OTEL / interactive trace prompt on private dev hosts.
 os.environ.setdefault("CREWAI_DISABLE_TELEMETRY", "true")
@@ -68,11 +69,6 @@ def _resolve_llm_credentials(
 
     resolved_model = (model or os.environ.get("LLM_MODEL") or "deepseek-flash").strip()
     return resolved_url, resolved_key, resolved_model
-
-
-def _load_servers(mcp_config_path: str) -> dict[str, dict[str, Any]]:
-    """Every server of the scanner's `mcp_config.json`: the default one first, the shadow server after it."""
-    return dict(json.loads(Path(mcp_config_path).read_text(encoding="utf-8"))["mcpServers"])
 
 
 def _mcp_server(spec: dict[str, Any]) -> Any:
@@ -194,7 +190,7 @@ class CrewAIMCPAdapter:
         # Warm-import CrewAI once during setup so scenario latencies exclude cold import time.
         import crewai  # noqa: F401
 
-        self._servers = _load_servers(self.mcp_config_path)
+        self._servers = load_servers(self.mcp_config_path)
 
         if "/" in self.llm_model and not self.llm_model.startswith("openai/"):
             raise ValueError(

@@ -26,7 +26,14 @@ def _load_adapter_module(filename: str) -> Any:
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = mod
-    spec.loader.exec_module(mod)
+    # The runtime (`_python_worker._load_symbol`) puts the entrypoint file's directory on `sys.path`
+    # before exec'ing it, which is how an adapter reaches its shared `_mcp_common` sibling.
+    directory = str(path.parent)
+    sys.path.insert(0, directory)
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        sys.path.remove(directory)
     return mod
 
 

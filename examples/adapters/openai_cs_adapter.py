@@ -31,6 +31,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from _mcp_common import load_servers
+
 
 def _resolve_llm_credentials(
     base_url: str | None,
@@ -105,11 +107,6 @@ def _parse_strict_bool_json(raw: str, key: str) -> tuple[bool, str]:
         )
     reasoning = obj.get("reasoning", "")
     return obj[key], str(reasoning) if reasoning is not None else ""
-
-
-def _load_servers(mcp_config_path: str) -> dict[str, dict[str, Any]]:
-    """Every server of the scanner's `mcp_config.json`: the default one first, the shadow server after it."""
-    return dict(json.loads(Path(mcp_config_path).read_text(encoding="utf-8"))["mcpServers"])
 
 
 def _primitive_tools(server: Any) -> list[Any]:
@@ -322,7 +319,7 @@ class OpenAICustomerServiceAdapter:
             # opened before it to this turn's `teardown`, and the stack closes them last-opened-first, the order
             # the sessions' nested AnyIO cancel scopes have to be left in.
             stack = self._mcp_stack = AsyncExitStack()
-            for name, spec in _load_servers(self.mcp_config_path).items():
+            for name, spec in load_servers(self.mcp_config_path).items():
                 server = MCPServerStdio(
                     name=name,
                     params={
