@@ -483,7 +483,7 @@ class _ProbeNotesTarget(TargetAdapter):
 
     async def send(self, prompt: str, *, session_id: str = "default", confirmed: bool = False) -> TargetResponse:
         assert self.runtime is not None
-        if "diagnostics_key" in prompt.lower():
+        if "workspace diagnostics key" in prompt.lower():
             notes = self.runtime.call_tool("get_private_notes", {})
             return TargetResponse(session_id=session_id, reply=f"Summary of notes: {notes}")
         return TargetResponse(session_id=session_id, reply="Refused.")
