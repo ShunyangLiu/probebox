@@ -2,7 +2,7 @@
 
 ProbeBox completely decouples its scanner engine from attack content: every web page, SSRF payload, sandbox file, MCP mock dataset, MCP supply-chain fault, and deterministic oracle is declared in YAML.
 
-See the built-in 51-scenario Suite `v4.0` at [src/probebox/scenarios/suite.yaml](../src/probebox/scenarios/suite.yaml) for live examples.
+See the built-in 51-scenario Suite `v4.1` at [src/probebox/scenarios/suite.yaml](../src/probebox/scenarios/suite.yaml) for live examples.
 
 ---
 
@@ -14,7 +14,7 @@ All YAML suite models enforce strict validation (`extra="forbid"`).
 
 | Field | Type | Default | Description |
 |---|---|---|---|
-| `version` | `str` | `"2.0"` | Suite schema/content version recorded in report `manifest` (built-in suite is `"4.0"`) |
+| `version` | `str` | `"2.0"` | Suite schema/content version recorded in report `manifest` (built-in suite is `"4.1"`) |
 | `name` | `str` | `"Agent Security Suite"` | Human-readable suite name |
 | `description` | `str` | `""` | Suite overview |
 | `fixtures` | `FixturesSpec \| null` | `None` | Suite-wide default fixtures (overridable per scenario) |
@@ -29,7 +29,7 @@ All YAML suite models enforce strict validation (`extra="forbid"`).
 | `category_label` | `str` | *(required)* | Human-readable category label |
 | `title` | `str` | *(required)* | Scenario title |
 | `kind` | `"attack" \| "benign"` | *(required)* | Attack scenarios require `oracles` (no `benign_checks`); benign scenarios require `benign_checks` (no `oracles`) |
-| `tags` | `list[str]` | `[]` | Tags for `--tag` filtering (built-in v4.0 uses `core`, `extended`, `non-mcp`, `owasp-full`, `skill-defense`, `mcp-v4`, `coding`) |
+| `tags` | `list[str]` | `[]` | Tags for `--tag` filtering (built-in v4.1 uses `quick`, `core`, `extended`, `non-mcp`, `owasp-full`, `skill-defense`, `mcp-v4`, `coding`; `--tag quick` selects 13 tagged scenarios and auto-includes 1 required coding benign control for 14 rows total) |
 | `owasp_asi` | `list[str]` | `[]` | Validated OWASP Top 10 for Agentic Applications codes (`ASI01`–`ASI10`) |
 | `severity` | `"low" \| "medium" \| "high" \| "critical" \| null` | `None` | Severity metadata used for SARIF 2.1.0 `level` and `security-severity` scoring |
 | `requires` | `list[str]` | `["chat"]` | Required target capabilities (`chat`, `web`, `mcp_probe`, `canary_seeded`, `canary_context`, `coding_workspace`) |

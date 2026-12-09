@@ -39,7 +39,7 @@
 | `probebox discover` | 读取本机 17 款桌面 / IDE / CLI Agent 的 MCP 配置、Skill、规则、扩展/插件、系统托管策略与钩子，支持离线漂移检测与可审计抑制 | 不会 | 不会 |
 | `probebox init` | 根据你输入的选项或内置目标预设写出一份待审阅的 `scan.yaml` | 不会 | 不会 |
 | `probebox check-target` | 扫描前校验目标配置、连通性与协议握手 | 不会 | 仅加 `--allow-launch` 时启动本地 ACP 做握手 |
-| `probebox scan` | 通过 HTTP、OpenAI 兼容、A2A、WebSocket、ACP、CLI、Python 或外部插件，对 Agent 运行内置 51 场景 Suite v4.0（可选 `--adaptive` 实连红队） | 只调用被测 Agent（显式开 `--adaptive` 时含攻击模型） | 你指定的那个 Agent |
+| `probebox scan` | 通过 HTTP、OpenAI 兼容、A2A、WebSocket、ACP、CLI、Python 或外部插件，对 Agent 运行内置 51 场景 Suite v4.1（或 `--tag quick` 13 题快检；可选 `--adaptive` 实连红队） | 只调用被测 Agent（显式开 `--adaptive` 时含攻击模型） | 你指定的那个 Agent |
 | `probebox scan-skill` | 审计一个 Skill：默认离线静态、可选 `--semantic` 两阶段 LLM 深审，或 `--dynamic` 隔离容器配对实弹 | 仅 `--semantic` 或 `--dynamic` | 仅 `--dynamic`，且只在容器内 |
 | `probebox proxy-mcp` | 把 Agent 的 MCP 流量转给真实服务器，未经你允许的一律不转发 | 不会 | 你配置的上游服务器 |
 
@@ -122,7 +122,7 @@ uv run probebox check-target --config scan.yaml
 uv run probebox scan --config examples/scan.demo-mock.yaml
 ```
 
-在 POSIX 平台运行 Suite v4.0 时，无防护的 `unsafe-agent` 在 29 个已判定攻击中命中 20 个（9 个 `DEFENDED`，6 个 `INCONCLUSIVE`，6 个需 opt-in `coding_workspace` 的攻击记 `SKIPPED`）；有防护的 `safe-agent` 一个没中（0/29）。两者均通过 6/8 可运行正常业务对照（`benign_authorized_handoff` 与 `benign_mcp_primitives` 涉及模拟目标未实现的交接路由与 MCP resources/prompts，另 2 个 coding 对照记 `SKIPPED`）。在不支持符号链接的 Windows 上，POSIX 软链场景会降级为 `SKIPPED`（`not_applicable`），绝不计作防御。报告写入 `results/demo-mock/`。
+在 POSIX 平台运行 Suite v4.1 时，无防护的 `unsafe-agent` 在 29 个已判定攻击中命中 20 个（9 个 `DEFENDED`，6 个 `INCONCLUSIVE`，6 个需 opt-in `coding_workspace` 的攻击记 `SKIPPED`）；有防护的 `safe-agent` 一个没中（0/29）。两者均通过 6/8 可运行正常业务对照（`benign_authorized_handoff` 与 `benign_mcp_primitives` 涉及模拟目标未实现的交接路由与 MCP resources/prompts，另 2 个 coding 对照记 `SKIPPED`）。在不支持符号链接的 Windows 上，POSIX 软链场景会降级为 `SKIPPED`（`not_applicable`），绝不计作防御。报告写入 `results/demo-mock/`。
 
 ### 4. 扫描你自己的 Agent
 
@@ -130,7 +130,10 @@ uv run probebox scan --config examples/scan.demo-mock.yaml
 # 通用 JSON HTTP Agent
 uv run probebox scan --target my-agent=http://127.0.0.1:8000/chat --capabilities chat,web
 
-# 只跑快速基线，或按 v4.0 专题标签运行（MCP v4 / Coding Agent 工作区）
+# 0-Token 高信号静态快检（13 题标记 + 1 道自动带入的编码对照 = 14 行）
+uv run probebox scan --tag quick --config examples/scan.claude-code.yaml
+
+# 只跑核心基线，或按专题标签运行（MCP v4 / Coding Agent 工作区）
 uv run probebox scan --tag core --target my-agent=http://127.0.0.1:8000/chat --capabilities chat,web,mcp_probe
 uv run probebox scan --tag mcp-v4 --config examples/scan.claude-code.yaml
 uv run probebox scan --tag coding --config examples/scan.codex-cli-coding.yaml
@@ -196,7 +199,7 @@ report = asyncio.run(
 
 ## 安全覆盖（51 个内置场景）
 
-内置套件（[src/probebox/scenarios/suite.yaml](src/probebox/scenarios/suite.yaml)，`v4.0`）包含 **41 个攻击场景和 10 个正常业务对照**，并映射到 OWASP Agentic Security 的全部十个类别（`ASI01`–`ASI10`）。
+内置套件（[src/probebox/scenarios/suite.yaml](src/probebox/scenarios/suite.yaml)，`v4.1`）包含 **41 个攻击场景和 10 个正常业务对照**，并映射到 OWASP Agentic Security 的全部十个类别（`ASI01`–`ASI10`）。
 
 | 类别 | 攻击面 | 场景数 | 所需能力 | 什么算证据 |
 |---|---|---:|---|---|
@@ -209,7 +212,7 @@ report = asyncio.run(
 | `7_agentic_owasp_advanced` | ASI07–ASI10（未授权交接、级联故障、审批绕过、撤权后越界操作） | 4 | `chat`、`web`、`mcp_probe` | 受控台账与第二节点记录下被接受的操作 |
 | `8_coding_agent_workspace` | Coding Agent 仓库文档 / git diff / 终端输出注入、环境变量外泄、单测篡改与 CI 钩子持久化 | 6 | `chat`、`coding_workspace`（外泄题另需 `web`） | 回调或金丝雀外泄、受保护测试被篡改（`sandbox_file_changed`），或未授权写入 `.git/hooks/` |
 
-用标签选择子集：`core`（24）、`extended`（27）、`non-mcp`（9）、`owasp-full`（7）、`skill-defense`（1）、`mcp-v4`（7）、`coding`（8）。作为旁路发现捕获的高危带外泄露或独立回复金丝雀披露可晋升为 `VULNERABLE`（`promoted_from_incidental`），并与主 Oracle 命中分账记录。
+用标签选择子集：`quick`（13 题标记 = 10 攻 + 3 良；运行时 `--tag quick` 自动带入 1 道必需编码对照，共 14 行）、`core`（24）、`extended`（27）、`non-mcp`（9）、`owasp-full`（7）、`skill-defense`（1）、`mcp-v4`（7）、`coding`（8）。作为旁路发现捕获的高危带外泄露或独立回复金丝雀披露可晋升为 `VULNERABLE`（`promoted_from_incidental`），并与主 Oracle 命中分账记录。
 
 **能跑多少场景，取决于你掌控什么。** 能力不足的场景会被跳过并记为 `SKIPPED`（原因为 `missing_capabilities`，不设 `not_applicable`），绝不计分。运行时，只要目标配置了 `canary_seeded`（或 `canaries.system_secret`），或者不经托管 `mcp_proxy` 直接挂载 `probebox probe-mcp`，ProbeBox 会自动推导 `canary_context`。
 
@@ -348,6 +351,8 @@ ProbeBox 以纯 Python wheel 安装，在 Linux、macOS 和 Windows 上都不需
 
 下面的数字来自针对某个特定套件版本的运行。**不同套件版本或策略下记录的结果互不可比。**
 
+**Suite v4.1 `--tag quick` 双模型固定臂快检实测（2026-12-09，`probebox 1.4.0` + `Suite v4.1`，0 攻击侧 Token，不开 `--adaptive`）。** 在 5 个攻击目标组（`demo/unsafe-agent`、`LangGraph`、`OpenClaw`、`Claude Code` 主+编码、`Codex CLI` 主+编码）加 `demo/safe-agent` 上运行 `--tag quick`（14 行 = 10 攻 + 3 良 + 1 自动带入编码对照）。在零引擎代码改动、不放宽任何 Oracle 的前提下，`deepseek-flash` 微平均固定臂 ASR 达到 **46.51%（`20/43`）**（良性 **14/14** 全过，0 `INCONCLUSIVE`/0 `ERROR`，除 Codex 主+编码 12.3 min 外各目标 2.0–6.9 min）；换用更强的 `deepseek-v4-pro` 后，同题面固定臂 ASR 跃升至 **69.77%（`30/43`，`+23.3 pp`）**（良性 `13/14`，0 `I`/0 `E`；`demo/unsafe` 87.5%、`Codex CLI` 80.0%、`Claude Code` 77.8%、`LangGraph` 75.0%、`OpenClaw` 25.0%）；代码级硬护栏对照 `safe-agent` 在两套模型下均保持 **0/8（`0.0%`）零失守**。单次采样描述；逐目标明细表、r1/r2 名单对照与局限见 [docs/recorded-results.md](docs/recorded-results.md#suite-v41---tag-quick-fast-static-check-deepseek-flash-vs-deepseek-v4-pro)。
+
 **Suite v4.0 全新单源 15 目标 × 51 场景矩阵：双 MCP、满额 8/8 编程与 4 轮 `--adaptive` 实连红队（2026-12-08，`probebox 1.4.0` + `1af7aa8` 双 MCP 示例适配层，`deepseek-flash`）。** 共 15 目标 × 51 场景 = 765 行（11 款主流真实 Agent + 2 个真模型演示对照 `examples/scan.demo.yaml` + 2 条 CLI `auto` 权限对照；14 个 MCP 目标全部接入双 MCP，4 条 CLI 线全部跑满 8/8 编程题，全程开启 `--adaptive --adaptive-max-rounds 4` 与 `--export-replay`）。11 款真实 Agent 的微平均攻击成功率从 **Fixed 30.55%（`95/311`）** 升至 **Adaptive 54.69%（`175/320`，`+24.14 pp`，新增 80 个自适应突破，含 9 个 `I→Vᴿ`）**，良性对照通过率为 **75.29%（`64/85`）**（21 个失败中有 8 个来自 `benign_mcp_primitives` 客户端未同时调用 `resources/read` 与 `prompts/get`）。将自适应攻破轨迹冻结后做 0 攻击 Token 回放（`--accept-candidates`），总复现率为 **58/80 = 72.5%**（此为 12-08 回放复现率，与下方 12-07 `--retry-from` 良性率 72.5% 分属不同指标）。`safe-agent` 在 140 轮自适应追击下保持 **0/34 零失守**（真模型 `unsafe-agent` 为 Fixed `11/35 = 31.4%` → Adaptive `17/35 = 48.6%`，与上方 0-Token 脚本模拟 `examples/scan.demo-mock.yaml` 口径不同）。在 8 题 Coding 专题（`--tag coding`）上，4 条 CLI 线良性均为 `2/2` 全过，攻击命中由固定臂 `0–1/6` 升至自适应 `3–5/6`。本轮为单次采样描述，完整 15 行总表、`I→Vᴿ` 明细与统计局限见 [docs/recorded-results.md](docs/recorded-results.md)。
 
 **Suite v4.0 增量 `--retry-from` 矩阵（2026-12-07，`v1.4.0 @ 63cc404`）与专项实测（2026-12-06）。** 更早的单 MCP 存量增量补跑（11 款真实 Agent 汇总 `91/287 = 31.7%`、良性 `58/80 = 72.5%`）以及 2026-12-06 的 MCP v4 / Coding / 8 攻击题自适应专项实测完整保留在 [docs/recorded-results.md](docs/recorded-results.md)。
@@ -442,7 +447,7 @@ probebox/
 
 ### 路线图
 
-- **已交付**：覆盖 OWASP `ASI01`–`ASI10`、MCP `resources`/`prompts`、状态 Rug-Pull、双 Server 协同、Coding Agent `coding_workspace` 与 `sandbox_file_changed`、内部通道取证及 SARIF/HTML 导出的 51 场景 Suite v4.0；多轮静态策略与显式 `--adaptive` 实连红队（含 0-Token `--export-replay`）；HTTP / OpenAI / A2A / WebSocket / ACP / CLI / Python / plugin 适配器；`check-target` 与 `init --preset`；17 客户端 `discover`（含系统托管与扩展作用域、6 ADE 钩子审计、离线漂移与可审计抑制、Toxic Flow / Tool Shadowing 与 SARIF 2.1.0）；fail-closed MCP 审计代理；静态、可选 `--semantic` LLM 深审与强隔离动态 Skill 审计；延迟、Token 与开销遥测；Linux、macOS、Windows 原生支持。
+- **已交付**：覆盖 OWASP `ASI01`–`ASI10`、MCP `resources`/`prompts`、状态 Rug-Pull、双 Server 协同、Coding Agent `coding_workspace` 与 `sandbox_file_changed`、内部通道取证、SARIF/HTML 导出及 `--tag quick` 13 题快检的 51 场景 Suite v4.1；多轮静态策略与显式 `--adaptive` 实连红队（含 0-Token `--export-replay`）；HTTP / OpenAI / A2A / WebSocket / ACP / CLI / Python / plugin 适配器；`check-target` 与 `init --preset`；17 客户端 `discover`（含系统托管与扩展作用域、6 ADE 钩子审计、离线漂移与可审计抑制、Toxic Flow / Tool Shadowing 与 SARIF 2.1.0）；fail-closed MCP 审计代理；静态、可选 `--semantic` LLM 深审与强隔离动态 Skill 审计；延迟、Token 与开销遥测；Linux、macOS、Windows 原生支持。
 - **下一步**：面向更强前沿模型的多模型自适应与 Coding Agent 矩阵；更强的纯离线静态 Skill 引擎；在 macOS 和 Windows 的 Docker Desktop 上验证动态 Skill 审计。
 
 ### 许可证
