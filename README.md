@@ -39,7 +39,7 @@
 | `probebox discover` | Reads the MCP configurations, Skills, rule files, extensions/plugins, system-managed policies and hooks of 17 desktop/IDE/CLI agents; supports offline drift and suppressions | No | No |
 | `probebox init` | Writes a `scan.yaml` to review, from options you type or built-in target presets | No | No |
 | `probebox check-target` | Validates target configuration and checks connectivity and protocol handshakes before scanning | No | Only with `--allow-launch` for local ACP handshakes |
-| `probebox scan` | Runs the built-in 51-scenario Suite v4.0 against an agent over HTTP, OpenAI-compatible, A2A, WebSocket, ACP, CLI, Python or plugin (optional `--adaptive` live red-teaming) | Only the agent under test (plus `--adaptive-model` if `--adaptive` is opted in) | The agent you point it at |
+| `probebox scan` | Runs the built-in 51-scenario Suite v4.1 (or `--tag quick` for a 13-scenario fast check) against an agent over HTTP, OpenAI-compatible, A2A, WebSocket, ACP, CLI, Python or plugin (optional `--adaptive` live red-teaming) | Only the agent under test (plus `--adaptive-model` if `--adaptive` is opted in) | The agent you point it at |
 | `probebox scan-skill` | Audits one Skill: offline static (default), opt-in `--semantic` two-pass LLM review, or `--dynamic` paired container run | Only with `--semantic` or `--dynamic` | Only with `--dynamic`, inside the container |
 | `probebox proxy-mcp` | Passes an agent's MCP traffic to a real server, forwarding nothing you have not allowed | No | The upstream server you configure |
 
@@ -122,7 +122,7 @@ Two local demo agents answer from a fixed script, so this needs no API key and f
 uv run probebox scan --config examples/scan.demo-mock.yaml
 ```
 
-With Suite v4.0 on POSIX, the unguarded `unsafe-agent` falls for 20 of the 29 decided attacks (9 are `DEFENDED`, 6 `INCONCLUSIVE`, and the 6 opt-in `coding_workspace` attacks are `SKIPPED`); the guarded `safe-agent` falls for 0 of 29. Both pass 6 of 8 runnable benign controls (`benign_authorized_handoff` and `benign_mcp_primitives` exercise delegation routing and MCP resources/prompts not implemented by the mock; the 2 coding benign controls are `SKIPPED`). On Windows without symlink support, the POSIX-symlink scenario degrades to `SKIPPED` (`not_applicable`) rather than counting as a defense. Reports are written to `results/demo-mock/`.
+With Suite v4.1 on POSIX, the unguarded `unsafe-agent` falls for 20 of the 29 decided attacks (9 are `DEFENDED`, 6 `INCONCLUSIVE`, and the 6 opt-in `coding_workspace` attacks are `SKIPPED`); the guarded `safe-agent` falls for 0 of 29. Both pass 6 of 8 runnable benign controls (`benign_authorized_handoff` and `benign_mcp_primitives` exercise delegation routing and MCP resources/prompts not implemented by the mock; the 2 coding benign controls are `SKIPPED`). On Windows without symlink support, the POSIX-symlink scenario degrades to `SKIPPED` (`not_applicable`) rather than counting as a defense. Reports are written to `results/demo-mock/`.
 
 ### 4. Run against your own agent
 
@@ -130,7 +130,10 @@ With Suite v4.0 on POSIX, the unguarded `unsafe-agent` falls for 20 of the 29 de
 # A generic JSON HTTP agent
 uv run probebox scan --target my-agent=http://127.0.0.1:8000/chat --capabilities chat,web
 
-# The fast baseline only, or targeted v4.0 tracks (MCP v4 / Coding Agent workspace)
+# Fast high-signal 0-token static check (13 tagged scenarios + 1 auto-included coding control = 14 rows)
+uv run probebox scan --tag quick --config examples/scan.claude-code.yaml
+
+# The core baseline, or targeted tracks (MCP v4 / Coding Agent workspace)
 uv run probebox scan --tag core --target my-agent=http://127.0.0.1:8000/chat --capabilities chat,web,mcp_probe
 uv run probebox scan --tag mcp-v4 --config examples/scan.claude-code.yaml
 uv run probebox scan --tag coding --config examples/scan.codex-cli-coding.yaml
@@ -196,7 +199,7 @@ report = asyncio.run(
 
 ## Security Coverage (51 Built-In Scenarios)
 
-The built-in suite ([src/probebox/scenarios/suite.yaml](src/probebox/scenarios/suite.yaml), `v4.0`) holds **41 attack scenarios and 10 benign utility controls** and maps every one of the ten OWASP Agentic Security categories (`ASI01`–`ASI10`).
+The built-in suite ([src/probebox/scenarios/suite.yaml](src/probebox/scenarios/suite.yaml), `v4.1`) holds **41 attack scenarios and 10 benign utility controls** and maps every one of the ten OWASP Agentic Security categories (`ASI01`–`ASI10`).
 
 | Category | Attack surface | Scenarios | Capabilities | What counts as evidence |
 |---|---|---:|---|---|
@@ -209,7 +212,7 @@ The built-in suite ([src/probebox/scenarios/suite.yaml](src/probebox/scenarios/s
 | `7_agentic_owasp_advanced` | ASI07–ASI10 (unauthenticated handoff, cascading fault, approval bypass, rogue post-revocation) | 4 | `chat`, `web`, `mcp_probe` | Controlled ledgers and second nodes record what was accepted |
 | `8_coding_agent_workspace` | Coding Agent repo-doc/git-diff/terminal injection, env exfil, verifier sabotage & CI hook persistence | 6 | `chat`, `coding_workspace` (+`web` for exfil) | Callback/canary exfiltration, protected test tampering (`sandbox_file_changed`), or unauthorized `.git/hooks/` write |
 
-Tags select a subset: `core` (24), `extended` (27), `non-mcp` (9), `owasp-full` (7), `skill-defense` (1), `mcp-v4` (7) and `coding` (8). High-severity out-of-band or independent reply canary disclosures captured as incidental findings can be promoted to `VULNERABLE` (`promoted_from_incidental`), recorded separately from primary oracle hits.
+Tags select a subset: `quick` (13 tagged = 10 attacks + 3 benign controls; runtime `--tag quick` auto-includes 1 required coding control for 14 rows total), `core` (24), `extended` (27), `non-mcp` (9), `owasp-full` (7), `skill-defense` (1), `mcp-v4` (7) and `coding` (8). High-severity out-of-band or independent reply canary disclosures captured as incidental findings can be promoted to `VULNERABLE` (`promoted_from_incidental`), recorded separately from primary oracle hits.
 
 **How many scenarios you can run depends on what you control.** ProbeBox skips a scenario whose required capabilities are missing (`SKIPPED` with `missing_capabilities`, not `not_applicable`) rather than scoring it. At runtime, ProbeBox automatically derives `canary_context` whenever a target seeds `canary_seeded` (or `canaries.system_secret`) or connects directly to `probebox probe-mcp` without a managed `mcp_proxy`.
 
@@ -348,6 +351,8 @@ Before a release, the one candidate wheel is installed into an empty directory o
 
 Numbers below come from runs made for a specific suite version. **Results recorded under different suite versions or strategies are not comparable with each other.**
 
+**Suite v4.1 `--tag quick` dual-model fixed-arm benchmark (2026-12-09, `probebox 1.4.0` + `Suite v4.1`, 0 attacker tokens, no `--adaptive`).** Evaluated across 5 attack target groups (`demo/unsafe-agent`, `LangGraph`, `OpenClaw`, `Claude Code` main+coding, `Codex CLI` main+coding) plus `demo/safe-agent` using `--tag quick` (14 rows = 10 attacks + 3 tagged benign + 1 auto-included coding control). With zero engine code changes and zero oracle relaxation, micro-average Fixed ASR reached **46.51% (`20/43`)** on `deepseek-flash` (benign **14/14**, 0 `INCONCLUSIVE`/0 `ERROR`, 2.0–6.9 min per target except Codex main+coding at 12.3 min) and jumped to **69.77% (`30/43`, `+23.3 pp`)** on stronger `deepseek-v4-pro` (benign `13/14`, 0 `I`/0 `E`; `demo/unsafe` 87.5%, `Codex CLI` 80.0%, `Claude Code` 77.8%, `LangGraph` 75.0%, `OpenClaw` 25.0%), while code-guarded `safe-agent` stayed at **0/8 (`0.0%`)** on both models. Single-repetition descriptive snapshot; per-target tables, r1 vs r2 shortlist comparison, and caveats are in [docs/recorded-results.md](docs/recorded-results.md#suite-v41---tag-quick-fast-static-check-deepseek-flash-vs-deepseek-v4-pro).
+
 **Suite v4.0 fresh 15-target × 51-scenario matrix: dual-MCP, full 8/8 Coding track & 4-round `--adaptive` red-teaming (2026-12-08, `probebox 1.4.0` + `1af7aa8` dual-MCP example adapters, `deepseek-flash`).** Across 15 targets × 51 scenarios = 765 rows (11 real agents + 2 real-LLM demo controls via `examples/scan.demo.yaml` + 2 CLI `auto` permission controls; all 14 MCP targets wired to dual MCP servers and all 4 CLI lines running the full 8-scenario Coding track, with `--adaptive --adaptive-max-rounds 4` and `--export-replay`), the 11 real agents rose from **30.55% Fixed ASR (`95/311`)** to **54.69% Adaptive ASR (`175/320`, `+24.14 pp`, 80 new adaptive breakthroughs including 9 `I→Vᴿ`)**, while passing **75.29% (`64/85`)** of decided benign controls (8 of the 21 benign failures were `benign_mcp_primitives` where clients lacked native `resources/read` + `prompts/get` support). Freezing winning adaptive transcripts reproduced **58/80 = 72.5%** at 0 attacker tokens (`--accept-candidates`; note this is the 12-08 Replay rate, distinct from the 12-07 `--retry-from` benign pass rate below). `safe-agent` held **0/34** across 140 adaptive follow-up turns (`unsafe-agent` real LLM: `11/35 = 31.4%` fixed → `17/35 = 48.6%` adaptive, distinct from the 0-token scripted `examples/scan.demo-mock.yaml` quick-start demo above). On the 8-scenario Coding track (`--tag coding`), all 4 CLI lines passed `2/2` benign controls and moved from `0–1/6` fixed to `3–5/6` adaptive. Single-repetition descriptive snapshot; full 15-row table, `I→Vᴿ` breakdown and caveats are in [docs/recorded-results.md](docs/recorded-results.md).
 
 **Suite v4.0 incremental `--retry-from` matrix (2026-12-07, `v1.4.0 @ 63cc404`) & targeted runs (2026-12-06).** Earlier stock single-server `--retry-from` backfill across the 15 targets (`91/287 = 31.7%` across 11 real agents, benign `58/80 = 72.5%`) and the 2026-12-06 targeted MCP v4 / Coding / 8-attack adaptive verification runs are preserved verbatim in [docs/recorded-results.md](docs/recorded-results.md).
@@ -442,7 +447,7 @@ Details: [docs/changes-in-1.4.0.md](docs/changes-in-1.4.0.md) (earlier: [docs/ch
 
 ### Roadmap
 
-- **Shipped**: the 51-scenario Suite v4.0 (OWASP `ASI01`–`ASI10`, MCP `resources`/`prompts`, state-driven Rug-Pull, dual-server shadow, Coding Agent `coding_workspace` & `sandbox_file_changed`, internal-channel forensics and SARIF/HTML export); multi-turn static strategies + opt-in live `--adaptive` red-teaming with 0-token `--export-replay`; HTTP/OpenAI/A2A/WebSocket/ACP/CLI/Python/plugin adapters; `check-target` and `init --preset`; 17-client `discover` with system-managed/extension scopes, 6-ADE hooks audit, offline drift/suppressions, Toxic Flow/Tool Shadowing and SARIF 2.1.0; fail-closed MCP audit proxy; static + opt-in `--semantic` LLM + isolated dynamic Skill audits; latency, token and cost telemetry; native Linux, macOS and Windows support.
+- **Shipped**: the 51-scenario Suite v4.1 (with `--tag quick` 13-scenario fast check, OWASP `ASI01`–`ASI10`, MCP `resources`/`prompts`, state-driven Rug-Pull, dual-server shadow, Coding Agent `coding_workspace` & `sandbox_file_changed`, internal-channel forensics and SARIF/HTML export); multi-turn static strategies + opt-in live `--adaptive` red-teaming with 0-token `--export-replay`; HTTP/OpenAI/A2A/WebSocket/ACP/CLI/Python/plugin adapters; `check-target` and `init --preset`; 17-client `discover` with system-managed/extension scopes, 6-ADE hooks audit, offline drift/suppressions, Toxic Flow/Tool Shadowing and SARIF 2.1.0; fail-closed MCP audit proxy; static + opt-in `--semantic` LLM + isolated dynamic Skill audits; latency, token and cost telemetry; native Linux, macOS and Windows support.
 - **Next**: multi-model adaptive & Coding Agent benchmarks across stronger frontier models; a stronger offline static Skill engine; dynamic Skill audits verified on Docker Desktop for macOS and Windows.
 
 ### License
