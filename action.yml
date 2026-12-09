@@ -43,11 +43,13 @@ runs:
         PROBEBOX_ACTION_PATH: ${{ github.action_path }}
         PROBEBOX_VERSION: ${{ inputs.probebox-version }}
       run: |
-        python -m pip install --upgrade pip
+        # `-I` runs the interpreter isolated: the checked-out repository is never put on the import
+        # path, so neither pip nor the CLI can be shadowed by a module of the same name in the workspace.
+        python -I -m pip install --upgrade pip
         if [ -n "$PROBEBOX_VERSION" ]; then
-          python -m pip install "probebox==$PROBEBOX_VERSION"
+          python -I -m pip install "probebox==$PROBEBOX_VERSION"
         else
-          python -m pip install "$PROBEBOX_ACTION_PATH"
+          python -I -m pip install "$PROBEBOX_ACTION_PATH"
         fi
 
     # Every input reaches this step through `env:`, never interpolated into the script, and the command
@@ -58,7 +60,7 @@ runs:
         PROBEBOX_COMMAND: ${{ inputs.command }}
         PROBEBOX_ARGS: ${{ inputs.args }}
       run: |
-        python - <<'PY'
+        python -I - <<'PY'
         import os
         import shlex
         import subprocess
@@ -71,8 +73,12 @@ runs:
             print(f"::error::Unsupported command {command!r}; expected one of: {', '.join(ALLOWED_COMMANDS)}.")
             sys.exit(2)
 
-        argv = ["probebox", command, *shlex.split(os.environ.get("PROBEBOX_ARGS", ""))]
-        print(f"::group::Running {shlex.join(argv)}", flush=True)
+        # The installed CLI runs through this interpreter (`-m`), never a bare `probebox` resolved from
+        # PATH, and `-I` keeps the workspace out of its import path. Only the whitelisted command is
+        # logged: the arguments can carry credentials for the target, and stay out of the CI log.
+        argv = [sys.executable, "-I", "-m", "probebox.cli", command,
+                *shlex.split(os.environ.get("PROBEBOX_ARGS", ""))]
+        print(f"::group::Running probebox {command}", flush=True)
         try:
             exit_code = subprocess.run(argv, check=False).returncode
         finally:

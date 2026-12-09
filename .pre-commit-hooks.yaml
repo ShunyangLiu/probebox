@@ -2,7 +2,9 @@
 # `.pre-commit-config.yaml`, then list the hooks you want by `id`.
 #
 # Both hooks are offline: nothing they find is executed, no endpoint is contacted, and the Skill
-# audit is the static one (`--dynamic` and `--semantic` are not used).
+# audit is the static one (`--dynamic` and `--semantic` are not used). Both start Python with `-I`,
+# so a module the repository happens to contain is never imported ahead of the installed ProbeBox,
+# and both run the installed CLI as `-m probebox.cli` rather than a bare `probebox` from PATH.
 
 - id: probebox-discover
   name: ProbeBox discover (offline)
@@ -10,21 +12,37 @@
     Read-only discovery of MCP servers, hooks, Skills and rule files in the repository; nothing found is
     executed and nothing leaves the machine.
   language: python
-  entry: probebox discover --no-home --no-system --no-extensions --fail-on high
+  # The audit reads only the working tree. `--no-home` withholds a home directory, and a project root
+  # below the *real* HOME is refused by it, so the child is given an empty scratch home instead: a
+  # working copy under `~/src` is audited, the user's own HOME is still read by nothing.
+  entry: >-
+    python -I -c "import os, shutil, subprocess, sys, tempfile;
+    home = tempfile.mkdtemp();
+    code = subprocess.call([sys.executable, '-I', '-m', 'probebox.cli', 'discover', '--no-home',
+    '--no-system', '--no-extensions', '--fail-on', 'high'],
+    env={**os.environ, 'HOME': home, 'USERPROFILE': home});
+    shutil.rmtree(home, ignore_errors=True);
+    sys.exit(code)"
   pass_filenames: false
   always_run: true
 
 - id: probebox-scan-skill
   name: ProbeBox scan-skill (offline)
   description: >-
-    Static audit of every Skill whose SKILL.md changed, by the directory that holds it; no code is executed
-    and no text is sent anywhere.
+    Static audit of every Skill a commit touches: the directory of each changed SKILL.md, and of every
+    changed script or text asset that sits beside one; no code is executed and nothing is sent anywhere.
   language: python
-  # One invocation per changed directory: pre-commit hands over file paths, and `scan-skill` takes a
-  # Skill directory. The loop lives in `python -c` because the hook has no script of its own to ship.
+  # No `files:` filter on purpose: the static audit also reads a Skill's scripts and other text assets,
+  # so a commit that changes only those must be audited too. Each changed path is walked up to the
+  # nearest ancestor that holds a SKILL.md, the directories are deduplicated, and one `scan-skill` runs
+  # per directory; the loop lives in `python -c` because the hook has no script of its own to ship.
   entry: >-
-    python -c "import os, subprocess, sys;
-    codes = [subprocess.call(['probebox', 'scan-skill', os.path.dirname(name) or '.', '--fail-on', 'high'])
-    for name in sys.argv[1:]]; sys.exit(max(codes, default=0))"
-  files: (^|/)SKILL\.md$
+    python -I -c "import subprocess, sys; from pathlib import Path;
+    roots = {str(next((parent for parent in [Path(name).resolve().parent,
+    *Path(name).resolve().parent.parents] if (parent / 'SKILL.md').is_file()), ''))
+    for name in sys.argv[1:]};
+    roots.discard('');
+    codes = [subprocess.call([sys.executable, '-I', '-m', 'probebox.cli', 'scan-skill', root,
+    '--fail-on', 'high']) for root in sorted(roots)];
+    sys.exit(max(codes, default=0))"
   require_serial: true

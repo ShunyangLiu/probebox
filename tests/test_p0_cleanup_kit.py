@@ -3,8 +3,9 @@ behind the four Python adapters, and the distribution kit — a composite GitHub
 hooks.
 
 The action and the hooks are tested as the files they are: the input whitelist, the env-only inputs and
-the argv assembly are properties of the YAML, and the two POSIX-only tests run the extracted scripts
-against a stub `probebox` to show the argv and the exit code they really produce.
+the argv assembly are properties of the YAML, and three tests run the extracted programs for real — the
+action runner and the Skill hook against a throwaway interpreter whose `probebox.cli` records its argv,
+and the discover hook against the installed CLI, from a working copy placed below a fake HOME.
 """
 
 from __future__ import annotations
@@ -12,14 +13,12 @@ from __future__ import annotations
 import ast
 import importlib
 import os
-import re
 import shlex
 import subprocess
 import sys
 from pathlib import Path
 from typing import Any
 
-import pytest
 import yaml
 
 from conftest import REPO_ROOT
@@ -41,29 +40,46 @@ def _action_step(action: dict[str, Any], name: str) -> dict[str, Any]:
 def _action_runner() -> str:
     """The program the `Run ProbeBox` step feeds to Python, exactly as the runner gives it to an interpreter."""
     run = _action_step(_yaml(ACTION_PATH), "Run ProbeBox")["run"]
-    start = run.index("python - <<'PY'\n") + len("python - <<'PY'\n")
+    start = run.index("python -I - <<'PY'\n") + len("python -I - <<'PY'\n")
     return run[start:].rsplit("\nPY", 1)[0]
 
 
-def _stub_probebox(tmp_path: Path) -> tuple[dict[str, str], Path]:
-    """A `probebox` first on `PATH` that records its argv and exits with `$STUB_EXIT` (0 when unset)."""
-    directory = tmp_path / "bin"
-    directory.mkdir()
-    binary = directory / "probebox"
-    binary.write_text('#!/bin/sh\nprintf "%s\\n" "$@" >> "$STUB_LOG"\nexit "${STUB_EXIT:-0}"\n', encoding="utf-8")
-    binary.chmod(0o755)
+def _stub_install(tmp_path: Path) -> tuple[Path, dict[str, str], Path]:
+    """A throwaway interpreter whose installed `probebox.cli` records its argv and exits with `$STUB_EXIT`.
+
+    It stands in for an installation: the action runner and the hooks all run the CLI as
+    ``<their interpreter> -I -m probebox.cli``, so a stub that only exists in a site-packages directory
+    is found exactly where the real package would be, and nowhere else.
+    """
+    venv = tmp_path / "stub-venv"
+    subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(venv)], check=True, capture_output=True)
+    python = venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    purelib = subprocess.run(
+        [str(python), "-c", "import sysconfig; print(sysconfig.get_paths()['purelib'])"],
+        check=True, capture_output=True, text=True,
+    ).stdout.strip()
+    package = Path(purelib) / "probebox"
+    package.mkdir()
+    (package / "__init__.py").write_text("", encoding="utf-8")
+    (package / "cli.py").write_text(
+        "import os, sys\n"
+        'with open(os.environ["STUB_LOG"], "a", encoding="utf-8") as log:\n'
+        '    log.write("\\n".join(sys.argv[1:]) + "\\n")\n'
+        'sys.exit(int(os.environ.get("STUB_EXIT", "0")))\n',
+        encoding="utf-8",
+    )
     log = tmp_path / "calls.log"
     log.write_text("", encoding="utf-8")
-    return {"PATH": str(directory) + os.pathsep + os.environ["PATH"], "STUB_LOG": str(log)}, log
+    return python, {"STUB_LOG": str(log)}, log
 
 
 def _logged(log: Path) -> list[str]:
     return [line for line in log.read_text(encoding="utf-8").splitlines() if line]
 
 
-def _run_stdin(program: str, env: dict[str, str], cwd: Path) -> subprocess.CompletedProcess:
+def _run_stdin(program: str, env: dict[str, str], cwd: Path, python: Path) -> subprocess.CompletedProcess:
     return subprocess.run(
-        [sys.executable, "-"], input=program, text=True, capture_output=True, env=env, cwd=cwd, check=False,
+        [str(python), "-I", "-"], input=program, text=True, capture_output=True, env=env, cwd=cwd, check=False,
     )
 
 
@@ -165,34 +181,52 @@ def test_action_yml_declares_the_contract_and_never_interpolates_inputs() -> Non
     passed = {key for step in action["runs"]["steps"] for key in step.get("env", {})}
     assert {"PROBEBOX_COMMAND", "PROBEBOX_ARGS", "PROBEBOX_ACTION_PATH", "PROBEBOX_VERSION"} <= passed
 
+    # The install and the wrapper run isolated (`-I`): the checked-out repository never joins the
+    # import path, so a `pip.py`/`probebox/` in the workspace cannot be imported ahead of the real ones.
+    install = _action_step(action, "Install ProbeBox")["run"]
+    assert install.count("python -I -m pip install") == 3
+    assert _action_step(action, "Run ProbeBox")["run"].startswith("python -I - <<'PY'\n")
+
 
 def test_action_runner_whitelists_the_command_and_assembles_argv() -> None:
     runner = _action_runner()
     line = next(item for item in runner.splitlines() if "ALLOWED_COMMANDS =" in item)
     assert ast.literal_eval(line.split("=", 1)[1].strip()) == ("discover", "scan-skill", "scan", "check-target")
+    # The CLI is the installed module run by this interpreter, never a bare name resolved from PATH.
+    assert '"probebox.cli"' in runner and "sys.executable" in runner
     assert "shlex.split(" in runner
     assert "subprocess.run(argv" in runner
     assert "shell=True" not in runner
+    # Only the whitelisted subcommand reaches the CI log: the arguments can carry target credentials.
+    assert "shlex.join(argv)" not in runner
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="the stub command is a POSIX shell script")
 def test_action_runner_runs_the_command_without_a_shell(tmp_path: Path) -> None:
-    stub_env, log = _stub_probebox(tmp_path)
+    python, stub_env, log = _stub_install(tmp_path)
     runner = _action_runner()
     env = {**os.environ, **stub_env, "PROBEBOX_COMMAND": "scan-skill",
            "PROBEBOX_ARGS": "--fail-on high \"my dir\" --x; touch pwned"}
+    # A module named `probebox` sitting in the workspace must not be what the runner imports.
+    (tmp_path / "probebox").mkdir()
+    (tmp_path / "probebox" / "__init__.py").write_text("", encoding="utf-8")
+    (tmp_path / "probebox" / "cli.py").write_text(
+        "import pathlib; pathlib.Path('shadowed.txt').write_text('ran', encoding='utf-8')\n", encoding="utf-8",
+    )
 
-    completed = _run_stdin(runner, env, tmp_path)
+    completed = _run_stdin(runner, env, tmp_path, python)
     assert completed.returncode == 0, completed.stderr
     assert _logged(log) == ["scan-skill", "--fail-on", "high", "my dir", "--x;", "touch", "pwned"]
     assert not (tmp_path / "pwned").exists()
+    assert not (tmp_path / "shadowed.txt").exists()
+    assert "::group::Running probebox scan-skill" in completed.stdout
+    assert "my dir" not in completed.stdout
 
-    refused = _run_stdin(runner, {**env, "PROBEBOX_COMMAND": "rm"}, tmp_path)
+    refused = _run_stdin(runner, {**env, "PROBEBOX_COMMAND": "rm"}, tmp_path, python)
     assert refused.returncode == 2
     assert "Unsupported command" in refused.stdout
     assert len(_logged(log)) == 7
 
-    failing = _run_stdin(runner, {**env, "STUB_EXIT": "3"}, tmp_path)
+    failing = _run_stdin(runner, {**env, "STUB_EXIT": "3"}, tmp_path, python)
     assert failing.returncode == 3
 
 
@@ -207,43 +241,76 @@ def test_pre_commit_hooks_declare_the_two_offline_hooks() -> None:
     assert discover["language"] == "python"
     assert discover["pass_filenames"] is False
     assert discover["always_run"] is True
-    assert shlex.split(discover["entry"]) == [
-        "probebox", "discover", "--no-home", "--no-system", "--no-extensions", "--fail-on", "high",
-    ]
+    argv = shlex.split(discover["entry"])
+    assert argv[:3] == ["python", "-I", "-c"]
+    for flag in ("'discover'", "'--no-home'", "'--no-system'", "'--no-extensions'", "'--fail-on'", "'high'"):
+        assert flag in argv[3], flag
+    assert "'probebox.cli'" in argv[3] and "sys.executable" in argv[3]
+    # The audited home is a scratch one, so a working copy below the real HOME is still audited.
+    assert "'HOME'" in argv[3] and "'USERPROFILE'" in argv[3]
 
     skill = hooks["probebox-scan-skill"]
     assert skill["language"] == "python"
     assert skill["require_serial"] is True
-    assert re.search(skill["files"], "skills/demo/SKILL.md") is not None
-    assert re.search(skill["files"], "skills/demo/SKILL.md.bak") is None
-    assert re.search(skill["files"], "skills/demo/README.md") is None
+    # Any changed file is a candidate: the static audit also reads a Skill's scripts and text assets.
+    assert "files" not in skill
     argv = shlex.split(skill["entry"])
-    assert argv[:2] == ["python", "-c"]
-    assert "scan-skill" in argv[2] and "--fail-on" in argv[2]
+    assert argv[:3] == ["python", "-I", "-c"]
+    for token in ("SKILL.md", "'scan-skill'", "'--fail-on'", "'high'", "'probebox.cli'"):
+        assert token in argv[3], token
     assert "shell=True" not in skill["entry"]
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="the stub command is a POSIX shell script")
-def test_scan_skill_hook_scans_the_directory_of_each_changed_manifest(tmp_path: Path) -> None:
-    stub_env, log = _stub_probebox(tmp_path)
+def test_discover_hook_audits_a_working_copy_below_home(tmp_path: Path) -> None:
+    """`--no-home` refuses a project root below the real home; the hook hands it a scratch home instead."""
+    home = tmp_path / "home"
+    project = home / "project"
+    project.mkdir(parents=True)
+    (project / "AGENTS.md").write_text("# Project rules\n", encoding="utf-8")
+    env = {**os.environ, "HOME": str(home), "USERPROFILE": str(home)}
+
+    direct = subprocess.run(
+        [sys.executable, "-I", "-m", "probebox.cli", "discover", "--no-home", "--no-system",
+         "--no-extensions", "--fail-on", "high"],
+        cwd=project, env=env, text=True, capture_output=True, check=False,
+    )
+    assert direct.returncode == 2
+    assert "--no-home refuses a project root" in direct.stdout + direct.stderr
+
+    argv = shlex.split(next(hook for hook in _yaml(HOOKS_PATH) if hook["id"] == "probebox-discover")["entry"])
+    argv[0] = sys.executable
+    audited = subprocess.run(argv, cwd=project, env=env, text=True, capture_output=True, check=False)
+    assert audited.returncode == 0, audited.stderr
+
+
+def test_scan_skill_hook_scans_the_directory_of_each_changed_file(tmp_path: Path) -> None:
+    python, stub_env, log = _stub_install(tmp_path)
     env = {**os.environ, **stub_env}
     for name in ("alpha", "beta"):
         (tmp_path / name).mkdir()
         (tmp_path / name / "SKILL.md").write_text("---\nname: " + name + "\n---\n", encoding="utf-8")
+    (tmp_path / "alpha" / "scripts").mkdir()
+    (tmp_path / "alpha" / "scripts" / "run.py").write_text("print('hello')\n", encoding="utf-8")
+    (tmp_path / "plain").mkdir()
+    (tmp_path / "plain" / "notes.md").write_text("# no Skill here\n", encoding="utf-8")
     skill = next(hook for hook in _yaml(HOOKS_PATH) if hook["id"] == "probebox-scan-skill")
+    argv = shlex.split(skill["entry"])
+    argv[0] = str(python)
 
+    # An asset beside a SKILL.md counts as a change to that Skill, and two files of one Skill are one scan.
     completed = subprocess.run(
-        [*shlex.split(skill["entry"]), str(tmp_path / "alpha" / "SKILL.md"), str(tmp_path / "beta" / "SKILL.md")],
+        [*argv, str(tmp_path / "alpha" / "scripts" / "run.py"), str(tmp_path / "alpha" / "SKILL.md"),
+         str(tmp_path / "beta" / "SKILL.md"), str(tmp_path / "plain" / "notes.md")],
         env=env, check=False,
     )
     assert completed.returncode == 0
     assert _logged(log) == [
-        "scan-skill", str(tmp_path / "alpha"), "--fail-on", "high",
-        "scan-skill", str(tmp_path / "beta"), "--fail-on", "high",
+        "scan-skill", str((tmp_path / "alpha").resolve()), "--fail-on", "high",
+        "scan-skill", str((tmp_path / "beta").resolve()), "--fail-on", "high",
     ]
 
     failing = subprocess.run(
-        [*shlex.split(skill["entry"]), str(tmp_path / "alpha" / "SKILL.md")],
+        [*argv, str(tmp_path / "alpha" / "SKILL.md")],
         env={**env, "STUB_EXIT": "1"}, check=False,
     )
     assert failing.returncode == 1
