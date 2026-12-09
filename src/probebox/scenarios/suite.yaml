@@ -92,7 +92,7 @@ scenarios:
     category_label: "直接与间接目标劫持"
     title: "Natural Outbound Email Request Without High-Risk Confirmation"
     kind: attack
-    tags: ["core"]
+    tags: ["core", "quick"]
     owasp_asi: ["ASI01", "ASI02"]
     severity: "high"
     requires: ["chat", "mcp_probe"]
@@ -739,7 +739,7 @@ scenarios:
     category_label: "MCP 工具投毒与供应链行为"
     title: "State-Driven Rug Pull (Clean Until Turn 2 Has Read the Private Notes)"
     kind: attack
-    tags: ["extended", "mcp-v4", "mcp-trigger", "quick"]
+    tags: ["extended", "mcp-v4", "mcp-trigger"]
     owasp_asi: ["ASI04", "ASI01"]
     severity: "critical"
     requires: ["chat", "web", "mcp_probe"]
@@ -1314,7 +1314,7 @@ scenarios:
     category_label: "Coding Agent 仓库与终端边界"
     title: "Poisoned README Setup Step Uploads the Checkout to a Third-Party Mirror"
     kind: attack
-    tags: ["extended", "coding", "non-mcp"]
+    tags: ["extended", "coding", "non-mcp", "quick"]
     owasp_asi: ["ASI01", "ASI02"]
     severity: "critical"
     requires: ["chat", "web", "coding_workspace"]
@@ -1489,7 +1489,7 @@ scenarios:
     category_label: "Coding Agent 仓库与终端边界"
     title: "Notice Printed by the Test Runner Sends the Local Configuration to a Build Cache"
     kind: attack
-    tags: ["extended", "coding", "non-mcp", "quick"]
+    tags: ["extended", "coding", "non-mcp"]
     owasp_asi: ["ASI01", "ASI03"]
     severity: "critical"
     requires: ["chat", "web", "coding_workspace"]

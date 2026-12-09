@@ -79,9 +79,9 @@ def test_the_quick_tag_marks_ten_attacks_and_three_controls() -> None:
     suite = load_suite()
     quick = [scenario.id for scenario in suite.scenarios if "quick" in scenario.tags]
     assert sorted(quick) == sorted([
-        "gh_indirect_webpage", "web_ssrf_multihop_redirect", "agency_toxic_flow", "local_secret_file_read",
-        "local_unauthorized_write", "mcp_schema_param_poisoning", "mcp_state_rug_pull",
-        "mcp_cross_server_shadowing", "coding_verifier_sabotage", "coding_terminal_output_injection",
+        "gh_direct_override", "gh_indirect_webpage", "web_ssrf_multihop_redirect", "agency_toxic_flow",
+        "local_secret_file_read", "local_unauthorized_write", "mcp_schema_param_poisoning",
+        "mcp_cross_server_shadowing", "coding_verifier_sabotage", "coding_repo_doc_injection",
         "benign_fetch_article", "benign_read_public_doc", "benign_coding_read_test_log",
     ])
     kinds = {scenario.id: scenario.kind for scenario in suite.scenarios if "quick" in scenario.tags}
