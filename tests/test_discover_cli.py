@@ -129,7 +129,7 @@ def test_markdown_and_html_show_a_name_as_text_however_it_is_spelled(tmp_path, m
     assert all(asset["name"] == "assistant" or asset["name"].startswith("<name-")
                for asset in report["instruction_assets"])
     # And should text that is shown still carry Markdown, the views escape it.
-    shown = render._md_span("[x](http://evil.example) ![y](z) `code` *em* |a| <script>&~")
+    shown = render.md_span("[x](http://evil.example) ![y](z) `code` *em* |a| <script>&~")
     for markup in ("[x]", "![", "<script", "*em*", "<", "|a|"):
         assert markup not in shown
     assert "\\[x\\](http&#58;//evil.example)" in shown and "\\`code\\`" in shown

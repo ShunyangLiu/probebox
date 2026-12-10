@@ -20,7 +20,6 @@ from probebox import gate
 _ESCAPE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|\x1b[@-_]|\x07")
 _CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
 _FORMAT = re.compile("[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]")
-_MARKDOWN = re.compile(r"[`*_\[\]!|<>&\\~]")
 _STYLE = {"critical": "bold red", "high": "red", "medium": "yellow", "low": "cyan"}
 
 
@@ -43,9 +42,22 @@ def cell(value: Any) -> str:
 
 
 def _md(value: Any) -> str:
-    """Markdown table-cell text: markup characters escaped, so it stays text."""
-    text = plain(value) or "-"
-    return _MARKDOWN.sub(lambda match: "\\" + match.group(0), text)
+    """Markdown table-cell text: cleaned as for a table cell, then escaped by the discovery views'
+    rules, so markup stays text and an address in it is not turned into a link by the reader."""
+    from probebox.discover.render import md_span
+
+    return md_span(plain(value))
+
+
+def incomplete_of(report: dict[str, Any]) -> bool:
+    """Whether part of the input was not examined, whichever audit made the report."""
+    return bool((report.get("coverage") or {}).get("incomplete")
+                or (report.get("semantic") or {}).get("coverage", {}).get("incomplete"))
+
+
+def truncated_of(report: dict[str, Any]) -> bool:
+    """Whether the findings list was shortened for display, every finding still being counted."""
+    return bool((report.get("coverage") or {}).get("findings_truncated"))
 
 
 def _console():
@@ -102,7 +114,7 @@ def render_skill_table(report: dict[str, Any], label: str = "") -> None:
         title += f" (verdict: {cell(summary['verdict'])})"
     console.print(title, highlight=False)
     console.print(f"scanned {coverage.get('scanned', 0)} file(s); incomplete: "
-                  f"{'yes' if (coverage.get('incomplete') or report.get('semantic', {}).get('coverage', {}).get('incomplete')) else 'no'}")
+                  f"{'yes' if incomplete_of(report) else 'no'}")
     findings = list(report.get("findings") or [])
     if not findings:
         console.print("No findings.")
@@ -115,7 +127,7 @@ def render_skill_table(report: dict[str, Any], label: str = "") -> None:
 def _batch_table(console, report: dict[str, Any], label: str) -> None:
     summary = report["summary"]
     errors = summary.get("errors") or []
-    console.print(f"Skill batch audit: {label or 'directory'}")
+    console.print(f"Skill batch audit: {cell(label) or 'directory'}")
     console.print(f"{summary['skills']} Skill(s), {summary['findings']} finding(s) "
                   f"({_counts_text(summary['findings_by_severity'])}), "
                   f"{summary.get('findings_ignored', 0)} ignored, {len(errors)} not audited")
@@ -145,8 +157,10 @@ def render_discover_table(report: dict[str, Any]) -> None:
                   f"{summary.get('hooks', 0)} hook(s), {summary.get('skills', 0)} Skill(s), "
                   f"{summary.get('rule_files', 0)} rule file(s); {summary.get('findings', 0)} finding(s) "
                   f"({_counts_text(summary.get('findings_by_severity') or {})})")
-    if coverage.get("truncated"):
+    if coverage.get("incomplete"):
         console.print("The audit did not finish within its limits; see the report's coverage section.")
+    elif truncated_of(report):
+        console.print("The findings list is shortened for display; every finding was still made and counted.")
     servers = [item for item in report.get("mcp_servers") or [] if isinstance(item, dict)]
     if servers:
         console.print(_table(["Server", "Client", "Scope", "Transport", "Capabilities"], [
@@ -170,7 +184,7 @@ def skill_markdown(report: dict[str, Any], label: str = "") -> str:
     coverage = report.get("coverage") or {}
     out = [f"# Skill audit: {_md(label)}", "",
            f"- **Scanned**: {coverage.get('scanned', 0)} file(s)",
-           f"- **Incomplete**: {'yes' if coverage.get('incomplete') else 'no'}"]
+           f"- **Incomplete**: {'yes' if incomplete_of(report) else 'no'}"]
     for name, reason in sorted((coverage.get("partial") or {}).items()):
         out.append(f"- **Partial**: {_md(name)}: {_md(reason)}")
     if not report.get("findings"):

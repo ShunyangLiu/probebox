@@ -35,7 +35,8 @@ commands:
   quick checks
     discover      Read-only discovery of local MCP servers, hooks, Skills and rule files;
                   nothing found is executed
-    scan-skill    Static audit of a Skill directory or ZIP, or of a directory of Skills
+    scan-skill    Static audit of a Skill directory, its SKILL.md or ZIP, or of a
+                  directory of Skills
     check-target  Check target configuration and connectivity
 
   dynamic attack and defence

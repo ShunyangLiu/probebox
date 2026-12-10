@@ -1760,7 +1760,7 @@ def test_markdown_makes_no_link_of_what_a_report_shows(world):
                  "www&#46;example.org/x"):
         assert text in markdown
     # Should a mail address be shown, it is text too.
-    assert render._md_span("write to alice@example.org") == "write to alice&#64;example.org"
+    assert render.md_span("write to alice@example.org") == "write to alice&#64;example.org"
     # HTML never linked text on its own, and the data formats keep what was written.
     assert "https://hooks.example.com" in html and "https://example.com/ticket/7" in html and "<a " not in html.lower()
     for exported in (json.dumps(report), json.dumps(discover_sarif(report))):

@@ -14,6 +14,7 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
+from probebox._safefs import plain_stat
 from probebox.contracts import REPORT_SCHEMA_VERSION
 from probebox.gate import counts_of
 from probebox.skills.audit import scan_skill
@@ -23,20 +24,28 @@ SCAN_ERRORS = (ValueError, OSError, EOFError, NotImplementedError, zipfile.BadZi
 
 
 def skill_directories(root: Path) -> list[Path]:
-    """The immediate subdirectories of ``root`` that hold a ``SKILL.md``, in name order."""
+    """The immediate subdirectories of ``root`` that hold a ``SKILL.md``, in name order.
+
+    A candidate is only taken when it is a plain directory inside the batch: its own resolved path
+    must stay under the resolved root, so the batch reads nothing the root does not hold.
+    """
     resolved = root.resolve()
     return [child for child in sorted(resolved.iterdir(), key=lambda item: item.name.casefold())
-            if not child.is_symlink() and child.is_dir() and (child / MANIFEST).is_file()]
+            if not child.is_symlink() and child.is_dir()
+            and child.resolve().is_relative_to(resolved)
+            and (child / MANIFEST).is_file()]
 
 
 def directories_of(path: Path) -> list[Path] | None:
     """The Skills a batch directory holds, or None when ``path`` is one Skill or an archive.
 
     A directory without a ``SKILL.md`` of its own and without a Skill directly below it is a
-    mistake rather than an empty batch, and is refused with what to pass instead.
+    mistake rather than an empty batch, and is refused with what to pass instead. The root is
+    checked as the single-Skill reader checks its input, so a link is refused here too.
     """
     if not path.is_dir() or (path / MANIFEST).is_file():
         return None
+    plain_stat(path, check_parents=False)
     found = skill_directories(path)
     if not found:
         raise ValueError(f"no Skill directory with {MANIFEST} under this directory; pass the Skill itself")

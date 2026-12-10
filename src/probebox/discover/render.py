@@ -34,7 +34,7 @@ _AUTOLINK = re.compile(r"(?<![\w+.@-])[A-Za-z][A-Za-z0-9+.-]*://|(?<![\w.])www\.
 _ENTITY = str.maketrans({":": "&#58;", ".": "&#46;", "@": "&#64;"})
 
 
-def _md_span(value: Any) -> str:
+def md_span(value: Any) -> str:
     """Markdown text that is only text: every character Markdown or HTML could read as markup is
     escaped, control and invisible characters are removed, and newlines are collapsed so untrusted
     text cannot break out of a list item or heading."""
@@ -45,7 +45,7 @@ def _md_span(value: Any) -> str:
 
 def _md(value: Any) -> str:
     """Markdown table-cell text: the same, on one line."""
-    return re.sub(r"\s+", " ", _md_span(value)) or "—"
+    return re.sub(r"\s+", " ", md_span(value)) or "—"
 
 
 def _rows(report: dict[str, Any], key: str) -> list[dict[str, Any]]:
@@ -134,7 +134,7 @@ def render_markdown(report: dict[str, Any]) -> str:
     """A discovery report as a short Markdown document."""
     out = ["# ProbeBox Discovery Report", ""]
     for label, value in _headings(report):
-        out.append(f"- **{label}**: {_md_span(value)}")
+        out.append(f"- **{label}**: {md_span(value)}")
     out += ["", "> Clues and capability inferences say nothing about intent, and nothing was executed. "
                 "An asset that was not scanned is not a safe one.", ""]
 
@@ -176,23 +176,23 @@ def render_markdown(report: dict[str, Any]) -> str:
         where = location.get("path") or report_text(item.get("metadata", {}).get("server")) or "—"
         if location.get("start_line"):
             where = f"{where}:{location['start_line']}"
-        out.append(f"- **[{_md_span(item.get('severity')).upper()}] {_md_span(item.get('title'))}** "
-                   f"({_md_span(item.get('rule_id'))}, {_md_span(item.get('source'))}, {_md_span(where)}): "
-                   f"{_md_span(item.get('summary'))}")
+        out.append(f"- **[{md_span(item.get('severity')).upper()}] {md_span(item.get('title'))}** "
+                   f"({md_span(item.get('rule_id'))}, {md_span(item.get('source'))}, {md_span(where)}): "
+                   f"{md_span(item.get('summary'))}")
         for line in item.get("evidence") or []:
-            out.append(f"  - {_md_span(line)}")
+            out.append(f"  - {md_span(line)}")
 
     if suppressed := sorted_by_severity(_rows(report, "suppressed")):
         out += ["", "## Suppressed findings", ""]
         for item in suppressed:
             why = (item.get("suppression") or {}).get("reason") or "Suppressed"
             where = (item.get("location") or {}).get("path") or "—"
-            out.append(f"- **[{_md_span(item.get('severity')).upper()}] {_md_span(item.get('rule_id'))}** "
-                       f"({_md_span(where)}): {_md_span(item.get('summary'))} *(suppressed: {_md_span(why)})*")
+            out.append(f"- **[{md_span(item.get('severity')).upper()}] {md_span(item.get('rule_id'))}** "
+                       f"({md_span(where)}): {md_span(item.get('summary'))} *(suppressed: {md_span(why)})*")
 
     if drift := _drift(report):
         out += ["", "## Baseline drift", ""]
-        out += [f"- **{label}**: {_md_span(value)}" for label, value in drift]
+        out += [f"- **{label}**: {md_span(value)}" for label, value in drift]
 
     coverage = report.get("coverage") or {}
     out += ["", "## Coverage", ""]
@@ -203,7 +203,7 @@ def render_markdown(report: dict[str, Any]) -> str:
                                     if key != "unscanned"}),
             ("Truncated", "yes" if coverage.get("truncated") else "no"),
             ("Findings omitted from the report", coverage.get("findings_omitted", 0))):
-        out.append(f"- **{label}**: {_md_span(value)}")
+        out.append(f"- **{label}**: {md_span(value)}")
     if coverage.get("incomplete", coverage.get("truncated") and not coverage.get("findings_omitted")):
         out += ["", "> The audit did not finish within its limits. What was left out was not examined, and may "
                     "have held a finding; see Not scanned.", ""]
@@ -211,9 +211,9 @@ def render_markdown(report: dict[str, Any]) -> str:
     missed = list(coverage.get("not_scanned") or []) + [
         {"source": item["asset"], "pointer": "", "reason": item["reason"]}
         for item in (coverage.get("instruction_assets") or {}).get("unscanned") or []]
-    out += [f"- {_md(item.get('source'))} {_md(item.get('pointer'))}: {_md_span(item.get('reason'))}"
+    out += [f"- {_md(item.get('source'))} {_md(item.get('pointer'))}: {md_span(item.get('reason'))}"
             for item in missed] or ["Nothing was left out."]
-    out += ["", "## Limitations", ""] + [f"- {_md_span(line)}" for line in report.get("limitations") or []]
+    out += ["", "## Limitations", ""] + [f"- {md_span(line)}" for line in report.get("limitations") or []]
     return "\n".join(out) + "\n"
 
 
