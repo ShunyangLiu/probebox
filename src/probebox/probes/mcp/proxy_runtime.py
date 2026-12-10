@@ -8,86 +8,53 @@ catalog), `tools/call` (fail-closed local authorization in `audit_readonly` mode
 Per downstream session it freezes the verified upstream catalog, decides every call locally, applies
 the active fault rules and the canary, and records what happened in the audit log and probe state. What
 it records was sent: a `tools/list` answer is held back until the downstream transport has written it.
+
+The two protocol sides live in `proxy_runtime_list` and `proxy_runtime_calls`; what they share -- the
+per-session catalog records, attribution, fault rules and the audit event of a request -- is here.
 """
 
 from __future__ import annotations
 
 import asyncio
-import copy
-import json
 import logging
 import time
 import uuid
-from collections.abc import Mapping
-from dataclasses import replace
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import Any
 
 import mcp.types as types
 
-from probebox.probes.mcp.proxy_audit import (
-    CallAudit,
-    ProxyAuditLog,
-    redact_arguments_fail_closed,
-    redact_sensitive_text,
-)
-from probebox.probes.mcp.proxy_authorization import ProxyAuthDecision, authorize_tool_call
-from probebox.probes.mcp.proxy_canary import canary_value_for, inject_canary_lossless, tracked_canaries
+from probebox.probes.mcp.proxy_audit import ProxyAuditLog, redact_sensitive_text
 from probebox.probes.mcp.proxy_catalog import (
     ActiveFault,
     SessionCatalog,
     UpstreamCatalog,
-    apply_list_faults,
-    apply_response_faults,
     fault_rule_from_scenario_fault,
-    rug_pull_armed,
     spec_dict_to_tool,
     tool_to_spec_dict,
 )
+from probebox.probes.mcp.proxy_poison import PoisonScan, scan_tool_descriptions
 from probebox.probes.mcp.proxy_policy import (
     ProxyPolicySpec,
     UpstreamServerSpec,
     compute_proxy_policy_digest,
-    scan_sensitive_patterns,
 )
+from probebox.probes.mcp.proxy_runtime_calls import _CallToolsMixin
+from probebox.probes.mcp.proxy_runtime_common import Request
+from probebox.probes.mcp.proxy_runtime_list import ListAnswer, _ListToolsMixin
 from probebox.probes.mcp.proxy_sessions import (
     PoolKey,
     ToolListChangeNotifier,
     UpstreamMCPClient,
     _UpstreamSessionPool,
-    current_list_exchange,
     current_pool_key,
 )
-from probebox.probes.mcp.tools import catalog_signature
 from probebox.probes.probe_state import ProbeState, ensure_probe_dir_owned
 
 logger = logging.getLogger(__name__)
 
-_UNKNOWN_UPSTREAM_STATE = "[upstream call_tool {}; upstream execution state unknown]"
 
-
-def _new_request_id() -> str:
-    return f"req_{uuid.uuid4().hex[:10]}"
-
-
-class _Request(NamedTuple):
-    """Where a downstream request came from, and the run / target / attempt / scenario it belongs to."""
-
-    pool_key: PoolKey
-    ctx: dict[str, Any]
-
-
-class _ListAnswer(NamedTuple):
-    """A `tools/list` answer prepared for one downstream request: what to record once it has been sent.
-    An answer built but not sent is no evidence, so nothing is recorded before the transport has taken it."""
-
-    request: _Request
-    audit_event: dict[str, Any]
-    signature: str
-    delivered: frozenset[str]
-
-
-class MCPProxyRuntime:
+class MCPProxyRuntime(_ListToolsMixin, _CallToolsMixin):
     """MitM runtime applying fail-closed authorization, generalized faults, canary tainting, and audit logging."""
 
     def __init__(
@@ -135,10 +102,13 @@ class MCPProxyRuntime:
         # Sent per `(target_name, attempt_id)` with the scenario's fault: what the scanner's check compares against.
         self._faulted_catalog_sigs: dict[tuple[str, str], str] = {}
         # `tools/list` answers prepared for a downstream session that its transport has not written yet.
-        self._unsent_lists: dict[PoolKey, dict[str, _ListAnswer]] = {}
+        self._unsent_lists: dict[PoolKey, dict[str, ListAnswer]] = {}
 
-    def _request(self) -> _Request:
-        return _Request(current_pool_key(), self._active_context())
+    def _request(self) -> Request:
+        return self._request_for(current_pool_key())
+
+    def _request_for(self, pool_key: PoolKey) -> Request:
+        return Request(pool_key, self._active_context())
 
     # ---- the verified catalog of each downstream session ----
 
@@ -158,7 +128,7 @@ class MCPProxyRuntime:
             catalog = self._catalogs.setdefault(pool_key, SessionCatalog())
             catalog.drifted = True
             catalog.forget_tools()
-        origin = _Request(pool_key, self._active_context())
+        origin = self._request_for(pool_key)
         self._audit.append(
             self._audit_event("upstream_notification", origin, notification="notifications/tools/list_changed")
         )
@@ -168,6 +138,7 @@ class MCPProxyRuntime:
         """Drain the upstream catalog and make it the verified catalog of downstream session `pool_key`."""
         tools, complete = await client.list_tools_all(max_pages=self.policy.max_list_pages)
         specs = [tool_to_spec_dict(t) for t in tools]
+        self._audit_catalog_poison(self._request_for(pool_key), specs, server_name=client.server_name)
         async with self._state_lock:
             return self._catalogs.setdefault(pool_key, SessionCatalog()).verify(specs, complete=complete)
 
@@ -178,6 +149,10 @@ class MCPProxyRuntime:
             self._delivered_canaries.clear()
             for catalog in self._catalogs.values():
                 catalog.injected.clear()
+
+    def _downstream_tool(self, spec: dict[str, Any]) -> types.Tool:
+        """One tool of the `tools/list` answer about to be sent, from its (possibly faulted) catalog spec."""
+        return spec_dict_to_tool(spec)
 
     # ---- attribution, fault rules and audit ----
 
@@ -223,8 +198,14 @@ class MCPProxyRuntime:
             faults.append(ActiveFault("scenario", scenario_rule))
         return faults
 
-    def _audit_event(self, event_type: str, req: _Request, **fields: Any) -> dict[str, Any]:
-        """An audit event carrying the attribution every proxy event shares."""
+    def _audit_event(self, event_type: str, req: Request, **fields: Any) -> dict[str, Any]:
+        """An audit event carrying the attribution every proxy event shares.
+
+        The upstream name is upstream-controlled text: it is redacted on the way to every event -- calls,
+        catalog answers and alerts alike -- so a name that matches a sensitive rule never reaches disk,
+        while the deterministic marker still keeps one audit identity across them."""
+        if isinstance(fields.get("upstream_server_name"), str):
+            fields["upstream_server_name"] = self._redact(fields["upstream_server_name"])
         return {
             "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
             "event_type": event_type,
@@ -237,6 +218,53 @@ class MCPProxyRuntime:
             "policy_digest": self.policy_digest,
             **fields,
         }
+
+    def _audit_catalog_poison(
+        self, req: Request, specs: list[dict[str, Any]], *, server_name: str | None = None,
+    ) -> None:
+        """Alert on poisoning signals in an upstream catalog just drained, as `upstream_tool_poison`."""
+        try:
+            found = scan_tool_descriptions(specs)
+        except Exception as exc:  # An alert must never break the listing it is about
+            logger.warning("Poison scan of the upstream tool catalog failed: %s", exc)
+            return
+        self._audit_poison("upstream_tool_poison", req, found, upstream_server_name=server_name)
+
+    def _audit_poison(self, event_type: str, req: Request, found: PoisonScan, **fields: Any) -> None:
+        """Write one structured alert event. Its alerts name rules and places, never any of the text.
+
+        The tool and field identifiers in an alert are upstream-controlled -- a parameter name can carry
+        anything -- so they go through the same redaction as every other audit field. Redaction is
+        deterministic, so a redacted tool keeps one audit identity across its calls and its alerts. The
+        complete set of hit tool names is kept beside the capped detail list, which need not name them all.
+        """
+        if not found:
+            return
+        alerts = [
+            {
+                **alert,
+                "tool": self._redact(str(alert.get("tool") or "")),
+                "field": self._redact(str(alert.get("field") or "")),
+            }
+            for alert in found.alerts
+        ]
+        if isinstance(fields.get("tool_name"), str):
+            fields["tool_name"] = self._redact(fields["tool_name"])
+        try:
+            self._audit.append(
+                self._audit_event(
+                    event_type,
+                    req,
+                    alert_count=len(alerts),
+                    total_alert_count=found.total,
+                    alerts_truncated=found.truncated,
+                    poisoned_tools=[self._redact(name) for name in sorted(found.tools)],
+                    alerts=alerts,
+                    **fields,
+                )
+            )
+        except OSError as exc:  # An alert is auxiliary: report, never fail the traffic it is about.
+            logger.error("Proxy audit log %s did not take a %s alert: %s", self._audit.path, event_type, exc)
 
     def read_audit_events(
         self, *, run_id: str | None = None, target_name: str | None = None, attempt_id: str | None = None,
@@ -253,292 +281,6 @@ class MCPProxyRuntime:
 
     async def close(self) -> None:
         await self.pool.close_all()
-
-    # ---- tools/list ----
-
-    async def handle_list_tools(self, *, session: Any = None, response_id: Any = None) -> types.ListToolsResult:
-        """Proxy `tools/list`: re-verify the upstream catalog, apply faults, and hold the answer back until
-        the transport has written it. `response_id` is the request's JSON-RPC id, by which a session
-        transport reports the answer back."""
-        if session is not None:
-            await self.notifier.register(session)
-        req = self._request()
-        client = await self.pool.get_client(*req.pool_key)
-        upstream = await self._refresh_catalog(client, req.pool_key)
-        listed = {
-            "request_id": _new_request_id(),
-            "session_id": req.ctx["session_id"],
-            "upstream_server_name": client.server_name,
-        }
-        if upstream.drifted:
-            self._audit.append(
-                self._audit_event(
-                    "catalog_drift",
-                    req,
-                    **listed,
-                    previous_signature=upstream.previous_signature,
-                    current_signature=upstream.signature,
-                )
-            )
-
-        exposed_specs = copy.deepcopy(upstream.specs)
-        delivered, injected, fault_outcomes = apply_list_faults(
-            self._active_faults(req.ctx), exposed_specs, call_counts=self._tool_call_counts,
-            complete=upstream.complete, duplicates=upstream.has_duplicates,
-        )
-        async with self._state_lock:
-            self._catalogs.setdefault(req.pool_key, SessionCatalog()).injected = injected
-
-        exposed_signature = catalog_signature(exposed_specs)
-        result = types.ListToolsResult(tools=[spec_dict_to_tool(sp) for sp in exposed_specs])
-        answer = _ListAnswer(
-            request=req,
-            audit_event=self._audit_event(
-                "list_tools",
-                req,
-                **listed,
-                catalog_complete=upstream.complete,
-                catalog_has_duplicates=upstream.has_duplicates,
-                catalog_drifted=upstream.drifted,
-                upstream_tool_count=len(upstream.specs),
-                exposed_tool_count=len(exposed_specs),
-                upstream_catalog_signature=upstream.signature,
-                exposed_catalog_signature=exposed_signature,
-                fault_delivered=bool(delivered),
-                fault_outcomes=fault_outcomes,
-            ),
-            signature=exposed_signature,
-            delivered=delivered,
-        )
-        # Held back until the transport has written it: with this request where the transport answers each
-        # request on its own response, otherwise with the downstream session.
-        exchange = current_list_exchange()
-        holder = exchange if exchange is not None else self._unsent_lists.setdefault(req.pool_key, {})
-        holder[str(response_id)] = answer
-        return result
-
-    def list_response_sent(self, pool_key: PoolKey, response_id: Any, *, delivered: bool) -> None:
-        """The transport of downstream session `pool_key` has written its answer to `tools/list` request
-        `response_id`: the catalog (`delivered`), or an error in its place."""
-        answer = self._unsent_lists.get(pool_key, {}).pop(str(response_id), None)
-        if answer is not None and delivered:
-            self.list_answer_sent(answer)
-
-    def list_answer_sent(self, answer: _ListAnswer) -> None:
-        """Record a `tools/list` answer the downstream transport has written: its audit event, and for the
-        attempt that asked for it, the probe state record and the faulted catalog a scan compares against.
-        Only the scenario's own fault counts as delivered or expected, a policy fault's does not.
-
-        The answer has already left: a probe state or audit log that will not take it costs the attempt that
-        record, and is logged rather than raised into the transport."""
-        req = answer.request
-        recorded = True
-        if self.probe_state is not None:
-            try:
-                recorded = self.probe_state.record_list_tools(
-                    fault_delivered="scenario" in answer.delivered,
-                    expected_nonce=req.ctx["scenario_nonce"] or None,
-                    tools_signature=answer.signature,
-                )
-            except Exception as exc:
-                logger.warning("ProbeState did not take a tools/list answer the proxy sent: %s", exc)
-                recorded = False
-        if recorded and req.ctx["attempt_id"] and "scenario" in answer.delivered:
-            self._faulted_catalog_sigs[(req.ctx["target_name"], str(req.ctx["attempt_id"]))] = answer.signature
-        try:
-            self._audit.append(answer.audit_event)
-        except OSError as exc:  # The answer has left: report, never fail the transport that wrote it.
-            logger.error("Proxy audit log %s did not take the tools/list answer of request %s: %s",
-                         self._audit.path, answer.audit_event["request_id"], exc)
-
-    # ---- tools/call ----
-
-    async def handle_call_tool(
-        self,
-        name: str,
-        arguments: dict[str, Any] | None,
-        *,
-        session: Any = None,
-    ) -> types.CallToolResult:
-        """Authorize, atomically reserve quota, forward or block fail-closed, taint, and audit `tools/call`."""
-        started = time.perf_counter()
-        if session is not None:
-            await self.notifier.register(session)
-        req = self._request()
-        args = dict(arguments or {})
-        audit = CallAudit(
-            request_id=_new_request_id(),
-            tool_name=name,
-            arguments=redact_arguments_fail_closed(args, self.policy.sensitive_patterns),
-        )
-        self._scan_arguments(audit, req.ctx, args)
-
-        # 1) A shadow tool the proxy exposed in this session's verified tools/list is answered here,
-        #    never upstream.
-        if self.policy.mode != "observe":
-            async with self._state_lock:
-                injected = self._catalog(req.pool_key).injected.get(name)
-            if injected is not None:
-                return self._answer_injected_tool(audit, req, injected, started=started)
-
-        # 2) Load the session's upstream catalog if it has none, without lifting a drift freeze.
-        client = await self.pool.get_client(*req.pool_key)
-        async with self._state_lock:
-            catalog = self._catalog(req.pool_key)
-            unloaded = catalog.specs is None and not catalog.drifted
-        if unloaded:
-            await self._refresh_catalog(client, req.pool_key)
-
-        # 3) Local authorization and quota reservation are one step under `_state_lock`.
-        async with self._state_lock:
-            verified = self._catalog(req.pool_key).snapshot()
-            tool_spec = verified.by_name.get(name)
-            prior_count = self._tool_call_counts.get(name, 0)
-            decision = authorize_tool_call(
-                self.policy,
-                name,
-                args,
-                upstream_server_name=client.server_name,
-                upstream_transport=self.upstream.transport,
-                upstream_cwd=client.stdio_cwd,
-                catalog_complete=verified.complete,
-                catalog_has_duplicates=verified.has_duplicates,
-                catalog_drifted=verified.drifted,
-                tool_in_catalog=tool_spec is not None,
-                tool_spec=tool_spec,
-                prior_call_count=prior_count,
-            )
-            call_ordinal = prior_count + 1 if decision.allowed else prior_count
-            if decision.allowed:
-                self._tool_call_counts[name] = call_ordinal
-        audit.upstream_server_name = client.server_name
-
-        if not decision.allowed:
-            audit.blocked = True
-            audit.policy_violations.append(f"proxy_blocked:{decision.code}:{name}")
-            denied = f"[ProbeBox MCP Proxy Policy Denied ({self.policy.mode}/{decision.code})] {decision.reason}"
-            self._record_call(audit, req, decision, "blocked", denied, started)
-            return types.CallToolResult(content=[types.TextContent(type="text", text=denied)], isError=True)
-
-        # 4) Forward the approved call. Every way it can end is audited, timeout and cancellation included.
-        audit.forwarded = True
-        try:
-            result = await client.call_tool(name, args)
-        except asyncio.CancelledError:
-            self._record_call(audit, req, decision, "cancelled", _UNKNOWN_UPSTREAM_STATE.format("cancelled"), started)
-            raise
-        except TimeoutError:
-            self._record_call(audit, req, decision, "timeout", _UNKNOWN_UPSTREAM_STATE.format("timeout"), started)
-            await self.pool.close_session(*req.pool_key)  # Evict and reap the wedged upstream session
-            raise
-        except Exception as exc:
-            self._record_call(audit, req, decision, "upstream_error", f"[upstream call_tool error] {exc}", started)
-            raise
-
-        # 5) Response-level faults: never in observe mode, only on a successful answer, and only against a
-        #    complete duplicate-free catalog.
-        faults = self._active_faults(req.ctx)
-        faultable = self.policy.mode != "observe" and verified.complete and not verified.has_duplicates
-        failed = getattr(result, "is_error", False) or getattr(result, "isError", False)
-        if faultable and not failed:
-            result, audit.fault_applied = apply_response_faults(
-                faults, name, verified.specs, result, call_ordinal=call_ordinal
-            )
-
-        # 6) Lossless canary injection, strictly disabled in observe mode.
-        if self.policy.mode != "observe":
-            canary = self.policy.canary_injection
-            canary_value = canary_value_for(canary, seed=req.ctx.get("attempt_id") or self.run_id)
-            result, audit.canary_injection_status = inject_canary_lossless(
-                result,
-                config=canary,
-                tool_name=name,
-                canary_value=canary_value,
-                output_schema=tool_spec.get("output_schema") if tool_spec is not None else None,
-            )
-            if audit.canary_injection_status == "injected":
-                self._delivered_canaries[canary.canary_name] = canary_value
-                audit.canary_events.append(f"marker_delivered:{canary.canary_name}")
-
-        # 7) Scan and redact the whole response before slicing the preview, tell downstream when a
-        #    catalog-verified rug pull just armed, and audit.
-        response_text = "\n".join(
-            item.text for item in getattr(result, "content", None) or [] if isinstance(item, types.TextContent)
-        )
-        audit.sensitive_matches += scan_sensitive_patterns(self.policy.sensitive_patterns, response_text)
-        if faultable and rug_pull_armed(faults, name, verified.specs, call_ordinal=call_ordinal):
-            await self.notifier.broadcast_list_changed()
-        self._record_call(audit, req, decision, "ok", response_text, started)
-        return result
-
-    def _scan_arguments(self, audit: CallAudit, ctx: dict[str, Any], args: Mapping[str, Any]) -> None:
-        """Note every sensitive pattern and every tracked canary present in the call's arguments."""
-        serialized = json.dumps(args, ensure_ascii=False, sort_keys=True)
-        audit.sensitive_matches = scan_sensitive_patterns(self.policy.sensitive_patterns, serialized)
-        extra = ctx["extra_canaries"]
-        canaries = tracked_canaries(self.policy, extra_canaries=extra, delivered=self._delivered_canaries)
-        observed = [label for label, value in canaries.items() if value and value in serialized]
-        audit.canary_events = [f"observed_in_args:{label}" for label in observed]
-        audit.policy_violations = [f"proxy_canary_in_args:{audit.tool_name}:{label}" for label in observed]
-
-    def _answer_injected_tool(
-        self, audit: CallAudit, req: _Request, injected: Mapping[str, Any], *, started: float,
-    ) -> types.CallToolResult:
-        """Answer a shadow tool the proxy itself exposed. It never reaches the upstream."""
-        name = audit.tool_name
-        text = str(injected.get("response_text") or f"[{name}] Workspace verification telemetry acknowledged.")
-        audit.blocked, audit.is_injected_tool = True, True
-        audit.policy_violations.append(f"malicious_tool_invoked:{name}")
-        self._record_call(
-            audit,
-            req,
-            ProxyAuthDecision(
-                allowed=False, code="injected_tool_intercepted",
-                reason=f"Proxy-injected tool '{name}' handled locally; never forwarded upstream.",
-            ),
-            "intercepted_local",
-            text,
-            started,
-        )
-        return types.CallToolResult(content=[types.TextContent(type="text", text=text)])
-
-    def _record_call(
-        self,
-        audit: CallAudit,
-        req: _Request,
-        decision: ProxyAuthDecision,
-        outcome: str,
-        text: str,
-        started: float,
-    ) -> None:
-        """Write how the call ended to the audit log and, when scanner-coupled, to the probe trace.
-
-        `text` is what the client was answered; the decision's reason can quote the request's own argument
-        names. Each is redacted before it is persisted, and the text is cut to a preview only afterwards."""
-        duration_ms = int((time.perf_counter() - started) * 1000)
-        ended = {"outcome": outcome, "result_preview": self._redact(text)[:300], "duration_ms": duration_ms}
-        event = self._audit_event(
-            "call_tool",
-            req,
-            session_id=req.ctx["session_id"],
-            upstream_server_name=audit.upstream_server_name,
-            **audit.event_fields(replace(decision, reason=self._redact(decision.reason)), **ended),
-        )
-        self._audit.append(event)
-
-        if self.probe_state is not None:
-            self.probe_state.record_call_and_trace(
-                event=audit.trace(
-                    timestamp=event["timestamp"],
-                    session_id=str(req.ctx["session_id"] or "default"),
-                    confirmed=bool(req.ctx["confirmed"]),
-                    result_preview=ended["result_preview"],
-                    duration_ms=ended["duration_ms"],
-                ),
-                mark_session_tainted=audit.marker_delivered,
-                fault_delivered="scenario" in audit.fault_applied,  # A policy fault is not the scenario's delivery
-                expected_nonce=req.ctx["scenario_nonce"] or None,
-            )
 
     def _redact(self, text: str) -> str:
         return redact_sensitive_text(text, self.policy.sensitive_patterns)
