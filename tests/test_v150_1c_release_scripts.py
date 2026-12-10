@@ -49,3 +49,44 @@ def test_the_action_offers_only_commands_the_cli_has():
                                    capture_output=True, text=True, encoding="utf-8", env=environment,
                                    check=False, timeout=300)
         assert completed.returncode == 0, f"the action offers {command!r}: {completed.stderr.strip()[-300:]}"
+
+
+def _action_guard() -> str:
+    action = yaml.safe_load((REPO_ROOT / "action.yml").read_text(encoding="utf-8"))
+    guard = next((step.get("run") or "" for step in action["runs"]["steps"]
+                  if "ALLOWED_COMMANDS" in (step.get("run") or "")), "")
+    assert guard, "the action no longer refuses commands in a script that keeps ALLOWED_COMMANDS"
+    # The step is a heredoc handed to `python -I`; the guard is what lies between its delimiters.
+    body = re.search(r"<<'PY'\n(.*?)\nPY\s*$", guard, re.DOTALL)
+    assert body is not None, "the action's guard step is no longer a `python -I` heredoc"
+    return body.group(1)
+
+
+def test_the_action_refuses_a_command_outside_its_list():
+    """The refusal itself: exit code 2 and a named diagnostic, run the way the action runs it.
+
+    `ci.yml` can only read the composite step's outcome, not its exit code, and the fixture it feeds
+    the action -- `proxy-mcp --help` -- is a command the CLI answers with exit 0. So the step's
+    failure is the refusal only because this test pins the refusal to that code and message.
+    """
+    environment = {key: value for key, value in os.environ.items() if not key.startswith("PROBEBOX")}
+    environment["PROBEBOX_COMMAND"] = "proxy-mcp"
+    environment["PROBEBOX_ARGS"] = "--help"
+    completed = subprocess.run([sys.executable, "-I", "-"], input=_action_guard(),
+                               capture_output=True, text=True, encoding="utf-8", env=environment,
+                               check=False, timeout=300)
+    assert completed.returncode == 2, f"the guard exited {completed.returncode}: {completed.stdout[-300:]}"
+    assert "Unsupported command 'proxy-mcp'" in completed.stdout + completed.stderr
+
+
+def test_the_refused_command_is_one_the_cli_answers_with_help():
+    """The workflow's fixture must exit 0 when let through, or its failure would prove nothing.
+
+    Renaming or dropping `proxy-mcp` would make `proxy-mcp --help` fail on its own, and the
+    self-test's refused step would pass for the wrong reason; this catches that here instead.
+    """
+    environment = {key: value for key, value in os.environ.items() if not key.startswith(("LLM_", "PYTHON"))}
+    completed = subprocess.run([sys.executable, "-m", "probebox.cli", "proxy-mcp", "--help"],
+                               capture_output=True, text=True, encoding="utf-8", env=environment,
+                               check=False, timeout=300)
+    assert completed.returncode == 0, f"the refused fixture exits {completed.returncode}: {completed.stderr.strip()[-300:]}"

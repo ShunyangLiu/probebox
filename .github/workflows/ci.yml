@@ -26,7 +26,10 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
-        python-version: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["3.13"]' || '["3.11", "3.13"]') }}
+        # Every trigger runs both versions: pushes and pull requests only reach main, so a branch is
+        # checked through workflow_dispatch alone and a narrowed matrix there would skip the cells
+        # that branch is being checked for.
+        python-version: ["3.11", "3.13"]
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -186,7 +189,8 @@ jobs:
 
           text = open(os.environ["REPORT"], encoding="utf-8").read()
           report = json.loads(text)
-          sarif = json.load(open(os.environ["SARIF"], encoding="utf-8"))
+          sarif_text = open(os.environ["SARIF"], encoding="utf-8").read()
+          sarif = json.loads(sarif_text)
           problems = []
           if report.get("report_type") != "discover_audit":
               problems.append(f"report_type is {report.get('report_type')!r}")
@@ -203,9 +207,11 @@ jobs:
           rule_ids = {finding.get("rule_id") for finding in report.get("findings", [])}
           if not {"discover/inline-credential", "instruction-override-with-file-writer"} <= rule_ids:
               problems.append(f"findings missing: {sorted(rule_ids)}")
-          # The configuration held a credential, and no report may carry it back.
-          if "sk-selftest-not-a-real-token" in text:
-              problems.append("the credential from the configuration came back in the report")
+          # The configuration held a credential, and neither artifact may carry it back. Only the
+          # artifact is named: a message that quoted the match would print the credential itself.
+          for artifact, content in (("JSON report", text), ("SARIF log", sarif_text)):
+              if "sk-selftest-not-a-real-token" in content:
+                  problems.append(f"the credential from the configuration came back in the {artifact}")
           if sarif.get("version") != "2.1.0" or not sarif.get("runs"):
               problems.append("the SARIF export is empty or not 2.1.0")
           for problem in problems:
@@ -247,14 +253,19 @@ jobs:
           print("the shipped Skill audits clean through the action")
           PY
 
-      # A command outside the action's list is refused before any ProbeBox process starts. This is
-      # the action's own boundary, so the step is expected to fail and the next step asserts that it did.
+      # A command outside the action's list is refused before any ProbeBox process starts. `--help`
+      # is what makes the step's outcome mean something: let the command through and the CLI answers
+      # --help with exit 0, so a failed step here can only be the refusal, not a CLI error that would
+      # look the same. A composite step's exit code is not visible to a later step, so the exit code 2
+      # and the "Unsupported command" diagnostic are asserted on the guard itself by
+      # tests/test_v150_1c_release_scripts.py.
       - name: Ask the action for a command it does not list
         id: refused
         continue-on-error: true
         uses: ./
         with:
           command: proxy-mcp
+          args: --help
 
       - name: Check that the refusal failed the step
         env:
