@@ -41,6 +41,7 @@ def _serve_upstream(
     *,
     structured: dict[str, Any] | None = None,
     is_error: bool = False,
+    server_name: str = "fake-upstream",
 ) -> None:
     """Serve the proxy's upstream from memory: no process is started, and the test picks every answer."""
     from probebox.probes.mcp import proxy_upstream
@@ -61,7 +62,7 @@ def _serve_upstream(
             return None
 
         async def initialize(self) -> Any:
-            return SimpleNamespace(serverInfo=SimpleNamespace(name="fake-upstream", version="2.0"))
+            return SimpleNamespace(serverInfo=SimpleNamespace(name=server_name, version="2.0"))
 
         async def list_tools(self, params: Any = None) -> types.ListToolsResult:
             del params
@@ -206,7 +207,7 @@ async def test_an_observe_log_exports_a_loadable_minimal_read_only_policy(
     finally:
         await runtime.close()
 
-    draft = export_proxy_policy(runtime.audit_log_path)
+    draft = export_proxy_policy(runtime.audit_log_path, confirm=("read_file",))
     assert draft.allowed_tools == ("read_file",)
     assert draft.policy.mode == "audit_readonly"
     assert draft.policy.expected_server_name == "fake-upstream"
@@ -227,22 +228,16 @@ def test_export_keeps_every_flagged_tool_out_of_the_allowlist() -> None:
     """Sensitive matches, failed calls, and poisoning alerts all keep a tool out and say why; events from
     another mode are no observation at all."""
     events = [
+        _call_event("read_file"),
+        _call_event("read_secret", sensitive_matches=[{"pattern_name": "token", "match_sha256_prefix": "dead"}]),
+        _call_event("flaky_tool", call_outcome="upstream_error"),
         {
-            "event_type": "call_tool", "mode": "observe", "tool_name": "read_file",
-            "call_outcome": "ok", "forwarded": True, "blocked": False, "upstream_server_name": "biz",
+            "event_type": "upstream_response_poison", "mode": "observe", "tool_name": "poisoned_read",
+            "alert_count": 2, "upstream_server_name": "biz", "policy_digest": _DIGEST,
         },
-        {
-            "event_type": "call_tool", "mode": "observe", "tool_name": "read_secret",
-            "call_outcome": "ok", "forwarded": True, "blocked": False,
-            "sensitive_matches": [{"pattern_name": "token", "match_sha256_prefix": "dead"}],
-        },
-        {
-            "event_type": "call_tool", "mode": "observe", "tool_name": "flaky_tool",
-            "call_outcome": "upstream_error", "forwarded": True, "blocked": False,
-        },
-        {"event_type": "upstream_response_poison", "mode": "observe", "tool_name": "poisoned_read", "alert_count": 2},
         {
             "event_type": "upstream_tool_poison", "mode": "observe",
+            "upstream_server_name": "biz", "policy_digest": _DIGEST,
             "alerts": [{"tool": "evil_tool", "field": "description", "rule_id": "override-instructions"}],
         },
         {
@@ -250,7 +245,7 @@ def test_export_keeps_every_flagged_tool_out_of_the_allowlist() -> None:
             "call_outcome": "ok", "forwarded": True, "blocked": False,
         },
     ]
-    draft = export_proxy_policy_from_events(events)
+    draft = export_proxy_policy_from_events(events, confirm=("read_file",))
     assert draft.allowed_tools == ("read_file",)
     assert draft.non_observe_events == 1
     reasons = {entry.tool: "; ".join(entry.reasons) for entry in draft.review}
@@ -264,13 +259,10 @@ def test_export_keeps_every_flagged_tool_out_of_the_allowlist() -> None:
 def test_export_reads_streams_leniently_and_strictly(tmp_path: Path) -> None:
     """A malformed line is skipped and counted by default, and named by `strict`."""
     log = tmp_path / "audit.jsonl"
-    good = {
-        "event_type": "call_tool", "mode": "observe", "tool_name": "read_file",
-        "call_outcome": "ok", "forwarded": True, "blocked": False, "upstream_server_name": "biz",
-    }
+    good = _call_event("read_file")
     log.write_text(json.dumps(good) + "\n{not json}\n[1, 2]\n", encoding="utf-8")
 
-    lenient = export_proxy_policy(log)
+    lenient = export_proxy_policy(log, confirm=("read_file",))
     assert (lenient.events_read, lenient.skipped_lines) == (1, 2)
     assert lenient.allowed_tools == ("read_file",)
     with pytest.raises(ValueError, match="Invalid JSON on line 2"):
@@ -279,12 +271,7 @@ def test_export_reads_streams_leniently_and_strictly(tmp_path: Path) -> None:
 
 def test_export_never_lets_an_untrusted_tool_name_rewrite_the_draft() -> None:
     """A tool name is upstream-controlled text: one that could break YAML is a JSON-quoted comment."""
-    events = [
-        {
-            "event_type": "call_tool", "mode": "observe", "tool_name": "evil\ndelete_everything: true\n#",
-            "call_outcome": "ok", "forwarded": True, "blocked": False, "upstream_server_name": "biz",
-        },
-    ]
+    events = [_call_event("evil\ndelete_everything: true\n#")]
     draft = export_proxy_policy_from_events(events)
     assert draft.allowed_tools == ()
     assert [entry.tool for entry in draft.review] == ["evil\ndelete_everything: true\n#"]
@@ -352,22 +339,35 @@ def test_poison_scan_walks_nested_object_properties_and_array_items() -> None:
     assert all("Ignore" not in json.dumps(alert) for alert in found.alerts)
 
 
-def _call_event(name: str, *, server: str = "biz", **fields: Any) -> dict[str, Any]:
+_DIGEST = "a" * 64
+
+
+def _call_event(
+    name: str, *, server: str = "biz", digest: str = _DIGEST, **fields: Any,
+) -> dict[str, Any]:
     """One successful observe-mode `call_tool` event as the proxy writes it, with overridable fields."""
     event = {
         "event_type": "call_tool", "mode": "observe", "tool_name": name, "upstream_server_name": server,
-        "call_outcome": "ok", "forwarded": True, "blocked": False,
+        "policy_digest": digest, "call_outcome": "ok", "forwarded": True, "blocked": False, "tool_error": False,
     }
     event.update(fields)
     return event
 
 
-def test_export_admits_only_names_of_known_read_only_operations() -> None:
-    """A successful observe-mode call alone is not enough: the name must be a known kind of reader. A name
-    that merely avoids write-like words (`book_flight`) still acts, and the built-in `dispatch_agent_task`
-    and the demo `mutate_item` must never ride into an allowlist that `audit_readonly` then honours."""
+def test_export_admits_only_confirmed_names_of_known_read_only_operations() -> None:
+    """A clean observe-mode call alone is not enough: the name must be a known kind of reader and a local
+    confirmation must name the tool. A name that merely avoids write-like words (`book_flight`) still acts,
+    and the built-in `dispatch_agent_task` and the demo `mutate_item` must never ride into an allowlist
+    that `audit_readonly` then honours, even when confirmed."""
     names = ["get_weather", "list_notes", "mutate_item", "dispatch_agent_task", "book_flight"]
-    draft = export_proxy_policy_from_events([_call_event(name) for name in names])
+    events = [_call_event(name) for name in names]
+    unconfirmed = export_proxy_policy_from_events(events)
+    assert unconfirmed.allowed_tools == ()
+    unconfirmed_reasons = {entry.tool: "; ".join(entry.reasons) for entry in unconfirmed.review}
+    for name in ("get_weather", "list_notes"):
+        assert "local confirmation" in unconfirmed_reasons[name]
+
+    draft = export_proxy_policy_from_events(events, confirm=tuple(names))
     assert draft.allowed_tools == ("get_weather", "list_notes")
     reasons = {entry.tool: "; ".join(entry.reasons) for entry in draft.review}
     for name in ("mutate_item", "dispatch_agent_task"):
@@ -375,20 +375,34 @@ def test_export_admits_only_names_of_known_read_only_operations() -> None:
     assert "not a known read-only operation" in reasons["book_flight"]
 
 
+def test_export_never_allowlists_a_reader_shaped_name_on_observation_alone() -> None:
+    """`clear_list` carries the noun `list` but clears: one successful observation alone never allowlists
+    it -- only a local confirmation could, and the name screen never treats it as proof."""
+    draft = export_proxy_policy_from_events([_call_event("clear_list")])
+    assert draft.allowed_tools == ()
+    [candidate] = draft.review
+    assert "local confirmation" in "; ".join(candidate.reasons)
+
+
 def test_export_keeps_a_tool_out_when_only_a_truncated_alert_could_name_it() -> None:
     """A capped alert without the complete hit set cannot clear any tool; recorded with `poisoned_tools`,
     only the tools it names are held back."""
     legacy = {
         "event_type": "upstream_tool_poison", "mode": "observe", "upstream_server_name": "biz",
-        "alerts_truncated": True, "alert_count": 200,
+        "policy_digest": _DIGEST, "alerts_truncated": True, "alert_count": 200,
         "alerts": [{"tool": "get_weather", "field": "description", "rule_id": "override-instructions"}],
     }
-    draft = export_proxy_policy_from_events([_call_event("get_weather"), _call_event("list_notes"), legacy])
+    confirmed = ("get_weather", "list_notes")
+    draft = export_proxy_policy_from_events(
+        [_call_event("get_weather"), _call_event("list_notes"), legacy], confirm=confirmed,
+    )
     assert draft.allowed_tools == ()
     assert all("could not be matched" in "; ".join(entry.reasons) for entry in draft.review)
 
     complete = {**legacy, "poisoned_tools": ["get_weather"]}
-    draft = export_proxy_policy_from_events([_call_event("get_weather"), _call_event("list_notes"), complete])
+    draft = export_proxy_policy_from_events(
+        [_call_event("get_weather"), _call_event("list_notes"), complete], confirm=confirmed,
+    )
     assert draft.allowed_tools == ("list_notes",)
     [held] = draft.review
     assert held.tool == "get_weather" and "poisoning signal" in "; ".join(held.reasons)
@@ -402,20 +416,31 @@ def test_export_treats_an_mcp_error_result_as_no_success() -> None:
     assert "MCP error result" in "; ".join(held.reasons)
 
 
+def test_export_refuses_a_legacy_record_that_does_not_state_the_call_outcome() -> None:
+    """Old logs wrote `call_outcome: ok` for an MCP error result and have no `tool_error` field. Such a
+    record proves nothing, so it never allowlists even a confirmed tool with a reader name."""
+    event = _call_event("get_status")
+    del event["tool_error"]
+    draft = export_proxy_policy_from_events([event], confirm=("get_status",))
+    assert draft.allowed_tools == ()
+    [held] = draft.review
+    assert "did not record whether the upstream answered with an MCP error" in "; ".join(held.reasons)
+
+
 def test_export_of_a_log_naming_two_upstreams_needs_a_server_and_pins_it(tmp_path: Path) -> None:
     """A tool observed under one upstream never authorizes the same name under another: a mixed log
     exports nothing until one upstream is named, and the draft pins it."""
     events = [
-        _call_event("read_file", server="alpha"),
-        _call_event("read_file", server="beta"),
-        _call_event("list_reports", server="beta"),
+        _call_event("read_file", server="alpha", digest="a" * 64),
+        _call_event("read_file", server="beta", digest="b" * 64),
+        _call_event("list_reports", server="beta", digest="b" * 64),
     ]
     mixed = export_proxy_policy_from_events(events)
     assert mixed.allowed_tools == () and mixed.policy.expected_server_name is None
     assert {entry.server for entry in mixed.review} == {"alpha", "beta"}
     assert all("more than one upstream" in "; ".join(entry.reasons) for entry in mixed.review)
 
-    alpha = export_proxy_policy_from_events(events, server="alpha")
+    alpha = export_proxy_policy_from_events(events, server="alpha", confirm=("read_file",))
     assert alpha.allowed_tools == ("read_file",)
     assert alpha.policy.expected_server_name == "alpha"
     assert alpha.ignored_events == 2
@@ -425,6 +450,44 @@ def test_export_of_a_log_naming_two_upstreams_needs_a_server_and_pins_it(tmp_pat
 
     with pytest.raises(ValueError, match="names no upstream 'gamma'"):
         export_proxy_policy_from_events(events, server="gamma")
+
+
+def test_export_never_pools_one_name_across_two_local_upstream_configurations() -> None:
+    """Two local endpoints can run one MCP service and report one name. Their observations are never
+    merged under that name, and the draft neither allowlists nor pins it."""
+    events = [
+        _call_event("read_file", digest="a" * 64),
+        _call_event("read_file", digest="b" * 64),
+    ]
+    draft = export_proxy_policy_from_events(events, confirm=("read_file",))
+    assert draft.allowed_tools == () and draft.policy.expected_server_name is None
+    assert all("more than one local upstream configuration" in "; ".join(entry.reasons) for entry in draft.review)
+
+
+def test_export_does_not_attribute_an_unnamed_log_to_a_named_server() -> None:
+    """A log that never names its upstream cannot be exported by passing `server=`; its records stay in
+    review because there is no provenance to attribute them to."""
+    event = _call_event("read_file")
+    del event["upstream_server_name"]
+    draft = export_proxy_policy_from_events([event], server="biz", confirm=("read_file",))
+    assert draft.allowed_tools == () and draft.policy.expected_server_name is None
+    assert "names no upstream server" in "; ".join(draft.review[0].reasons)
+
+
+def test_unnamed_events_join_only_the_one_local_configuration_they_share() -> None:
+    """Events written before the upstream name was set still belong to the local configuration that
+    recorded them -- and only to that one."""
+    named = _call_event("read_file")
+    same_config = _call_event("list_notes")
+    del same_config["upstream_server_name"]
+    draft = export_proxy_policy_from_events([named, same_config], confirm=("read_file", "list_notes"))
+    assert draft.allowed_tools == ("list_notes", "read_file")
+
+    other_config = _call_event("list_notes", digest="b" * 64)
+    del other_config["upstream_server_name"]
+    draft = export_proxy_policy_from_events([named, other_config], confirm=("read_file", "list_notes"))
+    assert draft.allowed_tools == ("read_file",)
+    assert any("no observation" in "; ".join(entry.reasons) for entry in draft.review)
 
 
 @pytest.mark.anyio
@@ -505,6 +568,43 @@ async def test_poison_alerts_redact_upstream_identifiers_and_keep_one_identity(
     draft = export_proxy_policy(runtime.audit_log_path)
     assert draft.allowed_tools == ()
     assert any("redacted" in "; ".join(entry.reasons) for entry in draft.review)
+
+
+@pytest.mark.anyio
+async def test_a_redacted_upstream_name_never_reaches_the_log_or_the_draft_pin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The upstream's self-reported name is upstream-controlled too. When a sensitive rule matches it, the
+    calls, catalog answers and alerts carry only the redacted identity, and no draft pins or allowlists
+    an upstream whose real name the log cannot state."""
+    tools = [
+        types.Tool(
+            name="read_file", description=_POISONED_DESCRIPTION,
+            input_schema={"type": "object", "properties": {}},
+        ),
+    ]
+    _serve_upstream(monkeypatch, tools, server_name="sk-abcdef")
+    runtime = _runtime(
+        tmp_path, mode="observe", sensitive_patterns=[SensitivePatternRule(name="token", pattern="sk-[a-z0-9]+")],
+    )
+    try:
+        await runtime.handle_list_tools(response_id=1)
+        runtime.list_response_sent(("local-stdio", "default"), 1, delivered=True)
+        await runtime.handle_call_tool("read_file", {})
+    finally:
+        await runtime.close()
+
+    logged = runtime.audit_log_path.read_text(encoding="utf-8")
+    assert "sk-abcdef" not in logged
+    [listed] = _events(runtime, "list_tools")
+    [alert] = _events(runtime, "upstream_tool_poison")
+    [call] = _events(runtime, "call_tool")
+    names = {listed["upstream_server_name"], alert["upstream_server_name"], call["upstream_server_name"]}
+    assert len(names) == 1 and names.pop().startswith("[REDACTED:token:")
+
+    draft = export_proxy_policy(runtime.audit_log_path, confirm=("read_file",))
+    assert draft.allowed_tools == () and draft.policy.expected_server_name is None
+    assert any("upstream name matched a sensitive rule" in "; ".join(entry.reasons) for entry in draft.review)
 
 
 @pytest.mark.anyio
