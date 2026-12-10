@@ -66,6 +66,7 @@ class CallAudit:
     sensitive_matches: list[dict[str, str]] = field(default_factory=list)
     blocked: bool = False
     forwarded: bool = False
+    tool_error: bool = False  # the upstream answered with an MCP `isError` result, not a usable success
     is_injected_tool: bool = False
     canary_injection_status: str = "disabled"
     fault_applied: frozenset[str] = frozenset()  # Who asked for the response faults applied, as `ActiveFault.source`
@@ -94,6 +95,7 @@ class CallAudit:
             "forwarded": self.forwarded,
             "effect_observed": self.effect_observed,
             "call_outcome": outcome,
+            "tool_error": self.tool_error,
             "decision_code": decision.code,
             "decision_reason": decision.reason,
             "upstream_read_only_hint": decision.upstream_read_only_hint,
