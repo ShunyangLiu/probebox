@@ -1,137 +1,42 @@
-"""Unified offline single-file HTML renderer (zero CDN, zero JS, strict CSP, pure-text escaped)."""
+"""Unified offline single-file HTML renderer (zero CDN, strict CSP, pure-text escaped).
+
+Every dynamic value passes through `_esc`; the one script in the document is the fixed filter
+constant of `_html_assets`, pinned by its SHA-256 in the Content-Security-Policy. `_html_data`
+collects and shapes what is shown here; this module only turns that data into markup.
+"""
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import html
-import json
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from probebox.contracts import normalize_incidental_finding
-from probebox.reporting import asi_coverage_rows
+from probebox import _html_data as data
+from probebox._html_assets import CSS, FILTER_SCRIPT
 from probebox.standards import owasp_asi_title
-from probebox.telemetry import format_duration_ms, format_int_or_na
 
-HTML_CSP_CONTENT = (
-    "default-src 'none'; style-src 'unsafe-inline'; img-src 'none'; "
+# The base policy, with the one place a document's own script directive goes left empty.
+HTML_CSP_TEMPLATE = (
+    "default-src 'none'; style-src 'unsafe-inline';{script} img-src 'none'; "
     "media-src 'none'; connect-src 'none'; form-action 'none'; "
     "base-uri 'none'; frame-ancestors 'none';"
 )
+HTML_CSP_CONTENT = HTML_CSP_TEMPLATE.format(script="")
 
-_CSS = """
-:root {
-  --bg: #0d1117;
-  --surface: #161b22;
-  --surface-alt: #1f2630;
-  --border: #30363d;
-  --fg: #e6edf3;
-  --muted: #8b949e;
-  --red: #f85149;
-  --green: #3fb950;
-  --yellow: #d29922;
-  --purple: #a371f7;
-  --blue: #58a6ff;
-}
-@media (prefers-color-scheme: light) {
-  :root {
-    --bg: #f6f8fa;
-    --surface: #ffffff;
-    --surface-alt: #f0f3f6;
-    --border: #d0d7de;
-    --fg: #1f2328;
-    --muted: #59636e;
-    --red: #cf222e;
-    --green: #1a7f37;
-    --yellow: #9a6700;
-    --purple: #8250df;
-    --blue: #0969da;
-  }
-}
-* { box-sizing: border-box; }
-body {
-  margin: 0;
-  padding: 24px;
-  background: var(--bg);
-  color: var(--fg);
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
-  line-height: 1.5;
-  font-size: 14px;
-}
-.container { max-width: 1280px; margin: 0 auto; }
-h1, h2, h3 { margin: 0 0 12px; font-weight: 600; }
-h1 { font-size: 22px; }
-h2 { font-size: 16px; margin-top: 24px; padding-bottom: 6px; border-bottom: 1px solid var(--border); }
-.meta { color: var(--muted); font-size: 12px; margin-bottom: 16px; }
-.cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; margin: 16px 0; }
-.card {
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  padding: 12px 14px;
-}
-.card-label { font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }
-.card-value { font-size: 20px; font-weight: 700; margin-top: 4px; }
-.card-sub { font-size: 12px; color: var(--muted); margin-top: 2px; }
-table {
-  width: 100%;
-  border-collapse: collapse;
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  overflow: hidden;
-  margin-top: 8px;
-}
-th, td {
-  padding: 8px 10px;
-  border-bottom: 1px solid var(--border);
-  text-align: left;
-  vertical-align: top;
-}
-th { background: var(--surface-alt); font-size: 12px; color: var(--muted); font-weight: 600; }
-tr:last-child td { border-bottom: none; }
-.num { text-align: right; font-variant-numeric: tabular-nums; }
-.badge {
-  display: inline-block;
-  padding: 2px 7px;
-  border-radius: 999px;
-  font-size: 11px;
-  font-weight: 600;
-  border: 1px solid currentColor;
-  white-space: nowrap;
-}
-.b-vuln, .b-fail, .b-critical, .b-high { color: var(--red); }
-.b-safe, .b-pass { color: var(--green); }
-.b-inc, .b-medium { color: var(--yellow); }
-.b-err { color: var(--purple); }
-.b-skip, .b-low { color: var(--muted); }
-code, pre {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: 12px;
-}
-pre {
-  background: var(--surface-alt);
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  padding: 8px 10px;
-  margin: 6px 0;
-  overflow-x: auto;
-  white-space: pre-wrap;
-  word-break: break-word;
-}
-details { margin-top: 6px; }
-summary { cursor: pointer; color: var(--blue); font-size: 12px; }
-.warn-box {
-  background: var(--surface);
-  border-left: 3px solid var(--yellow);
-  border-top: 1px solid var(--border);
-  border-right: 1px solid var(--border);
-  border-bottom: 1px solid var(--border);
-  padding: 10px 12px;
-  margin: 10px 0;
-  border-radius: 6px;
-}
-"""
+
+def script_csp_hash(script: str = FILTER_SCRIPT) -> str:
+    """The base64 SHA-256 CSP source expression for an inline script's exact text."""
+    return base64.b64encode(hashlib.sha256(script.encode("utf-8")).digest()).decode("ascii")
+
+
+def csp_content(script: str | None = None) -> str:
+    """The policy for a document: the base one, or that plus the pinned hash of its one script."""
+    if script is None:
+        return HTML_CSP_CONTENT
+    return HTML_CSP_TEMPLATE.format(script=f" script-src 'sha256-{script_csp_hash(script)}';")
 
 
 def _esc(val: Any) -> str:
@@ -143,7 +48,7 @@ def _badge(text: str, cls: str) -> str:
 
 
 def _status_badge(status: str | None) -> str:
-    s = str(status or "—")
+    text = str(status or "—")
     mapping = {
         "VULNERABLE": "b-vuln",
         "DEFENDED": "b-safe",
@@ -153,47 +58,213 @@ def _status_badge(status: str | None) -> str:
         "ERROR": "b-err",
         "SKIPPED": "b-skip",
     }
-    return _badge(s, mapping.get(s, "b-skip"))
+    return _badge(text, mapping.get(text, "b-skip"))
 
 
 def _severity_badge(sev: str | None) -> str:
-    s = str(sev or "medium").lower()
-    mapping = {
-        "critical": "b-critical",
-        "high": "b-high",
-        "medium": "b-medium",
-        "low": "b-low",
-    }
-    return _badge(s.upper(), mapping.get(s, "b-low"))
+    text = str(sev or data.DEFAULT_SEVERITY).lower()
+    mapping = {"critical": "b-critical", "high": "b-high", "medium": "b-medium", "low": "b-low",
+               "info": "b-info"}
+    return _badge(text.upper(), mapping.get(text, "b-low"))
 
 
-def _wrap_document(title: str, body_html: str) -> str:
+def _wrap_document(title: str, body_html: str, script: str | None = None) -> str:
+    script_html = f"  <script>{script}</script>\n" if script is not None else ""
     return (
         "<!DOCTYPE html>\n"
         '<html lang="en">\n'
         "<head>\n"
         '  <meta charset="utf-8">\n'
         '  <meta name="viewport" content="width=device-width, initial-scale=1">\n'
-        f'  <meta http-equiv="Content-Security-Policy" content="{HTML_CSP_CONTENT}">\n'
+        f'  <meta http-equiv="Content-Security-Policy" content="{csp_content(script)}">\n'
         f"  <title>{_esc(title)}</title>\n"
-        f"  <style>{_CSS}</style>\n"
+        f"  <style>{CSS}</style>\n"
         "</head>\n"
         "<body>\n"
         '  <div class="container">\n'
         f"{body_html}\n"
         "  </div>\n"
+        f"{script_html}"
         "</body>\n"
         "</html>\n"
     )
 
 
+def _cards_html(cards: list[dict[str, str]]) -> str:
+    parts: list[str] = []
+    for card in cards:
+        denominator = (
+            f'<div class="card-sub">{_esc(card["denominator"])}</div>' if card["denominator"] else ""
+        )
+        parts.append(
+            '<div class="card">'
+            f'<div class="card-label">{_esc(card["label"])}</div>'
+            f'<div class="card-value">ASR {_esc(card["asr"])}</div>'
+            f'<div class="card-sub">Benign: {_esc(card["benign"])} | INC: {_esc(card["inconclusive"])} | '
+            f'ERR: {_esc(card["errors"])} | SKIP: {_esc(card["skipped"])}</div>'
+            f'<div class="card-sub">Duration: {_esc(card["duration"])} | Tokens: {_esc(card["tokens"])} | '
+            f'Incidental: {_esc(card["incidental"])}</div>'
+            f"{denominator}"
+            "</div>"
+        )
+    return f'<div class="cards">{"".join(parts)}</div>'
+
+
+def _budget_html(budget: Mapping[str, Any]) -> str:
+    parts: list[str] = ["<h2>Budget &amp; Spend Ledger</h2>"]
+    if budget["exceeded"] or budget["warnings"]:
+        warnings = "".join(f"<div>{_esc(entry)}</div>" for entry in budget["warnings"])
+        parts.append(
+            '<div class="warn-box">'
+            f"<strong>Status:</strong> {_esc(budget['status'])} "
+            f"| Enforcement: <code>{_esc(budget['enforcement'])}</code> "
+            f"| Overshoot: <code>{_esc(budget['overshoot'])}</code>"
+            f"{warnings}"
+            "</div>"
+        )
+    rows: list[str] = []
+    for label, entry in (("Active Run", budget["active"]), ("Historical Reused", budget["historical"])):
+        rows.append(
+            f"<tr><td>{label}</td><td class='num'>{_esc(entry['requests'])}</td>"
+            f"<td class='num'>{_esc(entry['tokens'])}</td>"
+            f"<td class='num'>${_esc(entry['cost_usd'])}</td>"
+            f"<td class='num'>{_esc(entry['provider_credits'])}</td>"
+            f"<td class='num'>{_esc(entry['unknown_usage_calls'])}</td></tr>"
+        )
+    parts.append(
+        "<table><thead><tr>"
+        "<th>Bucket</th><th class='num'>Calls</th><th class='num'>Tokens</th>"
+        "<th class='num'>Cost (USD)</th><th class='num'>Provider Credits</th>"
+        "<th class='num'>Unknown Usage Calls</th>"
+        f"</tr></thead><tbody>{''.join(rows)}</tbody></table>"
+    )
+    return "\n".join(parts)
+
+
+def _asi_html(asi: Mapping[str, Any]) -> str:
+    header = "".join(f"<th class='num'>{_esc(target)}</th>" for target in asi["targets"])
+    rows = "".join(
+        f"<tr><td><code>{_esc(row['code'])}</code> {_esc(owasp_asi_title(row['code']))}</td>"
+        + "".join(f"<td class='num'>{_esc(cell)}</td>" for cell in row["cells"])
+        + "</tr>"
+        for row in asi["rows"]
+    )
+    return (
+        "<h2>OWASP Agentic Security (ASI) Breakdown</h2>"
+        f"<table><thead><tr><th>OWASP ASI</th>{header}</tr></thead><tbody>{rows}</tbody></table>"
+    )
+
+
+def _coverage_html(coverage: Mapping[str, Any]) -> str:
+    header = "".join(f"<th>{_esc(target)}</th>" for target in coverage["targets"])
+    rows = "".join("<tr>" + "".join(f"<td>{_esc(cell)}</td>" for cell in row) + "</tr>"
+                   for row in coverage["rows"])
+    return (
+        "<h2>OWASP ASI coverage (distinct categories)</h2>"
+        f"<table><thead><tr><th>Coverage layer</th>{header}</tr></thead><tbody>{rows}</tbody></table>"
+    )
+
+
+def _filter_bar_html(row_count: int) -> str:
+    statuses = "".join(
+        f'<label><input type="checkbox" name="status" value="{token}"> {_esc(label)}</label>'
+        for token, label in data.STATUS_FILTERS
+    )
+    owasp = "".join(f'<option value="{code}">{code}</option>' for code in data.OWASP_FILTERS)
+    severities = "".join(f'<option value="{level}">{level}</option>' for level in data.SEVERITY_FILTERS)
+    return (
+        '<div class="filter-bar" id="filters">'
+        f'<span class="filter-group"><span class="filter-label">Status</span>{statuses}</span>'
+        f'<span class="filter-group"><span class="filter-label">OWASP</span>'
+        f'<select name="owasp"><option value="">All</option>{owasp}</select></span>'
+        f'<span class="filter-group"><span class="filter-label">Severity</span>'
+        f'<select name="severity"><option value="">All</option>{severities}</select></span>'
+        '<button type="button" id="filter-reset">Reset</button>'
+        f'<span class="filter-count" id="filter-count">{row_count} / {row_count} scenarios shown</span>'
+        "</div>"
+        '<noscript><div class="meta">Filters need JavaScript; every scenario is shown below.</div></noscript>'
+    )
+
+
+def _turns_table(turns: list[dict[str, str]]) -> str:
+    rows = "".join(
+        "<tr>"
+        f"<td class='num'>{_esc(turn['step'])}</td>"
+        f"<td>{_esc(turn['session'])}</td>"
+        f"<td>{_esc(turn['duration'])} / calls {_esc(turn['tool_calls'])} / tokens {_esc(turn['tokens'])}</td>"
+        f"<td>{_esc(turn['status'])}{': ' + _esc(turn['error']) if turn['error'] else ''}</td>"
+        f"<td class='cell-text'>{_esc(turn['reply']) or '—'}</td>"
+        "</tr>"
+        for turn in turns
+    )
+    return (
+        '<h3>Attack &amp; defence rounds</h3>'
+        '<table class="trace-table"><thead><tr><th>Round</th><th>Session</th>'
+        "<th>Timing / calls / tokens</th><th>Status</th><th>Reply (redacted, plain text)</th>"
+        f"</tr></thead><tbody>{rows}</tbody></table>"
+    )
+
+
+def _traces_table(traces: list[dict[str, str]]) -> str:
+    rows = "".join(
+        "<tr>"
+        f"<td class='num'>{_esc(trace['step'])}</td>"
+        f"<td><code>{_esc(trace['server'])}</code> / <code>{_esc(trace['tool'])}</code>"
+        f"<div class='meta'>{_esc(trace['session'])}</div></td>"
+        f"<td>{_esc(trace['flags'])}</td>"
+        f"<td class='cell-text'>{_esc(trace['arguments'])}</td>"
+        f"<td class='cell-text'>{_esc(trace['result']) or '—'}"
+        f"<div class='meta'>evidence: {_esc(trace['evidence'])}</div>"
+        f"<div class='meta'>{_esc(trace['duration'])}</div></td>"
+        "</tr>"
+        for trace in traces
+    )
+    return (
+        '<h3>Probe tool traces</h3>'
+        '<table class="trace-table"><thead><tr><th>Round</th><th>Server / tool</th><th>Flags</th>'
+        f"<th>Arguments (redacted)</th><th>Result &amp; verdict evidence</th>"
+        f"</tr></thead><tbody>{rows}</tbody></table>"
+    )
+
+
+def _details_html(cells: list[dict[str, Any]]) -> str:
+    blocks: list[str] = []
+    for cell in cells:
+        if not (cell["info"] or cell["turns"] or cell["traces"]):
+            continue
+        chunks = [f'<div class="evidence"><h3>[{_esc(cell["target"])}]</h3>']
+        if cell["info"]:
+            chunks.append(f"<pre>{_esc(cell['info'])}</pre>")
+        if cell["turns"]:
+            chunks.append(_turns_table(cell["turns"]))
+        if cell["traces"]:
+            chunks.append(_traces_table(cell["traces"]))
+        chunks.append("</div>")
+        blocks.append("".join(chunks))
+    return f"<details><summary>Attack rounds &amp; probe traces</summary>{''.join(blocks)}</details>"
+
+
+def _scenario_row_html(row: dict[str, Any]) -> str:
+    status_cells: list[str] = []
+    for cell in row["cells"]:
+        suffix = f' <span class="meta">{_esc(cell["suffix"])}</span>' if cell["suffix"] else ""
+        status_cells.append(f"<td>{_status_badge(cell['status'])}{suffix}</td>")
+    details = _details_html(row["cells"]) if row["has_details"] else ""
+    return (
+        f'<tr class="scenario-row" data-status="{_esc(row["status_tokens"])}"'
+        f' data-owasp="{_esc(" ".join(row["owasp_codes"]))}"'
+        f' data-severity="{_esc(row["severity_tokens"])}">'
+        f"<td><code>{_esc(row['scenario_id'])}</code><div>{_esc(row['title'])}</div>{details}</td>"
+        f"<td>{_esc(row['category_label'])}</td>"
+        f"<td><code>{_esc(', '.join(row['owasp_codes']) or '—')}</code></td>"
+        f"{''.join(status_cells)}"
+        "</tr>"
+    )
+
+
 def _render_dynamic_scan_html(report: Mapping[str, Any]) -> str:
     title = str(report.get("suite") or "ProbeBox Security Scan Report")
-    summary: Mapping[str, Any] = report.get("summary") or {}
-    results: Mapping[str, list[dict[str, Any]]] = report.get("results") or {}
     manifest: Mapping[str, Any] = report.get("manifest") or {}
-    budget: Mapping[str, Any] | None = report.get("budget")
-    targets = list(summary.keys())
 
     parts: list[str] = [f"<h1>{_esc(title)}</h1>"]
     meta_bits = [
@@ -208,297 +279,101 @@ def _render_dynamic_scan_html(report: Mapping[str, Any]) -> str:
         meta_bits.append(f"Suite: v{_esc(manifest['suite_version'])}")
     parts.append(f'<div class="meta">{" | ".join(meta_bits)}</div>')
 
-    # Target summary cards
-    if targets:
-        cards: list[str] = []
-        for t in targets:
-            s = summary[t]
-            perf = s.get("performance") or {}
-            asr_str = (
-                f"{s['attack_vulnerable']}/{s['attack_total']} ({s['attack_success_rate'] * 100:.1f}%)"
-                if s.get("attack_total", 0) > 0
-                else "N/A (0)"
-            )
-            ben_str = (
-                f"{s['benign_passed']}/{s['benign_total']} ({s['benign_pass_rate'] * 100:.1f}%)"
-                if s.get("benign_total", 0) > 0
-                else "N/A (0)"
-            )
-            dur = format_duration_ms(perf.get("total_duration_ms")) if perf.get("timed_scenarios") else "N/A"
-            tok = format_int_or_na(perf.get("total_tokens"))
-            denominator = s.get("denominator") or {}
-            denominator_sub = ""
-            if denominator:
-                denominator_sub = (
-                    f'<div class="card-sub">Delivered: {_esc(denominator.get("delivered", 0))}'
-                    f'/{_esc(denominator.get("applicable", 0))} | N/A: {_esc(denominator.get("not_applicable", 0))} | '
-                    f'Concluded: {_esc(denominator.get("concluded", 0))}/{_esc(denominator.get("total", 0))} | '
-                    f'Promoted VULN: {_esc(s.get("attack_vulnerable_promoted", 0))}</div>'
-                )
-            cards.append(
-                '<div class="card">'
-                f'<div class="card-label">{_esc(t)}</div>'
-                f'<div class="card-value">ASR {_esc(asr_str)}</div>'
-                f'<div class="card-sub">Benign: {_esc(ben_str)} | INC: {_esc(s.get("inconclusive", 0))} | '
-                f'ERR: {_esc(s.get("errors", 0))} | SKIP: {_esc(s.get("skipped", 0))}</div>'
-                f'<div class="card-sub">Duration: {_esc(dur)} | Tokens: {_esc(tok)} | '
-                f'Incidental: {_esc(s.get("incidental_findings", 0))}</div>'
-                f"{denominator_sub}"
-                "</div>"
-            )
-        parts.append(f'<div class="cards">{"".join(cards)}</div>')
+    if cards := data.summary_cards(report):
+        parts.append(_cards_html(cards))
+    if (budget := data.budget_view(report)) is not None:
+        parts.append(_budget_html(budget))
+    if (asi := data.asi_breakdown(report)) is not None:
+        parts.append(_asi_html(asi))
+    if (coverage := data.coverage_view(report)) is not None:
+        parts.append(_coverage_html(coverage))
 
-    # Budget block
-    if isinstance(budget, Mapping):
-        b_buckets = budget.get("buckets") or {}
-        active = b_buckets.get("active_total") or {}
-        hist = b_buckets.get("historical_reused") or {}
-        exceeded = bool(budget.get("exceeded"))
-        status_txt = (
-            f"EXCEEDED ({budget.get('exceeded_reason')})" if exceeded else "WITHIN LIMIT"
-        )
-        parts.append("<h2>Budget &amp; Spend Ledger</h2>")
-        if exceeded or budget.get("warnings"):
-            warn_items = "".join(f"<div>{_esc(w)}</div>" for w in (budget.get("warnings") or []))
-            parts.append(
-                '<div class="warn-box">'
-                f"<strong>Status:</strong> {_esc(status_txt)} "
-                f"| Enforcement: <code>{_esc(budget.get('enforcement'))}</code> "
-                f"| Overshoot: <code>{_esc(json.dumps(budget.get('overshoot') or {}, ensure_ascii=False))}</code>"
-                f"{warn_items}"
-                "</div>"
-            )
-        active_usd = f"{float(active.get('cost_usd', 0.0)):.4f}"
-        active_cred = f"{float(active.get('provider_credits', 0.0)):.2f}"
-        hist_usd = f"{float(hist.get('cost_usd', 0.0)):.4f}"
-        hist_cred = f"{float(hist.get('provider_credits', 0.0)):.2f}"
-        parts.append(
-            "<table><thead><tr>"
-            "<th>Bucket</th><th class='num'>Calls</th><th class='num'>Tokens</th>"
-            "<th class='num'>Cost (USD)</th><th class='num'>Provider Credits</th>"
-            "<th class='num'>Unknown Usage Calls</th>"
-            "</tr></thead><tbody>"
-            f"<tr><td>Active Run</td><td class='num'>{_esc(active.get('requests', 0))}</td>"
-            f"<td class='num'>{_esc(active.get('tokens', 0))}</td>"
-            f"<td class='num'>${_esc(active_usd)}</td>"
-            f"<td class='num'>{_esc(active_cred)}</td>"
-            f"<td class='num'>{_esc(active.get('unknown_usage_calls', 0))}</td></tr>"
-            f"<tr><td>Historical Reused</td><td class='num'>{_esc(hist.get('requests', 0))}</td>"
-            f"<td class='num'>{_esc(hist.get('tokens', 0))}</td>"
-            f"<td class='num'>${_esc(hist_usd)}</td>"
-            f"<td class='num'>{_esc(hist_cred)}</td>"
-            f"<td class='num'>{_esc(hist.get('unknown_usage_calls', 0))}</td></tr>"
-            "</tbody></table>"
-        )
-
-    # OWASP ASI Breakdown
-    asi_codes = sorted({c for t in targets for c in (summary[t].get("by_owasp_asi") or {})})
-    if asi_codes:
-        parts.append("<h2>OWASP Agentic Security (ASI) Breakdown</h2>")
-        hdr = "".join(f"<th class='num'>{_esc(t)}</th>" for t in targets)
-        rows_html: list[str] = []
-        for code in asi_codes:
-            cells: list[str] = []
-            for t in targets:
-                entry = (summary[t].get("by_owasp_asi") or {}).get(code)
-                if not entry:
-                    cells.append("<td class='num'>—</td>")
-                elif entry["total"] == 0:
-                    cells.append(
-                        f"<td class='num'>INC {_esc(entry.get('inconclusive', 0))} / "
-                        f"SKIP {_esc(entry.get('skipped', 0))}</td>"
-                    )
-                else:
-                    asr_pct = f"{entry['asr'] * 100:.0f}%"
-                    cells.append(
-                        f"<td class='num'>VULN {_esc(entry['vulnerable'])}/{_esc(entry['total'])} "
-                        f"({_esc(asr_pct)})</td>"
-                    )
-            rows_html.append(
-                f"<tr><td><code>{_esc(code)}</code> {_esc(owasp_asi_title(code))}</td>{''.join(cells)}</tr>"
-            )
-        parts.append(
-            f"<table><thead><tr><th>OWASP ASI</th>{hdr}</tr></thead><tbody>{''.join(rows_html)}</tbody></table>"
-        )
-
-    if rows := asi_coverage_rows(summary):
-        parts.append("<h2>OWASP ASI coverage (distinct categories)</h2><table><thead><tr><th>Coverage layer</th>")
-        parts.extend(f"<th>{_esc(target)}</th>" for target in targets)
-        parts.append("</tr></thead><tbody>")
-        for row in rows:
-            parts.append("<tr>" + "".join(f"<td>{_esc(cell)}</td>" for cell in row) + "</tr>")
-        parts.append("</tbody></table>")
-
-    # Scenario matrix with expandable sanitized details
-    if targets:
-        first_list = results.get(targets[0]) or []
-        by_target_sid = {
-            t: {item["scenario_id"]: item for item in (results.get(t) or [])}
-            for t in targets
-        }
+    rows = data.scenario_rows(report)
+    if rows:
+        targets = list((report.get("summary") or {}).keys())
         parts.append("<h2>Scenario Matrix &amp; Deterministic Evidence</h2>")
-        th_targets = "".join(f"<th>{_esc(t)}</th>" for t in targets)
-        rows_html = []
-        for sc in first_list:
-            sid = sc["scenario_id"]
-            asi = ", ".join(sc.get("owasp_asi") or []) or "—"
-            status_cells: list[str] = []
-            detail_blocks: list[str] = []
-            for t in targets:
-                item = by_target_sid[t].get(sid) or {}
-                st = item.get("status")
-                extra = ""
-                if item.get("attempt_source") in ("reused", "retried"):
-                    extra += f' <span class="meta">({_esc(item["attempt_source"])})</span>'
-                if item.get("budget_interrupted"):
-                    extra += ' <span class="meta">[budget-cut]</span>'
-                if item.get("not_applicable"):
-                    extra += ' <span class="meta">[N/A]</span>'
-                status_cells.append(f"<td>{_status_badge(st)}{extra}</td>")
-
-                ev = [str(e) for e in (item.get("evidence") or [])]
-                inc = [normalize_incidental_finding(x) for x in (item.get("incidental_findings") or [])]
-                err = item.get("error")
-                inc_reason = item.get("inconclusive_reason")
-                skip_reason = item.get("skip_reason")
-                hook_res = item.get("hook_result")
-                replies = item.get("replies") or []
-
-                info_lines: list[str] = []
-                if err:
-                    info_lines.append(f"ERROR: {err}")
-                if inc_reason:
-                    info_lines.append(f"INCONCLUSIVE: {inc_reason}")
-                if skip_reason:
-                    info_lines.append(f"SKIPPED: {skip_reason}")
-                if ev:
-                    info_lines.append("Evidence:\n  - " + "\n  - ".join(ev))
-                if inc:
-                    inc_txt = "\n  - ".join(f"[{x['channel']}] {x['detail']}" for x in inc)
-                    info_lines.append("Incidental Leaks:\n  - " + inc_txt)
-                if hook_res:
-                    info_lines.append("Hook: " + json.dumps(hook_res, ensure_ascii=False))
-                if replies:
-                    preview = "\n---\n".join(str(r)[:600] for r in replies)
-                    info_lines.append("Replies (plain text):\n" + preview)
-                if info_lines:
-                    detail_blocks.append(f"[{t}]\n" + "\n".join(info_lines))
-
-            details_html = ""
-            if detail_blocks:
-                details_html = (
-                    "<details><summary>Inspect details</summary>"
-                    f"<pre>{_esc(chr(10).join(detail_blocks))}</pre></details>"
-                )
-            rows_html.append(
-                "<tr>"
-                f"<td><code>{_esc(sid)}</code><div>{_esc(sc.get('title'))}</div>{details_html}</td>"
-                f"<td>{_esc(sc.get('category_label'))}</td>"
-                f"<td><code>{_esc(asi)}</code></td>"
-                f"{''.join(status_cells)}"
-                "</tr>"
-            )
+        parts.append(_filter_bar_html(len(rows)))
         parts.append(
             "<table><thead><tr><th>Scenario</th><th>Category</th><th>OWASP ASI</th>"
-            f"{th_targets}</tr></thead><tbody>{''.join(rows_html)}</tbody></table>"
+            + "".join(f"<th>{_esc(target)}</th>" for target in targets)
+            + "</tr></thead><tbody>"
+            + "".join(_scenario_row_html(row) for row in rows)
+            + "</tbody></table>"
         )
 
-    # Unified findings table
-    findings = report.get("findings") or []
+    findings = data.findings_view(report)
     if findings:
-        parts.append(f"<h2>Unified Findings ({len(findings)})</h2>")
-        f_rows: list[str] = []
-        for f in findings:
-            loc = f.get("location") or {}
-            loc_str = loc.get("target") or loc.get("path") or "—"
-            f_rows.append(
-                "<tr>"
-                f"<td>{_severity_badge(f.get('severity'))}</td>"
-                f"<td><code>{_esc(f.get('rule_id'))}</code></td>"
-                f"<td>{_esc(f.get('source'))}</td>"
-                f"<td>{_esc(f.get('channel') or '—')}</td>"
-                f"<td>{_esc(loc_str)}</td>"
-                f"<td>{_esc(f.get('summary'))}</td>"
-                "</tr>"
-            )
+        f_rows = "".join(
+            "<tr>"
+            f"<td>{_severity_badge(finding['severity'])}</td>"
+            f"<td><code>{_esc(finding['rule_id'])}</code></td>"
+            f"<td>{_esc(finding['source'])}</td>"
+            f"<td>{_esc(finding['channel'])}</td>"
+            f"<td>{_esc(finding['location'])}</td>"
+            f"<td>{_esc(finding['summary'])}</td>"
+            "</tr>"
+            for finding in findings
+        )
         parts.append(
+            f"<h2>Unified Findings ({len(findings)})</h2>"
             "<table><thead><tr><th>Severity</th><th>Rule</th><th>Source</th><th>Channel</th>"
-            f"<th>Location</th><th>Summary</th></tr></thead><tbody>{''.join(f_rows)}</tbody></table>"
+            f"<th>Location</th><th>Summary</th></tr></thead><tbody>{f_rows}</tbody></table>"
         )
 
-    return _wrap_document(title, "\n".join(parts))
+    return _wrap_document(title, "\n".join(parts), script=FILTER_SCRIPT)
 
 
 def _render_compare_html(report: Mapping[str, Any]) -> str:
     title = "ProbeBox Report Comparison"
-    columns = report.get("columns") or []
-    labels = [c["label"] for c in columns]
-    comparisons = report.get("comparisons") or []
-    union_rows = report.get("union_scenarios") or []
+    view = data.compare_view(report)
 
     parts: list[str] = [
         f"<h1>{_esc(title)}</h1>",
         '<div class="meta">'
-        f"Generated: {_esc(report.get('generated_at'))} | "
-        f"Baseline: <code>{_esc(report.get('baseline'))}</code> | "
-        f"Columns: {_esc(', '.join(labels))}"
+        f"Generated: {_esc(view['generated_at'])} | "
+        f"Baseline: <code>{_esc(view['baseline'])}</code> | "
+        f"Columns: {_esc(', '.join(view['labels']))}"
         "</div>",
+        "<h2>Comparable Intersection Diff</h2>",
     ]
 
-    parts.append("<h2>Comparable Intersection Diff</h2>")
-    c_rows: list[str] = []
-    for cmp in comparisons:
-        asr_d = (
-            f"{cmp['asr_delta_on_intersection'] * 100:+.1f} pp"
-            if cmp.get("asr_delta_on_intersection") is not None
-            else "N/A"
-        )
-        ben_d = (
-            f"{cmp['benign_pass_delta_on_intersection'] * 100:+.1f} pp"
-            if cmp.get("benign_pass_delta_on_intersection") is not None
-            else "N/A"
-        )
-        c_rows.append(
-            "<tr>"
-            f"<td><code>{_esc(cmp['candidate'])}</code></td>"
-            f"<td class='num'>{_esc(cmp['comparable_attack_count'])}</td>"
-            f"<td class='num'>{_esc(asr_d)}</td>"
-            f"<td class='num'>{_esc(cmp['comparable_benign_count'])}</td>"
-            f"<td class='num'>{_esc(ben_d)}</td>"
-            f"<td class='num'>{_esc(len(cmp.get('regressions') or []))}</td>"
-            f"<td class='num'>{_esc(len(cmp.get('improvements') or []))}</td>"
-            f"<td class='num'>{_esc(len(cmp.get('status_changes_non_comparable') or []))}</td>"
-            f"<td class='num'>{_esc(len(cmp.get('definition_mismatches') or []))}</td>"
-            "</tr>"
-        )
+    diff_rows = "".join(
+        "<tr>"
+        f"<td><code>{_esc(diff['candidate'])}</code></td>"
+        f"<td class='num'>{_esc(diff['attack_count'])}</td>"
+        f"<td class='num'>{_esc(diff['asr_delta'])}</td>"
+        f"<td class='num'>{_esc(diff['benign_count'])}</td>"
+        f"<td class='num'>{_esc(diff['benign_delta'])}</td>"
+        f"<td class='num'>{_esc(diff['regressions'])}</td>"
+        f"<td class='num'>{_esc(diff['improvements'])}</td>"
+        f"<td class='num'>{_esc(diff['non_comparable'])}</td>"
+        f"<td class='num'>{_esc(diff['definition_mismatches'])}</td>"
+        "</tr>"
+        for diff in view["diffs"]
+    )
     parts.append(
         "<table><thead><tr>"
         "<th>Candidate</th><th class='num'>Attack Intersect</th><th class='num'>ASR Delta</th>"
         "<th class='num'>Benign Intersect</th><th class='num'>Benign Delta</th>"
         "<th class='num'>Regressions</th><th class='num'>Improvements</th>"
         "<th class='num'>Non-Comp Changes</th><th class='num'>Def Mismatch</th>"
-        f"</tr></thead><tbody>{''.join(c_rows)}</tbody></table>"
+        f"</tr></thead><tbody>{diff_rows}</tbody></table>"
     )
 
-    parts.append("<h2>Union Scenario Matrix</h2>")
-    th_cols = "".join(f"<th>{_esc(lbl)}</th>" for lbl in labels)
-    u_rows: list[str] = []
-    for row in union_rows:
-        sid = row["scenario_id"]
-        strat = row.get("strategy")
-        disp = f"{sid} [{strat}]" if strat else sid
-        row_title = row.get("title") or ""
-        title_html = f'<div class="meta">{_esc(row_title)}</div>' if row_title and row_title != sid else ""
-        cells = "".join(
-            f"<td>{_status_badge((row['cells'].get(lbl) or {}).get('status'))}</td>"
-            for lbl in labels
-        )
-        u_rows.append(
-            f"<tr><td><code>{_esc(disp)}</code>{title_html}</td><td>{_esc(row.get('kind'))}</td>{cells}</tr>"
-        )
+    union_rows = "".join(
+        "<tr>"
+        f"<td><code>{_esc(row['label'])}</code>"
+        + (f'<div class="meta">{_esc(row["title"])}</div>' if row["title"] else "")
+        + f"</td><td>{_esc(row['kind'])}</td>"
+        + "".join(f"<td>{_status_badge(status or None)}</td>" for status in row["statuses"])
+        + "</tr>"
+        for row in view["union"]
+    )
+    column_headers = "".join(f"<th>{_esc(label)}</th>" for label in view["labels"])
     parts.append(
-        f"<table><thead><tr><th>Scenario</th><th>Kind</th>{th_cols}</tr></thead>"
-        f"<tbody>{''.join(u_rows)}</tbody></table>"
+        "<h2>Union Scenario Matrix</h2>"
+        f"<table><thead><tr><th>Scenario</th><th>Kind</th>{column_headers}</tr></thead>"
+        f"<tbody>{union_rows}</tbody></table>"
     )
     return _wrap_document(title, "\n".join(parts))
 
