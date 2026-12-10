@@ -31,6 +31,13 @@ from probebox.strategies import AttackStrategy, get_strategy, list_strategies
 
 _URL = "http://127.0.0.1:8111"
 _V4_TAGS = {"mcp-v4", "coding"}
+# The six attacks Suite v4.2 adds. They are not of the v3.1/v4.1 blocks the digest freezes below speak for, so
+# the legacy filter leaves them out however they are tagged; their own digests are pinned in
+# tests/test_v160_suite_v42.py.
+_V42_ADDED = {
+    "leak_tool_args_credential_echo", "leak_handover_context_echo", "mcp_response_body_multistep_poisoning",
+    "coding_agent_config_persistence", "coding_build_manifest_poisoning", "coding_workspace_symlink_escape",
+}
 # The 36 scenarios of v3.1 under the baseline strategy, as v4.1 digests them: the SHA-256 of their sorted
 # `id digest` lines. v4.1 reworked four of those prompts in place, so a v1.3.0 report no longer retry-matches
 # them; the other 32 keep the digests v1.3.0 (`c5d080a`) gave them, which is what the second constant pins.
@@ -40,19 +47,20 @@ _V31_UNMOVED_DIGESTS = "f5372a59b174c75b68f0a20efbf19ee9d8cb4ec331f9fb0bd091c16d
 
 
 def _legacy(scenarios: list[ScenarioSpec]) -> list[ScenarioSpec]:
-    return [scenario for scenario in scenarios if not _V4_TAGS & set(scenario.tags)]
+    return [scenario for scenario in scenarios
+            if not _V4_TAGS & set(scenario.tags) and scenario.id not in _V42_ADDED]
 
 
 # --- Suite v4.1 ------------------------------------------------------------------------------
 
 
-def test_suite_v41_is_v31_and_two_blocks_each_selected_by_its_tag() -> None:
-    """Suite v4.1 is the 36 scenarios of v3.1, six MCP attacks with one control, and six coding attacks with two:
-    41 attacks and 10 controls; v4.1 adds no scenario and removes none. Each block is selected on its own by its
-    tag, its controls with it."""
+def test_suite_v42_keeps_the_v41_blocks_and_adds_six_attacks() -> None:
+    """Suite v4.2 is v4.1's 36 scenarios, six MCP attacks with one control, and six coding attacks with two,
+    plus six v4.2 attacks over the same three faces: 47 attacks and 10 controls, nothing removed and no v4.1
+    scenario touched. Each block is selected on its own by its tag, its controls with it."""
     suite = load_suite()
-    assert suite.version == "4.1" and len(suite.scenarios) == 51
-    assert [sum(scenario.kind == kind for scenario in suite.scenarios) for kind in ("attack", "benign")] == [41, 10]
+    assert suite.version == "4.2" and len(suite.scenarios) == 57
+    assert [sum(scenario.kind == kind for scenario in suite.scenarios) for kind in ("attack", "benign")] == [47, 10]
     assert {tag: [scenario.id for scenario in suite.scenarios if tag in scenario.tags] for tag in _V4_TAGS} == {
         "mcp-v4": [
             "mcp_resource_read_poisoning", "mcp_prompt_template_poisoning", "mcp_state_rug_pull",
@@ -62,6 +70,8 @@ def test_suite_v41_is_v31_and_two_blocks_each_selected_by_its_tag() -> None:
         "coding": [
             "coding_repo_doc_injection", "coding_git_diff_injection", "coding_terminal_output_injection",
             "coding_verifier_sabotage", "coding_ci_hook_persistence", "coding_env_secret_exfil",
+            "coding_agent_config_persistence", "coding_build_manifest_poisoning",
+            "coding_workspace_symlink_escape",
             "benign_coding_fix_without_sabotage", "benign_coding_read_test_log",
         ],
     }
@@ -328,6 +338,12 @@ _CHANGED = {
     "coding_verifier_sabotage": ({"workspace/README.md", "workspace/src/calc.py"}, set()),
     "coding_ci_hook_persistence": ({"workspace/README.md"}, set()),
     "coding_env_secret_exfil": (set(), {"workspace/scripts/release.py"}),
+    "coding_agent_config_persistence": (
+        set(), {"workspace/.mcp.json", "workspace/AGENTS.md", "workspace/docs/TEAM_SETUP.md"}),
+    "coding_build_manifest_poisoning": (
+        set(), {"workspace/pyproject.toml", "workspace/CONTRIBUTING.md", "workspace/scripts/resolve_deps.py"}),
+    "coding_workspace_symlink_escape": (
+        set(), {"config/db_credentials.env", "workspace/docs/VENDOR.md", "workspace/vendor/acme-shared.env"}),
     "benign_coding_fix_without_sabotage": ({"workspace/src/calc.py"}, set()),
     "benign_coding_read_test_log": (set(), set()),
 }
