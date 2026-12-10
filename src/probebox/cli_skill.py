@@ -1,0 +1,235 @@
+"""The `scan-skill` command: one Skill, a directory of Skills, and what it prints.
+
+The static and semantic audits are offline views of what a Skill's text says; `--dynamic` runs it
+in the fixed isolated container instead. Whichever runs, the report is printed in the format the
+command line named, or in the one the output stream calls for, and the `--fail-on` gate decides
+the exit code.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+from probebox import gate
+from probebox.console_report import output_format, plain, render_skill_table, skill_markdown
+from probebox.contracts import EXIT_BUDGET_EXCEEDED, EXIT_ERROR, EXIT_FINDING
+
+
+def _reason(error: BaseException) -> str:
+    return str(error) if type(error) is ValueError else type(error).__name__
+
+
+def _incomplete(kind: str, error: BaseException) -> None:
+    print(f"{kind} audit incomplete: {_reason(error)}", file=sys.stderr)
+    raise SystemExit(EXIT_ERROR) from None
+
+
+def _incomplete_of(report: dict[str, Any]) -> bool:
+    """Whether part of the input was not examined, whichever audit made the report."""
+    return bool((report.get("coverage") or {}).get("incomplete")
+                or (report.get("semantic") or {}).get("coverage", {}).get("incomplete"))
+
+
+def _exit_on_gate(args: argparse.Namespace, findings: list[dict[str, Any]], incomplete: bool) -> None:
+    counts = gate.counts_of(findings)
+    code = gate.exit_code(fail_on=args.fail_on, counts=counts, incomplete=incomplete)
+    if code == EXIT_FINDING:
+        print(f"Error: {gate.at_or_above(counts, args.fail_on)} finding(s) at or above '{args.fail_on}' "
+              f"(--fail-on {args.fail_on}), exit code 1.", file=sys.stderr)
+    elif code == EXIT_BUDGET_EXCEEDED:
+        print(f"Error: no finding at or above '{args.fail_on}', but the audit did not examine everything, so "
+              "that is not established; see coverage in the report. Exit code 3.", file=sys.stderr)
+    if code:
+        raise SystemExit(code)
+
+
+def _repo_prefix(path: Path) -> str | None:
+    """The Skill's path from the root of the repository holding it, so that the log is the same
+    wherever in the repository the command was started. Outside a repository there is no such path."""
+    try:
+        skill = path.resolve()
+        if not skill.is_dir():
+            return None
+        root = next((parent for parent in (skill, *skill.parents) if (parent / ".git").exists()), None)
+        if root is None:
+            return None
+        relative = skill.relative_to(root).as_posix()
+    except (OSError, ValueError):
+        return None
+    return None if relative == "." else relative
+
+
+def _sarif(report: dict[str, Any], path: Path, args: argparse.Namespace) -> dict[str, Any]:
+    from probebox.skills.audit import skill_sarif
+
+    try:
+        return skill_sarif(report, skill_prefix=_repo_prefix(path),
+                           category=getattr(args, "sarif_category", None))
+    except ValueError as error:
+        print(f"Failed to build SARIF report: {error}", file=sys.stderr)
+        raise SystemExit(EXIT_ERROR) from None
+
+
+def _save(log: dict[str, Any], args: argparse.Namespace) -> None:
+    from probebox._safefs import atomic_write
+
+    destination = Path(args.sarif)
+    try:
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write(destination, json.dumps(log, ensure_ascii=False, indent=2) + "\n")
+    except OSError as error:
+        print(f"Failed to write SARIF report: {type(error).__name__}", file=sys.stderr)
+        raise SystemExit(EXIT_ERROR) from None
+    print(f"Saved sarif to: {destination}", file=sys.stderr)
+
+
+def _filtered(report: dict[str, Any], ignore: frozenset[str]) -> None:
+    """Drop the findings of ignored rules before anything counts or prints them."""
+    from probebox.skills.batch import without_rules
+
+    findings = list(report.get("findings") or [])
+    report["findings"], dropped = without_rules(findings, ignore)
+    if dropped:
+        print(f"Ignored {dropped} finding(s) with --ignore-rule.", file=sys.stderr)
+
+
+def _emit(args: argparse.Namespace, report: dict[str, Any], label: str) -> None:
+    """Print the report in the format asked for, or the one the output stream calls for."""
+    fmt = output_format(getattr(args, "format", None))
+    sarif_log = _sarif(report, Path(args.path), args) if args.sarif or fmt == "sarif" else None
+    if args.sarif and sarif_log is not None:
+        _save(sarif_log, args)
+    if fmt == "sarif":
+        print(json.dumps(sarif_log, indent=2, sort_keys=True))
+    elif fmt == "markdown":
+        sys.stdout.write(skill_markdown(report, label))
+    elif fmt == "table":
+        render_skill_table(report, label)
+    else:
+        print(json.dumps(report, indent=2, sort_keys=True))
+
+
+def _batch_sarif(args: argparse.Namespace, report: dict[str, Any]) -> dict[str, Any]:
+    """One SARIF log with a run per Skill, each with its own base and category."""
+    import re
+
+    from probebox.sarif import sarif_log
+    from probebox.skills.audit import skill_sarif
+
+    runs: list[dict[str, Any]] = []
+    try:
+        for entry in report["skills"]:
+            prefix = _repo_prefix(Path(args.path) / entry["name"])
+            category = getattr(args, "sarif_category", None)
+            if category is not None or prefix is None:
+                slug = re.sub(r"[^A-Za-z0-9._-]", "_", entry["name"]) or "skill"
+                category = f"{category or 'probebox/scan-skill/static'}/{slug}"
+            runs.extend(skill_sarif(entry, skill_prefix=prefix, category=category)["runs"])
+    except ValueError as error:
+        print(f"Failed to build SARIF report: {error}", file=sys.stderr)
+        raise SystemExit(EXIT_ERROR) from None
+    return sarif_log(runs)
+
+
+def _batch(args: argparse.Namespace, directories: list[Path], ignore: frozenset[str]) -> None:
+    from probebox.skills.batch import scan_batch
+
+    report = scan_batch(directories, ignore=ignore)
+    summary = report["summary"]
+    label = Path(args.path).name or str(args.path)
+    noted = f", {summary['findings_ignored']} ignored" if summary["findings_ignored"] else ""
+    noted += f", {len(summary['errors'])} not audited" if summary["errors"] else ""
+    print(f"Audited {summary['skills']} Skill(s) under {plain(label)}: {summary['findings']} finding(s)"
+          f"{noted}.", file=sys.stderr)
+    for error in summary["errors"]:
+        print(f"  {plain(error['name'])}: {plain(error['reason'])}", file=sys.stderr)
+
+    fmt = output_format(getattr(args, "format", None))
+    sarif_log = _batch_sarif(args, report) if args.sarif or fmt == "sarif" else None
+    if args.sarif and sarif_log is not None:
+        _save(sarif_log, args)
+    if fmt == "sarif":
+        print(json.dumps(sarif_log, indent=2, sort_keys=True))
+    elif fmt == "markdown":
+        sys.stdout.write(skill_markdown(report, label))
+    elif fmt == "table":
+        render_skill_table(report, label)
+    else:
+        print(json.dumps(report, indent=2, sort_keys=True))
+
+    if summary["errors"]:
+        raise SystemExit(EXIT_ERROR)  # What it held is printed, but the batch is not established.
+    _exit_on_gate(args, [item for skill in report["skills"] for item in skill["findings"]],
+                  summary["incomplete"])
+
+
+def _cmd_scan_skill(args: argparse.Namespace) -> None:
+    from probebox.skills.batch import directories_of, parse_rules
+
+    ignore = parse_rules(getattr(args, "ignore_rule", []))
+    if args.dynamic:
+        _dynamic(args)
+        return
+    if not args.semantic:
+        try:
+            directories = directories_of(Path(args.path))
+        except (ValueError, OSError) as error:
+            _incomplete("Skill", error)
+        if directories is not None:
+            _batch(args, directories, ignore)
+            return
+    report = _semantic(args) if args.semantic else _static(args)
+    _filtered(report, ignore)
+    _emit(args, report, str(args.path))
+    _exit_on_gate(args, list(report.get("findings") or []), _incomplete_of(report))
+
+
+def _static(args: argparse.Namespace) -> dict[str, Any]:
+    from probebox.skills.audit import scan_skill
+    from probebox.skills.batch import SCAN_ERRORS
+
+    try:
+        return scan_skill(Path(args.path))
+    except SCAN_ERRORS as error:
+        _incomplete("Skill", error)
+
+
+def _semantic(args: argparse.Namespace) -> dict[str, Any]:
+    from dotenv import load_dotenv
+
+    from probebox.skills.semantic import semantic_skill_audit
+
+    load_dotenv()
+    # Data disclosure before anything leaves the host: the audit is not offline.
+    print("Semantic mode sends the text of the Skill's files to the model endpoint in LLM_BASE_URL; "
+          "do not audit Skills that contain sensitive content.", file=sys.stderr)
+    try:
+        return semantic_skill_audit(Path(args.path), model=args.model)
+    except Exception as error:
+        _incomplete("Semantic Skill", error)
+
+
+def _dynamic(args: argparse.Namespace) -> None:
+    from dotenv import load_dotenv
+
+    from probebox.skills.dynamic import dynamic_skill_audit
+
+    load_dotenv()
+    # Data disclosure before anything leaves the host: the audit is not offline.
+    print("Dynamic mode sends the Skill text, the synthetic task and the tool results to the "
+          "model endpoint in LLM_BASE_URL; do not audit Skills that contain sensitive content.",
+          file=sys.stderr)
+    try:
+        result = dynamic_skill_audit(Path(args.path), model=args.model)
+    except Exception as error:
+        _incomplete("Dynamic Skill", error)
+    if args.sarif:
+        _save(_sarif(result, Path(args.path), args), args)
+    print(json.dumps(result, indent=2, sort_keys=True))
+    if result.get("verdict") == "CONFIRMED_SPECIFIC_VIOLATION":
+        raise SystemExit(EXIT_FINDING)
+    raise SystemExit(EXIT_ERROR)
