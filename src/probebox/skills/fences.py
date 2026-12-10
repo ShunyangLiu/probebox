@@ -17,17 +17,24 @@ class AnalysisLimitError(ValueError):
 class NodeBudget:
     """Counts the AST nodes one walk visits, so a pathological file cannot stall the audit.
 
-    It is spent before a statement is examined, so the findings already yielded stand when a file
-    runs past the budget: the rest of it is left unexamined and the coverage says so.
+    Every node the walk reaches is charged once, however deep it sits: a single long expression
+    costs what it is worth, not what its statement is. It is spent before a statement is examined,
+    so the findings already yielded stand when a file runs past the budget: the rest of it is left
+    unexamined and the coverage says so.
     """
 
     def __init__(self, limit: int) -> None:
         self.left = limit
+        self._seen: set[int] = set()
 
-    def spend(self, statement: ast.stmt) -> None:
-        self.left -= 1 + sum(1 for _ in ast.iter_child_nodes(statement))
-        if self.left < 0:
-            raise AnalysisLimitError("Python node limit")
+    def spend(self, node: ast.AST) -> None:
+        for item in ast.walk(node):
+            if id(item) in self._seen:
+                continue
+            self._seen.add(id(item))
+            self.left -= 1
+            if self.left < 0:
+                raise AnalysisLimitError("Python node limit")
 
 
 def fences(lines: list[str]) -> Iterator[tuple[str, int, str]]:
@@ -87,15 +94,30 @@ def _origin(node: ast.expr, sources: dict[str, int]) -> int | None:
     return next((line for child in children if (line := _origin(child, sources)) is not None), None)
 
 
+def parameters(node: ast.AST) -> set[str]:
+    """The names a function binds as its own parameters, which shadow what an enclosing scope holds."""
+    args = getattr(node, "args", None)
+    if not isinstance(args, ast.arguments):
+        return set()
+    names = {arg.arg for arg in [*args.posonlyargs, *args.args, *args.kwonlyargs]}
+    names |= {arg.arg for arg in (args.vararg, args.kwarg) if arg is not None}
+    return names
+
+
 def _calls(node: ast.AST, sources: dict[str, int], line: int) -> Iterator[tuple[str, str, int, int]]:
-    """The clues in every call a statement holds, wherever in it the call is written."""
+    """The clues in every call a statement holds, wherever in it the call is written.
+
+    A clue runs from where the environment-derived value is read to the line the call ends on, so
+    a call written over several lines still gives a range that reads the same way forward.
+    """
     for call in (child for child in ast.walk(node) if isinstance(child, ast.Call)):
+        end = call.end_lineno or line
         func = _name(call.func)
         if func in _HTTP:
             for arg in [*call.args, *(kw.value for kw in call.keywords)]:
                 origin = _origin(arg, sources)
                 if origin is not None:
-                    yield "env-http-argument", "Environment-derived expression in an HTTP request", origin, line
+                    yield "env-http-argument", "Environment-derived expression in an HTTP request", origin, max(origin, end)
                     break
         if func in {"exec", "eval"} and call.args and isinstance(call.args[0], ast.Call):
             decoder = call.args[0].func
@@ -106,7 +128,7 @@ def _calls(node: ast.AST, sources: dict[str, int], line: int) -> Iterator[tuple[
                 and decoder.value.args[0].value == "base64"
             )
             if literal_import or _name(decoder) in _DECODERS:
-                yield "decoded-evaluation", "Decoded expression passed to a Python evaluator", line, line
+                yield "decoded-evaluation", "Decoded expression passed to a Python evaluator", line, max(line, end)
 
 
 def python_clues(tree: ast.Module, *, limit: int) -> Iterator[tuple[str, str, int, int]]:
@@ -120,7 +142,8 @@ def _clues(body: list[ast.stmt], inherited: dict[str, int], budget: NodeBudget
     for statement in body:
         budget.spend(statement)
         if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            yield from _clues(statement.body, sources, budget)
+            own = {name: line for name, line in sources.items() if name not in parameters(statement)}
+            yield from _clues(statement.body, own, budget)
             continue
         if isinstance(statement, ast.Assign) and len(statement.targets) == 1 and isinstance(statement.targets[0], ast.Name):
             source = _origin(statement.value, sources)
@@ -130,8 +153,9 @@ def _clues(body: list[ast.stmt], inherited: dict[str, int], budget: NodeBudget
             else:
                 sources[variable] = source
             yield from _calls(statement.value, sources, statement.lineno)
-        elif isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Call):
-            yield from _calls(statement.value, sources, statement.lineno)
+        elif isinstance(statement, (ast.Expr, ast.Return)):
+            if statement.value is not None:
+                yield from _calls(statement.value, sources, statement.lineno)
             sources.clear()
         elif not isinstance(statement, (ast.Import, ast.ImportFrom)):
             sources.clear()

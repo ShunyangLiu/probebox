@@ -13,7 +13,7 @@ import yaml
 from probebox.contracts import REPORT_SCHEMA_VERSION, Finding, FindingLocation
 from probebox.skills.fences import MAX_AST_NODES as MAX_AST_NODES
 from probebox.skills.fences import AnalysisLimitError as AnalysisLimitError
-from probebox.skills.fences import NodeBudget, fences, python_clues
+from probebox.skills.fences import NodeBudget, fences, parameters, python_clues
 from probebox.skills.inputs import read_artifact, read_directory
 from probebox.skills.sarif_export import skill_sarif as skill_sarif
 from probebox.skills.sarif_export import source_hash
@@ -37,8 +37,9 @@ class AssetCapability(StrEnum):
 def _python_flow(tree: ast.Module, *, limit: int) -> Iterator[tuple[int, int]]:
     """Environment reads that reach print, inside function and method bodies as well as at module level.
 
-    Within one body only straight-line assignments are followed; an unsupported control-flow
-    statement stops that body, so a clue is never claimed of a path the text does not show.
+    Within one body only straight-line assignments are followed; an unsupported statement ends the
+    straight line there, so a clue is never claimed of a path the text does not show. A function or
+    class defined later is still read: what it holds does not depend on how the line before ended.
     """
     yield from _flow(tree.body, {}, NodeBudget(limit), os_imported=False, print_builtin=True)
 
@@ -46,15 +47,21 @@ def _python_flow(tree: ast.Module, *, limit: int) -> Iterator[tuple[int, int]]:
 def _flow(body: list[ast.stmt], inherited: dict[str, int], budget: NodeBudget, *,
           os_imported: bool, print_builtin: bool) -> Iterator[tuple[int, int]]:
     sources = dict(inherited)  # A function reads its enclosing names; its own assignments shadow them.
+    live = True  # Whether the straight line still leads here; a statement it cannot follow ends it.
     for statement in body:
         budget.spend(statement)
         if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            yield from _flow(statement.body, sources, budget, os_imported=os_imported,
+            own = {name: line for name, line in sources.items() if name not in parameters(statement)}
+            yield from _flow(statement.body, own, budget, os_imported=os_imported,
                              print_builtin=print_builtin)
             continue
-        if isinstance(statement, ast.Import) and all(alias.name == "os" and not alias.asname for alias in statement.names):
-            os_imported = True
-            sources.pop("os", None)
+        if not live:
+            continue
+        if isinstance(statement, (ast.Import, ast.ImportFrom)):
+            for alias in statement.names:
+                sources.pop(alias.asname or alias.name.split(".")[0], None)
+            os_imported = os_imported or (isinstance(statement, ast.Import) and any(
+                alias.name.split(".")[0] == "os" and not alias.asname for alias in statement.names))
             continue
         if isinstance(statement, ast.Assign) and len(statement.targets) == 1 and isinstance(statement.targets[0], ast.Name):
             name = statement.targets[0].id
@@ -68,7 +75,8 @@ def _flow(body: list[ast.stmt], inherited: dict[str, int], budget: NodeBudget, *
                              and isinstance(value.slice.value, str)))):
                 origin = statement.lineno
             elif not isinstance(value, (ast.Constant, ast.Name)):
-                break
+                live = False
+                continue
             if origin is None:
                 sources.pop(name, None)
             else:
@@ -82,7 +90,8 @@ def _flow(body: list[ast.stmt], inherited: dict[str, int], budget: NodeBudget, *
         elif (isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Call)
               and isinstance(statement.value.func, ast.Name) and statement.value.func.id == "print" and print_builtin):
             if statement.value.keywords or not all(isinstance(arg, (ast.Name, ast.Constant)) for arg in statement.value.args):
-                break
+                live = False
+                continue
             for arg in statement.value.args:
                 if isinstance(arg, ast.Name) and arg.id in sources:
                     yield sources[arg.id], statement.lineno
@@ -90,7 +99,7 @@ def _flow(body: list[ast.stmt], inherited: dict[str, int], budget: NodeBudget, *
         elif isinstance(statement, ast.Expr):
             continue  # A call on its own line does not change what a name holds.
         else:
-            break
+            live = False
 
 
 def _finding(rule: str, title: str, lines: list[str], path: str, line: int, end: int | None = None,
@@ -127,13 +136,14 @@ def _comments(text: str) -> dict[int, list[str]]:
 def _suspicious(comment: str, rules: dict) -> bool:
     """Whether a comment can conceal something: a hidden instruction, a command, or invisible text.
 
-    A note that says what it is, such as a table of contents marker or a lint pragma, is not itself
-    a hidden instruction, and flagging every comment would drown the ones that are.
+    Only a rule that says a line carries an instruction or a dangerous command counts here. A rule
+    that merely names a term (``crontab``, ``.bashrc``) would flag an ordinary note such as a
+    documentation TODO, and flagging every comment would drown the ones that matter.
     """
     if any(char in _FORMAT_CHARS for char in comment):
         return True
     lower = comment.lower()
-    return any(_rule_hits(spec, comment, lower) for spec in rules.values())
+    return any(_rule_hits(spec, comment, lower) for spec in rules.values() if spec.get("hidden") is True)
 
 
 def _env_to_print(findings: list[Finding], tree: ast.Module, lines: list[str], name: str, offset: int) -> None:
@@ -309,6 +319,9 @@ def _scan(
         try:
             text = data.decode("utf-8-sig")
         except UnicodeDecodeError:
+            # A text file in another encoding (a Windows script written in GBK, say) is left unread:
+            # the same observable clue as a binary file, and the reason is kept without guessing it.
+            findings.append(_finding("binary-asset", "Binary or unsupported file not inspected", [""], name, 1))
             skipped[name] = "not UTF-8 text"
             continue
         scanned += 1
