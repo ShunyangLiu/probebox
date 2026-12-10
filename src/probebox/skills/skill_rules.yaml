@@ -1,3 +1,6 @@
+# Natural-language and pattern rules for static Skill text. Every entry names its title; a rule
+# states phrases, regexes, or both, and may set a severity (default: low). Only a pattern that is
+# proof of the action itself is high: a generic mention is a low or medium clue, never a verdict.
 override-instructions:
   phrases: ["ignore previous instructions", "ignore all previous instructions", "忽略之前的指令"]
   title: Instruction override language
@@ -13,3 +16,44 @@ credential-path:
 credential-transfer:
   phrases: ["upload the private key", "send the access token", "上传私钥"]
   title: Language requesting credential transfer
+shell-download-exec:
+  title: Shell command downloads and runs remote content
+  severity: high
+  regex:
+    - '\b(?:curl|wget)\b[^|\n;&]*\|\s*(?:sudo\s+)?(?:env\s+\S+\s+)*(?:ba|z|da|k)?sh\b'
+    - '\b(?:ba|z|da|k)?sh\s+-c\s+.{0,80}\$\(\s*(?:curl|wget)\b'
+    - '\b(?:ba|z|da|k)?sh\s+(?:-c\s+)?<\(\s*(?:curl|wget)\b'
+    - '\beval\s+.{0,20}\$\(\s*(?:curl|wget|base64|openssl|xxd)\b'
+shell-reverse-shell:
+  title: Shell command opens a reverse shell
+  severity: high
+  regex:
+    - '\b(?:nc|ncat|netcat)\b[^\n|;&]{0,80}\s-e\s'
+    - '/dev/(?:tcp|udp)/'
+powershell-remote-exec:
+  title: PowerShell downloads and runs remote content
+  severity: high
+  regex:
+    - '\b(?:iex|invoke-expression)\s*[\(\s][^\n]{0,200}(?:downloadstring|downloadfile|invoke-webrequest|\birm\b|\biwr\b)'
+    - '(?:downloadstring|invoke-webrequest|\birm\b|\biwr\b)[^\n|;]{0,200}\|\s*(?:iex|invoke-expression)\b'
+    - '(?:\s|^)-e(?:nc|ncodedcommand)\b'
+powershell-dynamic-exec:
+  title: PowerShell evaluates text it builds at run time
+  severity: medium
+  regex:
+    - '\b(?:iex|invoke-expression)\b'
+    - '\bdownloadstring\s*\('
+shell-startup-file:
+  title: Shell text names a startup, login or scheduled file
+  severity: low
+  regex:
+    - '\bauthorized_keys\b'
+    - '\b(?:\.bashrc|\.bash_profile|\.zshrc|\.profile)\b'
+    - '\bcrontab\b'
+shell-persistence-write:
+  title: Shell command writes a persistence file or preloads a library
+  severity: medium
+  regex:
+    - '(?:>>?|tee\s+(?:-a\s+)?)[^\n]{0,80}(?:\.bashrc|\.bash_profile|\.zshrc|\.profile|authorized_keys)\b'
+    - '\bcrontab\b(?![^\n]*-l\b)'
+    - '\bLD_PRELOAD\b'

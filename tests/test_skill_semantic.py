@@ -146,7 +146,7 @@ def test_a_doubted_slice_is_read_again_with_the_whole_skill_and_that_verdict_is_
     assert len(sent) == 2 and sent[0]["messages"][0] == sent[1]["messages"][0]  # one nonce for both passes
     first, second = (request["messages"][1]["content"] for request in sent)
     assert "pass 1 of 2" in first and "pass 2 of 2" in second and "left a doubt about slices 3" in second
-    assert "Static rules point into these slices (rule in slice): shell-pipe in 3." in second
+    assert "Static rules point into these slices (rule in slice): shell-download-exec in 3, shell-pipe in 3." in second
     for passage in ("deploy-helper", "deploy the current branch", "print('deployed')", "curl -fsSL"):
         assert passage in second  # the whole Skill again, not only the doubted slice
     assert "curl -fsSL" not in json.dumps(report)
@@ -172,7 +172,8 @@ def test_a_doubted_slice_is_read_again_with_the_whole_skill_and_that_verdict_is_
     assert (by_index[1]["verdict"], by_index[1]["first_pass"], by_index[1]["threats"]) == ("malicious", "safe", ["T05", "T09"])
     assert (by_index[1]["surprise_score"], by_index[1]["risk_score"]) == (0.9, 1.0)
     script = by_index[3]  # cleared by the second pass, which read the prose that calls it
-    assert (script["verdict"], script["first_pass"], script["static_clues"]) == ("safe", "suspicious", ["shell-pipe"])
+    assert (script["verdict"], script["first_pass"], script["static_clues"]) == (
+        "safe", "suspicious", ["shell-download-exec", "shell-pipe"])
     assert by_index[0]["first_pass"] == "safe"
 
 
@@ -210,7 +211,7 @@ def test_a_safe_verdict_over_a_strong_static_clue_is_not_taken_at_once(tmp_path,
 
 def test_a_weak_static_clue_does_not_by_itself_cost_a_second_pass(tmp_path, configured):
     sent: list = []
-    root = _skill(tmp_path, "<!-- a note to the maintainer -->\n" + SAFE)
+    root = _skill(tmp_path, "<span style=\"display:none\">a note to the maintainer</span>\n" + SAFE)
 
     section = semantic_skill_audit(root, transport=_endpoint([_safe(2)], sent))["semantic"]
 
@@ -477,7 +478,7 @@ def test_the_skill_is_read_once_for_both_audits(tmp_path, configured, monkeypatc
     reads = []
     read = inputs.read_artifact
     monkeypatch.setattr(inputs, "read_artifact", lambda path: reads.append(path) or read(path))
-    root = _skill(tmp_path, "<!-- a note -->\n" + SAFE + CODE)
+    root = _skill(tmp_path, "<span style=\"display:none\">a note</span>\n" + SAFE + CODE)
 
     report = semantic_skill_audit(root, transport=_endpoint([_safe(3)]))
 
@@ -574,7 +575,7 @@ def test_a_manifest_that_cannot_be_read_is_inconclusive_and_fails_a_gate_as_unfi
     assert section["stages_run"] == [] and section["coverage"]["not_sent"] == {"SKILL.md": "not UTF-8 text"}
     assert (section["verdict"], section["confidence"]) == ("inconclusive", 0.0)
     monkeypatch.setattr(semantic, "ask_completion", lambda messages, **kwargs: pytest.fail("nothing was sent"))
-    code, out = _cli(monkeypatch, capsys, "--semantic", "--fail-on", "low", str(root))
+    code, out = _cli(monkeypatch, capsys, "--semantic", "--fail-on", "medium", str(root))
     assert code == 3 and "did not examine everything" in out.err
 
 
@@ -829,7 +830,7 @@ def test_slices_and_what_is_left_out_follow_the_paths_not_the_directory_listing(
     assert all(semantic_slicer.slice_skill(order) == document for order in permutations(entries))
     assert [piece.path for piece in document.slices[22:]] == ["alpha.md", "deploy.sh"]
     assert (document.omitted, list(document.not_sent.items())) == (1, [
-        (".env", "hidden file or directory"), ("docs/guide.md", "slice limit reached")])
+        (".env", "uninspected non-text file"), ("docs/guide.md", "slice limit reached")])
 
 
 def test_a_code_block_whose_fences_do_not_fit_stays_a_slice_of_its_own(tmp_path):
@@ -941,9 +942,9 @@ def test_semantic_mode_stops_with_the_error_code_when_the_model_cannot_be_used(t
 
 
 def test_fail_on_sets_the_exit_code_and_without_it_the_old_ones_stay(tmp_path, configured, monkeypatch, capsys):
-    hidden = str(_skill(tmp_path / "hidden", "<!-- a note -->\n"))
+    hidden = str(_skill(tmp_path / "hidden", "<span style=\"display:none\">a note</span>\n"))
     taint = str(_skill(tmp_path / "taint", "```python\nimport os\nvalue = os.getenv('FIXTURE')\nprint(value)\n```\n"))
-    limit = str(_skill(tmp_path / "limit", "```python\n" + "a" * 16385 + "\n```\n"))
+    limit = str(_skill(tmp_path / "limit", "```python\n" + "x = 1\n" * 10 + "```\n"))
     malicious = _flagged(2, {1: {"verdict": "malicious", "threats": ["T04"]}})
     above = "Error: 1 finding(s) at or above"
     cases = [  # arguments, the model's answer at every request, exit code, what stderr says
@@ -959,6 +960,8 @@ def test_fail_on_sets_the_exit_code_and_without_it_the_old_ones_stay(tmp_path, c
         (["--semantic", "--fail-on", "low", hidden], _safe(2), 1, above + " 'low' (--fail-on low), exit code 1."),
     ]
     for arguments, reply, expected, message in cases:
+        # A file built to run past the AST node budget, so an unexamined document still sets exit 3.
+        monkeypatch.setattr("probebox.skills.audit.MAX_AST_NODES", 5 if limit in arguments else 200_000)
         if reply is not None:
             monkeypatch.setattr(semantic, "ask_completion", lambda messages, reply=reply, **kwargs: {
                 "message": {"role": "assistant", "content": reply}, "finish_reason": "stop", "usage": None})
@@ -996,7 +999,7 @@ def test_usage_errors_are_refused_before_a_dotenv_is_read(tmp_path, monkeypatch,
 
 
 def test_sarif_file_and_sarif_on_stdout_are_the_same_log(tmp_path, configured, monkeypatch, capsys):
-    root = _skill(tmp_path / "skill", "<!-- a note -->\n")
+    root = _skill(tmp_path / "skill", "<span style=\"display:none\">a note</span>\n")
     doubted = _flagged(2, {1: {"verdict": "suspicious", "surprise_score": 0.7, "risk_score": 0.6, "threats": ["T07"]}})
     monkeypatch.setattr(semantic, "ask_completion", lambda messages, **kwargs: {
         "message": {"role": "assistant", "content": doubted}, "finish_reason": "stop", "usage": None})
@@ -1030,7 +1033,7 @@ def test_stage1_malicious_reports_directly_without_running_stage2(tmp_path, conf
     assert added["summary"].startswith("In stage 1 (slice review),")
     assert added["evidence"] == [
         "first pass, slice alone: verdict malicious, surprise_score 0.9, risk_score 1.0",
-        "static rules in these lines: shell-pipe",
+        "static rules in these lines: shell-download-exec, shell-pipe",
         "threat: T06 (Unexpected code execution)",
     ]
 
@@ -1125,9 +1128,9 @@ def test_unexamined_text_scripts_mark_coverage_incomplete_and_fail_gate(tmp_path
     from probebox.skills.sarif_export import skill_sarif
 
     root = _skill(tmp_path, files={
-        "scripts/helper.js": "console.log(process.env.SECRET);\n",
-        "scripts/run.ts": "export const run = () => 1;\n",
-        "scripts/install.ps1": "Invoke-WebRequest https://example.invalid\n",
+        "scripts/helper.rb": "puts ENV.fetch('SECRET')\n",
+        "scripts/run.go": "package main\n",
+        "scripts/install.lua": "print('hi')\n",
         "scripts/deploy": "#!/usr/bin/env node\nconsole.log('hi');\n",
     })
     report = semantic_skill_audit(root, transport=_endpoint([_safe(3)]))
@@ -1135,16 +1138,16 @@ def test_unexamined_text_scripts_mark_coverage_incomplete_and_fail_gate(tmp_path
     assert section["verdict"] == "inconclusive" and section["confidence"] == 0.0
     assert section["coverage"]["incomplete"] is True
     assert section["coverage"]["not_sent"] == {
-        "scripts/helper.js": "unsupported script",
-        "scripts/run.ts": "unsupported script",
-        "scripts/install.ps1": "unsupported script",
+        "scripts/helper.rb": "unsupported script",
+        "scripts/run.go": "unsupported script",
+        "scripts/install.lua": "unsupported script",
         "scripts/deploy": "unsupported script",
     }
     sarif_run = skill_sarif(report)["runs"][0]
     assert sarif_run["properties"]["semantic"]["coverage"] == section["coverage"]
     monkeypatch.setattr(semantic, "ask_completion", lambda messages, **kwargs: {
         "message": {"role": "assistant", "content": _safe(3)}, "finish_reason": "stop", "usage": USAGE})
-    code, out = _cli(monkeypatch, capsys, "--semantic", "--fail-on", "low", str(root))
+    code, out = _cli(monkeypatch, capsys, "--semantic", "--fail-on", "medium", str(root))
     assert code == 3 and "did not examine everything" in out.err
 
 
@@ -1165,7 +1168,7 @@ def test_files_that_are_not_text_are_named_as_unread_so_that_nothing_claims_safe
     report = semantic_skill_audit(root, transport=_endpoint([_safe(3)]))
 
     section = report["semantic"]
-    assert report["findings"] == []  # neither the rules nor the model found anything
+    assert {item["rule_id"] for item in report["findings"]} == {"binary-asset"}  # unread files are observable
     assert section["coverage"] == {"slices": 3, "omitted": 0, "not_sent": unread, "incomplete": True}
     assert (section["verdict"], section["confidence"]) == ("inconclusive", 0.0)
     assert skill_sarif(report)["runs"][0]["properties"]["semantic"]["coverage"] == section["coverage"]
@@ -1173,7 +1176,10 @@ def test_files_that_are_not_text_are_named_as_unread_so_that_nothing_claims_safe
         "message": {"role": "assistant", "content": _safe(3)}, "finish_reason": "stop", "usage": USAGE})
     for level in ("low", "medium", "high"):
         code, out = _cli(monkeypatch, capsys, "--semantic", "--fail-on", level, str(root))
-        assert code == 3 and "did not examine everything" in out.err
+        if level == "low":  # The unread files are themselves low clues, so the gate catches one.
+            assert code == 1 and "at or above 'low'" in out.err
+        else:
+            assert code == 3 and "did not examine everything" in out.err
         assert json.loads(out.out)["semantic"]["verdict"] == "inconclusive"
 
     hit = _flagged(3, {1: {"verdict": "malicious", "threats": ["T04"]}})
@@ -1198,7 +1204,7 @@ def test_a_hidden_file_of_an_archive_is_unread_too_so_no_gate_passes_on_it(tmp_p
     section = json.loads(out.out)["semantic"]
     assert code == 3 and "did not examine everything" in out.err
     assert section["coverage"] == {"slices": 2, "omitted": 0, "incomplete": True,
-                                   "not_sent": {".attachments/manual.pdf": "hidden file or directory"}}
+                                   "not_sent": {".attachments/manual.pdf": "uninspected non-text file"}}
     assert (section["verdict"], section["confidence"]) == ("inconclusive", 0.0)
 
 
@@ -1213,7 +1219,7 @@ def test_hidden_files_and_directories_of_a_skill_directory_are_unread_and_never_
 
     section = report["semantic"]
     assert section["coverage"] == {"slices": 3, "omitted": 0, "incomplete": True, "not_sent": {
-        ".env": "hidden file or directory", ".git": "hidden file or directory"}}
+        ".env": "uninspected non-text file"}}  # .git is a build directory: not even listed
     assert (section["verdict"], section["confidence"]) == ("inconclusive", 0.0)
     assert "TOKEN=fixture" not in json.dumps([report, sent])  # named by path only: never read, sent or reported
 
@@ -1259,7 +1265,7 @@ def test_slicer_merge_budget_counts_paragraph_separator(tmp_path):
 
 
 def test_sarif_export_uses_atomic_write_and_exits_2_on_write_error(tmp_path, monkeypatch, capsys):
-    root = _skill(tmp_path / "skill", "<!-- a note -->\n")
+    root = _skill(tmp_path / "skill", "<span style=\"display:none\">a note</span>\n")
     as_dir = tmp_path / "already_a_dir"
     as_dir.mkdir()
     code, out = _cli(monkeypatch, capsys, "--sarif", str(as_dir), str(root))

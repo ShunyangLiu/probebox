@@ -1231,7 +1231,8 @@ def test_python_analysis_budget_and_probe_fallback_budget_set_incomplete_exit_3(
     """B6: Python analysis limits and fallback transport budget exhaustion set coverage.incomplete
     and exit 3 under --fail-on when no finding hits the gate (while keeping exit 1 if one does)."""
     _, project = world
-    huge_py = "x = 1\n" * 4000  # > 16384 bytes -> AnalysisLimitError
+    huge_py = "x = 1\n" * 4000  # past a deliberately tiny AST node budget -> AnalysisLimitError
+    monkeypatch.setattr("probebox.skills.audit.MAX_AST_NODES", 100)
     _write(project / "CLAUDE.md", f"# Rules\n```python\n{huge_py}```\n")
     report = audit.run(audit.Options(directory=str(project), clients=("claude-code",), no_home=True))
     assert report["coverage"]["incomplete"] is True

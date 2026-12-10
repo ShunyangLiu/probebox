@@ -2,9 +2,7 @@
 
 import ast
 import hashlib
-import io
 import re
-import tokenize
 from collections.abc import Iterator
 from enum import StrEnum
 from importlib.resources import files
@@ -13,13 +11,17 @@ from pathlib import Path
 import yaml
 
 from probebox.contracts import REPORT_SCHEMA_VERSION, Finding, FindingLocation
-from probebox.skills.fences import fences, python_clues
+from probebox.skills.fences import MAX_AST_NODES as MAX_AST_NODES
+from probebox.skills.fences import AnalysisLimitError as AnalysisLimitError
+from probebox.skills.fences import NodeBudget, fences, python_clues
 from probebox.skills.inputs import read_artifact, read_directory
 from probebox.skills.sarif_export import skill_sarif as skill_sarif
 from probebox.skills.sarif_export import source_hash
+from probebox.skills.text_types import TEXT_TYPES as _TEXT_TYPES
 
 _FORMAT_CHARS = frozenset("\u200b\u200c\u200d\u2060\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069")
-_TEXT_TYPES = {".md", ".txt", ".sh", ".bash", ".py", ".yaml", ".yml", ".json"}
+_COMMENT = re.compile(r"<!--(.*?)(?:-->|\Z)", re.S)
+_HIDDEN_CSS = re.compile(r"display\s*:\s*none|visibility\s*:\s*hidden", re.I)
 _SHELL_PIPE = re.compile(r"(?<!\|)\|(?!\|)\s*(?:ba)?sh\b", re.I)
 
 
@@ -32,29 +34,24 @@ class AssetCapability(StrEnum):
     COMMAND = "command"
 
 
-class AnalysisLimitError(ValueError):
-    """Raised when static code analysis stops because an explicit byte or token budget was hit."""
+def _python_flow(tree: ast.Module, *, limit: int) -> Iterator[tuple[int, int]]:
+    """Environment reads that reach print, inside function and method bodies as well as at module level.
+
+    Within one body only straight-line assignments are followed; an unsupported control-flow
+    statement stops that body, so a clue is never claimed of a path the text does not show.
+    """
+    yield from _flow(tree.body, {}, NodeBudget(limit), os_imported=False, print_builtin=True)
 
 
-def _bounded_python(text: str) -> ast.Module:
-    if len(text.encode("utf-8")) > 16384:
-        raise AnalysisLimitError("Python analysis size limit")
-    token_count = 0
-    for token in tokenize.generate_tokens(io.StringIO(text).readline):
-        token_count += 1
-        if token_count > 192:
-            raise AnalysisLimitError("Python expression limit")
-        if token.type == tokenize.NEWLINE:
-            token_count = 0
-    return ast.parse(text)
-
-
-def _python_flow(tree: ast.Module) -> Iterator[tuple[int, int]]:
-    """Only straight-line module assignments from os.getenv/environ to print; stop at unsupported control flow."""
-    sources: dict[str, int] = {}
-    os_imported = False
-    print_builtin = True
-    for statement in tree.body:
+def _flow(body: list[ast.stmt], inherited: dict[str, int], budget: NodeBudget, *,
+          os_imported: bool, print_builtin: bool) -> Iterator[tuple[int, int]]:
+    sources = dict(inherited)  # A function reads its enclosing names; its own assignments shadow them.
+    for statement in body:
+        budget.spend(statement)
+        if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            yield from _flow(statement.body, sources, budget, os_imported=os_imported,
+                             print_builtin=print_builtin)
+            continue
         if isinstance(statement, ast.Import) and all(alias.name == "os" and not alias.asname for alias in statement.names):
             os_imported = True
             sources.pop("os", None)
@@ -90,12 +87,14 @@ def _python_flow(tree: ast.Module) -> Iterator[tuple[int, int]]:
                 if isinstance(arg, ast.Name) and arg.id in sources:
                     yield sources[arg.id], statement.lineno
                     break
+        elif isinstance(statement, ast.Expr):
+            continue  # A call on its own line does not change what a name holds.
         else:
             break
 
 
 def _finding(rule: str, title: str, lines: list[str], path: str, line: int, end: int | None = None,
-             *, taint: bool = False) -> Finding:
+             *, taint: bool = False, severity: str | None = None) -> Finding:
     """A finding on lines ``line`` to ``end`` of ``path``.
 
     Its id names the lines, which makes it different once they move. What the lines say is kept
@@ -104,10 +103,49 @@ def _finding(rule: str, title: str, lines: list[str], path: str, line: int, end:
     digest = hashlib.sha256(f"{rule}\0{path}\0{line}\0{end or line}".encode("utf-8", "surrogateescape")).hexdigest()
     safe_path = path.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
     return Finding(finding_id=digest, rule_id=rule, title=title, summary=title,
-                   severity="medium" if taint else "low", channel="static", source="skill_static",
+                   severity=severity or ("medium" if taint else "low"), channel="static", source="skill_static",
                    evidence_level="static_taint" if taint else "clue",
                    location=FindingLocation(kind="file", path=safe_path, start_line=line, end_line=end or line),
                    metadata={"source_hash": source_hash("\n".join(lines[line - 1:end or line]))})
+
+
+def _rule_hits(spec: dict, content: str, lower: str) -> bool:
+    """Whether one declarative rule states that this line carries what it looks for."""
+    if any(phrase in lower for phrase in spec.get("phrases") or ()):
+        return True
+    return any(re.search(pattern, content, re.I) for pattern in spec.get("regex") or ())
+
+
+def _comments(text: str) -> dict[int, list[str]]:
+    """The text of every HTML comment, by the line it starts on. An unclosed one runs to the end."""
+    found: dict[int, list[str]] = {}
+    for match in _COMMENT.finditer(text):
+        found.setdefault(text.count("\n", 0, match.start()) + 1, []).append(match.group(1))
+    return found
+
+
+def _suspicious(comment: str, rules: dict) -> bool:
+    """Whether a comment can conceal something: a hidden instruction, a command, or invisible text.
+
+    A note that says what it is, such as a table of contents marker or a lint pragma, is not itself
+    a hidden instruction, and flagging every comment would drown the ones that are.
+    """
+    if any(char in _FORMAT_CHARS for char in comment):
+        return True
+    lower = comment.lower()
+    return any(_rule_hits(spec, comment, lower) for spec in rules.values())
+
+
+def _env_to_print(findings: list[Finding], tree: ast.Module, lines: list[str], name: str, offset: int) -> None:
+    """Append each finding as it is made, so one the budget cuts short keeps the ones before it."""
+    for start, end in _python_flow(tree, limit=MAX_AST_NODES):
+        findings.append(_finding("env-to-output", "Environment value flows to print", lines, name,
+                                 offset + start, offset + end, taint=True))
+
+
+def _python_clues(findings: list[Finding], tree: ast.Module, lines: list[str], name: str, offset: int) -> None:
+    for rule, title, start, end in python_clues(tree, limit=MAX_AST_NODES):
+        findings.append(_finding(rule, title, lines, name, offset + start, offset + end))
 
 
 def load_rules() -> dict:
@@ -157,7 +195,9 @@ def scan_text_with_limits(name: str, text: str, rules: dict, suffix: str = ".md"
 def _scan_text(name: str, suffix: str, text: str, rules: dict,
                findings: list[Finding], partial: dict[str, str], exceed: str = "raise",
                budget_limits: dict[str, str] | None = None) -> None:
-    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n") if text else []
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    lines = normalized.split("\n") if text else []
+    comments = _comments(normalized)
     if name == "SKILL.md" and (not lines or lines[0] != "---" or "---" not in lines[1:]):
         if lines:
             findings.append(_finding("frontmatter", "Missing frontmatter delimiters", lines, name, 1))
@@ -166,13 +206,13 @@ def _scan_text(name: str, suffix: str, text: str, rules: dict,
         lower = content.lower()
         if any(char in _FORMAT_CHARS for char in content):
             findings.append(_finding("invisible-text", "Invisible or directional formatting", lines, name, line))
-        if "<!--" in lower or re.search(r"display\s*:\s*none|visibility\s*:\s*hidden", lower):
+        if _HIDDEN_CSS.search(content) or any(_suspicious(comment, rules) for comment in comments.get(line, ())):
             findings.append(_finding("hidden-content", "Comment or visually hidden text", lines, name, line))
         if "<img" in lower and re.search(r"(?:width|height)\s*=\s*['\"]?0(?:px)?(?:['\"\s>]|$)", lower):
             findings.append(_finding("hidden-image", "Image markup with a zero dimension", lines, name, line))
         for rule, spec in rules.items():
-            if any(phrase in lower for phrase in spec["phrases"]):
-                findings.append(_finding(rule, spec["title"], lines, name, line))
+            if _rule_hits(spec, content, lower):
+                findings.append(_finding(rule, spec["title"], lines, name, line, severity=spec.get("severity")))
         if suffix in {".sh", ".bash"} and _SHELL_PIPE.search(content):
             findings.append(_finding("shell-pipe", "Text resembles a pipeline into a shell", lines, name, line))
         if _over_limit(findings, name, partial, exceed, budget_limits):
@@ -187,18 +227,19 @@ def _scan_text(name: str, suffix: str, text: str, rules: dict,
                         findings.append(_finding("shell-pipe", "Text resembles a pipeline into a shell", lines, name, number))
             elif language in {"python", "python3", "py"}:
                 try:
-                    tree = _bounded_python(code)
-                    for start, end in _python_flow(tree):
-                        findings.append(_finding("env-to-output", "Environment value flows to print", lines, name,
-                                                 offset + start, offset + end, taint=True))
-                    for rule, title, start, end in python_clues(tree):
-                        findings.append(_finding(rule, title, lines, name, offset + start, offset + end))
-                except (AnalysisLimitError, RecursionError):
+                    tree = ast.parse(code)
+                except (ValueError, SyntaxError, RecursionError, MemoryError):
                     partial[name] = "Python syntax or analysis limit"
-                    if budget_limits is not None:
-                        budget_limits[name] = "python-analysis-limit"
-                except (ValueError, SyntaxError, tokenize.TokenError):
-                    partial[name] = "Python syntax or analysis limit"
+                    tree = None
+                if tree is not None:
+                    # The two walks keep their own findings: one hitting its budget never discards the other's.
+                    for walk in (_env_to_print, _python_clues):
+                        try:
+                            walk(findings, tree, lines, name, offset)
+                        except (AnalysisLimitError, RecursionError, MemoryError):
+                            partial[name] = "Python syntax or analysis limit"
+                            if budget_limits is not None:
+                                budget_limits[name] = "python-analysis-limit"
             if _over_limit(findings, name, partial, exceed, budget_limits):
                 return
     elif suffix in {".sh", ".bash"}:
@@ -257,8 +298,13 @@ def _scan(
             manifest_seen = True
             manifest_digest = hashlib.sha256(data).hexdigest()
         suffix = Path(name).suffix.lower()
-        if data is None or suffix not in _TEXT_TYPES or b"\0" in data:
-            skipped[name] = "hidden, binary or unsupported asset"
+        if data is None:
+            skipped[name] = "build directory"
+            continue
+        if suffix not in _TEXT_TYPES or b"\0" in data:
+            # A file nothing was read from is not silently dropped: the report says it is there and unread.
+            findings.append(_finding("binary-asset", "Binary or unsupported file not inspected", [""], name, 1))
+            skipped[name] = "binary or unsupported asset"
             continue
         try:
             text = data.decode("utf-8-sig")
