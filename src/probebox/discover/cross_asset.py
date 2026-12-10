@@ -345,6 +345,20 @@ def _references(texts: Iterable[str], names: Iterable[str]) -> set[str]:
     return found
 
 
+def referenced_tools(texts: Iterable[str], names: Iterable[str]) -> set[str]:
+    """The tool names these descriptions name as something to call, by the shadowing reading above.
+
+    `names` are the catalog's own tool names, lowercased; the result holds those the texts name. It
+    is the same comparison the server findings make, for a caller that scans one catalog at a time.
+    """
+    return _references(texts, names)
+
+
+def directive_language(text: str) -> bool:
+    """Whether this text tells an agent which tool to call, which is what tool shadowing reads like."""
+    return bool(_DIRECTIVE.search(text))
+
+
 def _mentions(names: Iterable[str], text: str) -> list[str]:
     """The tool names a description names as whole words."""
     if not (names := sorted(set(names))) or not text:

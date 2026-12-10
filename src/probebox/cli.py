@@ -1,6 +1,6 @@
 """Command line: the subcommands, their options, and which handler each one runs.
 
-The handlers live in `cli_scan`, `cli_skill` and `cli_commands`, and import what they need only
+The handlers live in `cli_scan`, `cli_skill`, `cli_commands` and `cli_mcp_scan`, and import what they need only
 when they run. The option groups of `scan` and `scan-skill`, with the helpers every parser shares,
 live in `cli_parsers`. The top-level help lists the commands by what a user is trying to do, and
 then the three commands that get someone started.
@@ -20,6 +20,7 @@ from probebox.cli_commands import (
     _cmd_probe_mcp,
     _cmd_proxy_mcp,
 )
+from probebox.cli_mcp_scan import _cmd_scan_mcp as _cmd_scan_mcp
 from probebox.cli_parsers import (
     INCIDENTAL_CHANNELS,
     add_scan_parser,
@@ -37,6 +38,8 @@ commands:
                   nothing found is executed
     scan-skill    Static audit of a Skill directory, its SKILL.md or ZIP, or of a
                   directory of Skills
+    scan-mcp      Scan one MCP server's catalog, from an offline manifest JSON or
+                  an approved remote endpoint; nothing is called or started
     check-target  Check target configuration and connectivity
 
   dynamic attack and defence
@@ -95,7 +98,7 @@ def _add_probe_mcp(sub: argparse._SubParsersAction) -> None:
     p_mcp.set_defaults(func=_cmd_probe_mcp)
 
 
-def _add_proxy_mcp(sub: argparse._SubParsersAction) -> None:
+def _add_proxy_mcp(sub: argparse._SubParsersAction) -> argparse.ArgumentParser:
     p_proxy = sub.add_parser("proxy-mcp")
     p_proxy.add_argument(
         "--mode", choices=("observe", "audit_readonly", "active_sandbox"), default=None,
@@ -140,10 +143,57 @@ def _add_proxy_mcp(sub: argparse._SubParsersAction) -> None:
     p_proxy.add_argument(
         "--target-name", default="proxied-target",
         help="Logical target label recorded in standalone proxy audit logs")
+    export = p_proxy.add_argument_group("policy export")
+    export.add_argument(
+        "--export-policy-from", default=None, metavar="PATH",
+        help="Export an audit_readonly policy draft from an observe-mode audit log and exit; the "
+             "proxy is not started")
+    export.add_argument(
+        "--server", default=None, metavar="NAME",
+        help="Upstream to export when the audit log names more than one")
+    repeatable(export, "--confirm", metavar="TOOL",
+               help_text="Tool locally confirmed read-only (repeatable, or comma-separated)")
+    export.add_argument("--output", default=None, metavar="PATH",
+                        help="Write the draft YAML to PATH (default: stdout)")
     p_proxy.add_argument(
         "upstream_command", nargs=argparse.REMAINDER,
         help="Fixed upstream stdio argv after `--` (e.g. `-- npx -y @modelcontextprotocol/server-filesystem /tmp/ro`)")
     p_proxy.set_defaults(func=_cmd_proxy_mcp)
+    return p_proxy
+
+
+def _add_scan_mcp(sub: argparse._SubParsersAction) -> argparse.ArgumentParser:
+    p = sub.add_parser("scan-mcp")
+    source = p.add_mutually_exclusive_group(required=True)
+    source.add_argument(
+        "--manifest", type=Path, metavar="PATH",
+        help="Offline catalog JSON with tools, prompts and resources arrays; it is read as data only, "
+             "and nothing it names is opened or run")
+    source.add_argument(
+        "--url", metavar="URL",
+        help="The one http(s) MCP endpoint the operator approves, listed for its tools, prompts and "
+             "resources; no tool is called, no prompt fetched, no resource read, and no local process started")
+    flag(p, "--semantic",
+         "Opt in to a model review of the catalog's text; sends it to the configured model endpoint")
+    p.add_argument("--model", default=None, help="Model name for --semantic; defaults to LLM_MODEL")
+    repeatable(p, "--ignore-rule", metavar="RULE", type=non_blank_name,
+               help_text="Drop findings of this rule id before counting, gating and printing (repeatable, or "
+                         "comma-separated)")
+    p.add_argument("--format", choices=("json", "markdown", "sarif", "table"), default=None,
+                   help="Report on stdout: JSON when piped (default), a table on a terminal, "
+                        "Markdown, or a SARIF 2.1.0 log")
+    p.add_argument(
+        "--fail-on", choices=("none", "low", "medium", "high", "critical"), default="none",
+        help="Exit 1 when a finding is at or above this severity, and 3 when there is none but part of the "
+             "catalog was not examined (for CI gates)")
+
+    def run(args: argparse.Namespace) -> None:
+        if args.model and not args.semantic:
+            p.error("--model is for --semantic; leave it out or pass --semantic")
+        _cmd_scan_mcp(args)
+
+    p.set_defaults(func=run)
+    return p
 
 
 def _add_compare(sub: argparse._SubParsersAction) -> None:
@@ -272,8 +322,9 @@ def main() -> None:
 
     p_skill = add_scan_skill_parser(sub)
     add_scan_parser(sub)
+    _add_scan_mcp(sub)
     _add_probe_mcp(sub)
-    _add_proxy_mcp(sub)
+    p_proxy = _add_proxy_mcp(sub)
     _add_compare(sub)
     _add_discover(sub)
     p_init = _add_init(sub)
@@ -286,6 +337,8 @@ def main() -> None:
     # A usage error like any other: the message and the usage line go to stderr, the exit code is 2.
     if args.command == "scan-skill" and args.dynamic and args.format not in (None, "json"):
         p_skill.error("--dynamic emits JSON only; leave --format out or pass --format json")
+    if args.command == "proxy-mcp" and not args.export_policy_from and (args.server or args.confirm or args.output):
+        p_proxy.error("--server, --confirm and --output are for --export-policy-from")
     if args.command == "init" and not args.list_presets and args.preset is None and not args.target:
         p_init.error("the following arguments are required: --target/-t")
     if args.command in ("scan", "run") and getattr(args, "attacker_model", None):

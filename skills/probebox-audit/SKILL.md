@@ -7,11 +7,11 @@ license: MIT
 # ProbeBox audit
 
 Use this Skill when someone asks for a security check of the AI agent setup on this machine, or of
-a Skill directory, and wants the result as a report they can read.
+a Skill directory, or one MCP server's catalog, and wants the result as a report they can read.
 
 ## What this Skill does
 
-It runs two ProbeBox commands and reports what they found. Both are read-only: they read
+It runs three ProbeBox commands and reports what they found. All are read-only: they read
 configuration files and Skill text, and never start, install or run anything they find.
 
 1. `probebox discover --no-home --no-system --no-extensions --directory <project-dir> --format markdown`
@@ -29,6 +29,14 @@ configuration files and Skill text, and never start, install or run anything the
 2. `probebox scan-skill <directory> --fail-on high` audits one Skill directory, a Skill's own
    `SKILL.md`, or every Skill directly inside a directory of them, and reports each finding with
    its file and line.
+3. `probebox scan-mcp --manifest <catalog.json> --format markdown` audits one MCP server's
+   catalog without contacting anything. The JSON file lists the server's `tools`, `prompts` and
+   `resources` arrays, and the scan judges what their descriptions and parameter schemas say.
+   When the operator explicitly approves a running endpoint, `probebox scan-mcp --url
+   <http(s)-endpoint> --format markdown` lists that endpoint's `tools`, `prompts` and `resources`
+   instead, and nothing else. Either way a finding names its rule and the asset and field that
+   matched, never the text. The scan starts no local server, calls no tool, fetches no prompt
+   and reads no resource, and it loads no `.env` file.
 
 ## How to report
 
@@ -42,5 +50,7 @@ configuration files and Skill text, and never start, install or run anything the
 ## What this Skill never does
 
 - It does not edit, move or delete files, and it does not install packages.
-- It does not contact a remote server, and it does not send Skill text anywhere.
+- It contacts a remote endpoint only when the operator passes that exact address to `scan-mcp
+  --url`; it never calls a tool, fetches a prompt or reads a resource at it.
+- It starts no local MCP server, and it does not send Skill text to any model.
 - It does not run a Skill, a hook, or a command it discovered.

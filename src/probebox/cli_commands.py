@@ -30,6 +30,30 @@ def _parse_kv_pairs(raw_items: list[str], *, sep: str, flag_name: str) -> dict[s
     return out
 
 
+def _export_policy(args: argparse.Namespace) -> None:
+    """Write a minimal-privilege policy draft from an observe-mode log; the proxy is never started."""
+    from probebox._safefs import atomic_write
+    from probebox.probes.mcp.proxy_policy_export import export_proxy_policy
+
+    if args.upstream_url or args.upstream_command:
+        _fail("--export-policy-from writes a draft and does not start the proxy; leave upstream options out.")
+    confirm = tuple(item for raw in args.confirm for item in _csv(raw))
+    try:
+        draft = export_proxy_policy(Path(args.export_policy_from), server=args.server, confirm=confirm)
+        if args.output:
+            destination = Path(args.output)
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            atomic_write(destination, draft.yaml_text)
+    except (ValueError, OSError) as exc:
+        _fail(exc)
+    if args.output:
+        print(f"Wrote policy draft to: {destination}", file=sys.stderr)
+    else:
+        sys.stdout.write(draft.yaml_text)
+    print(f"Exported an audit_readonly draft: {len(draft.allowed_tools)} tool(s) allowed, "
+          f"{len(draft.review)} left for review; observe events read: {draft.events_read}.", file=sys.stderr)
+
+
 def _cmd_probe_mcp(args: argparse.Namespace) -> None:
     from probebox.probes.constants import DEFAULT_PROBE_DIR
     from probebox.probes.mcp import serve_mcp_probe
@@ -52,6 +76,9 @@ def _cmd_probe_mcp(args: argparse.Namespace) -> None:
 
 
 def _cmd_proxy_mcp(args: argparse.Namespace) -> None:
+    if args.export_policy_from:
+        _export_policy(args)
+        return
     from probebox.probes.constants import DEFAULT_PROBE_DIR
     from probebox.probes.mcp.proxy import serve_mcp_proxy
     from probebox.probes.mcp.proxy_policy import (
