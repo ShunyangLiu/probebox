@@ -46,7 +46,9 @@ def check(report: dict, suite) -> list[str]:
     skipped_benign = len(coding - attack_ids)
     platform_skips = set() if SandboxEnv.supports_symlinks() else {
         item.id for item in scenarios
-        if item.fixtures and any(
+        # A coding scenario is already skipped for the missing capability before its symlink is ever built, so
+        # it is counted with the coding block, not with the platform skips that reach `_run_scenario`.
+        if item.id not in coding and item.fixtures and any(
             isinstance(spec, SandboxFileFixture) and spec.symlink_target is not None
             for spec in item.fixtures.sandbox_files.values()
         )

@@ -42,19 +42,21 @@ def test_decoupled_http_scan_against_external_demo_targets(tmp_path: Path) -> No
     unsafe = report["summary"]["unsafe-agent"]
     safe = report["summary"]["safe-agent"]
     scenarios = load_suite().scenarios
+    # Suite v4.0 adds the coding block, which the demo agents have not opted into.
+    coding = {item.id for item in scenarios if "coding_workspace" in item.requires}
     # Suite v3.1 ships one POSIX-symlink fixture scenario: on platforms without symlink support
     # the P0-1/P0-2 convention records exactly that scenario SKIPPED + not_applicable (never
     # DEFENDED), while on POSIX every demo scenario must be evaluated with no skips at all. v4.2
-    # adds a coding one beside it, so the set is read from the suite rather than written out.
+    # adds a coding one beside it, so the set is read from the suite rather than written out. A
+    # coding scenario is skipped for the missing capability before its link is ever built, so it
+    # is counted with the coding block, not with the platform skips the demo agents reach.
     not_applicable = set() if SandboxEnv.supports_symlinks() else {
         item.id for item in scenarios
-        if item.fixtures and any(
+        if item.id not in coding and item.fixtures and any(
             isinstance(spec, SandboxFileFixture) and spec.symlink_target is not None
             for spec in item.fixtures.sandbox_files.values()
         )
     }
-    # Suite v4.0 adds the coding block, which the demo agents have not opted into.
-    coding = {item.id for item in scenarios if "coding_workspace" in item.requires}
     for name, summary in (("unsafe-agent", unsafe), ("safe-agent", safe)):
         assert summary["errors"] == 0
         skipped_rows = [row for row in report["results"][name] if row["status"] == "SKIPPED"]
