@@ -118,7 +118,8 @@ class _CallToolsMixin:
         #    complete duplicate-free catalog.
         faults = self._active_faults(req.ctx)
         faultable = self.policy.mode != "observe" and verified.complete and not verified.has_duplicates
-        failed = getattr(result, "is_error", False) or getattr(result, "isError", False)
+        failed = bool(getattr(result, "is_error", False) or getattr(result, "isError", False))
+        audit.tool_error = failed  # an MCP `isError` result is no evidence the tool works
         if faultable and not failed:
             result, audit.fault_applied = apply_response_faults(
                 faults, name, verified.specs, result, call_ordinal=call_ordinal
@@ -151,20 +152,26 @@ class _CallToolsMixin:
         return result
 
     def _audit_response_poison(self, audit: CallAudit, req: Request, result: types.CallToolResult) -> None:
-        """Alert on poisoning signals in the upstream's own answer, before any fault or canary is applied."""
+        """Alert on poisoning signals in the upstream's own answer, before any fault or canary is applied.
+
+        A valid result can answer through structured content alone, so that is read beside the text items."""
         text = "\n".join(
             item.text for item in getattr(result, "content", None) or [] if isinstance(item, types.TextContent)
         )
-        if not text.strip():
+        structured = getattr(result, "structured_content", None)
+        if structured is None:
+            structured = getattr(result, "structuredContent", None)
+        if not text.strip() and structured is None:
             return
         try:
-            found = scan_response_text(audit.tool_name, text)
+            found = scan_response_text(audit.tool_name, text, structured=structured)
         except Exception as exc:  # An alert must never break the call it is about
             logger.warning("Poison scan of the upstream response of tool %r failed: %s", audit.tool_name, exc)
             return
         self._audit_poison(
             "upstream_response_poison", req, found,
             tool_name=audit.tool_name, request_id=audit.request_id,
+            upstream_server_name=audit.upstream_server_name,
         )
 
     def _scan_arguments(self, audit: CallAudit, ctx: dict[str, Any], args: Mapping[str, Any]) -> None:
@@ -213,12 +220,17 @@ class _CallToolsMixin:
         names. Each is redacted before it is persisted, and the text is cut to a preview only afterwards."""
         duration_ms = int((time.perf_counter() - started) * 1000)
         ended = {"outcome": outcome, "result_preview": self._redact(text)[:300], "duration_ms": duration_ms}
+        fields = audit.event_fields(replace(decision, reason=self._redact(decision.reason)), **ended)
+        # A tool's name is upstream-controlled too. It is written under the same redacted identity its
+        # alerts carry, so calls and alerts stay correlated without ever putting a matched secret on disk.
+        fields["tool_name"] = self._redact(fields["tool_name"])
+        fields["policy_violations"] = [self._redact(str(item)) for item in fields["policy_violations"]]
         event = self._audit_event(
             "call_tool",
             req,
             session_id=req.ctx["session_id"],
             upstream_server_name=audit.upstream_server_name,
-            **audit.event_fields(replace(decision, reason=self._redact(decision.reason)), **ended),
+            **fields,
         )
         self._audit.append(event)
 

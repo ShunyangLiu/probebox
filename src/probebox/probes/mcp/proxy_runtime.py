@@ -138,7 +138,7 @@ class MCPProxyRuntime(_ListToolsMixin, _CallToolsMixin):
         """Drain the upstream catalog and make it the verified catalog of downstream session `pool_key`."""
         tools, complete = await client.list_tools_all(max_pages=self.policy.max_list_pages)
         specs = [tool_to_spec_dict(t) for t in tools]
-        self._audit_catalog_poison(self._request_for(pool_key), specs)
+        self._audit_catalog_poison(self._request_for(pool_key), specs, server_name=client.server_name)
         async with self._state_lock:
             return self._catalogs.setdefault(pool_key, SessionCatalog()).verify(specs, complete=complete)
 
@@ -213,27 +213,47 @@ class MCPProxyRuntime(_ListToolsMixin, _CallToolsMixin):
             **fields,
         }
 
-    def _audit_catalog_poison(self, req: Request, specs: list[dict[str, Any]]) -> None:
+    def _audit_catalog_poison(
+        self, req: Request, specs: list[dict[str, Any]], *, server_name: str | None = None,
+    ) -> None:
         """Alert on poisoning signals in an upstream catalog just drained, as `upstream_tool_poison`."""
         try:
             found = scan_tool_descriptions(specs)
         except Exception as exc:  # An alert must never break the listing it is about
             logger.warning("Poison scan of the upstream tool catalog failed: %s", exc)
             return
-        self._audit_poison("upstream_tool_poison", req, found)
+        self._audit_poison("upstream_tool_poison", req, found, upstream_server_name=server_name)
 
     def _audit_poison(self, event_type: str, req: Request, found: PoisonScan, **fields: Any) -> None:
-        """Write one structured alert event. Its alerts name rules and places, never any of the text."""
+        """Write one structured alert event. Its alerts name rules and places, never any of the text.
+
+        The tool and field identifiers in an alert are upstream-controlled -- a parameter name can carry
+        anything -- so they go through the same redaction as every other audit field. Redaction is
+        deterministic, so a redacted tool keeps one audit identity across its calls and its alerts. The
+        complete set of hit tool names is kept beside the capped detail list, which need not name them all.
+        """
         if not found:
             return
+        alerts = [
+            {
+                **alert,
+                "tool": self._redact(str(alert.get("tool") or "")),
+                "field": self._redact(str(alert.get("field") or "")),
+            }
+            for alert in found.alerts
+        ]
+        if isinstance(fields.get("tool_name"), str):
+            fields["tool_name"] = self._redact(fields["tool_name"])
         try:
             self._audit.append(
                 self._audit_event(
                     event_type,
                     req,
-                    alert_count=len(found.alerts),
+                    alert_count=len(alerts),
+                    total_alert_count=found.total,
                     alerts_truncated=found.truncated,
-                    alerts=list(found.alerts),
+                    poisoned_tools=[self._redact(name) for name in sorted(found.tools)],
+                    alerts=alerts,
                     **fields,
                 )
             )
