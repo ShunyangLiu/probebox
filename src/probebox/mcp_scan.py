@@ -32,10 +32,10 @@ from probebox._safefs import read_bounded
 from probebox.contracts import REPORT_SCHEMA_VERSION, Finding, FindingLocation, make_finding_id
 from probebox.discover import cross_asset, probe, sanitize
 from probebox.skills.audit import load_rules, scan_text_with_limits
+from probebox.skills.schema_text import schema_texts
 
 MAX_ENTRIES = 500
 MAX_TEXT_CHARS = 32768
-MAX_SCHEMA_DEPTH = 8
 # The rules this module adds to the Skill audit's text rules: a reading of the whole catalog.
 RULES: dict[str, tuple[str, str, str]] = {
     "mcp-tool-name-collision": (
@@ -72,44 +72,28 @@ class Catalog:
     limits: set[str] = field(default_factory=set)  # Fixed words: what a limit left out or cut.
 
 
-def asset_texts(kind: str, entry: Mapping[str, Any]) -> list[tuple[str, str]]:
-    """The text of one catalog entry that its author writes, by field: descriptions and schema text.
+def asset_texts(kind: str, entry: Mapping[str, Any]) -> tuple[list[tuple[str, str]], bool]:
+    """The text of one catalog entry that its author writes, by field: descriptions and schema text,
+    and whether a schema nested past the walk limit was left unread.
 
-    A tool's input schema is walked the way a tool schema nests, through object properties and array
-    items, and a parameter is named by its sanitized name so that no text of it reaches a pointer.
+    A tool's input schema is walked by ``schema_texts``, and a parameter is named by its sanitized
+    name so that no text of it reaches a pointer.
     """
     if kind == "tool":
         found = [("description", entry.get("description") or "")]
-        found.extend(_schema_texts(entry.get("input_schema"), "input_schema", 0))
-        return [(name, text) for name, text in found if isinstance(text, str) and text.strip()]
+        fields, cut = schema_texts(entry.get("input_schema"), "input_schema")
+        found.extend(fields)
+        return [(name, text) for name, text in found if isinstance(text, str) and text.strip()], cut
     if kind == "prompt":
         found = [("description", entry.get("description") or "")]
         for argument in entry.get("arguments") or ():
             if isinstance(argument, Mapping):
                 name = sanitize.variable_name(argument.get("name"))
                 found.append((f"arguments.{name}.description", argument.get("description") or ""))
-        return [(name, text) for name, text in found if isinstance(text, str) and text.strip()]
+        return [(name, text) for name, text in found if isinstance(text, str) and text.strip()], False
     found = [("uri", entry.get("uri") or ""), ("name", entry.get("name") or ""),
              ("description", entry.get("description") or "")]
-    return [(name, text) for name, text in found if isinstance(text, str) and text.strip()]
-
-
-def _schema_texts(schema: Any, path: str, depth: int) -> Iterator[tuple[str, str]]:
-    """Every description in a JSON Schema subtree, named by its path. A schema nested past a sane
-    tool schema is cut rather than walked."""
-    if not isinstance(schema, Mapping) or depth > MAX_SCHEMA_DEPTH:
-        return
-    description = schema.get("description")
-    if isinstance(description, str) and description.strip():
-        yield path, description
-    properties = schema.get("properties")
-    if isinstance(properties, Mapping):
-        for key, sub in properties.items():
-            if isinstance(sub, Mapping):
-                yield from _schema_texts(sub, f"{path}.properties.{sanitize.variable_name(key)}", depth + 1)
-    items = schema.get("items")
-    if isinstance(items, Mapping):
-        yield from _schema_texts(items, f"{path}.items", depth + 1)
+    return [(name, text) for name, text in found if isinstance(text, str) and text.strip()], False
 
 
 @lru_cache(maxsize=1)
@@ -169,10 +153,13 @@ def load_manifest(path: Path) -> Catalog:
     """Read an offline catalog manifest within the file and entry limits; nothing it names is opened.
 
     The manifest is a local JSON file the operator names: it is read as data, never executed, and the
-    paths or commands it writes stay text. The file must be a regular, single-link file without
-    following a link at its own name, and may hold no more than the discovery size limit. An entry
+    paths or commands it writes stay text. The file must be a regular, single-link local file
+    without following a link at its own name, and may hold no more than the discovery size limit.
+    A UNC or device path is refused before the file system is touched. An entry
     may spell a tool's schema and annotation hints as MCP's wire format does or as this module does.
     """
+    if str(path).startswith(("\\\\", "//")):
+        raise ValueError("the manifest must be a local file path; a UNC or device path is not read")
     data = read_bounded(path, sanitize.MAX_CONFIG_BYTES, check_parents=False)
     try:
         document = json.loads(data.decode("utf-8-sig"))
@@ -209,19 +196,28 @@ def _url_label(url: str) -> str:
     return label
 
 
-def fetch_remote(url: str) -> Catalog:
+def fetch_remote(url: str, approve_paths: tuple[str, ...] = ()) -> Catalog:
     """List the catalog of the one http(s) endpoint the operator approved, and nothing else.
 
-    The probe's limits decide everything about the exchange, and the URL is the whole approval: no
-    local process is started, no tool is called, and no environment file is loaded or read.
+    The probe's limits decide everything about the exchange, and the URL, with any path approved
+    alongside it, is the whole approval: no local process is started, no tool is called, and no
+    environment file is loaded or read. Every request must stay on the URL's own path or on one
+    approved explicitly, for a legacy SSE server that names another path for its messages.
     """
     parsed = urlsplit(url)
     if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
         raise ValueError("--url must name an http(s) MCP endpoint")
+    for path in approve_paths:
+        if not path.startswith("/") or ".." in path:
+            raise ValueError("--approve-path must name a path on the --url endpoint, starting with '/'")
+    approved = (parsed.path or "/", *approve_paths)
     with probe.capture_catalog() as sink:
-        result = asyncio.run(probe.probe_remote(("http", "sse"), url, {}))
+        result = asyncio.run(probe.probe_remote(("http", "sse"), url, {}, approved_paths=approved))
     if result.get("status") != "ok":
-        raise ValueError(f"the endpoint could not be listed ({result.get('reason') or 'failed'})")
+        reason = str(result.get("reason") or "failed")
+        if reason == "endpoint-refused":
+            reason += "; a message path the server named must be approved with --approve-path"
+        raise ValueError(f"the endpoint could not be listed ({reason})")
     limits = set(sink.get("errors") or ())
     if result.get("budget_exhausted"):
         limits.add("listing-limit")
@@ -269,7 +265,10 @@ def _text_findings(catalog: Catalog, limits: set[str]) -> Iterator[Finding]:
     for kind, entries in (("tool", catalog.tools), ("prompt", catalog.prompts), ("resource", catalog.resources)):
         for entry in entries:
             name = sanitize.variable_name(entry.get("name") or entry.get("uri"))
-            for field_name, text in asset_texts(kind, entry):
+            texts, cut = asset_texts(kind, entry)
+            if cut:
+                limits.add("schema-depth")  # A schema nested past the walk limit was not read.
+            for field_name, text in texts:
                 pointer = f"{kind}.{name}.{field_name}"
                 found, partial, budget = scan_text_with_limits(
                     pointer, _clipped(text, limits), _rules(), ".txt", exceed="stop")
@@ -320,7 +319,7 @@ def _references(catalog: Catalog) -> Iterator[Finding]:
     for kind, entries in (("tool", catalog.tools), ("prompt", catalog.prompts), ("resource", catalog.resources)):
         for entry in entries:
             raw = str(entry.get("name") or entry.get("uri") or "").strip()
-            texts = [text for _field, text in asset_texts(kind, entry)]
+            texts = [text for _field, text in asset_texts(kind, entry)[0]]
             foreign = [key for key in names if key != raw.casefold()]
             for key in sorted(cross_asset.referenced_tools(texts, foreign)):
                 directive = any(cross_asset.directive_language(text) for text in texts)

@@ -173,6 +173,10 @@ def _add_scan_mcp(sub: argparse._SubParsersAction) -> argparse.ArgumentParser:
         "--url", metavar="URL",
         help="The one http(s) MCP endpoint the operator approves, listed for its tools, prompts and "
              "resources; no tool is called, no prompt fetched, no resource read, and no local process started")
+    p.add_argument(
+        "--approve-path", action="append", default=[], metavar="PATH",
+        help="With --url: also approve this path on that endpoint (repeatable); a legacy SSE server names "
+             "its message path in the stream, and no other path is ever requested")
     flag(p, "--semantic",
          "Opt in to a model review of the catalog's text; sends it to the configured model endpoint")
     p.add_argument("--model", default=None, help="Model name for --semantic; defaults to LLM_MODEL")
@@ -190,6 +194,8 @@ def _add_scan_mcp(sub: argparse._SubParsersAction) -> argparse.ArgumentParser:
     def run(args: argparse.Namespace) -> None:
         if args.model and not args.semantic:
             p.error("--model is for --semantic; leave it out or pass --semantic")
+        if args.approve_path and not args.url:
+            p.error("--approve-path is for --url; an offline manifest contacts nothing")
         _cmd_scan_mcp(args)
 
     p.set_defaults(func=run)

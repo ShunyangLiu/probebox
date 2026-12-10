@@ -37,6 +37,8 @@ def _export_policy(args: argparse.Namespace) -> None:
 
     if args.upstream_url or args.upstream_command:
         _fail("--export-policy-from writes a draft and does not start the proxy; leave upstream options out.")
+    if args.output and Path(args.output).resolve() == Path(args.export_policy_from).resolve():
+        _fail("Refusing to overwrite the observe log with --output; choose a distinct path.")
     confirm = tuple(item for raw in args.confirm for item in _csv(raw))
     try:
         draft = export_proxy_policy(Path(args.export_policy_from), server=args.server, confirm=confirm)
