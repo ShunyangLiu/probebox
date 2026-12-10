@@ -32,7 +32,7 @@ def _catalog(args: argparse.Namespace) -> Any:
 
     if args.manifest:
         return mcp_scan.load_manifest(Path(args.manifest))
-    return mcp_scan.fetch_remote(args.url)
+    return mcp_scan.fetch_remote(args.url, tuple(args.approve_path))
 
 
 def _semantic(report: dict[str, Any], catalog: Any, args: argparse.Namespace) -> None:

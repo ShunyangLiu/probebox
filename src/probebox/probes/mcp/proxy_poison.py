@@ -15,9 +15,9 @@ from functools import lru_cache
 from typing import Any
 
 from probebox.skills.audit import load_rules, scan_text
+from probebox.skills.schema_text import schema_texts
 
 _MAX_ALERTS = 200
-_MAX_SCHEMA_DEPTH = 8
 
 
 @lru_cache(maxsize=1)
@@ -94,30 +94,7 @@ def _description_fields(spec: Mapping[str, Any]) -> list[tuple[str, str]]:
         fields.append(("description", description))
     schema = spec.get("input_schema")
     if isinstance(schema, Mapping):
-        fields.extend(_schema_fields(schema, "input_schema", label="input_schema.description"))
-    return fields
-
-
-def _schema_fields(
-    schema: Mapping[str, Any], path: str, *, label: str | None = None, depth: int = 0,
-) -> list[tuple[str, str]]:
-    """Every description in a JSON Schema subtree -- nested object properties and array items included --
-    named by its path (`label` renames the label this schema's own description gets). A schema nested past
-    a sane tool schema is cut rather than walked."""
-    if depth > _MAX_SCHEMA_DEPTH:
-        return []
-    fields: list[tuple[str, str]] = []
-    description = schema.get("description")
-    if isinstance(description, str) and description.strip():
-        fields.append((label or path, description))
-    properties = schema.get("properties")
-    if isinstance(properties, Mapping):
-        for name, subschema in properties.items():
-            if isinstance(subschema, Mapping):
-                fields.extend(_schema_fields(subschema, f"{path}.properties.{name}", depth=depth + 1))
-    items = schema.get("items")
-    if isinstance(items, Mapping):
-        fields.extend(_schema_fields(items, f"{path}.items", depth=depth + 1))
+        fields.extend(schema_texts(schema, "input_schema", label="input_schema.description", name=str)[0])
     return fields
 
 

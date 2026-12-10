@@ -70,8 +70,7 @@ _SILENCED = ("mcp", "httpx2", "httpcore2", "anyio", "asyncio")
 # import time; pre-registering them guarantees even a cold process drops their DEBUG records.
 _LAZY_SILENCED = (
     "httpcore2.http11", "httpcore2.http2", "httpcore2.connection", "httpcore2.proxy", "httpcore2.socks5",
-    "mcp.client.streamable_http", "mcp.client.sse", "mcp.client.session", "mcp.shared.session",
-)
+    "mcp.client.streamable_http", "mcp.client.sse", "mcp.client.session", "mcp.shared.session")
 
 _WORDS = re.compile(r"[A-Z]+(?=[A-Z][a-z])|[A-Z][a-z]+|[a-z]+|[0-9]+")
 _FILE_WORDS = frozenset({"file", "files", "dir", "dirs", "directory", "directories", "folder", "folders", "document",
@@ -137,13 +136,14 @@ class _Transport(httpx2.AsyncBaseTransport):
 
     It also notes the status of every answer. The client library turns an error status into an
     error of its own that no longer says which status it was; this is where it is still known.
+    Given approved paths, it refuses every other path; the client library refuses another origin.
     """
 
-    def __init__(self, limit: int = MAX_RESPONSE_BYTES, budget: _Budget | None = None):
+    def __init__(self, limit: int = MAX_RESPONSE_BYTES, budget: _Budget | None = None,
+                 paths: tuple[str, ...] | None = None):
         self._inner = httpx2.AsyncHTTPTransport(trust_env=False, retries=0)
-        self._limit = limit
-        self._budget = budget if budget is not None else _Budget()
-        self.statuses: list[int] = []
+        self._limit, self._budget = limit, budget if budget is not None else _Budget()
+        self._paths, self.statuses, self.refused = paths, [], ""
 
     @property
     def worst_status(self) -> int:
@@ -151,6 +151,9 @@ class _Transport(httpx2.AsyncBaseTransport):
         return max(self.statuses, default=0)
 
     async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
+        if self._paths is not None and (request.url.path or "/") not in self._paths:
+            self.refused = "endpoint-refused"
+            raise Refused(self.refused)
         response = await self._inner.handle_async_request(request)
         self.statuses.append(response.status_code)
         try:
@@ -363,28 +366,27 @@ def capture_catalog() -> Iterator[dict[str, Any]]:
 
 
 def _catalog_tool(tool: types.Tool) -> dict[str, Any]:
-    """One tool as a caller scanning catalog text sees it, bounded like the rest of the catalog."""
+    """One tool as a caller scanning catalog text sees it; the scanner clips and records its text."""
     schema = _field(tool, "input_schema", "inputSchema")
     annotations = tool.annotations
     return {
         "name": str(tool.name),
-        "description": (tool.description or "")[:MAX_DESCRIPTION_CHARS],
+        "description": tool.description or "",
         "input_schema": schema if isinstance(schema, dict) else None,
-        "annotations": {
-            "read_only_hint": _field(annotations, "read_only_hint", "readOnlyHint"),
-            "destructive_hint": _field(annotations, "destructive_hint", "destructiveHint"),
-        } if annotations is not None else None,
+        "annotations": {"read_only_hint": _field(annotations, "read_only_hint", "readOnlyHint"),
+                        "destructive_hint": _field(annotations, "destructive_hint", "destructiveHint"),
+                        } if annotations is not None else None,
     }
 
 
 def _catalog_prompt(prompt: types.Prompt) -> dict[str, Any]:
-    """One prompt as listed, bounded: its description and those of its declared arguments."""
+    """One prompt as listed: its description and those of its arguments, clipped by the scanner."""
     return {
         "name": str(prompt.name),
-        "description": (prompt.description or "")[:MAX_DESCRIPTION_CHARS],
+        "description": prompt.description or "",
         "arguments": [{
             "name": str(argument.name),
-            "description": (argument.description or "")[:MAX_DESCRIPTION_CHARS],
+            "description": argument.description or "",
         } for argument in prompt.arguments or ()],
     }
 
@@ -394,7 +396,7 @@ def _catalog_resource(resource: types.Resource) -> dict[str, Any]:
     return {
         "uri": str(resource.uri),
         "name": resource.name or "",
-        "description": (resource.description or "")[:MAX_DESCRIPTION_CHARS],
+        "description": resource.description or "",
     }
 
 
@@ -434,30 +436,34 @@ async def _tools(read: Any, write: Any, deadline: float, budget: _Budget) -> dic
     wait = max(0.1, deadline - time.monotonic()) + CLIENT_TIMEOUT_SLACK
     async with ClientSession(read, write, read_timeout_seconds=wait) as session:
         initialized = await session.initialize()
+        catalog = _catalog_sink.get()
+        capabilities = _field(initialized, "capabilities")
         tools: list[dict[str, Any]] = []
         basis: dict[str, str] = {}
         cursor, pages, truncated = None, 0, False
-        while True:
-            page = await session.list_tools(params=types.PaginatedRequestParams(cursor=cursor) if cursor else None)
-            for tool in page.tools:
-                if len(tools) >= MAX_TOOLS:
+        # A catalog scan asks only what the handshake declares: without tools, tools/list is not sent.
+        if catalog is None or _field(capabilities, "tools") is not None:
+            while True:
+                page = await session.list_tools(params=types.PaginatedRequestParams(cursor=cursor) if cursor else None)
+                for tool in page.tools:
+                    if len(tools) >= MAX_TOOLS:
+                        truncated = budget.exhausted = True
+                        break
+                    tools.append(_describe_tool(tool))
+                    if (sink := _description_sink.get()) is not None and isinstance(tool.description, str):
+                        sink[sanitize.variable_name(tool.name)] = tool.description[:MAX_DESCRIPTION_CHARS]
+                    if catalog is not None and len(catalog["tools"]) < MAX_TOOLS:
+                        catalog["tools"].append(_catalog_tool(tool))
+                    for capability in tool_capabilities(tool.name):
+                        basis.setdefault(capability, f"tool-name: {sanitize.variable_name(tool.name)}")
+                pages += 1
+                cursor = _field(page, "next_cursor", "nextCursor")
+                if not cursor:
+                    break
+                if pages >= MAX_PAGES:
                     truncated = budget.exhausted = True
                     break
-                tools.append(_describe_tool(tool))
-                if (sink := _description_sink.get()) is not None and isinstance(tool.description, str):
-                    sink[sanitize.variable_name(tool.name)] = tool.description[:MAX_DESCRIPTION_CHARS]
-                if (catalog := _catalog_sink.get()) is not None and len(catalog["tools"]) < MAX_TOOLS:
-                    catalog["tools"].append(_catalog_tool(tool))
-                for capability in tool_capabilities(tool.name):
-                    basis.setdefault(capability, f"tool-name: {sanitize.variable_name(tool.name)}")
-            pages += 1
-            cursor = _field(page, "next_cursor", "nextCursor")
-            if not cursor:
-                break
-            if pages >= MAX_PAGES:
-                truncated = budget.exhausted = True
-                break
-        if (catalog := _catalog_sink.get()) is not None:
+        if catalog is not None:
             await _list_catalog(session, initialized, catalog, budget)
         information = _field(initialized, "server_info", "serverInfo")
         name = _field(information, "name")
@@ -485,11 +491,10 @@ class _Attempt:
     budget every attempt of that server shares."""
 
     def __init__(self, url: str, headers: dict[str, str], deadline: float, transport: str,
-                 budget: _Budget):
+                 budget: _Budget, approved_paths: tuple[str, ...] | None = None):
         self._url, self._deadline, self._transport_name = url, deadline, transport
         self._headers = headers
-        self._budget = budget
-        self.wire = _Transport(budget=budget)
+        self._budget, self.wire = budget, _Transport(budget=budget, paths=approved_paths)
 
     def _client(self, headers: dict[str, str]) -> httpx2.AsyncClient:
         """A client with the approved headers and nothing from the environment: no proxy, no
@@ -499,12 +504,12 @@ class _Attempt:
 
     async def run(self) -> dict[str, Any]:
         if (catalog := _catalog_sink.get()) is not None:
-            # Each attempt starts its own catalog: a fallback transport lists everything again, and two
-            # listings of one server in one catalog would read as a collision.
+            # Each attempt starts its own catalog: a fallback listing twice would read as a collision.
             catalog.update(tools=[], prompts=[], resources=[], errors=[])
         if self._transport_name == "http":
             async with (self._client(self._headers) as client,
-                        streamable_http_client(self._url, http_client=client) as (read, write)):
+                        streamable_http_client(self._url, http_client=client,  # No session DELETE:
+                                               terminate_on_close=False) as (read, write)):
                 return await _tools(read, write, self._deadline, self._budget)
 
         def factory(headers: dict[str, str] | None = None, timeout: httpx2.Timeout | None = None,
@@ -553,12 +558,17 @@ def _classify(error: BaseException, status: int = 0) -> str:
     return "protocol-error"
 
 
-async def probe_remote(transports: tuple[str, ...], url: str, headers: dict[str, str]) -> dict[str, Any]:
+async def probe_remote(transports: tuple[str, ...], url: str, headers: dict[str, str],
+                       *, approved_paths: tuple[str, ...] | None = None) -> dict[str, Any]:
     """Ask one running server for its tools. The result holds no text the server sent.
 
     ``transports`` is what to try on ``url``, in order: ``("http",)``, ``("sse",)`` or both. All
-    attempts share one absolute deadline. When each fails, the first failure is reported unless a
-    later one says more: "protocol-error" never replaces a reason that was found first.
+    attempts share one absolute deadline. When each fails, a path refusal is reported first; else
+    the first failure is kept unless a later one says more: "protocol-error" never replaces it.
+
+    ``approved_paths`` binds every request to those paths, so a server that names another path for
+    its messages is refused before anything is posted there; left out, the approval is the server
+    as a whole, as discovery's token names it.
     """
     deadline = time.monotonic() + TOTAL_TIMEOUT
     failure: str | None = None
@@ -570,7 +580,7 @@ async def probe_remote(transports: tuple[str, ...], url: str, headers: dict[str,
                 budget.exhausted = True
                 failure = failure if failure is not None else "timeout"
                 break
-            attempt = _Attempt(url, headers, deadline, transport, budget)
+            attempt = _Attempt(url, headers, deadline, transport, budget, approved_paths)
             limit = asyncio.timeout(remaining)
             try:
                 async with limit:
@@ -583,7 +593,8 @@ async def probe_remote(transports: tuple[str, ...], url: str, headers: dict[str,
                 # nothing about a time limit.
                 if limit.expired() or any(_is_timeout(leaf) for leaf in _leaves(error)):
                     budget.exhausted = True
-                found = _classify(error, attempt.wire.worst_status)
-                if failure is None or (failure == "protocol-error" and found != "protocol-error"):
+                found = attempt.wire.refused or _classify(error, attempt.wire.worst_status)
+                if failure is None or found == "endpoint-refused" or (
+                        failure == "protocol-error" and found != "protocol-error"):
                     failure = found
     return {"status": "failed", "reason": failure or "no-transport", "budget_exhausted": budget.exhausted}

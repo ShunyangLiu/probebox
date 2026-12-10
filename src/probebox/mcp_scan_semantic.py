@@ -7,7 +7,9 @@ back; the static rules' findings on the synthetic document are dropped, because 
 already made them against the real source.
 
 A model's reading is an opinion with a location, not proof. The text of the catalog is sent to the
-configured model endpoint, which is why this runs only when `--semantic` is passed.
+configured model endpoint, which is why this runs only when `--semantic` is passed. The endpoint is
+read from the environment this process was given; no `.env` file is searched, as none is for any
+other part of `scan-mcp`.
 """
 
 from __future__ import annotations
@@ -37,7 +39,7 @@ def _document(catalog: Catalog) -> tuple[str, list[tuple[int, int, str, str, str
     for kind, entries in (("tool", catalog.tools), ("prompt", catalog.prompts), ("resource", catalog.resources)):
         for entry in entries:
             name = sanitize.variable_name(entry.get("name") or entry.get("uri"))
-            for field_name, text in asset_texts(kind, entry):
+            for field_name, text in asset_texts(kind, entry)[0]:
                 if size >= MAX_DOCUMENT_CHARS:
                     truncated = True
                     break
@@ -66,11 +68,8 @@ def _span_at(spans: list[tuple[int, int, str, str, str]], line: int) -> tuple[st
 
 def review(catalog: Catalog, *, model: str | None = None) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """The model's findings on the catalog's text, and the semantic section of the report."""
-    from dotenv import load_dotenv
-
     from probebox.skills.semantic import semantic_skill_audit
 
-    load_dotenv()
     document, spans, truncated = _document(catalog)
     with tempfile.TemporaryDirectory(prefix="probebox-mcp-catalog-") as temporary:
         root = Path(temporary) / "catalog"

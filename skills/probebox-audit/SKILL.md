@@ -34,7 +34,9 @@ configuration files and Skill text, and never start, install or run anything the
    `resources` arrays, and the scan judges what their descriptions and parameter schemas say.
    When the operator explicitly approves a running endpoint, `probebox scan-mcp --url
    <http(s)-endpoint> --format markdown` lists that endpoint's `tools`, `prompts` and `resources`
-   instead, and nothing else. Either way a finding names its rule and the asset and field that
+   instead, and nothing else. Only the endpoint's own path is requested; an older SSE server that
+   names another path for its messages needs that path approved as well, with `--approve-path
+   <path>`. Either way a finding names its rule and the asset and field that
    matched, never the text. The scan starts no local server, calls no tool, fetches no prompt
    and reads no resource, and it loads no `.env` file.
 
