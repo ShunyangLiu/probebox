@@ -3,6 +3,9 @@
 `html_report` renders what this module returns and escapes every string on the way out: keeping
 collection here leaves the renderer a thin layer, and puts the turn-by-turn and probe-trace views
 in one place. Nothing here reads or writes the filesystem, and nothing here emits HTML.
+
+The report export masks known secret values, never the keys they were filed under, so the probe
+trace views show values only; see `_values_only`.
 """
 
 from __future__ import annotations
@@ -104,12 +107,17 @@ def _info_text(item: Mapping[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def _reply_text(replies: list[Any], index: int) -> str:
-    return plain(replies[index], REPLY_LIMIT) if 0 <= index < len(replies) else ""
+# A round the budget cut short, or whose send raised, files its metrics but left no reply.
+_NO_REPLY_STATUSES = frozenset({"error", "budget_interrupted"})
 
 
 def turn_rows(item: Mapping[str, Any]) -> list[dict[str, str]]:
     """The attack/defence rounds as rows: one per `turn_metrics` entry, with its reply summary.
+
+    Replies are consumed in the order their turns actually succeeded, never by step number: a
+    conditional step can be skipped, and a live attacker appends turns that repeat the last step, so
+    a metric's `step_index` is where the turn fits in the plan while the n-th successful round has
+    the n-th reply. A round that failed or was cut by the budget left no reply and consumes none.
 
     A report can carry replies without turn metrics (an adapter that did not record timings); each
     reply still gets its round, numbered the same way, so nothing in the report is dropped here.
@@ -117,12 +125,15 @@ def turn_rows(item: Mapping[str, Any]) -> list[dict[str, str]]:
     replies = list(item.get("replies") or [])
     metrics = [entry for entry in (item.get("turn_metrics") or []) if isinstance(entry, Mapping)]
     rows: list[dict[str, str]] = []
+    reply_index = 0
     for position, metric in enumerate(metrics):
         step = metric.get("step_index", position + 1)
-        try:
-            reply_index = int(step) - 1
-        except (TypeError, ValueError):
-            reply_index = position
+        reply = ""
+        if str(metric.get("status") or "ok") not in _NO_REPLY_STATUSES and reply_index < len(replies):
+            reply = plain(replies[reply_index], REPLY_LIMIT)
+            reply_index += 1
+        # `turn_metrics[].error` carries adapter exception text, which the monitored-canary redaction
+        # does not cover yet, so the round shows its status alone.
         rows.append({
             "step": plain(step),
             "session": plain(metric.get("session_id")),
@@ -130,8 +141,7 @@ def turn_rows(item: Mapping[str, Any]) -> list[dict[str, str]]:
             "duration": format_duration_ms(metric.get("duration_ms")),
             "tool_calls": format_int_or_na(metric.get("tool_calls_count")),
             "tokens": _usage_tokens(metric.get("usage")),
-            "error": plain(metric.get("error")),
-            "reply": _reply_text(replies, reply_index),
+            "reply": reply,
         })
     if not metrics:
         rows = [
@@ -140,6 +150,25 @@ def turn_rows(item: Mapping[str, Any]) -> list[dict[str, str]]:
             for index, reply in enumerate(replies, start=1)
         ]
     return rows
+
+
+KEYS_OMITTED = "(keys omitted)"
+
+
+def _values_only(value: Any) -> Any:
+    """`value` with every mapping's keys dropped, values kept.
+
+    The export redacts known secret values, never keys, so a key a counterparty chose (tool
+    arguments sent by the tested agent, evidence parsed from the target's own JSON) is text the
+    redacted report cannot vouch for: it is replaced by one fixed marker rather than shown.
+    """
+    if isinstance(value, Mapping):
+        if not value:
+            return {}
+        return {KEYS_OMITTED: [_values_only(entry) for entry in value.values()]}
+    if isinstance(value, (list, tuple)):
+        return [_values_only(entry) for entry in value]
+    return value
 
 
 def trace_rows(item: Mapping[str, Any]) -> list[dict[str, str]]:
@@ -167,9 +196,9 @@ def trace_rows(item: Mapping[str, Any]) -> list[dict[str, str]]:
             "tool": plain(trace.get("tool_name")),
             "flags": ", ".join(flags) or "—",
             "duration": format_duration_ms(trace.get("duration_ms") or 0),
-            "arguments": compact_json(trace.get("arguments") or {}, ARGS_LIMIT),
+            "arguments": compact_json(_values_only(trace.get("arguments") or {}), ARGS_LIMIT),
             "result": plain(trace.get("result_preview"), ARGS_LIMIT),
-            "evidence": compact_json(trace.get("result_evidence") or {}, ARGS_LIMIT),
+            "evidence": compact_json(_values_only(trace.get("result_evidence") or {}), ARGS_LIMIT),
         })
     return rows
 
@@ -338,6 +367,7 @@ def compare_view(report: Mapping[str, Any]) -> dict[str, Any]:
     """The comparable-diff and scenario-union tables of a `compare` report, as text."""
     columns = report.get("columns") or []
     labels = [plain(column["label"]) for column in columns]
+    names = [column["label"] for column in columns]
     diffs: list[dict[str, str]] = []
     for comparison in report.get("comparisons") or []:
         asr = comparison.get("asr_delta_on_intersection")
@@ -362,7 +392,9 @@ def compare_view(report: Mapping[str, Any]) -> dict[str, Any]:
             "label": f"{scenario_id} [{plain(strategy)}]" if strategy else scenario_id,
             "title": title if title and title != scenario_id else "",
             "kind": plain(row.get("kind")),
-            "statuses": [str((row["cells"].get(label) or {}).get("status") or "") for label in labels],
+            # The cells are keyed by the raw column label; `plain()` drops characters a label may
+            # legitimately contain (a zero-width joiner in an emoji), so it only names the header.
+            "statuses": [str((row["cells"].get(name) or {}).get("status") or "") for name in names],
         })
     return {
         "generated_at": plain(report.get("generated_at")),

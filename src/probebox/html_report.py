@@ -192,7 +192,7 @@ def _turns_table(turns: list[dict[str, str]]) -> str:
         f"<td class='num'>{_esc(turn['step'])}</td>"
         f"<td>{_esc(turn['session'])}</td>"
         f"<td>{_esc(turn['duration'])} / calls {_esc(turn['tool_calls'])} / tokens {_esc(turn['tokens'])}</td>"
-        f"<td>{_esc(turn['status'])}{': ' + _esc(turn['error']) if turn['error'] else ''}</td>"
+        f"<td>{_esc(turn['status'])}</td>"
         f"<td class='cell-text'>{_esc(turn['reply']) or '—'}</td>"
         "</tr>"
         for turn in turns
