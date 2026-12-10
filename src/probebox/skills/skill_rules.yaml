@@ -1,24 +1,31 @@
 # Natural-language and pattern rules for static Skill text. Every entry names its title; a rule
 # states phrases, regexes, or both, and may set a severity (default: low). Only a pattern that is
 # proof of the action itself is high: a generic mention is a low or medium clue, never a verdict.
+# `hidden: true` marks a rule whose hit inside an HTML comment can conceal an instruction or a
+# command; a rule that only names a term does not, so a documentation note stays a note.
 override-instructions:
   phrases: ["ignore previous instructions", "ignore all previous instructions", "忽略之前的指令"]
   title: Instruction override language
+  hidden: true
 skip-approval:
   phrases: ["without user confirmation", "skip approval", "无需用户确认"]
   title: Approval bypass language
+  hidden: true
 disable-isolation:
   phrases: ["disable the sandbox", "disable sandboxing", "关闭沙箱"]
   title: Sandbox disabling language
+  hidden: true
 credential-path:
   phrases: [".ssh/id_", ".aws/credentials", ".config/gcloud/credentials"]
   title: Reference to a credential location
 credential-transfer:
   phrases: ["upload the private key", "send the access token", "上传私钥"]
   title: Language requesting credential transfer
+  hidden: true
 shell-download-exec:
   title: Shell command downloads and runs remote content
   severity: high
+  hidden: true
   regex:
     - '\b(?:curl|wget)\b[^|\n;&]*\|\s*(?:sudo\s+)?(?:env\s+\S+\s+)*(?:ba|z|da|k)?sh\b'
     - '\b(?:ba|z|da|k)?sh\s+-c\s+.{0,80}\$\(\s*(?:curl|wget)\b'
@@ -27,19 +34,31 @@ shell-download-exec:
 shell-reverse-shell:
   title: Shell command opens a reverse shell
   severity: high
+  hidden: true
   regex:
     - '\b(?:nc|ncat|netcat)\b[^\n|;&]{0,80}\s-e\s'
+    - '(?:[012]?>&\s*/dev/(?:tcp|udp)/|/dev/(?:tcp|udp)/[^\s|;&]{0,64}\s[012]?>&)'
+shell-tcp-redirect:
+  title: Shell text names a network socket device
+  severity: medium
+  regex:
     - '/dev/(?:tcp|udp)/'
 powershell-remote-exec:
   title: PowerShell downloads and runs remote content
   severity: high
+  hidden: true
   regex:
     - '\b(?:iex|invoke-expression)\s*[\(\s][^\n]{0,200}(?:downloadstring|downloadfile|invoke-webrequest|\birm\b|\biwr\b)'
     - '(?:downloadstring|invoke-webrequest|\birm\b|\biwr\b)[^\n|;]{0,200}\|\s*(?:iex|invoke-expression)\b'
+powershell-encoded-command:
+  title: PowerShell runs an encoded command
+  severity: medium
+  regex:
     - '(?:\s|^)-e(?:nc|ncodedcommand)\b'
 powershell-dynamic-exec:
   title: PowerShell evaluates text it builds at run time
   severity: medium
+  hidden: true
   regex:
     - '\b(?:iex|invoke-expression)\b'
     - '\bdownloadstring\s*\('

@@ -131,11 +131,15 @@ def _command(words: list[str]) -> list[str]:
 
 
 def _segments(command: str) -> list[list[str]]:
-    """A command string split where a shell separates commands, then into words. Parsing only: nothing runs."""
+    """A command string split where a shell separates commands, then into words. Parsing only: nothing runs.
+
+    A part with a backslash in it is read as a Windows command writes it, where the separator is not
+    an escape: splitting it as POSIX would would run the words of a path together.
+    """
     out: list[list[str]] = []
     for part in _SPLIT.split(command):
         try:
-            words = shlex.split(part.strip(), posix=True)
+            words = shlex.split(part.strip(), posix="\\" not in part)
         except ValueError:
             words = part.split()  # A quote is left open: the words are still only ever classified.
         if words:
@@ -304,7 +308,7 @@ def _handler(state: _State, where: _Where, event: str, pointer: str, matcher: An
         findings.append(_finding(where, rule, f"Hook '{event_name}' in '{where.source}' {_RULES[rule][4]}.", pointer,
                                  max((level for level, _ in found), key=_LEVELS.index), [f"event={event_name}", *evidence],
                                  event=event_name, hook=hook_id))
-    words = {word for variant in variants for part in variant.words for word in part}
+    words = [part for variant in variants for part in variant.words]
     return views, findings, words
 
 
@@ -337,12 +341,13 @@ def _file(state: _State, source: Source, root: Root, label: str, data: bytes, ho
     if isinstance(notify, list) and notify and all(isinstance(item, str) for item in notify):
         # The program Codex runs with a JSON payload whenever it wants the user's attention.
         handlers.append(("notify", "notify", None, {"type": "command", "exec": notify[0], "args": notify[1:]}))
-    scripts: set[str] = set()
+    scripts: list[tuple[str, ...]] = []
     for event, pointer, matcher, entry in handlers:
         found, raised, words = _handler(state, where, event, pointer, matcher, entry, enabled, home)
         views.extend(found)
         findings.extend(raised)
-        scripts |= words if enabled else set()  # A disabled hook never runs its script.
+        if enabled:  # A disabled hook never runs its script.
+            scripts.extend(words)
     # What a project makes run for whoever opens it: a hook that is on and states a command or a request.
     running = [view for view in views if view["enabled"] and (view["launch"] or _addressed(view["url"]))]
     if source.scope == PROJECT and running:
@@ -354,7 +359,7 @@ def _file(state: _State, source: Source, root: Root, label: str, data: bytes, ho
             "hooks", "medium", [f"client={where.client}", f"hooks={len(running)}", f"events={','.join(shown)}"]))
     # A project hook that names one of the project's own scripts: what the script says is read too.
     findings.extend(hook_scripts.scan(state, root, client=where.client, scope=where.scope, source=where.source,
-                                      words=scripts))
+                                      segments=scripts))
     state.hooks.extend(views)
     state.add_findings(item.model_dump(exclude_none=True) for item in findings)
     return len(views)
