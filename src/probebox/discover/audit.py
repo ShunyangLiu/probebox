@@ -28,7 +28,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from probebox import __version__
+from probebox import __version__, gate
 from probebox._safefs import display_path, is_link, path_identity
 from probebox.contracts import EXIT_BUDGET_EXCEEDED, REPORT_SCHEMA_VERSION
 from probebox.discover import baseline, catalog, cross_asset, extensions, hooks, probe, sanitize, servers
@@ -555,14 +555,8 @@ def exit_code(report: dict[str, Any], fail_on: str = "none", *, fail_on_drift: b
     ``incomplete``) still evaluated and counted every finding, so it exits 0 then. Without either
     gate there is nothing to tell, and the report says what was left out.
     """
-    if fail_on_drift and (report.get("drift") or {}).get("has_drift"):
-        return 1
-    if fail_on != "none":
-        floor = SEVERITY_RANK[fail_on]
-        if any(count for level, count in report["summary"]["findings_by_severity"].items()
-               if SEVERITY_RANK[level] >= floor):
-            return 1
-    if fail_on == "none" and not fail_on_drift:
-        return 0
     coverage = report["coverage"]
-    return INCOMPLETE if coverage.get("incomplete", coverage.get("truncated", False)) else 0
+    return gate.exit_code(
+        fail_on=fail_on, counts=report["summary"]["findings_by_severity"],
+        drift=(bool((report.get("drift") or {}).get("has_drift")) if fail_on_drift else None),
+        incomplete=bool(coverage.get("incomplete", coverage.get("truncated", False))))

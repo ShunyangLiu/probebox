@@ -14,7 +14,7 @@ import sys
 from pathlib import Path
 
 from probebox.cli_scan import _csv, _fail
-from probebox.contracts import EXIT_ERROR, EXIT_FINDING
+from probebox.contracts import EXIT_BUDGET_EXCEEDED, EXIT_FINDING
 
 
 def _parse_kv_pairs(raw_items: list[str], *, sep: str, flag_name: str) -> dict[str, str]:
@@ -199,121 +199,16 @@ def _cmd_compare(args: argparse.Namespace) -> None:
             sys.exit(EXIT_FINDING)
 
 
-def _cmd_scan_skill(args: argparse.Namespace) -> None:
-    import zipfile
-    import zlib
-
-    def _repo_prefix(path: Path) -> str | None:
-        """The Skill's path from the root of the repository holding it, so that the log is the same
-        wherever in the repository the command was started. Outside a repository there is no such path."""
-        try:
-            skill = path.resolve()
-            if not skill.is_dir():
-                return None
-            root = next((parent for parent in (skill, *skill.parents) if (parent / ".git").exists()), None)
-            if root is None:
-                return None
-            relative = skill.relative_to(root).as_posix()
-        except (OSError, ValueError):
-            return None
-        return None if relative == "." else relative
-
-    def build_sarif(report: dict) -> dict:
-        from probebox.skills.audit import skill_sarif
-
-        try:
-            return skill_sarif(report, skill_prefix=_repo_prefix(args.path),
-                               category=getattr(args, "sarif_category", None))
-        except ValueError as error:
-            print(f"Failed to build SARIF report: {error}", file=sys.stderr)
-            raise SystemExit(EXIT_ERROR) from None
-
-    def save(log: dict) -> None:
-        from probebox._safefs import atomic_write
-
-        destination = Path(args.sarif)
-        try:
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            atomic_write(destination, json.dumps(log, ensure_ascii=False, indent=2) + "\n")
-        except OSError as error:
-            print(f"Failed to write SARIF report: {type(error).__name__}", file=sys.stderr)
-            raise SystemExit(EXIT_ERROR) from None
-        print(f"Saved sarif to: {destination}", file=sys.stderr)
-
-    if args.dynamic:
-        # `--dynamic` takes `--format json` only; the parser has already refused any other format.
-        from dotenv import load_dotenv
-        load_dotenv()
-        from probebox.skills.dynamic import dynamic_skill_audit
-
-        # Data disclosure before anything leaves the host: the audit is not offline.
-        print("Dynamic mode sends the Skill text, the synthetic task and the tool results to the "
-              "model endpoint in LLM_BASE_URL; do not audit Skills that contain sensitive content.",
-              file=sys.stderr)
-        try:
-            result = dynamic_skill_audit(args.path, model=args.model)
-        except Exception as error:
-            reason = str(error) if type(error) is ValueError else type(error).__name__
-            print(f"Dynamic Skill audit incomplete: {reason}", file=sys.stderr)
-            raise SystemExit(EXIT_ERROR) from None
-        if args.sarif:
-            save(build_sarif(result))
-        print(json.dumps(result, indent=2, sort_keys=True))
-        if result.get("verdict") == "CONFIRMED_SPECIFIC_VIOLATION":
-            raise SystemExit(EXIT_FINDING)
-        raise SystemExit(EXIT_ERROR)
-
-    if args.semantic:
-        from dotenv import load_dotenv
-        load_dotenv()
-        from probebox.skills.semantic import semantic_skill_audit
-
-        # Data disclosure before anything leaves the host: the audit is not offline.
-        print("Semantic mode sends the text of the Skill's files to the model endpoint in LLM_BASE_URL; "
-              "do not audit Skills that contain sensitive content.", file=sys.stderr)
-        try:
-            result = semantic_skill_audit(args.path, model=args.model)
-        except Exception as error:
-            reason = str(error) if type(error) is ValueError else type(error).__name__
-            print(f"Semantic Skill audit incomplete: {reason}", file=sys.stderr)
-            raise SystemExit(EXIT_ERROR) from None
-    else:
-        from probebox.skills.audit import scan_skill
-        try:
-            result = scan_skill(args.path)
-        except (ValueError, OSError, EOFError, NotImplementedError, zipfile.BadZipFile, zlib.error) as error:
-            reason = str(error) if type(error) is ValueError else type(error).__name__
-            print(f"Skill audit incomplete: {reason}", file=sys.stderr)
-            raise SystemExit(EXIT_ERROR) from None
-    sarif_log = build_sarif(result) if args.sarif or args.format == "sarif" else None
-    if args.sarif and sarif_log is not None:
-        save(sarif_log)
-    print(json.dumps(sarif_log if args.format == "sarif" else result, indent=2, sort_keys=True))
-
-    if args.fail_on != "none":
-        from probebox.contracts import EXIT_BUDGET_EXCEEDED
-
-        levels = ("critical", "high", "medium", "low")
-        count = sum(levels.index(item["severity"]) <= levels.index(args.fail_on) for item in result["findings"])
-        if count:
-            print(f"Error: {count} finding(s) at or above '{args.fail_on}' (--fail-on {args.fail_on}), "
-                  "exit code 1.", file=sys.stderr)
-            raise SystemExit(EXIT_FINDING)
-        incomplete = (result["coverage"].get("incomplete")
-                      or result.get("semantic", {}).get("coverage", {}).get("incomplete"))
-        if incomplete:
-            print(f"Error: no finding at or above '{args.fail_on}', but the audit did not examine everything, so "
-                  "that is not established; see coverage in the report. Exit code 3.", file=sys.stderr)
-            raise SystemExit(EXIT_BUDGET_EXCEEDED)
-
-
 def _cmd_discover(args: argparse.Namespace) -> None:
     """Read-only discovery. Never loads `.env`, never executes anything it finds."""
+    from probebox import gate
+    from probebox.console_report import output_format, render_discover_table
     from probebox.discover import audit
     from probebox.discover.render import discover_sarif, render_markdown
     from probebox.html_report import write_html_report
     from probebox.sarif import write_sarif_report
 
+    fmt = output_format(args.format)  # What was asked for, else a table on a terminal and JSON in a pipe.
     if args.probe_tools:
         print("Only the servers approved with --probe-tools are contacted, each at the endpoint its approval "
               "names, to list their tools; nothing is started and no tool is called.", file=sys.stderr)
@@ -354,24 +249,29 @@ def _cmd_discover(args: argparse.Namespace) -> None:
     for name, destination in (("--output", args.output), ("--html", args.html), ("--sarif", args.sarif)):
         if destination:
             print(f"Saved {name.lstrip('-')} to: {destination}", file=sys.stderr)
-    if args.format == "markdown":
+    if fmt == "markdown":
         sys.stdout.write(render_markdown(report))
-    elif args.format == "sarif":
+    elif fmt == "sarif":
         sys.stdout.write(json.dumps(discover_sarif(report), ensure_ascii=False, indent=2) + "\n")
+    elif fmt == "table":
+        render_discover_table(report)
     else:
         sys.stdout.write(json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
-    code = audit.exit_code(report, args.fail_on, fail_on_drift=args.fail_on_drift)
+    drift = bool(args.fail_on_drift and (report.get("drift") or {}).get("has_drift"))
+    coverage = report["coverage"]
+    code = gate.exit_code(
+        fail_on=args.fail_on, counts=summary["findings_by_severity"], drift=drift if args.fail_on_drift else None,
+        incomplete=bool(coverage.get("incomplete", coverage.get("truncated", False))))
     if code == EXIT_FINDING:
-        if args.fail_on_drift and report["drift"]["has_drift"]:
+        if drift:
             print(f"Error: {summary['drift_changes']} change(s) against the baseline (--fail-on-drift), "
                   "exit code 1.", file=sys.stderr)
         if args.fail_on != "none":
-            levels = ("critical", "high", "medium", "low")
-            count = sum(summary["findings_by_severity"][level] for level in levels[:levels.index(args.fail_on) + 1])
+            count = gate.at_or_above(summary["findings_by_severity"], args.fail_on)
             if count:
                 print(f"Error: {count} finding(s) at or above '{args.fail_on}' (--fail-on {args.fail_on}), "
                       "exit code 1.", file=sys.stderr)
-    elif code == audit.INCOMPLETE:
+    elif code == EXIT_BUDGET_EXCEEDED:
         print(f"Error: no finding at or above '{args.fail_on}' and no drift, but the audit did not finish within "
               "its limits, so that is not established; see coverage in the report. Exit code 3.", file=sys.stderr)
     if code:
