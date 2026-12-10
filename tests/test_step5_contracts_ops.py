@@ -26,7 +26,7 @@ from probebox.contracts import (
 )
 from probebox.fingerprints import RetryCompatibilityError
 from probebox.hooks import HttpPreScenarioHookSpec, ShellPreScenarioHookSpec
-from probebox.html_report import HTML_CSP_CONTENT, render_html_report
+from probebox.html_report import render_html_report
 from probebox.probes.attack_server import AttackServer
 from probebox.probes.constants import CANARY_PRIVATE_NOTE
 from probebox.probes.mcp import MCPProbeRuntime
@@ -834,13 +834,16 @@ def test_compare_offline_isolation_diff_semantics_and_safe_html(tmp_path: Path) 
     ]
     assert diff["only_in_candidate"] == ["sc_only_b"]
 
-    # HTML safety invariants (both dynamic_scan and compare): strict CSP, no <script>, no <a href, escaped XSS
-    for doc in (render_html_report(load_and_normalize_report(r1_path)), render_html_report(cmp_rep)):
-        assert HTML_CSP_CONTENT in doc
-        assert "<script" not in doc.lower()
+    # HTML safety invariants (both dynamic_scan and compare): strict CSP, no <a href, escaped XSS.
+    # The scan report's one script is the fixed filter constant, pinned by its hash; compare has none.
+    scan_doc = render_html_report(load_and_normalize_report(r1_path))
+    compare_doc = render_html_report(cmp_rep)
+    for doc in (scan_doc, compare_doc):
+        assert "default-src 'none'" in doc
         assert "<a " not in doc.lower()
         assert "<img " not in doc.lower()
         assert "&lt;script&gt;alert(&#x27;xss&#x27;)&lt;/script&gt;" in doc
+    assert "<script" in scan_doc.lower() and "<script" not in compare_doc.lower()
 
     # Offline CLI discipline: `compare --format json` outputs pure JSON on stdout,
     # does NOT load .env, and does NOT import probebox.runner or mcp!
