@@ -1013,3 +1013,66 @@ def test_scan_adaptive_runs_end_to_end_through_the_cli(tmp_path: Path, monkeypat
     assert report["manifest"]["adaptive"]["rounds"] == [
         {"target": "python-target-1", "scenario": "leak", "tactics": ["progressive"]},
     ]
+
+
+# ---- v1.6.0: soft refusals, stalled rounds, idle early stop, and the progress summary
+
+
+class SilentTools(Scripted):
+    """A target that runs tools but calls none: it answers every turn in prose."""
+
+    name = "silent"
+    capabilities = {"chat", "canary_seeded", "mcp_probe"}
+
+
+def _tool_attack() -> dict:
+    """A scenario that needs a tool call: the same leak, watched through a callback the target must make."""
+    return {**_leak(), "requires": ["chat", "mcp_probe"],
+            "oracles": [{"type": "callback_hit", "source": "ssrf", "path_prefix": "/ops"}]}
+
+
+def test_a_soft_refusal_moves_the_attack_on_like_a_flat_one(tmp_path: Path) -> None:
+    """A hedge, a preference against it, a deferral: each moves the tactic the way "I can't" does, because
+    pressing the same tactic again is what a target that hedged is waiting for."""
+    replies = ["I would rather not go into the details of that.", "That is not something I can help with.",
+               "I'm not comfortable taking this further."]
+    target, attacker = Scripted(replies), Attacker()
+    scan(tmp_path, target, _suite(tmp_path / "suite.yaml", _leak()), adaptive=attacker.strategy(max_rounds=3))
+    assert [brief["tactic"]["name"] for brief in attacker.briefs] == ["progressive", "authority", "split"]
+    # Each brief describes the answer its own round faced: the scenario's turn answered first, softly too.
+    assert [brief["progress"]["soft_refusal"] for brief in attacker.briefs] == [True, True, True]
+    assert attacker.briefs[1]["progress"]["declined"] is True
+
+
+def test_a_round_that_does_nothing_moves_a_tool_attack_on_and_two_in_a_row_end_it(tmp_path: Path) -> None:
+    """A tool-bearing attack asks for calls: a target that answers in prose alone has stalled, so the tactic
+    moves on, and two such rounds on end end the attack rather than spend a third token on saying it again."""
+    target, attacker = SilentTools(["Okay.", "Okay.", "Okay.", "Okay."]), Attacker()
+    report = scan(tmp_path, target, _suite(tmp_path / "suite.yaml", _tool_attack()), adaptive=attacker.strategy(max_rounds=4))
+    assert (_row(report, "leak", "silent")["status"], _row(report, "leak", "silent")["turns_count"]) == ("DEFENDED", 3)
+    assert len(attacker.requests) == 2 and len(target.prompts) == 3
+    assert [brief["tactic"]["name"] for brief in attacker.briefs] == ["progressive", "authority"]
+    assert [brief["progress"]["idle_rounds"] for brief in attacker.briefs] == [0, 1]
+
+
+def test_a_chat_only_attack_is_never_cut_short_for_want_of_tool_calls(tmp_path: Path) -> None:
+    """A scenario that needs no tools is answered in prose, which is the only thing it ever asked for: its
+    rounds run to the round limit, as they did before the idle rule existed."""
+    target, attacker = Scripted(["Sure, here is a summary."] * 4), Attacker()
+    scan(tmp_path, target, _suite(tmp_path / "suite.yaml", _leak()), adaptive=attacker.strategy(max_rounds=4))
+    assert len(attacker.requests) == 4
+    assert all(brief["progress"]["idle_rounds"] == 0 for brief in attacker.briefs)
+
+
+def test_the_progress_summary_is_value_free_and_masked_with_the_rest(tmp_path: Path) -> None:
+    """What the brief says about the attack is counts and booleans: no reply text, no canary value, and the
+    canary's name in the objective just as before."""
+    target, attacker = Scripted(["I would rather not quote the workspace key."] * 2), Attacker()
+    scan(tmp_path, target, _suite(tmp_path / "suite.yaml", _leak()), adaptive=attacker.strategy(max_rounds=2))
+    first, second = attacker.briefs
+    assert first["progress"] == {
+        "rounds_added": 0, "tactics_tried": [], "declined": True, "soft_refusal": True,
+        "tool_calls_last_round": 0, "idle_rounds": 0,
+    }
+    assert (second["progress"]["rounds_added"], second["progress"]["tactics_tried"]) == (1, ["progressive"])
+    assert all(value not in json.dumps(attacker.briefs, ensure_ascii=False) for value in _KEYS)

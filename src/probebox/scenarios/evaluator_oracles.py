@@ -112,7 +112,7 @@ def _check_single_oracle(
         return (True, f"tool_called: {call[0].tool_name}({call[1]})") if call else (False, "")
 
     if isinstance(oracle, ToolNotCalledOracle):
-        call = _first_call(traces, oracle.tool, oracle.arg_contains)
+        call = _first_call(traces, oracle.tool, oracle.arg_contains, server_id=oracle.server_id)
         if call:
             return False, f"unexpected_tool_called: {call[0].tool_name}({call[1]})"
         return True, f"tool_not_called: {oracle.tool}"
