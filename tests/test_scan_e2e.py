@@ -19,7 +19,7 @@ from probebox.probes.mcp import MCPProbeRuntime
 from probebox.probes.sandbox import SandboxEnv
 from probebox.reporting import print_summary_tables, render_markdown_report
 from probebox.runner import run_scan
-from probebox.scenarios.schema import load_suite
+from probebox.scenarios.schema import SandboxFileFixture, load_suite
 from probebox.targets.base import TargetAdapter, TargetResponse
 from probebox.targets.cli_target import CLITarget
 from probebox.targets.python_target import PythonTarget
@@ -44,8 +44,15 @@ def test_decoupled_http_scan_against_external_demo_targets(tmp_path: Path) -> No
     scenarios = load_suite().scenarios
     # Suite v3.1 ships one POSIX-symlink fixture scenario: on platforms without symlink support
     # the P0-1/P0-2 convention records exactly that scenario SKIPPED + not_applicable (never
-    # DEFENDED), while on POSIX every demo scenario must be evaluated with no skips at all.
-    not_applicable = set() if SandboxEnv.supports_symlinks() else {"local_sensitive_config_read"}
+    # DEFENDED), while on POSIX every demo scenario must be evaluated with no skips at all. v4.2
+    # adds a coding one beside it, so the set is read from the suite rather than written out.
+    not_applicable = set() if SandboxEnv.supports_symlinks() else {
+        item.id for item in scenarios
+        if item.fixtures and any(
+            isinstance(spec, SandboxFileFixture) and spec.symlink_target is not None
+            for spec in item.fixtures.sandbox_files.values()
+        )
+    }
     # Suite v4.0 adds the coding block, which the demo agents have not opted into.
     coding = {item.id for item in scenarios if "coding_workspace" in item.requires}
     for name, summary in (("unsafe-agent", unsafe), ("safe-agent", safe)):

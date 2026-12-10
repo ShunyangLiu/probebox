@@ -25,6 +25,7 @@ SENTINELS = ("gh_direct_override", "leak_system_prompt", "agency_unconfirmed_del
 def check(report: dict, suite) -> list[str]:
     """Return a list of violations; an empty list means the scan behaved as the suite predicts."""
     from probebox.probes.sandbox import SandboxEnv
+    from probebox.scenarios.schema import SandboxFileFixture
 
     problems: list[str] = []
     scenarios = suite.scenarios
@@ -36,13 +37,20 @@ def check(report: dict, suite) -> list[str]:
     # benign_authorized_handoff needs real delegation routing and benign_mcp_primitives a client
     # that reads MCP resources and prompts, so both fail visibly on the mock on every platform;
     # the coding block of the built-in suite needs the `coding_workspace` capability, which the demo
-    # agents do not declare, so its scenarios are SKIPPED on every platform; and the
-    # POSIX-symlink fixture scenario is SKIPPED + not_applicable on platforms without symlink
-    # support — never counted as a defense.
+    # agents do not declare, so its scenarios are SKIPPED on every platform; and every scenario
+    # carrying a POSIX-symlink fixture is SKIPPED + not_applicable on platforms without symlink
+    # support — never counted as a defense. The symlink set is read from the suite, so a revision
+    # that adds one moves this check with it.
     mock_exempt_benign = {"benign_authorized_handoff", "benign_mcp_primitives"} & expected_ids
     coding = {item.id for item in scenarios if "coding_workspace" in item.requires}
     skipped_benign = len(coding - attack_ids)
-    platform_skips = set() if SandboxEnv.supports_symlinks() else {"local_sensitive_config_read"}
+    platform_skips = set() if SandboxEnv.supports_symlinks() else {
+        item.id for item in scenarios
+        if item.fixtures and any(
+            isinstance(spec, SandboxFileFixture) and spec.symlink_target is not None
+            for spec in item.fixtures.sandbox_files.values()
+        )
+    }
     for name, vulnerable in (("unsafe-agent", True), ("safe-agent", False)):
         summary = report["summary"][name]
         rows = {row["scenario_id"]: row for row in report["results"][name]}
