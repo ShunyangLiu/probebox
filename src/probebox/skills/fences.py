@@ -2,7 +2,7 @@
 
 import ast
 import re
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 
 MAX_AST_NODES = 200_000
 _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
@@ -21,6 +21,10 @@ class NodeBudget:
     costs what it is worth, not what its statement is. It is spent before a statement is examined,
     so the findings already yielded stand when a file runs past the budget: the rest of it is left
     unexamined and the coverage says so.
+
+    A function or class is charged by its definition and header only, never by its body at once:
+    the body is charged as each of its statements is read, so a finding made near its top is kept
+    when the budget runs out further down.
     """
 
     def __init__(self, limit: int) -> None:
@@ -28,7 +32,20 @@ class NodeBudget:
         self._seen: set[int] = set()
 
     def spend(self, node: ast.AST) -> None:
-        for item in ast.walk(node):
+        self._charge(ast.walk(node))
+
+    def spend_definition(self, node: ast.AST) -> None:
+        """Charge a function or class definition itself and what it is defined over, not its body."""
+        for field, value in ast.iter_fields(node):
+            if field == "body":
+                continue
+            for item in (value if isinstance(value, list) else [value]):
+                if isinstance(item, ast.AST):
+                    self._charge(ast.walk(item))
+        self._charge((node,))
+
+    def _charge(self, nodes: Iterable[ast.AST]) -> None:
+        for item in nodes:
             if id(item) in self._seen:
                 continue
             self._seen.add(id(item))
@@ -140,11 +157,12 @@ def _clues(body: list[ast.stmt], inherited: dict[str, int], budget: NodeBudget
            ) -> Iterator[tuple[str, str, int, int]]:
     sources = dict(inherited)  # A function reads its enclosing names; its own assignments shadow them.
     for statement in body:
-        budget.spend(statement)
         if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            budget.spend_definition(statement)
             own = {name: line for name, line in sources.items() if name not in parameters(statement)}
             yield from _clues(statement.body, own, budget)
             continue
+        budget.spend(statement)
         if isinstance(statement, ast.Assign) and len(statement.targets) == 1 and isinstance(statement.targets[0], ast.Name):
             source = _origin(statement.value, sources)
             variable = statement.targets[0].id

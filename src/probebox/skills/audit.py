@@ -49,12 +49,13 @@ def _flow(body: list[ast.stmt], inherited: dict[str, int], budget: NodeBudget, *
     sources = dict(inherited)  # A function reads its enclosing names; its own assignments shadow them.
     live = True  # Whether the straight line still leads here; a statement it cannot follow ends it.
     for statement in body:
-        budget.spend(statement)
         if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            budget.spend_definition(statement)
             own = {name: line for name, line in sources.items() if name not in parameters(statement)}
             yield from _flow(statement.body, own, budget, os_imported=os_imported,
                              print_builtin=print_builtin)
             continue
+        budget.spend(statement)
         if not live:
             continue
         if isinstance(statement, (ast.Import, ast.ImportFrom)):
@@ -75,6 +76,7 @@ def _flow(body: list[ast.stmt], inherited: dict[str, int], budget: NodeBudget, *
                              and isinstance(value.slice.value, str)))):
                 origin = statement.lineno
             elif not isinstance(value, (ast.Constant, ast.Name)):
+                sources.pop(name, None)  # A value the line cannot follow is not the one tracked before it.
                 live = False
                 continue
             if origin is None:

@@ -66,15 +66,15 @@ def _script(word: str) -> str | None:
     bare = _bare(word)
     if not bare or len(bare) > 256 or not _PATH.fullmatch(bare):
         return None
-    head = bare.split(" ", 1)[0]
-    if " " in bare and not any(char in head for char in "./\\"):
-        return None  # A command line quoted as one word, not a quoted path with a space in it.
     return bare if Path(_leaf(bare)).suffix.lower() in _SCRIPTS else None
 
 
-def _operands(words: Sequence[str]) -> list[str]:
-    """Every operand of an interpreter that names a script, up to the point the rest is a command line."""
-    found: list[str] = []
+def _operands(words: Sequence[str]) -> str | None:
+    """The one script an interpreter runs: its first operand, up to the point the rest is a command line.
+
+    A later operand of a script is data the program is given, not something else to run:
+    ``python check.py config.py`` runs the first file only.
+    """
     index = 0
     while index < len(words):
         word = _bare(words[index])
@@ -83,14 +83,13 @@ def _operands(words: Sequence[str]) -> list[str]:
             option = word.lower()
             if option in _INLINE:
                 rest = [item for item in map(_bare, words[index:]) if item]
-                script = _script(rest[0]) if len(rest) == 1 else None
-                return [*found, script] if script else found
+                return _script(rest[0]) if len(rest) == 1 else None
             if option in _VALUES:
                 index += 1
             continue
         if (script := _script(word)) is not None:
-            found.append(script)
-    return found
+            return script
+    return None
 
 
 def references(segments: Iterable[Sequence[str]]) -> list[str]:
@@ -100,10 +99,11 @@ def references(segments: Iterable[Sequence[str]]) -> list[str]:
         if not words:
             continue
         program = _bare(words[0])
-        if (script := _script(program)) is not None:
+        script = _script(program)
+        if script is None and _leaf(program).lower() in _INTERPRETERS:
+            script = _operands(words[1:])
+        if script is not None:
             found.append(script)
-        elif _leaf(program).lower() in _INTERPRETERS:
-            found += _operands(words[1:])
     return sorted(set(found))
 
 

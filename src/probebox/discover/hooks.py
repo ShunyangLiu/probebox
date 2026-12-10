@@ -123,10 +123,16 @@ _ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*\Z")
 _SUBSHELL = re.compile(r"(?:\$\(|`)\s*([A-Za-z0-9_.+-]+)")  # The first word of a command run inside another.
 
 
-def _command(words: list[str]) -> list[str]:
-    """The words of one command from the first that names something to run; none when it runs nothing."""
+def _lead(words: list[str]) -> list[str]:
+    """The words of a command from the first that is not a keyword or a variable set for what follows."""
     while words and (words[0] in _LEADING or _ASSIGNMENT.fullmatch(words[0])):
         words = words[1:]
+    return words
+
+
+def _command(words: list[str]) -> list[str]:
+    """The words of one command from the first that names something to run; none when it runs nothing."""
+    words = _lead(words)
     return [] if words and words[0] in _BUILTIN_ONLY else words
 
 
@@ -134,7 +140,9 @@ def _segments(command: str) -> list[list[str]]:
     """A command string split where a shell separates commands, then into words. Parsing only: nothing runs.
 
     A part with a backslash in it is read as a Windows command writes it, where the separator is not
-    an escape: splitting it as POSIX would would run the words of a path together.
+    an escape: splitting it as POSIX would would run the words of a path together. A command's own
+    leading variable sets are stepped over, so that ``MODE=check python x.py`` is read as the
+    interpreter it starts.
     """
     out: list[list[str]] = []
     for part in _SPLIT.split(command):
@@ -142,7 +150,7 @@ def _segments(command: str) -> list[list[str]]:
             words = shlex.split(part.strip(), posix="\\" not in part)
         except ValueError:
             words = part.split()  # A quote is left open: the words are still only ever classified.
-        if words:
+        if words := _lead(words):
             out.append(words)
     return out
 
