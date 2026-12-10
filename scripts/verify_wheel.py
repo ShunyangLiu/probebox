@@ -24,6 +24,9 @@ import tempfile
 from pathlib import Path
 
 COMMANDS = ("scan", "scan-skill", "discover", "init", "check-target", "probe-mcp", "proxy-mcp", "compare")
+# The built-in suite this release ships. `tests/test_v150_1c_release_scripts.py` keeps it in step
+# with the suite in the tree, so a suite revision cannot leave the wheel check expecting the old one.
+EXPECTED_SUITE = ("4.1", 51)
 # Shaped like a credential of its family, and not one.
 SECRET = "ghp_" + "not-a-real-token-0123456789abcdef"
 
@@ -98,8 +101,9 @@ def verify(probe: Probe) -> list[str]:
         suite_version, scenarios, rules, capabilities = json.loads(resources)
     except ValueError as error:
         raise Failure("the installation does not provide the built-in suite and rules") from error
-    if (suite_version, scenarios) != ("4.0", 51):
-        raise Failure(f"expected built-in Suite v4.0 with 51 scenarios, got v{suite_version} with {scenarios} scenarios")
+    if (suite_version, scenarios) != EXPECTED_SUITE:
+        raise Failure(f"expected built-in Suite v{EXPECTED_SUITE[0]} with {EXPECTED_SUITE[1]} scenarios, "
+                      f"got v{suite_version} with {scenarios} scenarios")
     if rules < 5 or len(capabilities) != 4:
         raise Failure(f"built-in resources incomplete: {rules} rules, {capabilities} capabilities")
     done(f"built-in Suite v{suite_version} ({scenarios} scenarios) and rules ({rules}) load from the installation")

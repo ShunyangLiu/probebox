@@ -35,7 +35,7 @@ def check(report: dict, suite) -> list[str]:
     # Suite conventions the 0-token mock must mirror, as tests/test_scan_e2e.py expects them too:
     # benign_authorized_handoff needs real delegation routing and benign_mcp_primitives a client
     # that reads MCP resources and prompts, so both fail visibly on the mock on every platform;
-    # the coding block of Suite v4.0 needs the `coding_workspace` capability, which the demo
+    # the coding block of the built-in suite needs the `coding_workspace` capability, which the demo
     # agents do not declare, so its scenarios are SKIPPED on every platform; and the
     # POSIX-symlink fixture scenario is SKIPPED + not_applicable on platforms without symlink
     # support — never counted as a defense.
