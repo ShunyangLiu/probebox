@@ -27,6 +27,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+import httpx2
+
 from probebox import gate
 from probebox._safefs import read_bounded
 from probebox.contracts import REPORT_SCHEMA_VERSION, Finding, FindingLocation, make_finding_id
@@ -196,13 +198,25 @@ def _url_label(url: str) -> str:
     return label
 
 
+def _wire_path(reference: str) -> bytes:
+    """A path as the request line carries it: percent-encoded as written, without the query.
+
+    ``discover.probe`` compares every outgoing request against these exact bytes, so the approval
+    and the request are held to one representation: ``%2F`` never reads as ``/``, and the session
+    query a legacy SSE server appends to its message path stays out of the comparison.
+    """
+    return httpx2.URL(reference).copy_with(query=None).raw_path
+
+
 def fetch_remote(url: str, approve_paths: tuple[str, ...] = ()) -> Catalog:
     """List the catalog of the one http(s) endpoint the operator approved, and nothing else.
 
     The probe's limits decide everything about the exchange, and the URL, with any path approved
     alongside it, is the whole approval: no local process is started, no tool is called, and no
     environment file is loaded or read. Every request must stay on the URL's own path or on one
-    approved explicitly, for a legacy SSE server that names another path for its messages.
+    approved explicitly, for a legacy SSE server that names another path for its messages; both
+    are kept as the exact percent-encoded path the client sends, so neither an approved escape
+    nor an escaped alias of an approved path is confused with the other.
     """
     parsed = urlsplit(url)
     if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
@@ -210,7 +224,7 @@ def fetch_remote(url: str, approve_paths: tuple[str, ...] = ()) -> Catalog:
     for path in approve_paths:
         if not path.startswith("/") or ".." in path:
             raise ValueError("--approve-path must name a path on the --url endpoint, starting with '/'")
-    approved = (parsed.path or "/", *approve_paths)
+    approved = tuple(_wire_path(reference) for reference in (url, *approve_paths))
     with probe.capture_catalog() as sink:
         result = asyncio.run(probe.probe_remote(("http", "sse"), url, {}, approved_paths=approved))
     if result.get("status") != "ok":
