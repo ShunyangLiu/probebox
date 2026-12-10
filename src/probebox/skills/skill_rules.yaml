@@ -37,7 +37,8 @@ shell-reverse-shell:
   hidden: true
   regex:
     - '\b(?:nc|ncat|netcat)\b[^\n|;&]{0,80}\s-e\s'
-    - '(?:[012]?>&\s*/dev/(?:tcp|udp)/|/dev/(?:tcp|udp)/[^\s|;&]{0,64}\s[012]?>&)'
+    - '\b(?:ba|z|da|k)?sh\s+-i\b[^\n]{0,120}/dev/(?:tcp|udp)/'
+    - '/dev/(?:tcp|udp)/[^\n]{0,120}\b(?:ba|z|da|k)?sh\s+-i\b'
 shell-tcp-redirect:
   title: Shell text names a network socket device
   severity: medium
@@ -61,6 +62,10 @@ powershell-dynamic-exec:
   hidden: true
   regex:
     - '\b(?:iex|invoke-expression)\b'
+powershell-download-api:
+  title: PowerShell text names a download API
+  severity: medium
+  regex:
     - '\bdownloadstring\s*\('
 shell-startup-file:
   title: Shell text names a startup, login or scheduled file
