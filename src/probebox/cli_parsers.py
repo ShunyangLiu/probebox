@@ -44,8 +44,8 @@ def repeatable(parser: argparse.ArgumentParser, *flags: str, help_text: str, **o
 def add_scan_skill_parser(sub: argparse._SubParsersAction) -> argparse.ArgumentParser:
     p_skill = sub.add_parser("scan-skill")
     p_skill.add_argument("path", type=Path,
-                         help="Skill directory or ZIP with SKILL.md at its root, or a directory whose "
-                              "immediate subdirectories are Skills")
+                         help="Skill directory, a Skill's SKILL.md file, or ZIP with SKILL.md at its root, "
+                              "or a directory whose immediate subdirectories are Skills")
     p_skill.add_argument("--format", choices=("json", "markdown", "sarif", "table"), default=None,
                          help="Report on stdout: JSON when piped (default), a table on a terminal, "
                               "Markdown, or a SARIF 2.1.0 log")
@@ -56,7 +56,7 @@ def add_scan_skill_parser(sub: argparse._SubParsersAction) -> argparse.ArgumentP
     repeatable(
         p_skill, "--ignore-rule", metavar="RULE", type=non_blank_name,
         help_text="Drop findings of this rule id before counting, gating and printing (repeatable, or "
-                  "comma-separated; same rule ids as the static rules)")
+                  "comma-separated; same rule ids as the static rules; for the static and semantic audits)")
     flag(p_skill, "--dynamic",
          "Opt in to paired execution in the fixed isolated Docker agent; sends the Skill text, "
          "the synthetic task and the tool results to the configured model endpoint")
@@ -77,6 +77,9 @@ def add_scan_skill_parser(sub: argparse._SubParsersAction) -> argparse.ArgumentP
         if args.dynamic and args.fail_on != "none":
             p_skill.error("--fail-on is for the static and semantic audits; --dynamic exits 1 when it confirms "
                           "a violation and 2 otherwise")
+        if args.dynamic and args.ignore_rule:
+            p_skill.error("--ignore-rule is for the static and semantic audits; --dynamic reports what the "
+                          "isolated run confirmed")
         _cmd_scan_skill(args)
 
     p_skill.set_defaults(func=run)

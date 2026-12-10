@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from probebox import gate
-from probebox.console_report import output_format, plain, render_skill_table, skill_markdown
+from probebox.console_report import incomplete_of, output_format, plain, render_skill_table, skill_markdown
 from probebox.contracts import EXIT_BUDGET_EXCEEDED, EXIT_ERROR, EXIT_FINDING
 
 
@@ -26,12 +26,6 @@ def _reason(error: BaseException) -> str:
 def _incomplete(kind: str, error: BaseException) -> None:
     print(f"{kind} audit incomplete: {_reason(error)}", file=sys.stderr)
     raise SystemExit(EXIT_ERROR) from None
-
-
-def _incomplete_of(report: dict[str, Any]) -> bool:
-    """Whether part of the input was not examined, whichever audit made the report."""
-    return bool((report.get("coverage") or {}).get("incomplete")
-                or (report.get("semantic") or {}).get("coverage", {}).get("incomplete"))
 
 
 def _exit_on_gate(args: argparse.Namespace, findings: list[dict[str, Any]], incomplete: bool) -> None:
@@ -52,6 +46,8 @@ def _repo_prefix(path: Path) -> str | None:
     wherever in the repository the command was started. Outside a repository there is no such path."""
     try:
         skill = path.resolve()
+        if skill.is_file() and skill.name.casefold() == "skill.md":
+            skill = skill.parent  # A manifest given as the input is the Skill directory's file.
         if not skill.is_dir():
             return None
         root = next((parent for parent in (skill, *skill.parents) if (parent / ".git").exists()), None)
@@ -115,7 +111,7 @@ def _emit(args: argparse.Namespace, report: dict[str, Any], label: str) -> None:
 
 def _batch_sarif(args: argparse.Namespace, report: dict[str, Any]) -> dict[str, Any]:
     """One SARIF log with a run per Skill, each with its own base and category."""
-    import re
+    from urllib.parse import quote
 
     from probebox.sarif import sarif_log
     from probebox.skills.audit import skill_sarif
@@ -126,8 +122,9 @@ def _batch_sarif(args: argparse.Namespace, report: dict[str, Any]) -> dict[str, 
             prefix = _repo_prefix(Path(args.path) / entry["name"])
             category = getattr(args, "sarif_category", None)
             if category is not None or prefix is None:
-                slug = re.sub(r"[^A-Za-z0-9._-]", "_", entry["name"]) or "skill"
-                category = f"{category or 'probebox/scan-skill/static'}/{slug}"
+                # The name is percent-encoded as the single-Skill category encodes its prefix, so two
+                # directories that only differ in punctuation keep two distinct analysis categories.
+                category = f"{category or 'probebox/scan-skill/static'}/{quote(entry['name'], safe='')}"
             runs.extend(skill_sarif(entry, skill_prefix=prefix, category=category)["runs"])
     except ValueError as error:
         print(f"Failed to build SARIF report: {error}", file=sys.stderr)
@@ -185,7 +182,7 @@ def _cmd_scan_skill(args: argparse.Namespace) -> None:
     report = _semantic(args) if args.semantic else _static(args)
     _filtered(report, ignore)
     _emit(args, report, str(args.path))
-    _exit_on_gate(args, list(report.get("findings") or []), _incomplete_of(report))
+    _exit_on_gate(args, list(report.get("findings") or []), incomplete_of(report))
 
 
 def _static(args: argparse.Namespace) -> dict[str, Any]:

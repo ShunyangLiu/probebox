@@ -131,13 +131,17 @@ def read_directory(directory: Path, *,
 
 
 def read_artifact(path: Path) -> Iterator[tuple[str, bytes | None]]:
-    """Yield ``(relative name, content)`` for a Skill directory or ZIP."""
+    """Yield ``(relative name, content)`` for a Skill directory, its ``SKILL.md`` file, or a ZIP."""
     info = plain_stat(path, check_parents=False)
     if stat.S_ISDIR(info.st_mode):
         yield from read_directory(path.resolve())
         return
+    if path.name.casefold() == "skill.md":
+        # The manifest on its own is one Skill of one file: read it as the artifact root it names.
+        yield "SKILL.md", read_bounded(path, MAX_FILE, check_parents=False)
+        return
     if path.suffix.lower() != ".zip":
-        raise ValueError("expected a directory or regular ZIP file")
+        raise ValueError("expected a Skill directory, a SKILL.md file or a regular ZIP file")
     data = read_bounded(path, MAX_ARCHIVE, check_parents=False)
     _preflight_zip(data)
     with zipfile.ZipFile(io.BytesIO(data)) as bundle:
