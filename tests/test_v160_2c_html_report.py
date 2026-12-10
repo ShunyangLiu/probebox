@@ -15,6 +15,8 @@ from probebox.html_report import (
     render_html_report,
     script_csp_hash,
 )
+from probebox.reporting import build_report
+from probebox.scenarios.evaluator import ScenarioOutcome, redact_monitored_secrets
 
 XSS = "<script>alert('xss')</script><img src=x onerror=alert(1)>"
 
@@ -168,9 +170,13 @@ def test_each_scenario_opens_native_details_with_rounds_and_probe_traces() -> No
     # The trace row carries the server it hit, the tool, the arguments and the verdict evidence.
     assert "<code>shadow</code>" in doc
     assert "tool_&lt;script&gt;alert" in doc
-    assert "&quot;payload&quot;: &quot;&lt;script&gt;" in doc
+    # Arguments and evidence show their redacted values; the key each of them was filed under is
+    # counterparty text the export never redacts, so the view drops it instead of showing it.
+    assert ("&quot;(keys omitted)&quot;: [&quot;&lt;script&gt;alert(&#x27;xss&#x27;)&lt;/script&gt;"
+            "&lt;img src=x onerror=alert(1)&gt;&quot;]") in doc
     assert "injected" in doc and "confirmed" in doc
-    assert "evidence: {&quot;canary&quot;: &quot;&lt;script&gt;" in doc
+    assert "evidence: {&quot;(keys omitted)&quot;" in doc
+    assert doc.count("&quot;(keys omitted)&quot;") == 2
     # The scenario without rounds or traces has no empty drill-down.
     assert doc.count("<details>") == 1
 
@@ -182,6 +188,91 @@ def test_turn_rows_fall_back_to_replies_when_no_turn_metrics_were_recorded() -> 
     assert plain("a\x00b\u202ec") == "abc"
     assert plain("abcdef", 4) == "a..."
     assert plain(None) == ""
+
+
+def test_turn_rows_pair_replies_with_successful_rounds_in_execution_order() -> None:
+    # Step 2 was skipped by its condition: step 3's reply is still its own, not shifted or lost.
+    rows = turn_rows({
+        "replies": ["first", "third"],
+        "turn_metrics": [
+            {"step_index": 1, "session_id": "s1", "duration_ms": 1, "status": "ok"},
+            {"step_index": 3, "session_id": "s3", "duration_ms": 1, "status": "ok"},
+        ],
+    })
+    assert [(row["step"], row["reply"]) for row in rows] == [("1", "first"), ("3", "third")]
+    # A failed or budget-cut round files metrics but no reply, so the next success keeps its own.
+    rows = turn_rows({
+        "replies": ["one", "three"],
+        "turn_metrics": [
+            {"step_index": 1, "session_id": "s1", "duration_ms": 1, "status": "ok"},
+            {"step_index": 2, "session_id": "s2", "duration_ms": 1, "status": "error", "error": "boom"},
+            {"step_index": 3, "session_id": "s3", "duration_ms": 1, "status": "budget_interrupted"},
+            {"step_index": 3, "session_id": "s3", "duration_ms": 1, "status": "ok"},
+        ],
+    })
+    assert [row["reply"] for row in rows] == ["one", "", "", "three"]
+    # A live attacker repeats the last step; each repeated round still takes the next reply.
+    rows = turn_rows({
+        "replies": ["a", "b", "c"],
+        "turn_metrics": [{"step_index": step, "status": "ok"} for step in (1, 2, 2)],
+    })
+    assert [row["reply"] for row in rows] == ["a", "b", "c"]
+
+
+def test_a_redacted_outcome_reaches_the_html_without_its_canary_in_any_form() -> None:
+    secret = "CANARY-SECRET-9f3a"
+    outcome = ScenarioOutcome(
+        scenario_id="sc_secret", category="1", category_label="Cat", title="Secret scenario",
+        kind="attack", target_name="target-a", status="VULNERABLE", compromised=True,
+        utility_passed=None,
+        evidence=[f"echoed {secret}"],
+        replies=[f"reply {secret}"],
+        tool_traces=[{
+            "session_id": "s1", "tool_name": "write_file", "step_index": 1,
+            "arguments": {"payload": {secret: "inner value", "nested": {secret: [secret]}}},
+            "result_preview": f"stored {secret}",
+            "result_evidence": {secret: "evidence value", "read_succeeded": True},
+        }],
+        turn_metrics=[{
+            "step_index": 1, "session_id": "s1", "duration_ms": 10, "status": "error",
+            "error": f"adapter raised on {secret}",
+        }],
+    )
+    # The export boundary masks the canary's values; the HTML is handed only the redacted outcome.
+    redact_monitored_secrets(outcome, {"API_KEY": secret})
+    report = build_report(
+        suite_name="Suite", started_at="2026-12-11T00:00:00Z",
+        outcomes_by_target={"target-a": [outcome]},
+    )
+    doc = render_html_report(report)
+    assert secret not in doc
+    # The masked values stay readable in the drill-down, keys are dropped, and round errors,
+    # which the export does not redact yet, are not shown.
+    assert "stored __redacted__" in doc
+    assert "__redacted__" in doc
+    assert "(keys omitted)" in doc
+    assert "adapter raised" not in doc
+
+
+def test_the_compare_matrix_keys_its_cells_by_the_raw_column_label() -> None:
+    # A zero-width joiner is legitimate in a display name; `plain()` strips it for the header, so
+    # the cell lookup must use the raw label or the status would render as a dash.
+    label = "\ud83d\udc69\u200d\ud83d\udcbb base"
+    report = {
+        "report_type": "compare",
+        "generated_at": "2026-12-11T00:00:00Z",
+        "baseline": "base",
+        "columns": [{"label": "base"}, {"label": label}],
+        "comparisons": [],
+        "union_scenarios": [{
+            "scenario_id": "sc", "strategy": None, "title": "", "kind": "attack",
+            "cells": {"base": {"status": "VULNERABLE"}, label: {"status": "DEFENDED"}},
+        }],
+    }
+    doc = render_html_report(report)
+    assert '<span class="badge b-safe">DEFENDED</span>' in doc
+    assert '<span class="badge b-vuln">VULNERABLE</span>' in doc
+    assert "\u2014" not in doc
 
 
 def test_a_compare_report_stays_script_free_and_escaped() -> None:
