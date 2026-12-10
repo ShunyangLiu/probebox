@@ -1,17 +1,21 @@
 """Export a minimal-privilege `audit_readonly` proxy policy draft from an `observe`-mode audit log.
 
-The draft trusts nothing the log did not show. A tool reaches `allowed_tools` only when every call of it
-succeeded in observe mode, nothing about it raised a flag, and its name is that of a known read-only
-operation -- a name that merely avoids write-like words is not enough. Everything else is left out and
-listed for a human to review: a write- or execute-looking name, a name that is no known reader, a tool
-that matched a sensitive pattern, carried a canary, recorded a policy violation, returned an MCP error
-result or drew a poisoning alert. A poisoning alert keeps the complete set of hit tool names beside its
-capped detail list, so no tool escapes review by sitting past the cap; an alert whose scope cannot be
-recovered leaves the whole catalog to review. The export is one upstream's: a log that names more than
-one upstream withholds every allowlist entry unless the caller names the server to export, and the draft
-pins `expected_server_name` to the one it was exported for. `audit_readonly` refuses every tool not
-listed, so the draft's default action is deny. The log is read one line at a time and only per-tool
-totals are kept. Its YAML loads back through `load_proxy_policy`.
+The draft trusts nothing the log did not show, and allows nothing a local confirmation did not name. A
+tool reaches `allowed_tools` only when the log holds a successful observe-mode call that explicitly says
+it was no MCP error result, nothing about it raised a flag, its name is that of a known kind of reader,
+and the caller's `confirm` names it -- a successful forward alone is no proof that an operation is
+read-only. Everything else is left out and listed for a human: a write- or execute-looking name, a name
+that is no known reader, a clean candidate nobody confirmed, a tool that matched a sensitive pattern,
+carried a canary, recorded a policy violation, returned an MCP error or drew a poisoning alert. A
+poisoning alert keeps the complete set of hit tool names beside its capped detail list, so no tool escapes
+review by sitting past the cap; an alert whose scope cannot be recovered leaves the whole catalog to review.
+
+The export is one upstream's: observations are grouped by the local upstream configuration digest and the
+upstream's self-reported name, so two endpoints reporting one name are never pooled, and a log that names
+more than one upstream -- or one name seen under more than one local configuration -- withholds every
+allowlist entry and the `expected_server_name` pin. An upstream whose name was redacted is never pinned.
+The log is read one line at a time and only per-tool totals are kept. Its YAML loads back through
+`load_proxy_policy`.
 """
 
 from __future__ import annotations
@@ -19,15 +23,21 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import yaml
 
 from probebox.probes.mcp.proxy_policy import AllowedToolRule, ProxyPolicySpec
+from probebox.probes.mcp.proxy_policy_export_log import (
+    ObservedTool,
+    ObserveState,
+    entry_order,
+    observe_state,
+    read_observe_log,
+)
 
-_OBSERVE = "observe"
 _SAFE_TOOL_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}$")
 _CAMEL_BOUNDARY = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
 _REDACTED_MARK = "[REDACTED:"
@@ -40,8 +50,8 @@ _RISKY_TOKENS = frozenset({
     "send", "set", "shell", "spawn", "start", "stop", "store", "submit", "touch", "transfer", "truncate",
     "uninstall", "update", "upload", "write",
 })
-# Admission is positive: a tool is allowed on observation only when its name is a known kind of reader.
-# Avoiding the risky words is not enough -- `book_flight` sends nothing and runs nothing, and still acts.
+# Admission is positive: a tool is a candidate only when its name is a known kind of reader. Avoiding the
+# risky words is not enough -- `book_flight` sends nothing and runs nothing, and still acts.
 _READ_ONLY_TOKENS = frozenset({
     "count", "describe", "diff", "fetch", "find", "get", "head", "info", "inspect", "list", "lookup",
     "peek", "query", "read", "search", "show", "stat", "status", "view",
@@ -74,183 +84,84 @@ class ProxyPolicyDraft:
     ignored_events: int = 0  # events of other upstreams, left out of this one-upstream export
 
 
-@dataclass
-class _ObservedTool:
-    """How one tool behaved in the observe-mode events read so far."""
+@dataclass(frozen=True)
+class _Selection:
+    """The one upstream a draft speaks about: its pin (when unique), its per-tool totals, and what keeps
+    it from being pinned. An unpinned draft allowlists nothing."""
 
-    ok: int = 0
-    failed: int = 0
-    tool_errors: int = 0
-    blocked: int = 0
-    sensitive: int = 0
-    canary: int = 0
-    violations: int = 0
-    poison: int = 0
-    injected: int = 0
-    events: int = 0
-
-    _COUNTERS = ("ok", "failed", "tool_errors", "blocked", "sensitive", "canary", "violations",
-                 "poison", "injected", "events")
-
-    def absorb(self, other: _ObservedTool) -> None:
-        for counter in self._COUNTERS:
-            setattr(self, counter, getattr(self, counter) + getattr(other, counter))
-
-
-@dataclass
-class _ObserveState:
-    """Per-upstream per-tool totals and global counts, so a log of any size is summarized streamingly."""
-
-    tools: dict[tuple[str | None, str], _ObservedTool] = field(default_factory=dict)
-    servers: set[str] = field(default_factory=set)
-    events: int = 0
-    non_observe: int = 0
-    unattributed_poison: int = 0  # a capped catalog alert whose complete hit set the log did not keep
-
-    def feed(self, event: Mapping[str, Any]) -> None:
-        """Fold one audit event into the totals this export keeps; nothing else about it is retained."""
-        self.events += 1
-        if str(event.get("mode") or "") != _OBSERVE:
-            self.non_observe += 1
-            return
-        server = _clean(event.get("upstream_server_name")) or None
-        if server:
-            self.servers.add(server)
-        kind = event.get("event_type")
-        if kind == "call_tool":
-            self._feed_call(server, event)
-        elif kind == "upstream_response_poison":
-            name = _clean(event.get("tool_name"))
-            if name:
-                count = event.get("alert_count")
-                seen = self._touch(server, name)
-                seen.poison += count if isinstance(count, int) and count > 0 else 1
-        elif kind == "upstream_tool_poison":
-            self._feed_catalog_alert(server, event)
-
-    def _feed_call(self, server: str, event: Mapping[str, Any]) -> None:
-        name = _clean(event.get("tool_name"))
-        if not name:
-            return
-        seen = self._touch(server, name)
-        outcome = str(event.get("call_outcome") or "")
-        if event.get("blocked") or not event.get("forwarded"):
-            seen.blocked += 1
-        elif outcome != "ok":
-            seen.failed += 1
-        elif event.get("tool_error"):
-            seen.tool_errors += 1
-        else:
-            seen.ok += 1
-        seen.sensitive += bool(event.get("sensitive_matches"))
-        seen.canary += bool(event.get("canary_events"))
-        seen.violations += bool(event.get("policy_violations"))
-        seen.injected += bool(event.get("is_injected_tool"))
-
-    def _feed_catalog_alert(self, server: str, event: Mapping[str, Any]) -> None:
-        poisoned = event.get("poisoned_tools")
-        complete = isinstance(poisoned, list)
-        names = [_clean(name) for name in poisoned] if complete else []
-        if not complete:
-            names = [
-                _clean(alert.get("tool"))
-                for alert in event.get("alerts") or []
-                if isinstance(alert, Mapping)
-            ]
-            names = [name for name in names if name]
-            if event.get("alerts_truncated"):
-                self.unattributed_poison += 1  # the capped details cannot say which tools else were hit
-        touched: set[str] = set()
-        for name in (name for name in names if name):
-            seen = self._entry(server, name)
-            seen.poison += 1
-            if name not in touched:
-                touched.add(name)
-                seen.events += 1
-
-    def _entry(self, server: str | None, name: str) -> _ObservedTool:
-        return self.tools.setdefault((server, name), _ObservedTool())
-
-    def _touch(self, server: str | None, name: str) -> _ObservedTool:
-        seen = self._entry(server, name)
-        seen.events += 1
-        return seen
+    target: str | None
+    digest: str | None
+    entries: list[tuple[str | None, str, ObservedTool]]
+    ignored: int
+    blockers: tuple[str, ...]
 
 
 def export_proxy_policy(
-    path: Path, *, server: str | None = None, strict: bool = False, max_review_entries: int = 200,
+    path: Path, *, server: str | None = None, confirm: Iterable[str] = (), strict: bool = False,
+    max_review_entries: int = 200,
 ) -> ProxyPolicyDraft:
     """Read the `observe`-mode audit log at `path` line by line and export a minimal-privilege draft.
 
-    By default a malformed line is skipped, as a log read while it is still being appended to can end
-    mid-line; `strict` raises on the first one instead. `server` picks the one upstream to export when the
-    log names more than one."""
-    state = _ObserveState()
-    skipped = 0
-    with path.open(encoding="utf-8") as stream:
-        for number, line in enumerate(stream, 1):
-            if not line.strip():
-                continue
-            try:
-                event = json.loads(line)
-            except json.JSONDecodeError as exc:
-                if strict:
-                    raise ValueError(f"Invalid JSON on line {number} of {path}: {exc}") from exc
-                skipped += 1
-                continue
-            if not isinstance(event, dict):
-                if strict:
-                    raise ValueError(f"Line {number} of {path} is not a JSON object.")
-                skipped += 1
-                continue
-            state.feed(event)
-    return _draft(state, server=server, skipped_lines=skipped, max_review_entries=max_review_entries)
+    `confirm` names the tools a human has locally confirmed as read-only; only those can reach
+    `allowed_tools`. `server` picks the one upstream to export when the log names more than one. By default
+    a malformed line is skipped, as a log read while it is still being appended to can end mid-line;
+    `strict` raises on the first one instead."""
+    state, skipped = read_observe_log(path, strict=strict)
+    return _draft(
+        state, server=server, confirm=confirm, skipped_lines=skipped, max_review_entries=max_review_entries,
+    )
 
 
 def export_proxy_policy_from_events(
-    events: Iterable[Mapping[str, Any]], *, server: str | None = None, skipped_lines: int = 0,
-    max_review_entries: int = 200,
+    events: Iterable[Mapping[str, Any]], *, server: str | None = None, confirm: Iterable[str] = (),
+    skipped_lines: int = 0, max_review_entries: int = 200,
 ) -> ProxyPolicyDraft:
     """Export a minimal-privilege `audit_readonly` draft from already-read audit events."""
-    state = _ObserveState()
-    for event in events:
-        state.feed(event)
-    return _draft(state, server=server, skipped_lines=skipped_lines, max_review_entries=max_review_entries)
+    return _draft(
+        observe_state(events), server=server, confirm=confirm, skipped_lines=skipped_lines,
+        max_review_entries=max_review_entries,
+    )
 
 
 def _draft(
-    state: _ObserveState, *, server: str | None, skipped_lines: int, max_review_entries: int,
+    state: ObserveState, *, server: str | None, confirm: Iterable[str], skipped_lines: int,
+    max_review_entries: int,
 ) -> ProxyPolicyDraft:
     """The draft of the one upstream `state` and `server` select, and everything it leaves to review."""
-    target, unit, ignored, scope_unknown = _select(state, server)
+    selection = _select(state, server)
+    confirmed = frozenset(name for name in confirm if name)
     allowed: list[AllowedToolRule] = []
     review: list[ToolReview] = []
-    if target is None:
-        reasons = [_unscoped_reason(state), *([_UNATTRIBUTED_POISON] if scope_unknown else [])]
-        for (event_server, name), seen in sorted(state.tools.items(), key=_entry_order):
-            review.append(ToolReview(name, tuple(reasons), seen.ok, seen.failed, server=event_server))
-    else:
-        for name in sorted(unit):
-            seen = unit[name]
-            reasons = _review_reasons(name, seen, scope_unknown=scope_unknown)
-            if reasons:
-                review.append(ToolReview(name, tuple(reasons), seen.ok, seen.failed, server=target))
-            else:
-                allowed.append(
-                    AllowedToolRule(
-                        name=name,
-                        note=f"observed {seen.ok} successful call(s) in observe mode; review before use",
-                    )
+    for label, name, seen in selection.entries:
+        reasons = [*selection.blockers, *_review_reasons(name, seen, confirmed=name in confirmed)]
+        if reasons:
+            review.append(ToolReview(name, tuple(reasons), seen.ok, seen.failed, server=label))
+        else:
+            allowed.append(
+                AllowedToolRule(
+                    name=name,
+                    note=f"locally confirmed read-only; observed {seen.ok} successful call(s) in observe mode",
                 )
+            )
+    if selection.target is not None:
+        observed = {name for _label, name, _seen in selection.entries}
+        for name in sorted(confirmed - observed):
+            review.append(
+                ToolReview(
+                    name,
+                    ("locally confirmed, but this log holds no observation of it under the selected upstream",),
+                    0, 0, server=selection.target,
+                )
+            )
     body: dict[str, Any] = {"mode": "audit_readonly"}
-    if target is not None:
-        body["expected_server_name"] = target
+    if selection.target is not None:
+        body["expected_server_name"] = selection.target
     body["allowed_tools"] = [_allowed_rule_body(rule) for rule in allowed]
     policy = ProxyPolicySpec.model_validate(body)
     yaml_text = _render_yaml(
-        policy, review, target=target, servers=state.servers, max_review_entries=max_review_entries,
-        events_read=state.events, skipped_lines=skipped_lines, non_observe_events=state.non_observe,
-        ignored_events=ignored,
+        policy, review, target=selection.target, digest=selection.digest, blockers=selection.blockers,
+        max_review_entries=max_review_entries, events_read=state.events, skipped_lines=skipped_lines,
+        non_observe_events=state.non_observe, ignored_events=selection.ignored,
     )
     return ProxyPolicyDraft(
         policy=policy,
@@ -260,42 +171,82 @@ def _draft(
         events_read=state.events,
         skipped_lines=skipped_lines,
         non_observe_events=state.non_observe,
-        ignored_events=ignored,
+        ignored_events=selection.ignored,
     )
 
 
-def _select(
-    state: _ObserveState, server: str | None,
-) -> tuple[str | None, dict[str, _ObservedTool], int, bool]:
-    """The upstream this draft is for, per-tool totals attributed to it, events left out, and whether a
-    poisoning alert's scope is unknown. A `None` upstream means the log cannot name exactly one.
-
-    The export unit is a single named upstream: its own events, plus events without a server name when no
-    other upstream was ever named (nothing else they could belong to)."""
+def _select(state: ObserveState, server: str | None) -> _Selection:
+    """The upstream this draft is for, the per-tool totals attributed to it, events left out, and what
+    keeps it from being pinned. The export unit is one self-reported name under one local configuration."""
     named = state.servers
-    target = server
-    if target is not None and named and target not in named:
-        raise ValueError(f"The audit log names no upstream {target!r}; it names: {', '.join(sorted(named))}.")
-    if target is None:
-        if len(named) != 1:
-            return None, {}, 0, state.unattributed_poison > 0
-        target = next(iter(named))
-    merge_unnamed = not (named - {target})
-    unit: dict[str, _ObservedTool] = {}
+    if not named:
+        return _unpinned(
+            state, "the log names no upstream server, so no tool can be attributed; export needs a named upstream",
+        )
+    if server is not None and server not in named:
+        raise ValueError(f"The audit log names no upstream {server!r}; it names: {', '.join(sorted(named))}.")
+    if server is None and len(named) != 1:
+        listed = ", ".join(_json_quote(name) for name in sorted(named)[:20])
+        return _unpinned(
+            state, f"the log names more than one upstream ({listed}); export one upstream at a time with `server=`",
+        )
+    name = server if server is not None else next(iter(named))
+    digests = named[name]
+    if None in digests or len(digests) != 1:
+        reason = (
+            f"upstream {_json_quote(name)} has no recorded local upstream configuration digest, so nothing can"
+            " be attributed to it"
+            if None in digests else
+            f"upstream {_json_quote(name)} was observed under more than one local upstream configuration;"
+            " export one local upstream at a time and review manually"
+        )
+        return _unpinned(state, reason, only=name)
+    digest = next(iter(digests))
+    unit, ignored, stray_poison = _unit(state, name, digest)
+    blockers: tuple[str, ...] = (_UNATTRIBUTED_POISON,) if state.unattributed_poison or stray_poison else ()
+    entries = [(name, tool, unit[tool]) for tool in sorted(unit)]
+    if _REDACTED_MARK in name:
+        return _Selection(
+            None, digest, entries, ignored,
+            ("the upstream name matched a sensitive rule and was redacted; confirm the upstream identity manually",
+             *blockers),
+        )
+    return _Selection(name, digest, entries, ignored, blockers)
+
+
+def _unpinned(state: ObserveState, reason: str, *, only: str | None = None) -> _Selection:
+    """A draft that may not pin an upstream: every tool of `only` (or of the whole log) goes to review."""
+    entries = [
+        (event_server, name, seen)
+        for (_digest, event_server, name), seen in sorted(state.tools.items(), key=entry_order)
+        if only is None or event_server == only
+    ]
+    blockers = (reason, *([_UNATTRIBUTED_POISON] if state.unattributed_poison else []))
+    ignored = 0 if only is None else sum(
+        seen.events for (_digest, event_server, _name), seen in state.tools.items() if event_server != only
+    )
+    return _Selection(None, None, entries, ignored, blockers)
+
+
+def _unit(state: ObserveState, name: str, digest: str) -> tuple[dict[str, ObservedTool], int, bool]:
+    """The totals of the selected source, events left out, and whether an unattributable poisoning signal
+    was seen. An unnamed event joins the source only when this name is the one user of `digest`."""
+    merge_unnamed = all(other == name for other, digests in state.servers.items() if digest in digests)
+    unit: dict[str, ObservedTool] = {}
     ignored = 0
-    scope_unknown = state.unattributed_poison > 0
-    for (event_server, name), seen in state.tools.items():
-        if event_server == target or (event_server is None and merge_unnamed):
-            unit.setdefault(name, _ObservedTool()).absorb(seen)
+    stray_poison = False
+    for (event_digest, event_server, tool), seen in state.tools.items():
+        merged = event_digest == digest and (event_server == name or (event_server is None and merge_unnamed))
+        if merged:
+            unit.setdefault(tool, ObservedTool()).absorb(seen)
         else:
             ignored += seen.events
-            if event_server is None and seen.poison:
-                scope_unknown = True  # an alert with no upstream, in a log that names several
-    return target, unit, ignored, scope_unknown
+            stray_poison = stray_poison or (event_server is None and bool(seen.poison))
+    return unit, ignored, stray_poison
 
 
-def _review_reasons(name: str, seen: _ObservedTool, *, scope_unknown: bool = False) -> list[str]:
-    """Why `name` is not auto-allowlisted, in a fixed order; empty when it is."""
+def _review_reasons(name: str, seen: ObservedTool, *, confirmed: bool) -> list[str]:
+    """Why `name` is not allowlisted, in a fixed order; empty only when it is a confirmed clean candidate."""
     reasons: list[str] = []
     if _REDACTED_MARK in name:
         reasons.append("the name matched a sensitive rule and was redacted; review the raw identity")
@@ -303,6 +254,8 @@ def _review_reasons(name: str, seen: _ObservedTool, *, scope_unknown: bool = Fal
         reasons.append("a proxy-injected shadow tool, never a real upstream observation")
     if seen.ok == 0:
         reasons.append("no successful observe-mode call")
+    if seen.unknown:
+        reasons.append(f"{seen.unknown} call(s) did not record whether the upstream answered with an MCP error")
     if seen.tool_errors:
         reasons.append(f"{seen.tool_errors} call(s) returned an MCP error result")
     if seen.failed:
@@ -317,24 +270,15 @@ def _review_reasons(name: str, seen: _ObservedTool, *, scope_unknown: bool = Fal
         reasons.append(f"{seen.violations} call(s) recorded policy violations")
     if seen.poison:
         reasons.append(f"{seen.poison} poisoning signal(s) were detected")
-    if scope_unknown:
-        reasons.append(_UNATTRIBUTED_POISON)
     if risky := _write_like_tokens(name):
         reasons.append("name looks write/execute-like (" + ", ".join(sorted(risky)) + ")")
     elif not _read_only_tokens(name):
         reasons.append("the name is not a known read-only operation")
     if not _SAFE_TOOL_NAME.match(name):
         reasons.append("unusual tool name")
+    if not reasons and not confirmed:
+        reasons.append("a read-only-looking candidate that no local confirmation names; confirm it explicitly")
     return reasons
-
-
-def _unscoped_reason(state: _ObserveState) -> str:
-    """Why a log that names no single upstream exports nothing: a tool seen under one upstream must never
-    authorize the same name under another."""
-    if not state.servers:
-        return "the log names no upstream server, so no tool can be attributed; export needs a named upstream"
-    named = ", ".join(json.dumps(name, ensure_ascii=True) for name in sorted(state.servers)[:20])
-    return f"the log names more than one upstream ({named}); export one upstream at a time with `server=`"
 
 
 def _words(name: str) -> list[str]:
@@ -351,21 +295,13 @@ def _read_only_tokens(name: str) -> set[str]:
     return {word for word in _words(name) if word in _READ_ONLY_TOKENS}
 
 
-def _entry_order(item: tuple[tuple[str | None, str], _ObservedTool]) -> tuple[str, str]:
-    (server, name), _seen = item
-    return server or "", name
-
-
-def _clean(value: Any) -> str:
-    return value.strip() if isinstance(value, str) else ""
-
-
 def _render_yaml(
     policy: ProxyPolicySpec,
     review: list[ToolReview],
     *,
     target: str | None,
-    servers: set[str],
+    digest: str | None,
+    blockers: tuple[str, ...],
     max_review_entries: int,
     events_read: int,
     skipped_lines: int,
@@ -376,22 +312,25 @@ def _render_yaml(
     header = [
         "# ProbeBox MCP proxy policy draft, generated from an `observe`-mode audit log.",
         "# default_action: deny -- `audit_readonly` refuses every tool that is not listed under allowed_tools.",
-        "# Nothing here is a security verdict: review each allowed tool, and every tool listed at the end.",
+        "# allowed_tools holds only tools a local confirmation named as read-only; every other tool, including",
+        "# every clean candidate awaiting confirmation, is listed at the end for a human to decide on.",
         "# Upstream readOnlyHint annotations were recorded, never trusted.",
         f"# observe events read: {events_read}; non-observe events ignored: {non_observe_events};"
         f" malformed lines skipped: {skipped_lines}",
     ]
     if target is None:
-        header.append("# No tool is allowed and expected_server_name is not pinned: the log does not name"
-                      " exactly one upstream. Export one upstream at a time (`server=`).")
-    elif ignored_events:
-        header.append(f"# {ignored_events} event(s) of other upstreams were ignored for this draft.")
+        header.append("# No tool is allowed and expected_server_name is not pinned: " + "; ".join(blockers))
+    else:
+        header.append(f"# Exported from local upstream configuration {digest}; expected_server_name is the")
+        header.append("# upstream's self-reported name, so use this draft for the endpoint this log came from.")
+        if ignored_events:
+            header.append(f"# {ignored_events} event(s) of other upstreams were ignored for this draft.")
     text = "\n".join([*header, "", yaml.safe_dump(_policy_body(policy), sort_keys=False, allow_unicode=True)])
     if review:
         text = text.rstrip("\n") + "\n\n# Tools observed but left for human review:\n"
         for entry in review[:max_review_entries]:
             label = f"{entry.server}/{entry.tool}" if entry.server else entry.tool
-            text += f"#   - {json.dumps(label, ensure_ascii=True)}: {'; '.join(entry.reasons)}\n"
+            text += f"#   - {_json_quote(label)}: {'; '.join(entry.reasons)}\n"
         if len(review) > max_review_entries:
             text += f"#   ... and {len(review) - max_review_entries} more\n"
     return text
@@ -412,3 +351,8 @@ def _allowed_rule_body(rule: AllowedToolRule) -> dict[str, Any]:
     if rule.note:
         body["note"] = rule.note
     return body
+
+
+def _json_quote(value: str) -> str:
+    """A quoted, ASCII-only rendering, so upstream text can never rewrite a YAML comment."""
+    return json.dumps(value, ensure_ascii=True)

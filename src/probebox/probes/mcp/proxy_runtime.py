@@ -199,7 +199,13 @@ class MCPProxyRuntime(_ListToolsMixin, _CallToolsMixin):
         return faults
 
     def _audit_event(self, event_type: str, req: Request, **fields: Any) -> dict[str, Any]:
-        """An audit event carrying the attribution every proxy event shares."""
+        """An audit event carrying the attribution every proxy event shares.
+
+        The upstream name is upstream-controlled text: it is redacted on the way to every event -- calls,
+        catalog answers and alerts alike -- so a name that matches a sensitive rule never reaches disk,
+        while the deterministic marker still keeps one audit identity across them."""
+        if isinstance(fields.get("upstream_server_name"), str):
+            fields["upstream_server_name"] = self._redact(fields["upstream_server_name"])
         return {
             "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
             "event_type": event_type,
