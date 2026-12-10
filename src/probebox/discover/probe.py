@@ -136,11 +136,11 @@ class _Transport(httpx2.AsyncBaseTransport):
 
     It also notes the status of every answer. The client library turns an error status into an
     error of its own that no longer says which status it was; this is where it is still known.
-    Given approved paths, it refuses every other path; the client library refuses another origin.
+    Given approved paths, it refuses every other one; the client library refuses another origin.
     """
 
     def __init__(self, limit: int = MAX_RESPONSE_BYTES, budget: _Budget | None = None,
-                 paths: tuple[str, ...] | None = None):
+                 paths: tuple[bytes, ...] | None = None):
         self._inner = httpx2.AsyncHTTPTransport(trust_env=False, retries=0)
         self._limit, self._budget = limit, budget if budget is not None else _Budget()
         self._paths, self.statuses, self.refused = paths, [], ""
@@ -151,7 +151,7 @@ class _Transport(httpx2.AsyncBaseTransport):
         return max(self.statuses, default=0)
 
     async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
-        if self._paths is not None and (request.url.path or "/") not in self._paths:
+        if self._paths is not None and request.url.copy_with(query=None).raw_path not in self._paths:
             self.refused = "endpoint-refused"
             raise Refused(self.refused)
         response = await self._inner.handle_async_request(request)
@@ -491,7 +491,7 @@ class _Attempt:
     budget every attempt of that server shares."""
 
     def __init__(self, url: str, headers: dict[str, str], deadline: float, transport: str,
-                 budget: _Budget, approved_paths: tuple[str, ...] | None = None):
+                 budget: _Budget, approved_paths: tuple[bytes, ...] | None = None):
         self._url, self._deadline, self._transport_name = url, deadline, transport
         self._headers = headers
         self._budget, self.wire = budget, _Transport(budget=budget, paths=approved_paths)
@@ -508,8 +508,8 @@ class _Attempt:
             catalog.update(tools=[], prompts=[], resources=[], errors=[])
         if self._transport_name == "http":
             async with (self._client(self._headers) as client,
-                        streamable_http_client(self._url, http_client=client,  # No session DELETE:
-                                               terminate_on_close=False) as (read, write)):
+                        streamable_http_client(self._url, http_client=client,  # No DELETE for a catalog:
+                                               terminate_on_close=catalog is None) as (read, write)):
                 return await _tools(read, write, self._deadline, self._budget)
 
         def factory(headers: dict[str, str] | None = None, timeout: httpx2.Timeout | None = None,
@@ -559,16 +559,16 @@ def _classify(error: BaseException, status: int = 0) -> str:
 
 
 async def probe_remote(transports: tuple[str, ...], url: str, headers: dict[str, str],
-                       *, approved_paths: tuple[str, ...] | None = None) -> dict[str, Any]:
+                       *, approved_paths: tuple[bytes, ...] | None = None) -> dict[str, Any]:
     """Ask one running server for its tools. The result holds no text the server sent.
 
     ``transports`` is what to try on ``url``, in order: ``("http",)``, ``("sse",)`` or both. All
     attempts share one absolute deadline. When each fails, a path refusal is reported first; else
     the first failure is kept unless a later one says more: "protocol-error" never replaces it.
 
-    ``approved_paths`` binds every request to those paths, so a server that names another path for
-    its messages is refused before anything is posted there; left out, the approval is the server
-    as a whole, as discovery's token names it.
+    ``approved_paths`` binds every request to those paths, each the raw percent-encoded path the
+    request line will carry (query left out), so a server that names another path for its messages
+    is refused before anything is posted there; left out, the approval is the server as a whole.
     """
     deadline = time.monotonic() + TOTAL_TIMEOUT
     failure: str | None = None
