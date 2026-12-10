@@ -306,8 +306,8 @@ def test_the_official_audit_skill_is_clean_and_uses_only_shipped_commands():
     report = scan_skill(skill)
     assert report["findings"] == [] and report["coverage"]["incomplete"] is False
     assert "probebox discover --no-home" in text and "probebox scan-skill" in text
-    # Nothing that is not shipped yet: `scan-mcp` arrives later than this Skill.
-    assert "scan-mcp" not in text
+    # The catalog scan ships with v1.6.0, and the Skill says how to use it without contacting anything.
+    assert "probebox scan-mcp --manifest" in text
 
 
 # --------------------------------------------------------------------------- review fixes

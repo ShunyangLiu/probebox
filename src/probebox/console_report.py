@@ -177,6 +177,48 @@ def render_discover_table(report: dict[str, Any]) -> None:
         console.print("No findings.")
 
 
+def render_mcp_table(report: dict[str, Any], label: str = "") -> None:
+    """An `scan-mcp` report: what the catalog holds, and the findings made against it."""
+    console = _console()
+    source = report.get("source") or {}
+    catalog = report.get("catalog") or {}
+    console.print(f"MCP catalog scan: {cell(label) or cell(source.get('label')) or 'catalog'} "
+                  f"({cell(source.get('kind'))})")
+    console.print(f"tools {catalog.get('tools', 0)}, prompts {catalog.get('prompts', 0)}, "
+                  f"resources {catalog.get('resources', 0)}; incomplete: "
+                  f"{'yes' if incomplete_of(report) else 'no'}")
+    findings = [item for item in report.get("findings") or [] if isinstance(item, dict)]
+    if not findings:
+        console.print("No findings.")
+        return
+    console.print(_table(["Severity", "Rule", "Where", "Finding"], [
+        [_severity(item.get("severity")), cell(item.get("rule_id")), cell(_where(item)),
+         cell(item.get("summary") or item.get("title"))] for item in _sorted(findings)]))
+
+
+def mcp_markdown(report: dict[str, Any], label: str = "") -> str:
+    """An `scan-mcp` report as a short Markdown document."""
+    source = report.get("source") or {}
+    catalog = report.get("catalog") or {}
+    out = [f"# MCP catalog scan: {_md(label or source.get('label') or 'catalog')}", "",
+           f"- **Source**: {_md(source.get('kind'))}",
+           f"- **Server**: {_md(source.get('server'))}" if source.get("server") else "- **Server**: not named",
+           f"- **Tools**: {catalog.get('tools', 0)}",
+           f"- **Prompts**: {catalog.get('prompts', 0)}",
+           f"- **Resources**: {catalog.get('resources', 0)}",
+           f"- **Incomplete**: {'yes' if incomplete_of(report) else 'no'}"]
+    for limit in (report.get("coverage") or {}).get("limits") or ():
+        out.append(f"- **Limit**: {_md(limit)}")
+    findings = [item for item in report.get("findings") or [] if isinstance(item, dict)]
+    if not findings:
+        out += ["", "No findings."]
+        return "\n".join(out) + "\n"
+    out += ["", "## Findings", "", "| Severity | Rule | Where | Finding |", "|---|---|---|---|"]
+    out += [f"| {_md(item.get('severity'))} | {_md(item.get('rule_id'))} | {_md(_where(item))} | "
+            f"{_md(item.get('summary') or item.get('title'))} |" for item in _sorted(findings)]
+    return "\n".join(out) + "\n"
+
+
 def skill_markdown(report: dict[str, Any], label: str = "") -> str:
     """A Skill audit, or a directory of Skills, as a short Markdown document."""
     if report.get("report_type") == "skill_batch_audit":

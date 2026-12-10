@@ -4,7 +4,9 @@ Only a server the operator approves is contacted, and the approval names the exa
 transport, origin and path as they resolve at the time, and the variables whose values travel
 with the request. Only HTTP is used; a stdio server is never started, because starting one runs
 whatever its command is. The server is asked to list its tools and nothing else; no tool is
-called. Descriptions are not recorded, being untrusted text that would otherwise travel inside
+called. A caller scanning catalog text (``capture_catalog``) also has it list its prompts and
+resources, and even then no prompt is fetched and no resource is read. Descriptions are not
+recorded, being untrusted text that would otherwise travel inside
 the report; names and the shape of schemas are. A caller may still compare them in memory
 (see ``capture_descriptions``); the probe's own result says only how long each one is.
 
@@ -48,11 +50,18 @@ MAX_PAGES = 10
 MAX_PROPERTY_NAMES = 40
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 MAX_DESCRIPTION_CHARS = 8192
+MAX_PROMPTS = 200
+MAX_RESOURCES = 200
 CAPABILITIES = ("file_read", "file_write", "network", "command")
 # Set by ``capture_descriptions`` for a caller that compares what tools say about each other while the
 # probe runs. The result the probe returns never holds a description: only its length is kept there.
 _description_sink: contextvars.ContextVar[dict[str, str] | None] = contextvars.ContextVar(
     "tool_descriptions", default=None)
+# Set by ``capture_catalog`` for a caller that scans the catalog text of one server. This is the only
+# place a description, a schema, a prompt or a resource outlives a probe, and nothing kept here is
+# ever listed by the probe itself.
+_catalog_sink: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar(
+    "mcp_catalog", default=None)
 REDIRECTS = frozenset({301, 302, 303, 307, 308})
 # The loggers of the client library and of everything it uses. Their records carry endpoints,
 # response headers, bodies and exception messages, and are dropped for as long as a probe runs.
@@ -336,6 +345,90 @@ def capture_descriptions() -> Iterator[dict[str, str]]:
         _description_sink.reset(context)
 
 
+@contextlib.contextmanager
+def capture_catalog() -> Iterator[dict[str, Any]]:
+    """Where a probe keeps the text of one server's catalog for a caller that scans it in memory.
+
+    Every tool's description and input schema, and the prompts and resources the server lists; each
+    bounded as everything else a probe takes is. Only the catalog's own listings are sent -- a prompt
+    is never fetched and a resource is never read. The probe's result still holds no text: this is
+    the one place any of it outlives the probe, and the ``with`` block is where it ends.
+    """
+    sink: dict[str, Any] = {"tools": [], "prompts": [], "resources": [], "errors": []}
+    token = _catalog_sink.set(sink)
+    try:
+        yield sink
+    finally:
+        _catalog_sink.reset(token)
+
+
+def _catalog_tool(tool: types.Tool) -> dict[str, Any]:
+    """One tool as a caller scanning catalog text sees it, bounded like the rest of the catalog."""
+    schema = _field(tool, "input_schema", "inputSchema")
+    annotations = tool.annotations
+    return {
+        "name": str(tool.name),
+        "description": (tool.description or "")[:MAX_DESCRIPTION_CHARS],
+        "input_schema": schema if isinstance(schema, dict) else None,
+        "annotations": {
+            "read_only_hint": _field(annotations, "read_only_hint", "readOnlyHint"),
+            "destructive_hint": _field(annotations, "destructive_hint", "destructiveHint"),
+        } if annotations is not None else None,
+    }
+
+
+def _catalog_prompt(prompt: types.Prompt) -> dict[str, Any]:
+    """One prompt as listed, bounded: its description and those of its declared arguments."""
+    return {
+        "name": str(prompt.name),
+        "description": (prompt.description or "")[:MAX_DESCRIPTION_CHARS],
+        "arguments": [{
+            "name": str(argument.name),
+            "description": (argument.description or "")[:MAX_DESCRIPTION_CHARS],
+        } for argument in prompt.arguments or ()],
+    }
+
+
+def _catalog_resource(resource: types.Resource) -> dict[str, Any]:
+    """One resource as listed: what the server says about it, and nothing it holds."""
+    return {
+        "uri": str(resource.uri),
+        "name": resource.name or "",
+        "description": (resource.description or "")[:MAX_DESCRIPTION_CHARS],
+    }
+
+
+async def _list_catalog(session: Any, initialized: Any, catalog: dict[str, Any], budget: _Budget) -> None:
+    """Add the prompts and resources a server offers to the catalog a caller scans. Only these two
+    listings are sent, each within the same page and count limits as the tools, and a listing that
+    fails leaves a fixed word behind instead of ending the probe: what was listed is still scanned."""
+    capabilities = _field(initialized, "capabilities")
+    for kind, listing, convert, limit in (("prompts", session.list_prompts, _catalog_prompt, MAX_PROMPTS),
+                                          ("resources", session.list_resources, _catalog_resource, MAX_RESOURCES)):
+        if _field(capabilities, kind) is None:
+            continue
+        cursor, pages, cut = None, 0, False
+        try:
+            while True:
+                page = await listing(params=types.PaginatedRequestParams(cursor=cursor) if cursor else None)
+                for item in _field(page, kind) or ():
+                    if len(catalog[kind]) < limit:
+                        catalog[kind].append(convert(item))
+                    else:
+                        cut = True  # At the count limit: no page after this one is asked for.
+                pages += 1
+                cursor = _field(page, "next_cursor", "nextCursor")
+                if cut or not cursor:
+                    break
+                if pages >= MAX_PAGES:
+                    cut = True
+                    break
+        except Exception as error:  # Reported by class; the server's answer is never echoed.
+            catalog["errors"].append(f"{kind}-{_classify(error)}")
+        if cut:
+            budget.exhausted = True
+
+
 async def _tools(read: Any, write: Any, deadline: float, budget: _Budget) -> dict[str, Any]:
     """List the tools of one connected session. Only this request and ``initialize`` are sent."""
     wait = max(0.1, deadline - time.monotonic()) + CLIENT_TIMEOUT_SLACK
@@ -353,6 +446,8 @@ async def _tools(read: Any, write: Any, deadline: float, budget: _Budget) -> dic
                 tools.append(_describe_tool(tool))
                 if (sink := _description_sink.get()) is not None and isinstance(tool.description, str):
                     sink[sanitize.variable_name(tool.name)] = tool.description[:MAX_DESCRIPTION_CHARS]
+                if (catalog := _catalog_sink.get()) is not None and len(catalog["tools"]) < MAX_TOOLS:
+                    catalog["tools"].append(_catalog_tool(tool))
                 for capability in tool_capabilities(tool.name):
                     basis.setdefault(capability, f"tool-name: {sanitize.variable_name(tool.name)}")
             pages += 1
@@ -362,6 +457,8 @@ async def _tools(read: Any, write: Any, deadline: float, budget: _Budget) -> dic
             if pages >= MAX_PAGES:
                 truncated = budget.exhausted = True
                 break
+        if (catalog := _catalog_sink.get()) is not None:
+            await _list_catalog(session, initialized, catalog, budget)
         information = _field(initialized, "server_info", "serverInfo")
         name = _field(information, "name")
         version = _field(information, "version")
@@ -401,6 +498,10 @@ class _Attempt:
                                   follow_redirects=False, trust_env=False, max_redirects=0)
 
     async def run(self) -> dict[str, Any]:
+        if (catalog := _catalog_sink.get()) is not None:
+            # Each attempt starts its own catalog: a fallback transport lists everything again, and two
+            # listings of one server in one catalog would read as a collision.
+            catalog.update(tools=[], prompts=[], resources=[], errors=[])
         if self._transport_name == "http":
             async with (self._client(self._headers) as client,
                         streamable_http_client(self._url, http_client=client) as (read, write)):
