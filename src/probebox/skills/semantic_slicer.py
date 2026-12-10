@@ -16,6 +16,8 @@ from urllib.parse import quote
 from xml.sax.saxutils import escape as xml_escape
 
 from probebox.skills.fences import fences
+from probebox.skills.text_types import CODE_TYPES as _CODE
+from probebox.skills.text_types import PROSE_TYPES as _PROSE
 
 MAX_SLICES = 24
 SLICE_BYTES = 4096
@@ -24,13 +26,10 @@ PROSE_BYTES = 1024
 _JOINING = (PROSE_BYTES, 2 * PROSE_BYTES, SLICE_BYTES)
 MANIFEST = "SKILL.md"
 TAG = "untrusted_slice"
-_PROSE = {".md", ".txt"}
-_CODE = {".py", ".sh", ".bash", ".yaml", ".yml", ".json"}
 # Common Skill script types not sliced for semantic review: record them in not_sent so coverage
 # stays fail-closed rather than reporting safe over unexamined scripts.
 _UNEXAMINED_SCRIPTS = frozenset({
-    ".js", ".mjs", ".cjs", ".jsx", ".ts", ".mts", ".cts", ".tsx",
-    ".ps1", ".psm1", ".psd1", ".bat", ".cmd",
+    ".cjs", ".jsx", ".mts", ".cts", ".tsx", ".psm1", ".psd1",
     ".zsh", ".ksh", ".fish", ".csh", ".dash",
     ".rb", ".pl", ".pm", ".php", ".lua", ".pyw", ".awk",
     ".go", ".rs", ".java", ".kt", ".swift",

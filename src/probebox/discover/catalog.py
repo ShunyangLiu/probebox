@@ -172,10 +172,15 @@ SKILL_ROOTS: tuple[Source, ...] = (
 RULE_FILES: tuple[Source, ...] = (
     Source("claude-code", "rules", USER, (".claude", "CLAUDE.md")),
     Source("claude-code", "rules", USER, (".claude", "rules"), pattern=".md"),
+    # Subagent definitions and slash commands are instructions the client loads like rule files.
+    Source("claude-code", "rules", USER, (".claude", "agents"), pattern=".md"),
+    Source("claude-code", "rules", USER, (".claude", "commands"), pattern=".md"),
     Source("claude-code", "rules", PROJECT, ("CLAUDE.md",)),
     Source("claude-code", "rules", PROJECT, ("CLAUDE.local.md",)),
     Source("claude-code", "rules", PROJECT, (".claude", "CLAUDE.md")),
     Source("claude-code", "rules", PROJECT, (".claude", "rules"), pattern=".md"),
+    Source("claude-code", "rules", PROJECT, (".claude", "agents"), pattern=".md"),
+    Source("claude-code", "rules", PROJECT, (".claude", "commands"), pattern=".md"),
     Source("codex-cli", "rules", USER, (".codex", "AGENTS.md")),
     Source("codex-cli", "rules", PROJECT, ("AGENTS.md",)),
     Source("cursor", "rules", USER, (".cursor", "rules"), pattern=".mdc"),

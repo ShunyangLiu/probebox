@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple, get_args
 
 from probebox._safefs import SafeFsError, child_path, read_bounded
 from probebox.contracts import Finding, FindingLocation, SeverityLevel, make_finding_id
-from probebox.discover import configs, sanitize, servers
+from probebox.discover import configs, hook_scripts, sanitize, servers
 from probebox.discover.catalog import HOOK_FILES, PROJECT, SYSTEM, Source
 from probebox.discover.sanitize import _FLAG
 from probebox.discover.sanitize_values import _REFERENCE, _SECRET_OPTION, INLINE_CREDENTIAL
@@ -57,6 +57,7 @@ _RULES: dict[str, tuple[str, str, str, list[str], str]] = {
         "medium", ["ASI03"], ""),
 }
 RULES: dict[str, tuple[str, str, str]] = {rule: said[:3] for rule, said in _RULES.items()}
+RULES[hook_scripts.RULE] = hook_scripts.RULE_INFO
 
 # Events whose payload carries what the agent is told, reads, writes or calls; a session's start or end does not.
 _EVENTS = frozenset({
@@ -273,7 +274,7 @@ def _handlers(hooks: Any) -> list[tuple[str, str, Any, dict[str, Any]]]:
 
 
 def _handler(state: _State, where: _Where, event: str, pointer: str, matcher: Any, entry: dict[str, Any],
-             enabled: bool, home: str | None) -> tuple[list[dict[str, Any]], list[Finding]]:
+             enabled: bool, home: str | None) -> tuple[list[dict[str, Any]], list[Finding], set[str]]:
     """One hook handler as the report shows it (a view per way it states its command), with a finding per rule."""
     kind = "http" if str(entry.get("type") or "").lower() == "http" else "command"
     event_name = sanitize.variable_name(event)
@@ -303,7 +304,8 @@ def _handler(state: _State, where: _Where, event: str, pointer: str, matcher: An
         findings.append(_finding(where, rule, f"Hook '{event_name}' in '{where.source}' {_RULES[rule][4]}.", pointer,
                                  max((level for level, _ in found), key=_LEVELS.index), [f"event={event_name}", *evidence],
                                  event=event_name, hook=hook_id))
-    return views, findings
+    words = {word for variant in variants for part in variant.words for word in part}
+    return views, findings, words
 
 
 def _settings_findings(where: _Where, document: dict[str, Any]) -> list[Finding]:
@@ -335,10 +337,12 @@ def _file(state: _State, source: Source, root: Root, label: str, data: bytes, ho
     if isinstance(notify, list) and notify and all(isinstance(item, str) for item in notify):
         # The program Codex runs with a JSON payload whenever it wants the user's attention.
         handlers.append(("notify", "notify", None, {"type": "command", "exec": notify[0], "args": notify[1:]}))
+    scripts: set[str] = set()
     for event, pointer, matcher, entry in handlers:
-        found, raised = _handler(state, where, event, pointer, matcher, entry, enabled, home)
+        found, raised, words = _handler(state, where, event, pointer, matcher, entry, enabled, home)
         views.extend(found)
         findings.extend(raised)
+        scripts |= words if enabled else set()  # A disabled hook never runs its script.
     # What a project makes run for whoever opens it: a hook that is on and states a command or a request.
     running = [view for view in views if view["enabled"] and (view["launch"] or _addressed(view["url"]))]
     if source.scope == PROJECT and running:
@@ -348,6 +352,9 @@ def _file(state: _State, source: Source, root: Root, label: str, data: bytes, ho
             f"'{where.source}' belongs to the project and defines {len(running)} hook(s) that run for whoever "
             f"opens it: {', '.join(shown)}" + (f" (+{omitted} more)" if omitted else "") + ".",
             "hooks", "medium", [f"client={where.client}", f"hooks={len(running)}", f"events={','.join(shown)}"]))
+    # A project hook that names one of the project's own scripts: what the script says is read too.
+    findings.extend(hook_scripts.scan(state, root, client=where.client, scope=where.scope, source=where.source,
+                                      words=scripts))
     state.hooks.extend(views)
     state.add_findings(item.model_dump(exclude_none=True) for item in findings)
     return len(views)

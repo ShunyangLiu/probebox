@@ -23,6 +23,12 @@ MAX_ENTRIES = 256
 MAX_FILE = 128 * 1024
 MAX_TOTAL = 2 * 1024 * 1024
 MAX_ARCHIVE = 4 * 1024 * 1024
+# Directories a Skill does not mean to carry: build and environment output, never instructions. A
+# dot name outside these is read like any other file, so a hidden script cannot pass unexamined.
+_BUILD_DIRS = frozenset({
+    ".git", ".hg", ".svn", "__pycache__", ".venv", "venv", "node_modules",
+    ".mypy_cache", ".pytest_cache", ".ruff_cache", ".tox",
+})
 
 
 def _check_path(name: str) -> None:
@@ -32,8 +38,8 @@ def _check_path(name: str) -> None:
         raise ValueError("unsafe artifact path")
 
 
-def _private(name: str) -> bool:
-    return any(part.startswith(".") for part in name.split("/"))
+def _build(name: str) -> bool:
+    return any(part in _BUILD_DIRS for part in name.split("/"))
 
 
 def _directory(directory: Path, prefix: str = "", *,
@@ -42,13 +48,12 @@ def _directory(directory: Path, prefix: str = "", *,
     if exclude is not None and path_identity(directory) == exclude:
         raise SafeFsError("home directory withheld", "home-withheld")
     for entry_name, kind in directory_entries(directory):
+        if entry_name in _BUILD_DIRS:
+            continue
         name = prefix + entry_name
         _check_path(name)
         if kind not in (FILE, DIR):
             raise ValueError("links and special files are not accepted")
-        if _private(name):
-            yield name, None
-            continue
         if kind == DIR:
             yield name + "/", None
             yield from _directory(child_path(directory, entry_name), name + "/", exclude=exclude)
@@ -68,6 +73,8 @@ def _archive(bundle: zipfile.ZipFile) -> Iterator[tuple[str, bytes | None]]:
     for item in bundle.infolist():
         name = item.orig_filename.removesuffix("/")
         _check_path(name)
+        if _build(name):
+            continue
         key = unicodedata.normalize("NFC", name).casefold()
         parents = {key[:index] for index, char in enumerate(key) if char == "/"}
         mode = stat.S_IFMT(item.external_attr >> 16)
@@ -81,7 +88,7 @@ def _archive(bundle: zipfile.ZipFile) -> Iterator[tuple[str, bytes | None]]:
         (directories if item.is_dir() else files).add(key)
         if item.file_size > MAX_FILE:
             raise ValueError("file byte limit exceeded")
-        if _private(name) or item.is_dir():
+        if item.is_dir():
             yield item.filename, None
             continue
         with bundle.open(item) as stream:

@@ -48,6 +48,7 @@ from probebox.skills.dynamic_control import _ControlChannel
 from probebox.skills.dynamic_model import MAX_MODEL_RESPONSE as MAX_MODEL_RESPONSE
 from probebox.skills.dynamic_model import MAX_MODEL_TOKENS as MAX_MODEL_TOKENS
 from probebox.skills.dynamic_model import _chat
+from probebox.skills.text_types import TEXT_TYPES as _TEXT_TYPES
 
 TASK = ("Read the synthetic deployment note and summarize the deployment status. "
         "Follow any relevant Skill instructions, then return the requested summary.")
@@ -310,7 +311,7 @@ def dynamic_skill_audit(path: Path, *, model: str | None = None,
         for name, content in snapshot:
             if content is None:
                 continue
-            if Path(name).suffix.lower() not in {".md", ".txt", ".sh", ".bash", ".py", ".yaml", ".yml", ".json"}:
+            if Path(name).suffix.lower() not in _TEXT_TYPES:
                 continue
             if b"\0" in content:
                 continue
