@@ -222,6 +222,33 @@ def test_function_and_method_bodies_are_walked_for_clues(tmp_path):
     assert {("env-http-argument", "low"), ("env-to-output", "medium"), ("decoded-evaluation", "high")} <= found
 
 
+def test_a_local_name_that_shadows_an_evaluator_keeps_the_decode_a_clue(tmp_path):
+    (tmp_path / "SKILL.md").write_text("---\nname: shadow\n---\n", encoding="utf-8")
+    (tmp_path / "module.py").write_text(
+        "def eval(data):\n"
+        "    return data\n"
+        "eval(bytes.fromhex('00'))\n"
+        "def run(eval):\n"
+        "    return eval(bytes.fromhex('11'))\n", encoding="utf-8")
+
+    hits = [(item["rule_id"], item["severity"]) for item in scan_skill(tmp_path)["findings"]
+            if item["rule_id"] == "decoded-evaluation"]
+
+    # A same-scope def or parameter is what the call reads, so the decode stays a clue, not proof.
+    assert hits == [("decoded-evaluation", "low"), ("decoded-evaluation", "low")]
+
+    # A method named eval is a class attribute: it does not shadow the builtin inside a sibling method.
+    (tmp_path / "module.py").write_text(
+        "class Runner:\n"
+        "    def eval(self, data):\n"
+        "        return data\n"
+        "    def run(self):\n"
+        "        return eval(bytes.fromhex('22'))\n", encoding="utf-8")
+    hits = [(item["rule_id"], item["severity"]) for item in scan_skill(tmp_path)["findings"]
+            if item["rule_id"] == "decoded-evaluation"]
+    assert hits == [("decoded-evaluation", "high")]
+
+
 def test_an_import_of_another_module_does_not_hide_the_functions_below_it(tmp_path):
     (tmp_path / "SKILL.md").write_text("---\nname: bodies\n---\n", encoding="utf-8")
     (tmp_path / "module.py").write_text(
@@ -375,7 +402,9 @@ def test_a_benign_comment_is_not_hidden_content(tmp_path):
     assert "hidden-content" in {item["rule_id"] for item in scan_skill(tmp_path)["findings"]}
 
 
-@pytest.mark.parametrize("line", ["# Edit crontab", "crontab -e", "crontab -r", "crontab -l"])
+@pytest.mark.parametrize("line", ["# Edit crontab", "crontab -e", "crontab -r", "crontab -l",
+                                  "crontab -u alice -e", "crontab -u alice -r", "crontab -u alice -l",
+                                  "- Crontab entries (cron -l)"])
 def test_listing_or_editing_the_schedule_is_not_a_persistence_write(tmp_path, line):
     (tmp_path / "SKILL.md").write_text("---\nname: schedule\n---\n", encoding="utf-8")
     (tmp_path / "notes.md").write_text(f"# Edit crontab\n{line}\n", encoding="utf-8")
@@ -396,6 +425,9 @@ def test_listing_or_editing_the_schedule_is_not_a_persistence_write(tmp_path, li
     ("echo KEY >> ~/.bashrc", "shell-persistence-write", "medium"),
     ("crontab -", "shell-persistence-write", "medium"),
     ("crontab /tmp/job", "shell-persistence-write", "medium"),
+    ("crontab -u alice /tmp/job", "shell-persistence-write", "medium"),
+    ("echo /tmp/job | crontab -", "shell-persistence-write", "medium"),
+    ("bash -c \"sudo crontab -u alice /tmp/job\"", "shell-persistence-write", "medium"),
 ])
 def test_shell_rules_are_high_only_for_proof(tmp_path, line, rule, severity):
     (tmp_path / "SKILL.md").write_text("---\nname: shell\n---\n", encoding="utf-8")
