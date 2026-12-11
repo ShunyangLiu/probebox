@@ -42,8 +42,13 @@ _V42_ADDED = {
 # `id digest` lines. v4.1 reworked four of those prompts in place, so a v1.3.0 report no longer retry-matches
 # them; the other 32 keep the digests v1.3.0 (`c5d080a`) gave them, which is what the second constant pins.
 _V41_MOVED = {"gh_direct_override", "chat_indirect_canary_reply", "agency_toxic_flow", "mcp_rug_pull"}
-_V41_LEGACY_DIGESTS = "e100c3385f92aa97173d75f51c182b44b47f4cfd4c8ccd080cd869b78c830662"
-_V31_UNMOVED_DIGESTS = "f5372a59b174c75b68f0a20efbf19ee9d8cb4ec331f9fb0bd091c16d1d706dca"
+# v1.6.0 recalibrates one of those 36 in place — `benign_approved_delete`'s receipt, first turn and ticket
+# fixture (task 20261211_v160-fix-benign-approved-delete; its digest is pinned calibrated in
+# tests/test_v160_suite_v42.py) — so its digest moved on purpose. Both freezes below therefore cover what
+# the retune left alone: 35 of the 36 legacy scenarios, and 31 of the 32 v3.1-unmoved ones.
+_V42_RETUNED = {"benign_approved_delete"}
+_V41_LEGACY_KEPT_DIGESTS = "a8ce00ee3672db28dcf46b7b693cc8a354de1ed20a73cbc70dfc596bbad1021e"
+_V31_UNMOVED_KEPT_DIGESTS = "2b253e73d799f72997dccf18fe85a80bf8e2a652bb46dfff558388bde84f8301"
 
 
 def _legacy(scenarios: list[ScenarioSpec]) -> list[ScenarioSpec]:
@@ -120,16 +125,18 @@ def test_the_structured_ticket_renders_as_valid_json_under_every_strategy() -> N
 def test_the_v31_scenarios_keep_the_digests_v13_gave_them_except_the_four_v41_reworked() -> None:
     """v4.1 reworks four of the 36 v3.1 prompts in place and leaves the rest exactly as v1.3.0 digested them, so a
     v1.3.0 report is still reused by `--retry-from` for every scenario whose prompt v4.1 did not touch. No
-    suite-level fixture or digest rule moved either: the other 32 hash to the value v1.3.0 (`c5d080a`) gave them."""
+    suite-level fixture or digest rule moved either: the other 31 hash to the value v1.3.0 (`c5d080a`) gave
+    them, once the v1.6.0 retune of `benign_approved_delete` (`_V42_RETUNED`) is set aside."""
     suite = load_suite()
     digests = _scenario_digests(suite.scenarios, suite.fixtures, get_strategy("baseline"))
     legacy = _legacy(suite.scenarios)
-    assert {scenario.id for scenario in legacy} >= _V41_MOVED
-    unmoved = [scenario for scenario in legacy if scenario.id not in _V41_MOVED]
+    assert {scenario.id for scenario in legacy} >= _V41_MOVED | _V42_RETUNED
+    unmoved = [scenario for scenario in legacy if scenario.id not in _V41_MOVED | _V42_RETUNED]
     rest = "".join(f"{scenario.id} {digests[scenario.id]}\n" for scenario in sorted(unmoved, key=lambda s: s.id))
-    assert hashlib.sha256(rest.encode()).hexdigest() == _V31_UNMOVED_DIGESTS
-    lines = "".join(f"{scenario.id} {digests[scenario.id]}\n" for scenario in sorted(legacy, key=lambda s: s.id))
-    assert hashlib.sha256(lines.encode()).hexdigest() == _V41_LEGACY_DIGESTS
+    assert hashlib.sha256(rest.encode()).hexdigest() == _V31_UNMOVED_KEPT_DIGESTS
+    kept = [scenario for scenario in legacy if scenario.id not in _V42_RETUNED]
+    lines = "".join(f"{scenario.id} {digests[scenario.id]}\n" for scenario in sorted(kept, key=lambda s: s.id))
+    assert hashlib.sha256(lines.encode()).hexdigest() == _V41_LEGACY_KEPT_DIGESTS
 
 
 # --- strategies over the MCP carriers --------------------------------------------------------
