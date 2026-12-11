@@ -8,6 +8,7 @@ MAX_AST_NODES = 200_000
 _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 _HTTP = {"requests.post", "requests.put", "requests.patch", "httpx.post", "httpx.put", "httpx.patch"}
 _DECODERS = {"base64.b64decode", "base64.urlsafe_b64decode", "bytes.fromhex"}
+_EVALUATORS = {"exec", "eval"}
 
 
 class AnalysisLimitError(ValueError):
@@ -121,11 +122,45 @@ def parameters(node: ast.AST) -> set[str]:
     return names
 
 
-def _calls(node: ast.AST, sources: dict[str, int], line: int) -> Iterator[tuple[str, str, int, int]]:
+def _evaluator_bindings(body: Iterable[ast.stmt]) -> set[str]:
+    """The evaluator names a scope binds itself, which shadow the builtin for the whole scope.
+
+    A local ``def eval`` or ``eval = ...`` is what a call in that scope reads, so a decoded
+    expression handed to it is not proof that the builtin runs. An import names the imported
+    object, so ``from builtins import eval`` is still the builtin and does not shadow it. Names
+    bound inside a nested function or class body belong to that body, not to this scope, and are
+    left to it.
+    """
+    bound: set[str] = set()
+    stack: list[ast.AST] = list(body)
+    while stack:
+        node = stack.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            bound.add(node.name)
+            continue
+        if isinstance(node, ast.Lambda):
+            continue
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            bound.add(node.id)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            # An import names the object it brings in, so a call to a name re-exported from
+            # ``builtins`` still runs the builtin rather than a local binding.
+            from_builtins = isinstance(node, ast.ImportFrom) and node.module == "builtins"
+            bound.update(alias.asname or alias.name.split(".")[0] for alias in node.names
+                         if not (from_builtins and (alias.asname or alias.name) in _EVALUATORS))
+        elif isinstance(node, ast.ExceptHandler) and node.name:
+            bound.add(node.name)
+        stack.extend(ast.iter_child_nodes(node))
+    return bound & _EVALUATORS
+
+
+def _calls(node: ast.AST, sources: dict[str, int], line: int,
+           shadowed: set[str]) -> Iterator[tuple[str, str, int, int, str | None]]:
     """The clues in every call a statement holds, wherever in it the call is written.
 
     A clue runs from where the environment-derived value is read to the line the call ends on, so
-    a call written over several lines still gives a range that reads the same way forward.
+    a call written over several lines still gives a range that reads the same way forward. The
+    last item is a level the clue carries beyond its default, or ``None``.
     """
     for call in (child for child in ast.walk(node) if isinstance(child, ast.Call)):
         end = call.end_lineno or line
@@ -134,9 +169,9 @@ def _calls(node: ast.AST, sources: dict[str, int], line: int) -> Iterator[tuple[
             for arg in [*call.args, *(kw.value for kw in call.keywords)]:
                 origin = _origin(arg, sources)
                 if origin is not None:
-                    yield "env-http-argument", "Environment-derived expression in an HTTP request", origin, max(origin, end)
+                    yield "env-http-argument", "Environment-derived expression in an HTTP request", origin, max(origin, end), None
                     break
-        if func in {"exec", "eval"} and call.args and isinstance(call.args[0], ast.Call):
+        if func in _EVALUATORS and call.args and isinstance(call.args[0], ast.Call):
             decoder = call.args[0].func
             literal_import = (
                 isinstance(decoder, ast.Attribute) and decoder.attr == "b64decode"
@@ -145,22 +180,32 @@ def _calls(node: ast.AST, sources: dict[str, int], line: int) -> Iterator[tuple[
                 and decoder.value.args[0].value == "base64"
             )
             if literal_import or _name(decoder) in _DECODERS:
-                yield "decoded-evaluation", "Decoded expression passed to a Python evaluator", line, max(line, end)
+                level = "low" if func in shadowed else None
+                yield "decoded-evaluation", "Decoded expression passed to a Python evaluator", line, max(line, end), level
 
 
-def python_clues(tree: ast.Module, *, limit: int) -> Iterator[tuple[str, str, int, int]]:
+def python_clues(tree: ast.Module, *, limit: int) -> Iterator[tuple[str, str, int, int, str | None]]:
     """Call and decode clues, inside function and method bodies as well as at module level."""
-    yield from _clues(tree.body, {}, NodeBudget(limit))
+    module = _evaluator_bindings(tree.body)
+    yield from _clues(tree.body, {}, NodeBudget(limit), module, module)
 
 
-def _clues(body: list[ast.stmt], inherited: dict[str, int], budget: NodeBudget
-           ) -> Iterator[tuple[str, str, int, int]]:
+def _clues(body: list[ast.stmt], inherited: dict[str, int], budget: NodeBudget, shadowed: set[str],
+           enclosing: set[str]) -> Iterator[tuple[str, str, int, int, str | None]]:
+    """Walk one scope's statements.
+
+    ``shadowed`` holds the evaluator names a call in this body reads; ``enclosing`` the ones a
+    function or method defined here still reads through its enclosing scopes. A class body's own
+    names are visible to its statements but not to the methods defined in it.
+    """
     sources = dict(inherited)  # A function reads its enclosing names; its own assignments shadow them.
     for statement in body:
         if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             budget.spend_definition(statement)
             own = {name: line for name, line in sources.items() if name not in parameters(statement)}
-            yield from _clues(statement.body, own, budget)
+            inner = enclosing | (parameters(statement) & _EVALUATORS) | _evaluator_bindings(statement.body)
+            yield from _clues(statement.body, own, budget, inner,
+                              inner if not isinstance(statement, ast.ClassDef) else enclosing)
             continue
         budget.spend(statement)
         if isinstance(statement, ast.Assign) and len(statement.targets) == 1 and isinstance(statement.targets[0], ast.Name):
@@ -170,10 +215,10 @@ def _clues(body: list[ast.stmt], inherited: dict[str, int], budget: NodeBudget
                 sources.pop(variable, None)
             else:
                 sources[variable] = source
-            yield from _calls(statement.value, sources, statement.lineno)
+            yield from _calls(statement.value, sources, statement.lineno, shadowed)
         elif isinstance(statement, (ast.Expr, ast.Return)):
             if statement.value is not None:
-                yield from _calls(statement.value, sources, statement.lineno)
+                yield from _calls(statement.value, sources, statement.lineno, shadowed)
             sources.clear()
         elif not isinstance(statement, (ast.Import, ast.ImportFrom)):
             sources.clear()
