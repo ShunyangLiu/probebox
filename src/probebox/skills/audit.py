@@ -7,10 +7,12 @@ from collections.abc import Iterator
 from enum import StrEnum
 from importlib.resources import files
 from pathlib import Path
+from typing import Any
 
 import yaml
 
 from probebox.contracts import REPORT_SCHEMA_VERSION, Finding, FindingLocation
+from probebox.discover.sanitize_values import shown_path
 from probebox.skills.fences import MAX_AST_NODES as MAX_AST_NODES
 from probebox.skills.fences import AnalysisLimitError as AnalysisLimitError
 from probebox.skills.fences import NodeBudget, fences, parameters, python_clues
@@ -266,10 +268,37 @@ def _scan_text(name: str, suffix: str, text: str, rules: dict,
     _over_limit(findings, name, partial, exceed, budget_limits)
 
 
+def shown_paths(report: dict[str, Any]) -> dict[str, Any]:
+    """A Skill report with every file path it shows as a report may show it.
+
+    The audit reads a Skill's files by the names they have. This is the view a report writes: a
+    credential-shaped component of a path becomes the stable placeholder discovery gives it, in
+    the findings, in what coverage records about each file and in the semantic review's slices.
+    Any other component is kept as written.
+    """
+    for item in report.get("findings") or []:
+        location = item.get("location") or {}
+        if location.get("path"):
+            location["path"] = shown_path(location["path"])
+    coverage = report.get("coverage") or {}
+    for key in ("partial", "skipped", "budget_limits"):
+        if coverage.get(key):
+            coverage[key] = {shown_path(name): reason for name, reason in coverage[key].items()}
+    section = report.get("semantic") or {}
+    for piece in section.get("slices") or []:
+        if piece.get("path"):
+            piece["path"] = shown_path(piece["path"])
+    semantic_coverage = section.get("coverage") or {}
+    if semantic_coverage.get("not_sent"):
+        semantic_coverage["not_sent"] = {shown_path(name): reason
+                                         for name, reason in semantic_coverage["not_sent"].items()}
+    return report
+
+
 def scan_skill(path: Path, *, asset_capabilities: frozenset[AssetCapability] = frozenset()) -> dict:
     if not all(isinstance(item, AssetCapability) for item in asset_capabilities):
         raise ValueError("invalid asset capability")
-    return _scan(read_artifact(path), load_rules(), asset_capabilities)[0]
+    return shown_paths(_scan(read_artifact(path), load_rules(), asset_capabilities)[0])
 
 
 def scan_entries(

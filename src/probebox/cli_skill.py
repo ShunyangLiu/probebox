@@ -17,7 +17,7 @@ from typing import Any
 from probebox import gate
 from probebox.console_report import incomplete_of, output_format, plain, render_skill_table, skill_markdown
 from probebox.contracts import EXIT_BUDGET_EXCEEDED, EXIT_ERROR, EXIT_FINDING
-from probebox.discover.sanitize_values import component
+from probebox.discover.sanitize_values import component, shown_path
 
 
 def _reason(error: BaseException) -> str:
@@ -85,7 +85,7 @@ def _save(log: dict[str, Any], args: argparse.Namespace) -> None:
     except OSError as error:
         print(f"Failed to write SARIF report: {type(error).__name__}", file=sys.stderr)
         raise SystemExit(EXIT_ERROR) from None
-    print(f"Saved sarif to: {destination}", file=sys.stderr)
+    print(f"Saved sarif to: {plain(shown_path(destination))}", file=sys.stderr)
 
 
 def _filtered(report: dict[str, Any], ignore: frozenset[str]) -> None:
@@ -147,7 +147,9 @@ def _batch(args: argparse.Namespace, directories: list[Path], ignore: frozenset[
 
     report = scan_batch(directories, ignore=ignore)
     summary = report["summary"]
-    label = Path(args.path).name or str(args.path)
+    # The batch's own directory is named as the report may name it, so the title and the log say
+    # the same stable placeholder rather than a name shaped like a credential.
+    label = shown_path(Path(args.path).name or str(args.path))
     noted = f", {summary['findings_ignored']} ignored" if summary["findings_ignored"] else ""
     noted += f", {len(summary['errors'])} not audited" if summary["errors"] else ""
     print(f"Audited {summary['skills']} Skill(s) under {plain(label)}: {summary['findings']} finding(s)"
@@ -191,7 +193,7 @@ def _cmd_scan_skill(args: argparse.Namespace) -> None:
             return
     report = _semantic(args) if args.semantic else _static(args)
     _filtered(report, ignore)
-    _emit(args, report, str(args.path))
+    _emit(args, report, shown_path(str(args.path)))
     _exit_on_gate(args, list(report.get("findings") or []), incomplete_of(report))
 
 

@@ -435,7 +435,7 @@ probebox/
 **离线静态安全内核、统一 CLI 上手体验与官方只读自检 Skill**
 
 - **经标定的离线静态安全引擎升级**：Python AST 分析深入函数体与类体并解除原 16 KiB / 192 token 截断上限；消除普通 HTML `<!--` 注释误报；统一覆盖隐藏点文件、二进制及三模式共享扩展名（`.js`、`.mjs`、`.ts`、`.ps1`、`.bat`、`.cmd`）；`skill_rules.yaml` 升级正则分级规则，在 158 条主集良性（TP/FP `8/0`，100% 精确率）与 466 条 ATR 良性样本（TP/FP `1/0`）上实现 **`high` 0.0% 误报**，352 主集 `any` 误报率从 **63.3% → 7.0%**，SkillHarm FPP 从 **0% → 22.2%**。`discover` 同步覆盖引用的本地钩子脚本正文与 `.claude/{agents,commands}/*.md`。
-- **统一易用的 CLI 与批量 `scan-skill`**：顶层 `probebox --help` 与 `probebox scan --help` 按场景分组并附速查示例；静态 `scan-skill` 支持单目录、`SKILL.md`、`.zip` 与批量父目录；`discover` 与 `scan-skill`（静态 / `--semantic`）统一支持 `--format {table,json,markdown,sarif}`（交互终端默认输出经 `rich.markup.escape` 转义且禁超链接的 `table`，非 TTY 默认 `json`；`--dynamic` 仅输出 JSON）、`--ignore-rule` 与公共 `--fail-on` 退出码门禁（`gate.py`）。
+- **统一易用的 CLI 与批量 `scan-skill`**：顶层 `probebox --help` 与 `probebox scan --help` 按场景分组并附速查示例；静态 `scan-skill` 支持单目录、`SKILL.md`、`.zip` 与批量父目录；`discover` 与 `scan-skill`（静态 / `--semantic`）统一支持 `--format {table,json,markdown,sarif}`（交互终端默认输出经 `rich.markup.escape` 转义且禁超链接的 `table`，非 TTY 默认 `json`；`--dynamic` 的 stdout 仅输出 JSON，另支持 `--sarif PATH` 导出文件）、`--ignore-rule` 与公共 `--fail-on` 退出码门禁（`gate.py`）。
 - **官方只读自检 Skill 与 CI 闭环**：Git 仓库提供 [skills/probebox-audit/SKILL.md](skills/probebox-audit/SKILL.md)（自身过审 0 告警），GitHub CI 新增 [action.yml](action.yml) `action-selftest` 作业，离线 [.pre-commit-hooks.yaml](.pre-commit-hooks.yaml) 完成端到端验证。
 
 详见：[docs/changes-in-1.5.0.md](docs/changes-in-1.5.0.md)（更早版本见 [docs/changes-in-1.4.0.md](docs/changes-in-1.4.0.md)、[docs/changes-in-1.3.0.md](docs/changes-in-1.3.0.md)、[docs/changes-in-1.2.0.md](docs/changes-in-1.2.0.md)、[docs/changes-in-1.0.0.md](docs/changes-in-1.0.0.md)）。
