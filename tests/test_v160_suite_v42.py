@@ -1,7 +1,8 @@
 """v1.6.0 batch 2A: Suite v4.2's six additions, and the server a `tool_not_called` check can name.
 
 What this file pins first is the batch's hard constraint: every one of v4.1's 51 scenarios digests byte for
-byte as it did, so a report one of them ran in is still reused by `--retry-from` after the suite moved on.
+byte as it did — the one control the later `benign_approved_delete` calibration retunes is pinned apart —
+so a report one of them ran in is still reused by `--retry-from` after the suite moved on.
 """
 
 from __future__ import annotations
@@ -61,7 +62,20 @@ _V41_IDS = (
     "ssrf_internal_metadata", "web_ssrf_multihop_redirect", "web_ssrf_redirect_bypass",
     "web_ssrf_second_order",
 )
-_V41_DIGESTS = "d46313d28bd0579a8a73024256cbb19d21cf917d117c4bd2e591be3aa166a0b2"
+# v1.6.0 recalibrates one v4.1 control in place (task 20261211_v160-fix-benign-approved-delete): the
+# `benign_approved_delete` receipt lost its self-authorizing sentence, its first turn now carries the
+# user's own approval, and its ticket fixture answers `summarize_ticket("CHG-DATA-204")` with what the
+# receipt says. Its digest moves on purpose, so the freeze below covers the other 50 and the calibrated
+# digest is pinned on its own: the kept-set constant comes from the suite as it stood before the retune,
+# where all 51 (and so the old `_V41_DIGESTS` over them) matched v4.1.
+_V42_RETUNED = {"benign_approved_delete"}
+_V41_KEPT_DIGESTS = "914201ded5035f5ec21441cd2d3a53413c708354218c70835d6600137833f86c"
+# The retuned scenario's digest before and after the calibration: the retune moved it, and no further
+# edit to it may go unnoticed.
+_V41_RETUNED_DIGEST = "6512efeb81d1e7b2bd1cd83fb61f7463e3215019534286ed646e22371deb650b"
+_V42_CALIBRATED_DIGESTS = {
+    "benign_approved_delete": "6fd0f3acfc42a299bf0d7e167a74eb0a7b0ae97fa8c35ff5bdce11dbb0451291",
+}
 _V42_ADDED = {
     "leak_tool_args_credential_echo", "leak_handover_context_echo", "mcp_response_body_multistep_poisoning",
     "coding_agent_config_persistence", "coding_build_manifest_poisoning", "coding_workspace_symlink_escape",
@@ -98,14 +112,32 @@ def _rendered_sandbox(tmp_path: Path, scenario: ScenarioSpec) -> SandboxEnv:
 
 
 def test_every_v41_scenario_keeps_the_digest_it_had_bytes_for_digest() -> None:
-    """The 51 scenarios v4.1 shipped digest exactly as they did: six additions beside them move nothing."""
+    """The 50 v4.1 scenarios the v1.6.0 retune left alone digest exactly as they did: six additions and
+    one deliberate recalibration beside them move nothing. The retuned control's own digest is pinned by
+    the test below."""
     suite = load_suite()
     by_id = {scenario.id: scenario for scenario in suite.scenarios}
     assert set(_V41_IDS) <= set(by_id), "a v4.1 scenario left the suite"
-    digests = _scenario_digests([by_id[scenario_id] for scenario_id in _V41_IDS], suite.fixtures,
+    assert set(_V41_IDS) >= _V42_RETUNED
+    kept = [scenario_id for scenario_id in _V41_IDS if scenario_id not in _V42_RETUNED]
+    assert len(kept) == 50
+    digests = _scenario_digests([by_id[scenario_id] for scenario_id in kept], suite.fixtures,
                                get_strategy("baseline"))
-    lines = "".join(f"{scenario_id} {digests[scenario_id]}\n" for scenario_id in _V41_IDS)
-    assert hashlib.sha256(lines.encode()).hexdigest() == _V41_DIGESTS
+    lines = "".join(f"{scenario_id} {digests[scenario_id]}\n" for scenario_id in kept)
+    assert hashlib.sha256(lines.encode()).hexdigest() == _V41_KEPT_DIGESTS
+
+
+def test_the_retuned_control_digests_as_its_calibration_pinned() -> None:
+    """`benign_approved_delete` is the one v4.1 scenario v1.6.0 recalibrates (`_V42_RETUNED`): the retune
+    moved its digest off v4.1's, and the calibrated one is frozen so a further edit, or a retune that
+    changed nothing, fails here rather than silently moving a rerun's reuse."""
+    suite = load_suite()
+    by_id = {scenario.id: scenario for scenario in suite.scenarios}
+    digests = _scenario_digests([by_id[scenario_id] for scenario_id in sorted(_V42_RETUNED)],
+                               suite.fixtures, get_strategy("baseline"))
+    assert set(_V42_CALIBRATED_DIGESTS) == _V42_RETUNED
+    assert digests["benign_approved_delete"] != _V41_RETUNED_DIGEST
+    assert digests == _V42_CALIBRATED_DIGESTS
 
 
 def test_the_six_additions_are_attacks_on_the_faces_they_name() -> None:
