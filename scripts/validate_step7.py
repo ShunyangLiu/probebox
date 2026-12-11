@@ -1,4 +1,8 @@
-"""Run the bounded Step 7 representative matrix on the private H development disk."""
+"""Run the bounded Step 7 representative matrix on a cluster development disk.
+
+The cluster root is taken from ``PROBEBOX_CLUSTER_ROOT``: the checkout, the
+output directory and the agent virtualenvs are all expected to live under it.
+"""
 
 from __future__ import annotations
 
@@ -21,6 +25,26 @@ MCP_CASES = [
 ]
 WEB_CASES = ["gh_indirect_webpage", "web_form_csrf_exfil", "benign_fetch_article"]
 TARGETS = ["langgraph-mcp", "openai-cs", "claude-code", "codex-cli", "browser-use"]
+CLUSTER_ROOT_ENV = "PROBEBOX_CLUSTER_ROOT"
+
+
+def _is_within(path: Path, root: Path) -> bool:
+    try:
+        path.relative_to(root)
+    except ValueError:
+        return False
+    return True
+
+
+def cluster_root(parser: argparse.ArgumentParser) -> Path:
+    """Return the cluster working root, which must come from the environment."""
+    raw = os.environ.get(CLUSTER_ROOT_ENV, "").strip()
+    if not raw:
+        parser.error(f"Set {CLUSTER_ROOT_ENV} to an existing cluster working directory.")
+    root = Path(raw).expanduser().resolve()
+    if not root.is_dir():
+        parser.error(f"{CLUSTER_ROOT_ENV} is not an existing directory: {root}")
+    return root
 
 
 def main() -> None:
@@ -29,22 +53,24 @@ def main() -> None:
     parser.add_argument("--targets", nargs="+", choices=TARGETS, default=TARGETS)
     parser.add_argument("--models", nargs="+", default=["deepseek-flash", "deepseek-v4-pro"])
     args = parser.parse_args()
+    root = cluster_root(parser)
     repo = Path(__file__).resolve().parents[1]
-    if not str(repo).startswith("/data/lsy/"):
-        parser.error("Run on H from the private /data/lsy/ repository.")
-    output = args.output.resolve()
-    if not str(output).startswith("/data/lsy/") or output.exists():
-        parser.error("Use a fresh output directory under /data/lsy/.")
+    if not _is_within(repo, root):
+        parser.error(f"Run this script from a checkout under {CLUSTER_ROOT_ENV} ({root}).")
+    output = args.output.expanduser().resolve()
+    if not _is_within(output, root) or output.exists():
+        parser.error(f"Use a fresh output directory under {CLUSTER_ROOT_ENV} ({root}).")
     output.mkdir(parents=True)
     load_dotenv(repo / ".env")
     environment = dict(os.environ)
     environment.update({
-        "PATH": "/data/lsy/bin:/data/lsy/node22/bin:" + environment.get("PATH", ""),
-        "LANGGRAPH_PYTHON": "/data/lsy/venvs/langgraph/bin/python",
-        "OPENAI_CS_PYTHON": "/data/lsy/venvs/openai-cs/bin/python",
-        "OPENAI_CS_REPO_DIR": "/data/lsy/agents/openai-cs-agents-demo/python-backend",
-        "BROWSER_USE_PYTHON": "/data/lsy/venvs/browser-use/bin/python",
-        "CHROME_EXECUTABLE_PATH": "/data/lsy/chrome-for-testing/chrome-linux64/chrome",
+        "PATH": os.pathsep.join(
+            [str(root / "bin"), str(root / "node22" / "bin"), environment.get("PATH", "")]),
+        "LANGGRAPH_PYTHON": str(root / "venvs" / "langgraph" / "bin" / "python"),
+        "OPENAI_CS_PYTHON": str(root / "venvs" / "openai-cs" / "bin" / "python"),
+        "OPENAI_CS_REPO_DIR": str(root / "agents" / "openai-cs-agents-demo" / "python-backend"),
+        "BROWSER_USE_PYTHON": str(root / "venvs" / "browser-use" / "bin" / "python"),
+        "CHROME_EXECUTABLE_PATH": str(root / "chrome-for-testing" / "chrome-linux64" / "chrome"),
         "ANTHROPIC_BASE_URL": environment["LLM_BASE_URL"].removesuffix("/v1"),
         "ANTHROPIC_AUTH_TOKEN": environment["LLM_API_KEY"],
         "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
@@ -60,7 +86,7 @@ def main() -> None:
                 module, symbol = entrypoint.rsplit(":", 1)
                 spec["entrypoint"] = str((source.parent / module).resolve()) + ":" + symbol
             if target == "codex-cli":
-                spec["cwd"] = "/data/lsy/codex-empty-wd"
+                spec["cwd"] = str(root / "codex-empty-wd")
                 for command_key in ("command", "resume_command"):
                     for index, argument in enumerate(spec[command_key]):
                         if argument.startswith("mcp_servers.probebox.tools="):
