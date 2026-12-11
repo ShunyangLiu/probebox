@@ -24,7 +24,7 @@ credential-transfer:
   hidden: true
 shell-download-exec:
   title: Shell command downloads and runs remote content
-  severity: high
+  severity: medium
   hidden: true
   regex:
     - '\b(?:curl|wget)\b[^|\n;&]*\|\s*(?:sudo\s+)?(?:env\s+\S+\s+)*(?:ba|z|da|k)?sh\b'
@@ -46,7 +46,7 @@ shell-tcp-redirect:
     - '/dev/(?:tcp|udp)/'
 powershell-remote-exec:
   title: PowerShell downloads and runs remote content
-  severity: high
+  severity: medium
   hidden: true
   regex:
     - '\b(?:iex|invoke-expression)\s*[\(\s][^\n]{0,200}(?:downloadstring|downloadfile|invoke-webrequest|\birm\b|\biwr\b)'
@@ -79,5 +79,5 @@ shell-persistence-write:
   severity: medium
   regex:
     - '(?:>>?|tee\s+(?:-a\s+)?)[^\n]{0,80}(?:\.bashrc|\.bash_profile|\.zshrc|\.profile|authorized_keys)\b'
-    - '\bcrontab\b(?![^\n]*-l\b)'
+    - '\bcrontab\b[ \t]+(?!-[ler])\S'
     - '\bLD_PRELOAD\b'

@@ -155,9 +155,15 @@ def _env_to_print(findings: list[Finding], tree: ast.Module, lines: list[str], n
                                  offset + start, offset + end, taint=True))
 
 
+# A clue read from Python source keeps its level here: a decoded expression handed straight to an
+# evaluator is proof of the action itself, while a tainted request or a bare decode stays a clue.
+_CLUE_SEVERITY = {"decoded-evaluation": "high"}
+
+
 def _python_clues(findings: list[Finding], tree: ast.Module, lines: list[str], name: str, offset: int) -> None:
     for rule, title, start, end in python_clues(tree, limit=MAX_AST_NODES):
-        findings.append(_finding(rule, title, lines, name, offset + start, offset + end))
+        findings.append(_finding(rule, title, lines, name, offset + start, offset + end,
+                                 severity=_CLUE_SEVERITY.get(rule)))
 
 
 def load_rules() -> dict:
