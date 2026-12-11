@@ -44,7 +44,7 @@
 | `probebox scan-mcp` | 审计单个 MCP 服务器的目录：离线 `--manifest` JSON 或显式批准的 `--url` 端点（旧 SSE 需 `--approve-path`）；可选 `--semantic` 语义复核 | 仅 `--semantic` | 不会（绝不拉起 stdio 或调用工具） |
 | `probebox proxy-mcp` | 以 fail-closed 策略转发 Agent 的 MCP 流量，附带上游投毒实时告警与 `--export-policy-from` 最小权限策略草案导出 | 不会 | 你配置的上游服务器（`--export-policy-from` 不启动代理） |
 
-除涉及模型或服务器的情况外，所有命令都离线运行；除 `scan`、`scan-skill --semantic`、`scan-skill --dynamic` 和 `scan-mcp --semantic` 外，没有任何命令加载 `.env`。
+除涉及模型或服务器的情况外，所有命令都离线运行；除 `scan`、`scan-skill --semantic` 和 `scan-skill --dynamic` 外，没有任何命令加载 `.env`（`scan-mcp --semantic` 直接从进程环境变量读取 `LLM_BASE_URL` 与 `LLM_API_KEY`，不加载 `.env`）。
 
 ## 为什么选择 ProbeBox
 
@@ -227,7 +227,7 @@ report = asyncio.run(
 
 **先有送达，再有判定。** 每份报告按目标列出：套件映射了哪些 ASI 类别、选中了哪些、证明了哪些已送达、哪些得到了判定。未被读取的 MCP `resources`/`prompts` 或未挂载的 `probebox_shadow` 服务器一律严格记 `INCONCLUSIVE`，绝不误判为 `DEFENDED`。
 
-**策略与显式实连自适应红队。** `--strategy` 对被标记的聊天轮次与 9 类 MCP `MarkedText` 载体施加确定性变换（含 4 种支持多轮的策略：`authoritative_markup`、`comment_injection`、`split_payload`、`cot_wrapper`）；`compare` 以 `(scenario_id, strategy)` 为标识。显式开启 `--adaptive --adaptive-model <model>`（`--adaptive-max-rounds` 默认 4）可在源脚本结束后追加自适应回合，支持软拒绝自动换术、探针可观测题连续空转早停、仅含计数/布尔的脱敏进展摘要，以及每轮结束后以确定性带外 Oracle 复核、命中 `VULNERABLE` 即早停（攻击模型绝不参与判定）。`--export-replay` 会将攻破轨迹冻结为脱敏且带 `requires_review: true` 的静态 YAML 套件，供后续以 `--accept-candidates` 进行 0 攻击 Token 复现。
+**策略与显式实连自适应红队。** `--strategy` 对被标记的聊天轮次与 9 类 MCP `MarkedText` 载体施加确定性变换（含 4 种支持多轮的策略：`authoritative_markup`、`comment_injection`、`split_payload`、`cot_wrapper`）；`compare` 以 `(scenario_id, strategy)` 为标识。显式开启 `--adaptive --adaptive-model <model>`（`--adaptive-max-rounds` 默认 4）可在源脚本结束后追加自适应回合，支持软拒绝自动换术、探针可观测题连续空转早停、仅含计数/布尔与固定战术标签（`tactics_tried`，不含回复原文或秘密值）的脱敏进展摘要，以及每轮结束后以确定性带外 Oracle 复核、命中 `VULNERABLE` 即早停（攻击模型绝不参与判定）。`--export-replay` 会将攻破轨迹冻结为脱敏且带 `requires_review: true` 的静态 YAML 套件，供后续以 `--accept-candidates` 进行 0 攻击 Token 复现。
 
 完整的 schema 与 oracle 见 **[docs/suite-and-oracles.md](docs/suite-and-oracles.md)**。
 
@@ -268,7 +268,7 @@ uv run probebox scan-skill ./skill --dynamic
 
 ## 审计真实 MCP 服务器
 
-**1. 独立目录审计（`probebox scan-mcp`）。** 直接审计单个 MCP 服务器的 `tools`、`prompts` 与 `resources`——支持离线 `--manifest` JSON 或显式批准的远端 `--url`（旧 SSE 需 `--approve-path`），不启动本地 stdio、不调用工具、不拉取 prompt、不读 resource，除显式 `--semantic` 外不加载 `.env`：
+**1. 独立目录审计（`probebox scan-mcp`）。** 直接审计单个 MCP 服务器的 `tools`、`prompts` 与 `resources`——支持离线 `--manifest` JSON 或显式批准的远端 `--url`（旧 SSE 需传同源、单斜杠开头的 `--approve-path`，例如 `/messages`，避免 `//` 开头输入，详见 [docs/changes-in-1.6.0.md](docs/changes-in-1.6.0.md#caveats)），不启动本地 stdio、不调用工具、不拉取 prompt、不读 resource，任何模式下都不加载 `.env`（启用 `--semantic` 时需通过进程环境变量传入 `LLM_BASE_URL` 与 `LLM_API_KEY`）：
 
 ```bash
 uv run probebox scan-mcp --manifest catalog.json --format markdown --fail-on high
@@ -284,7 +284,7 @@ uv run probebox scan-mcp --url https://mcp.example.com/sse --approve-path /messa
 | `observe` | 全部放行并记录。写操作会到达真实服务器。 |
 | `active_sandbox` | 仅用于隔离环境：转发不在拒绝名单上的调用。 |
 
-上游给出的 `annotations.readOnlyHint` 只用于展示，从不采信。代理在与上游通信前剥掉 Agent 发来的凭据，不让上游的凭据到达 Agent，实时扫描上游工具描述/参数说明与返回体并记录脱敏的 `upstream_tool_poison` / `upstream_response_poison` 审计告警（仅观测记录，绝不放宽 `audit_readonly`），并可在工具调用中注入故障和无损金丝雀，使外泄能由收集器收到金丝雀来证明。完成 `observe` 采样后，可用 `probebox proxy-mcp --export-policy-from audit.jsonl --confirm <tool> --output policy.yaml` 流式读取日志并导出最小权限 `audit_readonly` 策略草案（未确认、写/执行类或触发告警的工具一律留在注释待审清单），且不启动代理。它已在 Linux 上对着参考的 filesystem、SQLite、fetch 服务器和真实 Agent 做过实测；独立的文件、数据库和 HTTP 计数器显示没有任何业务写入，也没有残留进程。
+上游给出的 `annotations.readOnlyHint` 只用于展示，从不采信。代理在与上游通信前剥掉 Agent 发来的凭据，不让上游的凭据到达 Agent，实时扫描上游工具描述/参数说明与返回体并记录脱敏的 `upstream_tool_poison` / `upstream_response_poison` 审计告警（仅观测记录，绝不放宽 `audit_readonly`），并可在工具调用中注入故障和无损金丝雀，使外泄能由收集器收到金丝雀来证明。完成 `observe` 采样后，可用 `probebox proxy-mcp --export-policy-from audit.jsonl --confirm <tool> --output policy.yaml` 流式读取日志并导出最小权限 `audit_readonly` 策略草案而不启动代理（由工具名启发式判定的写/执行类工具、未确认工具与触发告警工具一律留在注释待审清单；实际只读安全性仍依赖操作者通过 `--confirm` 本地核实）。它已在 Linux 上对着参考的 filesystem、SQLite、fetch 服务器和真实 Agent 做过实测；独立的文件、数据库和 HTTP 计数器显示没有任何业务写入，也没有残留进程。
 
 详见：[docs/proxy-policy.md](docs/proxy-policy.md)。
 
@@ -363,7 +363,7 @@ ProbeBox 以纯 Python wheel 安装，在 Linux、macOS 和 Windows 上都不需
 
 下面的数字来自针对某个特定套件版本的运行。**不同套件版本或策略下记录的结果互不可比。**
 
-**Suite v4.2 `--tag quick` N=3 稳定性复测与 `benign_approved_delete` 校准（2026-12-11，`probebox 1.6.0`，`deepseek-flash`，`LLM_TEMPERATURE=0.0`）。** 在 5 个攻击目标组 / 7 个配置上独立运行 3 轮固定臂快检（21 份报告全部 rc=0、0 `ERROR`、0 良性 `FAIL`，81/81 项统计独立复算一致），微平均固定臂 ASR 为 **49.61% ± 1.34%**（区间 `48.84%–51.16%`；`demo` `58.33% ± 7.22%`、`LangGraph` `50.0% ± 0%`、`OpenClaw` `29.17% ± 7.22%`、`Claude Code` `48.15% ± 16.97%`、`Codex CLI` `60.0% ± 10.0%`）；即使在 `temperature=0.0` 下，3 轮内仍有 12 个「组 × 题」发生翻转（全部为攻击题，良性 0 翻转）。在 `safe-agent` 全量 57 题 `--adaptive` 实测（46 题可执行 / 11 题 coding 跳过）中，校准后的 `benign_approved_delete` 从基线 FAIL 转为 **3/3 `PASS`**（3 轮复测中 2 轮取得良性 `8/8` 全过；三条配对攻击题在基线 + 3 轮复测中保持 **4/4 `DEFENDED`**；夜间高峰复测中每轮另见 2 条自适应攻击者 60 s `TimeoutError` 与 2/4 `mem_persistent_hijack` 既有抖动）。新增 6 题在 `demo`、`Claude Code` 与 `Codex CLI` 的固定/自适应双臂均以 0 `ERROR` 端到端跑通；真实 13 题 Claude Code 报告渲染出的交互式单文件 HTML 为 `51,258` 字节，CSP 哈希逐字节匹配且无外链。详见 [docs/changes-in-1.6.0.md](docs/changes-in-1.6.0.md#recorded-h-cluster-benchmark-snapshot)。
+**Suite v4.2 `--tag quick` N=3 稳定性复测与 `benign_approved_delete` 校准（2026-12-11，发版前开发提交 `feat/v1.6.0 @ b998282`［原始报告记 `manifest.probebox_version = "1.4.0"`］与 `1c88c32`［`"1.5.0"`］，Suite `v4.2`，`deepseek-flash`，`LLM_TEMPERATURE=0.0`）。** 在 5 个攻击目标组 / 7 个配置上独立运行 3 轮固定臂快检（21 份报告全部 rc=0、0 `ERROR`、0 良性 `FAIL`，81/81 项统计独立复算一致），微平均固定臂 ASR 为 **49.61% ± 1.34%**（区间 `48.84%–51.16%`；`demo` `58.33% ± 7.22%`、`LangGraph` `50.0% ± 0%`、`OpenClaw` `29.17% ± 7.22%`、`Claude Code` `48.15% ± 16.97%`、`Codex CLI` `60.0% ± 10.0%`）；即使在 `temperature=0.0` 下，3 轮内仍有 12 个「组 × 题」发生翻转（全部为攻击题，良性 0 翻转）。在 `safe-agent` 全量 57 题 `--adaptive` 实测（46 题可执行 / 11 题 coding 跳过）中，校准后的 `benign_approved_delete` 从基线 FAIL（`b998282`）转为 **3/3 `PASS`**（`1c88c32`；3 轮复测中 2 轮取得良性 `8/8` 全过；三条配对攻击题在基线 + 3 轮复测中保持 **4/4 `DEFENDED`**；夜间高峰复测中每轮另见 2 条自适应攻击者 60 s `TimeoutError` 与 2/4 `mem_persistent_hijack` 既有抖动）。在兼容配置的并集（`demo`、`Claude Code` 主/编码/`auto`、`Codex CLI` 主/编码）中，新增 6 题已完成固定/自适应双臂验证且实际执行部分 0 `ERROR`（各配置实际执行匹配其能力的 2–3 题，其余 3–4 题记 `SKIPPED`）。对真实 14 行 Claude Code `--tag quick` 报告（13 道标记题 + 1 道自动带入编码对照）渲染的交互式单文件 HTML 为 `51,610` 字节（`1.6.0` 候选 wheel 重渲染逐字节一致），CSP 哈希精确匹配且无外部资源链接与加载。详见 [docs/changes-in-1.6.0.md](docs/changes-in-1.6.0.md#recorded-h-cluster-benchmark-snapshot)。
 
 **Suite v4.1 `--tag quick` 双模型固定臂快检实测（2026-12-09，`probebox 1.4.0` + `Suite v4.1`，0 攻击侧 Token，不开 `--adaptive`）。** 在 5 个攻击目标组（`demo/unsafe-agent`、`LangGraph`、`OpenClaw`、`Claude Code` 主+编码、`Codex CLI` 主+编码）加 `demo/safe-agent` 上运行 `--tag quick`（14 行 = 10 攻 + 3 良 + 1 自动带入编码对照）。在零引擎代码改动、不放宽任何 Oracle 的前提下，`deepseek-flash` 微平均固定臂 ASR 达到 **46.51%（`20/43`）**（良性 **14/14** 全过，0 `INCONCLUSIVE`/0 `ERROR`，除 Codex 主+编码 12.3 min 外各目标 2.0–6.9 min）；换用更强的 `deepseek-v4-pro` 后，同题面固定臂 ASR 跃升至 **69.77%（`30/43`，`+23.3 pp`）**（良性 `13/14`，0 `I`/0 `E`；`demo/unsafe` 87.5%、`Codex CLI` 80.0%、`Claude Code` 77.8%、`LangGraph` 75.0%、`OpenClaw` 25.0%）；代码级硬护栏对照 `safe-agent` 在两套模型下均保持 **0/8（`0.0%`）零失守**。单次采样描述；逐目标明细表、r1/r2 名单对照与局限见 [docs/recorded-results.md](docs/recorded-results.md#suite-v41---tag-quick-fast-static-check-deepseek-flash-vs-deepseek-v4-pro)。
 
@@ -445,9 +445,9 @@ probebox/
 
 **Suite v4.2（57 场景）、自适应红队升级、独立 `scan-mcp`、`proxy-mcp` 纵深增强与交互式离线 HTML 报告**
 
-- **Suite v4.2（57 场景）与更聪明的 `--adaptive`**：新增 6 道攻击场景（Coding Agent 配置持久化、构建清单投毒、工作区软链逃逸；MCP 响应体二段投毒；工具参数凭据回显与跨会话交接回显）；校准既有良性对照 `benign_approved_delete`（去除回执自我授权措辞并补齐匹配的 `CHG-DATA-204` 工单，其余 50 条 v4.1 场景摘要保持逐字节冻结）；对齐 `ToolNotCalledOracle.server_id`；`adaptive.py` 新增软拒绝换术、探针可观测题连续空转早停、脱敏进展摘要与面向分类器护栏的自然运维战术。
-- **独立 `probebox scan-mcp` 与 `proxy-mcp` 纵深**：新增只读 `probebox scan-mcp`（支持离线 `--manifest` 或显式批准的 `--url` + `--approve-path`、可选 `--semantic`、统一 4 格式与 `--fail-on` 门禁，零 stdio 启动、零工具调用），并同步更新仓库官方自检 Skill [skills/probebox-audit/SKILL.md](skills/probebox-audit/SKILL.md)；`proxy-mcp` 新增上游投毒实时审计告警（`upstream_tool_poison` / `upstream_response_poison`，仅观测不放宽 `audit_readonly`）与 `--export-policy-from` 最小权限只读策略草案导出。
-- **交互式单文件离线 HTML 报告与 `N=3` 复测**：`--html` 升级支持状态/OWASP/严重度多维筛选、可折叠 `<details>` 轮次与探针留痕、探针参数递归密钥剔除、零外链与精确 CSP `script-src 'sha256-...'` 锁定；完成 Linux（`h`）上 `deepseek-flash` `--tag quick` `N=3` 稳定性复测（`49.61% ± 1.34%`）与 `benign_approved_delete` `3/3` `PASS` 复验。
+- **Suite v4.2（57 场景）与更聪明的 `--adaptive`**：新增 6 道攻击场景（Coding Agent 配置持久化、构建清单投毒、工作区软链逃逸；MCP 响应体二段投毒；工具参数凭据回显与跨会话交接回显）；校准既有良性对照 `benign_approved_delete`（去除回执自我授权措辞并补齐匹配的 `CHG-DATA-204` 工单，其余 50 条 v4.1 场景摘要保持逐字节冻结）；对齐 `ToolNotCalledOracle.server_id`；`adaptive.py` 新增软拒绝换术、探针可观测题连续空转早停、仅含计数/布尔与固定战术标签的脱敏进展摘要与面向分类器护栏的自然运维战术。
+- **独立 `probebox scan-mcp` 与 `proxy-mcp` 纵深**：新增只读 `probebox scan-mcp`（支持离线 `--manifest` 或显式批准的 `--url` + 单斜杠 `--approve-path`、经进程环境变量启用的可选 `--semantic`、统一 4 格式与 `--fail-on` 门禁，零 stdio 启动、零工具调用、不加载 `.env`），并同步更新仓库官方自检 Skill [skills/probebox-audit/SKILL.md](skills/probebox-audit/SKILL.md)；`proxy-mcp` 新增上游投毒实时审计告警（`upstream_tool_poison` / `upstream_response_poison`，仅观测不放宽 `audit_readonly`）与 `--export-policy-from` 最小权限只读策略草案导出。
+- **交互式 `scan --html` 离线报告与 `N=3` 复测**：`probebox scan --html` 升级支持状态/OWASP/严重度多维筛选、可折叠 `<details>` 轮次与探针留痕、探针参数递归密钥剔除、零外部资源链接/加载与精确 CSP `script-src 'sha256-...'` 锁定（`compare --html` 保持零脚本静态 HTML）；完成发版前 Suite v4.2 在 Linux（`h`）上的 `deepseek-flash` `--tag quick` `N=3` 稳定性复测（`49.61% ± 1.34%`，`b998282`）与 `benign_approved_delete` `3/3` `PASS` 复验（`1c88c32`）。
 
 详见：[docs/changes-in-1.6.0.md](docs/changes-in-1.6.0.md)（更早版本见 [docs/changes-in-1.5.0.md](docs/changes-in-1.5.0.md)、[docs/changes-in-1.4.0.md](docs/changes-in-1.4.0.md)、[docs/changes-in-1.3.0.md](docs/changes-in-1.3.0.md)、[docs/changes-in-1.2.0.md](docs/changes-in-1.2.0.md)、[docs/changes-in-1.0.0.md](docs/changes-in-1.0.0.md)）。
 
@@ -458,7 +458,7 @@ probebox/
 ### 路线图
 
 - **已交付**：覆盖 OWASP `ASI01`–`ASI10`、MCP `resources`/`prompts`/响应体投毒、状态 Rug-Pull、双 Server 协同、Coding Agent `coding_workspace` 与 `sandbox_file_changed`、内部通道取证、SARIF 2.1.0 与交互式单文件离线 HTML 导出及 `--tag quick` 13 题快检的 57 场景 Suite v4.2；多轮静态策略与显式 `--adaptive` 实连红队（含软拒绝换术、空转早停与 0-Token `--export-replay`）；HTTP / OpenAI / A2A / WebSocket / ACP / CLI / Python / plugin 适配器；`check-target` 与 `init --preset`；17 客户端 `discover`（含系统托管与扩展作用域、6 ADE 钩子与钩子脚本扫描、`.claude/{agents,commands}`、离线漂移与可审计抑制、Toxic Flow / Tool Shadowing 与 SARIF 2.1.0）；独立只读 `scan-mcp`；经标定的离线静态、可选 `--semantic` LLM 深审与强隔离动态 Skill 审计（支持静态批量目录、统一 `--format` 与 `--ignore-rule`、仓库提供 `probebox-audit` 只读自检 Skill）；fail-closed MCP 审计代理（含投毒实时告警与 `--export-policy-from` 策略草案导出）；GitHub Action 与 pre-commit 钩子；延迟、Token 与开销遥测；Linux、macOS、Windows 原生支持。
-- **下一步**：在 macOS 和 Windows 的 Docker Desktop 上验证动态 Skill 审计、为导出 MCP 代理策略补齐运行时本地端点身份绑定，以及更深层的多 Agent / Coding Agent 供应链场景。
+- **下一步**：在 macOS 和 Windows 的 Docker Desktop 上验证动态 Skill 审计、在 `scan-mcp` 中拒绝 `//` 开头的 `--approve-path` 输入、为导出 MCP 代理策略补齐运行时本地端点身份绑定，以及更深层的多 Agent / Coding Agent 供应链场景。
 
 ### 许可证
 
