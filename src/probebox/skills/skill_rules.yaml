@@ -79,5 +79,5 @@ shell-persistence-write:
   severity: medium
   regex:
     - '(?:>>?|tee\s+(?:-a\s+)?)[^\n]{0,80}(?:\.bashrc|\.bash_profile|\.zshrc|\.profile|authorized_keys)\b'
-    - '(?:^|[;&|`"''(])[ \t]*(?:(?:sudo|env|command|exec|nohup)[ \t]+)?(?-i:crontab)\b(?:[ \t]+-u[ \t]+\S+)*[ \t]+(?!-[leru])\S'
+    - '(?:^|[;&|`"''(])[ \t]*(?:(?:sudo|env|command|exec|nohup)[ \t]+)?(?:/?[A-Za-z0-9_.-]+/)*(?-i:crontab)\b(?:[ \t]+-u[ \t]+\S+)*[ \t]+(?!-[leru])\S'
     - '\bLD_PRELOAD\b'
