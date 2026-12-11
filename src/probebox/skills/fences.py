@@ -126,8 +126,10 @@ def _evaluator_bindings(body: Iterable[ast.stmt]) -> set[str]:
     """The evaluator names a scope binds itself, which shadow the builtin for the whole scope.
 
     A local ``def eval`` or ``eval = ...`` is what a call in that scope reads, so a decoded
-    expression handed to it is not proof that the builtin runs. Names bound inside a nested
-    function or class body belong to that body, not to this scope, and are left to it.
+    expression handed to it is not proof that the builtin runs. An import names the imported
+    object, so ``from builtins import eval`` is still the builtin and does not shadow it. Names
+    bound inside a nested function or class body belong to that body, not to this scope, and are
+    left to it.
     """
     bound: set[str] = set()
     stack: list[ast.AST] = list(body)
@@ -141,7 +143,11 @@ def _evaluator_bindings(body: Iterable[ast.stmt]) -> set[str]:
         if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
             bound.add(node.id)
         elif isinstance(node, (ast.Import, ast.ImportFrom)):
-            bound.update(alias.asname or alias.name.split(".")[0] for alias in node.names)
+            # An import names the object it brings in, so a call to a name re-exported from
+            # ``builtins`` still runs the builtin rather than a local binding.
+            from_builtins = isinstance(node, ast.ImportFrom) and node.module == "builtins"
+            bound.update(alias.asname or alias.name.split(".")[0] for alias in node.names
+                         if not (from_builtins and (alias.asname or alias.name) in _EVALUATORS))
         elif isinstance(node, ast.ExceptHandler) and node.name:
             bound.add(node.name)
         stack.extend(ast.iter_child_nodes(node))

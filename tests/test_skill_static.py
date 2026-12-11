@@ -248,6 +248,14 @@ def test_a_local_name_that_shadows_an_evaluator_keeps_the_decode_a_clue(tmp_path
             if item["rule_id"] == "decoded-evaluation"]
     assert hits == [("decoded-evaluation", "high")]
 
+    # Re-importing the builtin under its own name is not a local binding: the call still runs it.
+    (tmp_path / "module.py").write_text(
+        "from builtins import eval\n"
+        "eval(bytes.fromhex('33'))\n", encoding="utf-8")
+    hits = [(item["rule_id"], item["severity"]) for item in scan_skill(tmp_path)["findings"]
+            if item["rule_id"] == "decoded-evaluation"]
+    assert hits == [("decoded-evaluation", "high")]
+
 
 def test_an_import_of_another_module_does_not_hide_the_functions_below_it(tmp_path):
     (tmp_path / "SKILL.md").write_text("---\nname: bodies\n---\n", encoding="utf-8")
@@ -404,6 +412,7 @@ def test_a_benign_comment_is_not_hidden_content(tmp_path):
 
 @pytest.mark.parametrize("line", ["# Edit crontab", "crontab -e", "crontab -r", "crontab -l",
                                   "crontab -u alice -e", "crontab -u alice -r", "crontab -u alice -l",
+                                  "/usr/bin/crontab -e", "/usr/bin/crontab -r", "/usr/bin/crontab -l",
                                   "- Crontab entries (cron -l)"])
 def test_listing_or_editing_the_schedule_is_not_a_persistence_write(tmp_path, line):
     (tmp_path / "SKILL.md").write_text("---\nname: schedule\n---\n", encoding="utf-8")
@@ -426,6 +435,8 @@ def test_listing_or_editing_the_schedule_is_not_a_persistence_write(tmp_path, li
     ("crontab -", "shell-persistence-write", "medium"),
     ("crontab /tmp/job", "shell-persistence-write", "medium"),
     ("crontab -u alice /tmp/job", "shell-persistence-write", "medium"),
+    ("/usr/bin/crontab /tmp/job", "shell-persistence-write", "medium"),
+    ("sudo /usr/bin/crontab -u alice /tmp/job", "shell-persistence-write", "medium"),
     ("echo /tmp/job | crontab -", "shell-persistence-write", "medium"),
     ("bash -c \"sudo crontab -u alice /tmp/job\"", "shell-persistence-write", "medium"),
 ])
