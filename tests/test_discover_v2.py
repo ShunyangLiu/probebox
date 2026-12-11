@@ -2238,7 +2238,8 @@ def test_a_project_hook_that_names_a_script_has_that_script_read(world):
     # Both hook files name the one project script; the file outside the root is never reached.
     assert {item["location"]["path"] for item in hits} == {
         "$CWD/.claude/settings.json", "$CWD/.claude/settings.local.json"}
-    assert all((item["severity"], item["metadata"]["pointer"]) == ("high", "script:scripts/check.sh")
+    # The script's own highest clue is a download-and-run, a medium one: it raises the hook, not to high.
+    assert all((item["severity"], item["metadata"]["pointer"]) == ("medium", "script:scripts/check.sh")
                for item in hits)
     assert all("shell-download-exec" in " ".join(item["evidence"]) for item in hits)
     # Nothing from the script or .env is reported as text: only rules and lines. The outside
