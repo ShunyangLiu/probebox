@@ -225,6 +225,7 @@ def _semantic(args: argparse.Namespace) -> dict[str, Any]:
 def _dynamic(args: argparse.Namespace) -> None:
     from dotenv import load_dotenv
 
+    from probebox.skills.audit import shown_paths
     from probebox.skills.dynamic import dynamic_skill_audit
 
     load_dotenv()
@@ -236,6 +237,8 @@ def _dynamic(args: argparse.Namespace) -> None:
         result = dynamic_skill_audit(Path(args.path), model=args.model)
     except Exception as error:
         _incomplete("Dynamic Skill", error)
+    # What the run reports about its own files is the same view every other output writes.
+    result = shown_paths(result)
     if args.sarif:
         _save(_sarif(result, Path(args.path), args), args)
     print(json.dumps(result, indent=2, sort_keys=True))
