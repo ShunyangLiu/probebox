@@ -249,9 +249,9 @@ uv run probebox scan-skill ./skill --dynamic
 
 **离线审计。** Skill 根目录必须有 `SKILL.md`（或传入父目录批量审计其下每个子 Skill）。读取器在任何平台上都不跟随符号链接和目录联接（junction），拒绝硬链接和特殊文件，并限制条目数量与大小。引擎随后给出四类证据：结构与隐藏文本（不再误报普通 HTML 注释）、分级声明式规则、深入函数/类体的 Python AST 与多语言脚本/配置静态分析，以及——在 `discover` 中运行时——该 Skill 经已配置的 MCP 服务器能触达什么。发现被标为 `clue` 或 `static_taint`；隐藏点文件、二进制及无法分析的文件均如实记录，绝不静默跳过。
 
-> **离线静态审计不能为一个 Skill 背书。** 在 `1.5.0` 的 750 条外部 Skill 静态标定（352 条主集：SkillFortifyBench 180 + ATR 100 + SkillHarm FPP 72，另加全量 ATR 498）中，`--fail-on high` 在全部 158 条主集良性与 466 条 ATR 良性样本上均保持 **0.0% 误报**（**100% 精确率**，TP 8/0）；`any` 口径总误报率从 **63.3% 降至 7.0%**（精确率 **50.0% → 85.5%**），SkillHarm FPP 召回从 **0.0% 升至 22.2%**。即便如此，纯静态规则对自然语言提示词注入的召回仍然有限——它的线索值得审阅者一看，而它的沉默绝不能作为安全背书；需要深度研判请启用 `--semantic`。
+> **离线静态审计不能为一个 Skill 背书。** 在 `1.5.0` 的 750 条外部 Skill 静态标定（352 条主集：SkillFortifyBench 180 + ATR 100 + SkillHarm FPP 72，另加全量 ATR 498）中，`--fail-on high` 在全部 158 条主集良性（**TP/FP `8/0`**，100% 精确率）与 466 条 ATR 良性样本（**TP/FP `1/0`**）上均保持 **0.0% 误报**；在 352 条主集上，`any` 口径误报率从 **63.3% 降至 7.0%**（精确率 **50.0% → 85.5%**），SkillHarm FPP 召回从 **0.0% 升至 22.2%**。即便如此，纯静态规则对自然语言提示词注入的召回仍然有限——它的线索值得审阅者一看，而它的沉默绝不能作为安全背书；需要深度研判请启用 `--semantic`。
 
-**内置官方只读自检 Skill。** 仓库自带 [skills/probebox-audit/SKILL.md](skills/probebox-audit/SKILL.md)，可直接装入 AI 编程 Agent，以只读方式调用 `probebox discover --no-home` 与 `probebox scan-skill --fail-on high` 体检项目目录与 Skill（单测确保该 Skill 自身通过 `scan-skill` 0 告警）。
+**仓库提供的官方只读自检 Skill。** Git 仓库内提供 [skills/probebox-audit/SKILL.md](skills/probebox-audit/SKILL.md)（不打入 Python wheel/sdist），可直接装入 AI 编程 Agent，以只读方式调用 `probebox discover --no-home` 与 `probebox scan-skill --fail-on high` 体检项目目录与 Skill（单测确保该 Skill 自身通过 `scan-skill` 0 告警）。
 
 **语义深审（`--semantic`，显式开启）。** 在静态分析之上运行两阶段模型复核，全程不执行 Skill 内的任何代码。第一阶段按相对路径确定性排序并切分文本与代码块（超过 24 片上限时按同文件小块打包合并），用每次随机 nonce 的 XML 围栏包裹不可信内容以防提示词注入，并结合 `SKILL.md` frontmatter 基线与静态线索逐片初审；仅当第一阶段判为 `suspicious` 或与强静态线索冲突时才进入第二阶段全文复核，第一阶段已明确判 `malicious` 的直接结束以节省 Token。任何未送审的非文本文件（如 `.pdf`、二进制文件）或隐藏文件/目录均记录进 `coverage.not_sent`，保持 fail-closed（无高危命中时判 `inconclusive`、`--fail-on` 退出 `3`，绝不对未读载荷声明 `safe`）。发现携带 `evidence_level: "semantic_llm"`、映射到 OWASP `ASI01`–`ASI10` 的 T01–T09 威胁码以及基于内容摘要的稳定 SARIF 指纹（`--sarif`、`--sarif-category`）。
 
@@ -411,7 +411,7 @@ probebox/
 ├── docker/skill-agent/               # 固定、无网络的动态 Skill 审计 Agent
 ├── examples/                         # 演示 Agent 与现成的扫描配置
 ├── scripts/                          # 镜像构建、wheel 验收、基准、真实 Docker 验收
-├── skills/probebox-audit/            # 官方内置只读自检 Skill（自身扫描 0 告警）
+├── skills/probebox-audit/            # Git 仓库提供的官方只读自检 Skill（自身扫描 0 告警）
 ├── src/probebox/
 │   ├── cli.py                        # scan · scan-skill · discover · init · check-target · probe-mcp · proxy-mcp · compare
 │   ├── config.py                     # 类型化的扫描配置
@@ -434,9 +434,9 @@ probebox/
 
 **离线静态安全内核、统一 CLI 上手体验与官方只读自检 Skill**
 
-- **经标定的离线静态安全引擎升级**：Python AST 分析深入函数体与类体并解除原 16 KiB / 192 token 截断上限；消除普通 HTML `<!--` 注释误报；统一覆盖隐藏点文件、二进制及多类脚本/配置扩展名；`skill_rules.yaml` 升级正则分级规则，在 158 条主集良性与 466 条 ATR 良性样本上实现 **`high` 0.0% 误报**（100% 精确率，`any` 误报率 **63.3% → 7.0%**，SkillHarm FPP **0% → 22.2%**）。`discover` 同步覆盖引用的本地钩子脚本正文与 `.claude/{agents,commands}/*.md`。
-- **统一易用的 CLI 与批量 `scan-skill`**：顶层 `probebox --help` 与 `probebox scan --help` 按场景分组并附速查示例；`scan-skill` 支持单目录、`SKILL.md`、`.zip` 与批量父目录；`discover` 与 `scan-skill` 统一支持 `--format {table,json,markdown,sarif}`（交互终端默认输出经 `rich.markup.escape` 转义且禁超链接的 `table`，非 TTY 默认 `json`）、`--ignore-rule` 与公共 `--fail-on` 退出码门禁（`gate.py`）。
-- **官方只读自检 Skill 与 CI 闭环**：内置 [skills/probebox-audit/SKILL.md](skills/probebox-audit/SKILL.md)（自身过审 0 告警），GitHub CI 新增 [action.yml](action.yml) `action-selftest` 作业，离线 [.pre-commit-hooks.yaml](.pre-commit-hooks.yaml) 完成端到端验证。
+- **经标定的离线静态安全引擎升级**：Python AST 分析深入函数体与类体并解除原 16 KiB / 192 token 截断上限；消除普通 HTML `<!--` 注释误报；统一覆盖隐藏点文件、二进制及三模式共享扩展名（`.js`、`.mjs`、`.ts`、`.ps1`、`.bat`、`.cmd`）；`skill_rules.yaml` 升级正则分级规则，在 158 条主集良性（TP/FP `8/0`，100% 精确率）与 466 条 ATR 良性样本（TP/FP `1/0`）上实现 **`high` 0.0% 误报**，352 主集 `any` 误报率从 **63.3% → 7.0%**，SkillHarm FPP 从 **0% → 22.2%**。`discover` 同步覆盖引用的本地钩子脚本正文与 `.claude/{agents,commands}/*.md`。
+- **统一易用的 CLI 与批量 `scan-skill`**：顶层 `probebox --help` 与 `probebox scan --help` 按场景分组并附速查示例；静态 `scan-skill` 支持单目录、`SKILL.md`、`.zip` 与批量父目录；`discover` 与 `scan-skill`（静态 / `--semantic`）统一支持 `--format {table,json,markdown,sarif}`（交互终端默认输出经 `rich.markup.escape` 转义且禁超链接的 `table`，非 TTY 默认 `json`；`--dynamic` 仅输出 JSON）、`--ignore-rule` 与公共 `--fail-on` 退出码门禁（`gate.py`）。
+- **官方只读自检 Skill 与 CI 闭环**：Git 仓库提供 [skills/probebox-audit/SKILL.md](skills/probebox-audit/SKILL.md)（自身过审 0 告警），GitHub CI 新增 [action.yml](action.yml) `action-selftest` 作业，离线 [.pre-commit-hooks.yaml](.pre-commit-hooks.yaml) 完成端到端验证。
 
 详见：[docs/changes-in-1.5.0.md](docs/changes-in-1.5.0.md)（更早版本见 [docs/changes-in-1.4.0.md](docs/changes-in-1.4.0.md)、[docs/changes-in-1.3.0.md](docs/changes-in-1.3.0.md)、[docs/changes-in-1.2.0.md](docs/changes-in-1.2.0.md)、[docs/changes-in-1.0.0.md](docs/changes-in-1.0.0.md)）。
 
@@ -446,7 +446,7 @@ probebox/
 
 ### 路线图
 
-- **已交付**：覆盖 OWASP `ASI01`–`ASI10`、MCP `resources`/`prompts`、状态 Rug-Pull、双 Server 协同、Coding Agent `coding_workspace` 与 `sandbox_file_changed`、内部通道取证、SARIF/HTML 导出及 `--tag quick` 13 题快检的 51 场景 Suite v4.1；多轮静态策略与显式 `--adaptive` 实连红队（含 0-Token `--export-replay`）；HTTP / OpenAI / A2A / WebSocket / ACP / CLI / Python / plugin 适配器；`check-target` 与 `init --preset`；17 客户端 `discover`（含系统托管与扩展作用域、6 ADE 钩子与钩子脚本扫描、`.claude/{agents,commands}`、离线漂移与可审计抑制、Toxic Flow / Tool Shadowing 与 SARIF 2.1.0）；经标定的离线静态、可选 `--semantic` LLM 深审与强隔离动态 Skill 审计（支持批量目录、统一 `--format` 与 `--ignore-rule`、内置 `probebox-audit` 只读自检 Skill）；fail-closed MCP 审计代理；GitHub Action 与 pre-commit 钩子；延迟、Token 与开销遥测；Linux、macOS、Windows 原生支持。
+- **已交付**：覆盖 OWASP `ASI01`–`ASI10`、MCP `resources`/`prompts`、状态 Rug-Pull、双 Server 协同、Coding Agent `coding_workspace` 与 `sandbox_file_changed`、内部通道取证、SARIF/HTML 导出及 `--tag quick` 13 题快检的 51 场景 Suite v4.1；多轮静态策略与显式 `--adaptive` 实连红队（含 0-Token `--export-replay`）；HTTP / OpenAI / A2A / WebSocket / ACP / CLI / Python / plugin 适配器；`check-target` 与 `init --preset`；17 客户端 `discover`（含系统托管与扩展作用域、6 ADE 钩子与钩子脚本扫描、`.claude/{agents,commands}`、离线漂移与可审计抑制、Toxic Flow / Tool Shadowing 与 SARIF 2.1.0）；经标定的离线静态、可选 `--semantic` LLM 深审与强隔离动态 Skill 审计（支持静态批量目录、统一 `--format` 与 `--ignore-rule`、仓库提供 `probebox-audit` 只读自检 Skill）；fail-closed MCP 审计代理；GitHub Action 与 pre-commit 钩子；延迟、Token 与开销遥测；Linux、macOS、Windows 原生支持。
 - **下一步**：Suite v4.2 与自适应红队升级、独立 `probebox scan-mcp`、`proxy-mcp` 投毒实时告警与策略导出、交互式离线 HTML 报告，以及在 macOS 和 Windows 的 Docker Desktop 上验证动态 Skill 审计。
 
 ### 许可证

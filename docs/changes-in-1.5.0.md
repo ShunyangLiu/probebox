@@ -21,9 +21,9 @@ pip install "probebox[ws]"
 
 Python 3.11+ is still required. 1.5.0 adds **no new dependencies**; ProbeBox remains a pure-Python wheel on Linux, macOS and Windows.
 
-- **Default output format on TTY vs pipes**: `probebox discover` and `probebox scan-skill` now default to `--format table` when stdout is an interactive TTY, and `--format json` when stdout is redirected or piped. Passing `--format {table,json,markdown,sarif}` explicitly always takes precedence, preserving machine-readable stdout in scripts and CI.
-- **Unified filtering & severity gates**: Both `discover` and `scan-skill` share the same `--fail-on {low,medium,high,critical}` gate (`gate.py`) and `--ignore-rule` filtering semantics.
-- **Suite v4.1 unchanged**: All 51 scenarios (41 attack + 10 benign, plus `--tag quick`) and their scenario digests are unchanged from `main` / `1.4.0`.
+- **Default output format on TTY vs pipes**: `probebox discover` and `probebox scan-skill` (static and `--semantic` modes) now default to `--format table` when stdout is an interactive TTY, and `--format json` when stdout is redirected or piped. Passing `--format {table,json,markdown,sarif}` explicitly always takes precedence, preserving machine-readable stdout in scripts and CI. (`scan-skill --dynamic` remains JSON-only; batch parent-directory scanning is supported in static mode only.)
+- **Filtering & severity gates**: Both `discover` and `scan-skill` share the `--fail-on {none,low,medium,high,critical}` exit gate (`gate.py`) and accept `--ignore-rule`: `discover` moves ignored findings into an auditable `suppressed` section, while `scan-skill` filters ignored rules before summarizing static/batch findings.
+- **Suite v4.1 unchanged from `main @ d583d37`**: All 51 scenarios (41 attack + 10 benign, including the `--tag quick` shortlist added on `main` after the `v1.4.0` Suite v4.0 tag) and their scenario digests are unchanged from `main @ d583d37`.
 - **`scan --attacker-model` hidden**: Still accepted for backwards compatibility, but hidden from `probebox scan --help` in favor of `--adaptive --adaptive-model`.
 
 ---
@@ -32,7 +32,7 @@ Python 3.11+ is still required. 1.5.0 adds **no new dependencies**; ProbeBox rem
 
 - **Deeper Python AST & expanded text coverage (`src/probebox/skills/`)**:
   - Python static analysis now descends into function and class bodies (rather than inspecting only top-level module statements) and lifts the narrow 16 KiB / 192-token analysis cap that previously left longer Skill scripts unanalyzed.
-  - Expands static text inspection to cover common scripting and config extensions (`.js`, `.ts`, `.rb`, `.go`, `.rs`, `.php`, `.ps1`, `.bat`, `.cmd`, `.toml`, `.ini`, `.cfg`, `.env`, etc.) consistently across static, semantic slicer, and dynamic inventory paths.
+  - Expands the three-mode shared text inspection whitelist (static, semantic slicer, and dynamic inventory) to cover `.js`, `.mjs`, `.ts`, `.ps1`, `.bat`, and `.cmd` consistently alongside existing prose/script/config extensions.
   - Flags unexpected hidden dotfiles and embedded binary files cleanly in coverage/findings instead of silently skipping them, and fixes broad HTML `<!--` false positives so benign comments no longer trigger `hidden-content`.
 - **Calibrated severity-tiered `skill_rules.yaml`**:
   - Adds structured regex patterns and calibrated severities (`low` / `medium` / `high`) to `skill_rules.yaml`, covering reverse shells, decoded dynamic evaluation, download-and-execute one-liners, PowerShell remote/dynamic execution, persistence writes (`crontab`), and credential harvesting.
@@ -48,11 +48,11 @@ Python 3.11+ is still required. 1.5.0 adds **no new dependencies**; ProbeBox rem
   - Top-level `probebox --help` groups subcommands by workflow (**Quick Offline Audit**, **Dynamic Red-Team Scanning**, **MCP Proxy & Low-Level Components**) with 3 one-line copy-paste commands.
   - `probebox scan --help` organizes options into logical groups for faster onboarding.
 - **Batch `probebox scan-skill` & unified formats**:
-  - `probebox scan-skill` accepts a single Skill directory, a direct `SKILL.md` file path, a `.zip` archive, or a parent directory containing multiple Skills.
-  - `discover` and `scan-skill` both support `--format {table,json,markdown,sarif}`, `--ignore-rule`, and shared `--fail-on` exit codes (`1` on finding at/above threshold, `3` on incomplete audit).
+  - In offline static mode, `probebox scan-skill` accepts a single Skill directory, a direct `SKILL.md` file path, a `.zip` archive, or a parent directory containing multiple Skills (credential-like directory names are sanitized to stable placeholders across JSON, SARIF, and human-readable outputs).
+  - `discover` and `scan-skill` (static / `--semantic`) support `--format {table,json,markdown,sarif}`, `--ignore-rule`, and shared `--fail-on` exit codes (`1` on finding at/above threshold, `3` on incomplete audit). (`--dynamic` outputs JSON only.)
   - Rich terminal tables strictly escape untrusted text (`rich.markup.escape`) and disable terminal hyperlinks to prevent ANSI/markup injection from hostile Skills or MCP definitions.
-- **Bundled official read-only self-audit Skill (`skills/probebox-audit/SKILL.md`)**:
-  - Ships a minimal read-only Skill guiding an AI coding agent to audit a project directory and Skill folder using `probebox discover --no-home --no-system --no-extensions` and `probebox scan-skill --fail-on high`.
+- **Official read-only self-audit Skill in the Git repository (`skills/probebox-audit/SKILL.md`)**:
+  - Provided in the Git repository at [skills/probebox-audit/SKILL.md](../skills/probebox-audit/SKILL.md) (not packaged into the Python wheel/sdist), guiding an AI coding agent to audit a project directory and Skill folder read-only using `probebox discover --no-home --no-system --no-extensions` and `probebox scan-skill --fail-on high`.
   - Regression-tested to produce **0 findings** when audited by `probebox scan-skill` itself.
 
 ---
@@ -82,5 +82,5 @@ Calibrated offline (pure static `probebox scan-skill`, 0 network, 0 LLM tokens) 
 
 ## Caveats
 
-- **Offline static analysis still cannot clear a Skill.** Static rules catch explicit syntax and known patterns at 0 tokens and 0.0% `high` FPR on calibrated benign sets, but natural-language prompt injection and subtle semantic attacks still require `--semantic` (which reached 92.2% recall / 100% precision on the same 352-sample benchmark) or manual review.
+- **Offline static analysis still cannot clear a Skill.** Static rules catch explicit syntax and known patterns at 0 tokens and 0.0% `high` FPR on calibrated benign sets, but natural-language prompt injection and subtle semantic attacks still require `--semantic` (which reached 92.2% recall on decided samples, 85.6% overall counting incomplete as missed, with 100% precision on the same 352-sample benchmark) or manual review.
 - **Dynamic Skill audit (`--dynamic`)** remains verified on Linux Docker only and has not yet been exercised on macOS or Windows Docker Desktop.

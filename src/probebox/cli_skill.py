@@ -17,6 +17,7 @@ from typing import Any
 from probebox import gate
 from probebox.console_report import incomplete_of, output_format, plain, render_skill_table, skill_markdown
 from probebox.contracts import EXIT_BUDGET_EXCEEDED, EXIT_ERROR, EXIT_FINDING
+from probebox.discover.sanitize_values import component
 
 
 def _reason(error: BaseException) -> str:
@@ -43,7 +44,11 @@ def _exit_on_gate(args: argparse.Namespace, findings: list[dict[str, Any]], inco
 
 def _repo_prefix(path: Path) -> str | None:
     """The Skill's path from the root of the repository holding it, so that the log is the same
-    wherever in the repository the command was started. Outside a repository there is no such path."""
+    wherever in the repository the command was started. Outside a repository there is no such path.
+
+    Each component is shown as the discovery report would show it, so a directory named after a
+    credential becomes a stable placeholder rather than a path written into the SARIF log.
+    """
     try:
         skill = path.resolve()
         if skill.is_file() and skill.name.casefold() == "skill.md":
@@ -56,7 +61,7 @@ def _repo_prefix(path: Path) -> str | None:
         relative = skill.relative_to(root).as_posix()
     except (OSError, ValueError):
         return None
-    return None if relative == "." else relative
+    return None if relative == "." else "/".join(component(part) for part in relative.split("/"))
 
 
 def _sarif(report: dict[str, Any], path: Path, args: argparse.Namespace) -> dict[str, Any]:
@@ -109,17 +114,22 @@ def _emit(args: argparse.Namespace, report: dict[str, Any], label: str) -> None:
         print(json.dumps(report, indent=2, sort_keys=True))
 
 
-def _batch_sarif(args: argparse.Namespace, report: dict[str, Any]) -> dict[str, Any]:
-    """One SARIF log with a run per Skill, each with its own base and category."""
+def _batch_sarif(args: argparse.Namespace, report: dict[str, Any], directories: list[Path]) -> dict[str, Any]:
+    """One SARIF log with a run per Skill, each with its own base and category.
+
+    The report names each Skill as it is shown, which need not locate it; the run is built from
+    the real directory, so only the sanitized name and path reach the log.
+    """
     from urllib.parse import quote
 
     from probebox.sarif import sarif_log
     from probebox.skills.audit import skill_sarif
 
+    by_name = {component(directory.name): directory for directory in directories}
     runs: list[dict[str, Any]] = []
     try:
         for entry in report["skills"]:
-            prefix = _repo_prefix(Path(args.path) / entry["name"])
+            prefix = _repo_prefix(by_name[entry["name"]])
             category = getattr(args, "sarif_category", None)
             if category is not None or prefix is None:
                 # The name is percent-encoded as the single-Skill category encodes its prefix, so two
@@ -146,7 +156,7 @@ def _batch(args: argparse.Namespace, directories: list[Path], ignore: frozenset[
         print(f"  {plain(error['name'])}: {plain(error['reason'])}", file=sys.stderr)
 
     fmt = output_format(getattr(args, "format", None))
-    sarif_log = _batch_sarif(args, report) if args.sarif or fmt == "sarif" else None
+    sarif_log = _batch_sarif(args, report, directories) if args.sarif or fmt == "sarif" else None
     if args.sarif and sarif_log is not None:
         _save(sarif_log, args)
     if fmt == "sarif":
