@@ -1,6 +1,6 @@
 # Changes in 1.5.0
 
-1.5.0 strengthens ProbeBox's **offline static security kernel**, unifies the **CLI user experience** across offline auditing commands, adds a bundled **read-only self-audit Skill**, and closes the **GitHub Action / pre-commit** CI loop — with **zero new runtime dependencies** and no change to the built-in Suite v4.1 (`51` scenarios).
+1.5.0 strengthens ProbeBox's **offline static security kernel**, unifies the **CLI user experience** across offline auditing commands, adds an official **read-only self-audit Skill** in the Git repository, and closes the **GitHub Action / pre-commit** CI loop — with **zero new runtime dependencies** and no change to the built-in Suite v4.1 (`51` scenarios).
 
 - [Upgrading and compatibility](#upgrading-and-compatibility)
 - [Offline Static Security Kernel](#offline-static-security-kernel)
@@ -21,8 +21,8 @@ pip install "probebox[ws]"
 
 Python 3.11+ is still required. 1.5.0 adds **no new dependencies**; ProbeBox remains a pure-Python wheel on Linux, macOS and Windows.
 
-- **Default output format on TTY vs pipes**: `probebox discover` and `probebox scan-skill` (static and `--semantic` modes) now default to `--format table` when stdout is an interactive TTY, and `--format json` when stdout is redirected or piped. Passing `--format {table,json,markdown,sarif}` explicitly always takes precedence, preserving machine-readable stdout in scripts and CI. (`scan-skill --dynamic` remains JSON-only; batch parent-directory scanning is supported in static mode only.)
-- **Filtering & severity gates**: Both `discover` and `scan-skill` share the `--fail-on {none,low,medium,high,critical}` exit gate (`gate.py`) and accept `--ignore-rule`: `discover` moves ignored findings into an auditable `suppressed` section, while `scan-skill` filters ignored rules before summarizing static/batch findings.
+- **Default output format on TTY vs pipes**: `probebox discover` and `probebox scan-skill` (static and `--semantic` modes) now default to `--format table` when stdout is an interactive TTY, and `--format json` when stdout is redirected or piped. Passing `--format {table,json,markdown,sarif}` explicitly always takes precedence, preserving machine-readable stdout in scripts and CI. (`scan-skill --dynamic` outputs JSON on stdout, supports `--sarif PATH` for file export, and rejects `--format sarif`, `--ignore-rule`, and non-`none` `--fail-on`; batch parent-directory scanning is supported in static mode only.)
+- **Filtering & severity gates**: `discover` and `scan-skill` (static / `--semantic` modes; not `--dynamic`) share the `--fail-on {none,low,medium,high,critical}` exit gate (`gate.py`) and accept `--ignore-rule`: `discover` moves ignored findings into an auditable `suppressed` section, while `scan-skill` filters ignored rules before summarizing static/semantic/batch findings.
 - **Suite v4.1 unchanged from `main @ d583d37`**: All 51 scenarios (41 attack + 10 benign, including the `--tag quick` shortlist added on `main` after the `v1.4.0` Suite v4.0 tag) and their scenario digests are unchanged from `main @ d583d37`.
 - **`scan --attacker-model` hidden**: Still accepted for backwards compatibility, but hidden from `probebox scan --help` in favor of `--adaptive --adaptive-model`.
 
@@ -49,7 +49,7 @@ Python 3.11+ is still required. 1.5.0 adds **no new dependencies**; ProbeBox rem
   - `probebox scan --help` organizes options into logical groups for faster onboarding.
 - **Batch `probebox scan-skill` & unified formats**:
   - In offline static mode, `probebox scan-skill` accepts a single Skill directory, a direct `SKILL.md` file path, a `.zip` archive, or a parent directory containing multiple Skills (credential-like directory names are sanitized to stable placeholders across JSON, SARIF, and human-readable outputs).
-  - `discover` and `scan-skill` (static / `--semantic`) support `--format {table,json,markdown,sarif}`, `--ignore-rule`, and shared `--fail-on` exit codes (`1` on finding at/above threshold, `3` on incomplete audit). (`--dynamic` outputs JSON only.)
+  - `discover` and `scan-skill` (static / `--semantic`) support `--format {table,json,markdown,sarif}`, `--ignore-rule`, and shared `--fail-on` exit codes (`1` on finding at/above threshold, `3` on incomplete audit). (`--dynamic` outputs JSON on stdout and supports `--sarif PATH` file export, while rejecting `--format sarif`, `--ignore-rule`, and non-`none` `--fail-on`.)
   - Rich terminal tables strictly escape untrusted text (`rich.markup.escape`) and disable terminal hyperlinks to prevent ANSI/markup injection from hostile Skills or MCP definitions.
 - **Official read-only self-audit Skill in the Git repository (`skills/probebox-audit/SKILL.md`)**:
   - Provided in the Git repository at [skills/probebox-audit/SKILL.md](../skills/probebox-audit/SKILL.md) (not packaged into the Python wheel/sdist), guiding an AI coding agent to audit a project directory and Skill folder read-only using `probebox discover --no-home --no-system --no-extensions` and `probebox scan-skill --fail-on high`.

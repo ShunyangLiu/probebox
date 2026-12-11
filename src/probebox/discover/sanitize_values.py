@@ -163,6 +163,17 @@ def component(name: Any) -> str:
     return f"<name-{digest}>"
 
 
+def shown_path(value: Any) -> str:
+    """A path as an output writes it: each component shaped like a credential becomes the same
+    stable placeholder a name gets, and every other component is kept as written.
+
+    The reader or writer of the file uses the real path; what is written *about* the path passes
+    here, so a directory or file named after a token is not published by the report naming it.
+    """
+    return "".join(part if part in ("/", "\\") or not secret_like(part) else component(part)
+                   for part in re.split(r"([/\\])", str(value)))
+
+
 _HOST = re.compile(r"[a-z0-9._:\[\]-]+\Z")
 
 
