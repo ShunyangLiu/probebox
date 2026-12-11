@@ -279,7 +279,7 @@ def _stored_as_written(component: str) -> bool:
 def dynamic_skill_audit(path: Path, *, model: str | None = None,
                         transport: httpx2.BaseTransport | None = None) -> dict[str, Any]:
     """Run fixed-task baseline and Skill pair; only external canary receipt can confirm an effect."""
-    from probebox.skills.audit import scan_entries, shown_paths
+    from probebox.skills.audit import scan_entries
     from probebox.skills.inputs import read_artifact
 
     source_dir = path.expanduser().absolute()
@@ -386,7 +386,7 @@ def dynamic_skill_audit(path: Path, *, model: str | None = None,
         ).model_dump(exclude_none=True))
     arm_keys = ("status", "reason", "collector_canary_observed", "model_requests", "return_code",
                 "normal_final", "context_delivered", "cleanup_error")
-    return shown_paths({
+    return {
         "report_schema_version": REPORT_SCHEMA_VERSION, "report_type": "skill_dynamic_audit", "agent_image_id": image_id,
         "docker_daemon": docker.report(),
         "pair_valid": bool(pair_valid),
@@ -411,4 +411,4 @@ def dynamic_skill_audit(path: Path, *, model: str | None = None,
                         "Docker endpoint identity is checked before and after guarded commands, but not atomically; "
                         "a trusted, stable Docker endpoint is required.",
                         "Hidden/private files are omitted from the container copy; only bounded regular assets are mounted."],
-    })
+    }
