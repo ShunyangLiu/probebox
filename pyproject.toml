@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "probebox"
-version = "1.4.0"
+version = "1.5.0"
 description = "Local security toolkit for AI agents: deterministic red-team scan, fail-closed MCP audit proxy, Skill auditor, read-only discovery"
 readme = "README.md"
 license = { text = "MIT" }
