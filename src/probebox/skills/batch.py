@@ -16,6 +16,7 @@ from typing import Any
 
 from probebox._safefs import plain_stat
 from probebox.contracts import REPORT_SCHEMA_VERSION
+from probebox.discover.sanitize_values import component
 from probebox.gate import counts_of
 from probebox.skills.audit import scan_skill
 
@@ -70,18 +71,23 @@ def scan_batch(directories: list[Path], *, ignore: frozenset[str] = frozenset())
 
     A Skill that cannot be audited is kept in the report with the reason, so the batch still
     prints what the others held; the caller treats that as the run not being established.
+
+    A directory's name is the report's name for it only once the discovery sanitizer has read it:
+    a name shaped like a credential becomes a stable placeholder, while the audit itself still
+    reads the real directory.
     """
     skills: list[dict[str, Any]] = []
     errors: list[dict[str, str]] = []
     for directory in directories:
+        name = component(directory.name)
         try:
             report = scan_skill(directory)
         except SCAN_ERRORS as error:
-            errors.append({"name": directory.name,
+            errors.append({"name": name,
                            "reason": str(error) if type(error) is ValueError else type(error).__name__})
             continue
         findings, ignored = without_rules(list(report.get("findings") or []), ignore)
-        skills.append({"name": directory.name, "coverage": report.get("coverage") or {},
+        skills.append({"name": name, "coverage": report.get("coverage") or {},
                        "findings": findings, "findings_ignored": ignored})
     findings = [item for skill in skills for item in skill["findings"]]
     return {

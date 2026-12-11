@@ -26,6 +26,7 @@ import httpx2
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from probebox.contracts import Finding, FindingLocation, make_finding_id
+from probebox.discover.sanitize_values import shown_path
 from probebox.skills import semantic_slicer as slicer
 from probebox.skills.dynamic_model import ask_completion
 from probebox.skills.sarif_export import THREATS, source_hash
@@ -223,15 +224,16 @@ def _findings(piece: slicer.Slice, final: dict[str, Any], first: dict[str, Any],
     if clue_ids:
         evidence.append("static rules in these lines: " + ", ".join(clue_ids))
     stage = "stage2" if two_pass else "stage1"
+    path = shown_path(piece.path)  # The report never repeats a credential-shaped file name.
     return [Finding(
         finding_id=make_finding_id("skill_semantic", code, f"{piece.path}:{piece.start_line}:{piece.end_line}"),
         rule_id=code, source="skill_semantic", evidence_level="semantic_llm",
         severity="high" if final["verdict"] == "malicious" else "medium",
         title=f"{code} {THREATS[code].title}",
         summary=f"{summary_lead} lines {piece.start_line}-{piece.end_line} of "
-                f"{piece.path} {final['verdict']}: {THREATS[code].title.lower()}.",
+                f"{path} {final['verdict']}: {THREATS[code].title.lower()}.",
         owasp_asi=list(THREATS[code].asi), channel="static",
-        location=FindingLocation(kind="file", path=piece.path, start_line=piece.start_line,
+        location=FindingLocation(kind="file", path=path, start_line=piece.start_line,
                                  end_line=piece.end_line),
         evidence=[*evidence, f"threat: {code} ({THREATS[code].title})"],
         metadata={"stage": stage, "slice_index": piece.index, "source_hash": source_hash(piece.text)},
@@ -314,7 +316,7 @@ def _review(entries: Iterable[tuple[str, bytes | None]], report: dict[str, Any],
 def semantic_skill_audit(path: Path, *, model: str | None = None,
                          transport: httpx2.BaseTransport | None = None) -> dict[str, Any]:
     """The static audit of a Skill together with the model review of its text, from one reading of it."""
-    from probebox.skills.audit import scan_entries
+    from probebox.skills.audit import scan_entries, shown_paths
     from probebox.skills.inputs import read_artifact
 
     base_url = os.environ.get("LLM_BASE_URL", "").rstrip("/")
@@ -326,4 +328,4 @@ def semantic_skill_audit(path: Path, *, model: str | None = None,
     report, _ = scan_entries(iter(snapshot))
     report["semantic"], added = _review(snapshot, report, model=selected, base_url=base_url, api_key=api_key,
                                         transport=transport)
-    return {**report, "findings": [*report["findings"], *added]}
+    return shown_paths({**report, "findings": [*report["findings"], *added]})
