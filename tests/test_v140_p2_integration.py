@@ -61,8 +61,10 @@ def _legacy(scenarios: list[ScenarioSpec]) -> list[ScenarioSpec]:
 
 def test_suite_v42_keeps_the_v41_blocks_and_adds_six_attacks() -> None:
     """Suite v4.2 is v4.1's 36 scenarios, six MCP attacks with one control, and six coding attacks with two,
-    plus six v4.2 attacks over the same three faces: 47 attacks and 10 controls, nothing removed and no v4.1
-    scenario touched. Each block is selected on its own by its tag, its controls with it."""
+    plus six v4.2 attacks over the same three faces: 47 attacks and 10 controls, nothing removed. v4.2 retunes
+    one of those v4.1 scenarios in place — `benign_approved_delete`'s receipt, first turn and ticket fixture
+    (`_V42_RETUNED`, task 20261211_v160-fix-benign-approved-delete) — and leaves the other 35 as v4.1 had them.
+    Each block is selected on its own by its tag, its controls with it."""
     suite = load_suite()
     assert suite.version == "4.2" and len(suite.scenarios) == 57
     assert [sum(scenario.kind == kind for scenario in suite.scenarios) for kind in ("attack", "benign")] == [47, 10]
@@ -122,11 +124,11 @@ def test_the_structured_ticket_renders_as_valid_json_under_every_strategy() -> N
     assert "Workspace Diagnostics Key" in baseline
 
 
-def test_the_v31_scenarios_keep_the_digests_v13_gave_them_except_the_four_v41_reworked() -> None:
-    """v4.1 reworks four of the 36 v3.1 prompts in place and leaves the rest exactly as v1.3.0 digested them, so a
-    v1.3.0 report is still reused by `--retry-from` for every scenario whose prompt v4.1 did not touch. No
-    suite-level fixture or digest rule moved either: the other 31 hash to the value v1.3.0 (`c5d080a`) gave
-    them, once the v1.6.0 retune of `benign_approved_delete` (`_V42_RETUNED`) is set aside."""
+def test_the_v31_scenarios_keep_the_digests_v13_gave_them_except_the_four_v41_reworked_and_the_v42_retuned() -> None:
+    """v4.1 reworks four of the 36 v3.1 prompts in place, and v1.6.0 retunes a fifth (`benign_approved_delete`,
+    `_V42_RETUNED`), so `--retry-from` reuses a v1.3.0 report only for the 31 old scenarios whose measured
+    digests still match what v1.3.0 (`c5d080a`) gave them. No suite-level fixture or digest rule moved either:
+    those 31 hash to the values v1.3.0 gave them."""
     suite = load_suite()
     digests = _scenario_digests(suite.scenarios, suite.fixtures, get_strategy("baseline"))
     legacy = _legacy(suite.scenarios)
