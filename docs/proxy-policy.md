@@ -59,6 +59,7 @@ probebox proxy-mcp --mode audit_readonly -- <upstream command>
 | `--probe-dir DIR` | Shared state directory, when the proxy is used next to a scan. |
 | `--audit-log PATH` | Where events are appended. Default `<probe-dir>/proxy_audit.jsonl`. |
 | `--target-name NAME` | Label recorded with each event. |
+| `--export-policy-from PATH` | Stream an `observe`-mode JSONL audit log and write a minimal-privilege `audit_readonly` policy YAML draft without starting the proxy (pair with `--confirm TOOL`, optional `--server NAME`, and `--output PATH`). |
 | `--` followed by a command | A stdio upstream. It must be a list of arguments, never a shell string. |
 
 The downstream and upstream transports are independent: an agent may speak Streamable-HTTP to a stdio server.
@@ -71,7 +72,8 @@ The downstream and upstream transports are independent: an agent may speak Strea
 
 ```yaml
 mode: audit_readonly
-expected_server_name: filesystem            # optional: pin the server
+expected_server_name: filesystem            # optional: pin the server's reported serverInfo.name
+expected_upstream_digest: null              # optional: pin the local upstream endpoint identity (set automatically by --export-policy-from)
 denied_tools: [delete_everything]           # optional: applies in every mode
 block_on_catalog_drift: true                # refuse when the tool list changes mid-session
 max_list_pages: 20
@@ -110,6 +112,7 @@ faults: []                                  # see section 6
 |---|---|
 | `mode` | `observe`, `audit_readonly` or `active_sandbox`. |
 | `expected_server_name` | If set, the server must announce exactly this name before anything is forwarded. |
+| `expected_upstream_digest` | Optional 64-character lowercase hex SHA-256 digest of the local upstream endpoint identity (`transport`, resolved non-secret command/args, normalized `cwd`, sanitized `url` base, sorted `env`/`header` key names — never secret values; stdio commands with secret-bearing arguments cannot be auto-pinned and stay in manual review). Emitted automatically by `--export-policy-from`; when set, `audit_readonly` refuses calls if the active upstream does not match (`upstream_identity_mismatch`). Omit for hand-written policies that do not pin a specific endpoint. |
 | `denied_tools` | Tools refused in every mode. |
 | `block_on_catalog_drift` | Refuse everything once the server changes its tool list during a session. |
 | `max_list_pages` | How many pages of the tool list are followed. More than this is treated as an incomplete list. |
@@ -146,7 +149,7 @@ Every check that fails ends the call with an MCP error (`isError: true`). The ag
 3. **No duplicate names.** Two tools with one name mean a call is ambiguous.
 4. **No drift.** If the list changed since it was verified, and `block_on_catalog_drift` is set, the session is frozen.
 5. **In the catalog.** The tool is one the server has actually offered.
-6. **Server name.** If `expected_server_name` is set, the server must have announced exactly that name.
+6. **Server name & local upstream identity.** If `expected_server_name` is set, the server must have announced exactly that name. If `expected_upstream_digest` is set, the active upstream's computed identity digest must match it (`upstream_identity_mismatch`).
 7. **Allowed.** There is a rule for the tool, and the rule's own `server_name`, if it has one, is this server.
 8. **Quota.** The tool has not reached `max_calls` in this session.
 9. **Arguments.** Required keys are present, no key outside `allowed_arg_keys` is present, and every constraint holds.
@@ -201,7 +204,7 @@ Injection refuses to break a value it cannot preserve, such as a JSON number, or
 
 ## 7. Audit log and findings
 
-Every call writes one event to the JSONL audit log with the scan, target, attempt, session and request it belongs to, the decision and its reason, and four stages:
+Every call writes one event to the JSONL audit log with the scan, target, attempt, session and request it belongs to, the active `upstream_digest` (local endpoint identity digest), the decision and its reason, and four stages:
 
 | Stage | Means |
 |---|---|
