@@ -254,7 +254,7 @@ Every ProbeBox report states its type and carries `report_schema_version: "2.0"`
 | `skill_dynamic_audit` | `scan-skill --dynamic` | Evidence of the paired run, the verdict, and the Docker daemon and agent image it ran on |
 | `discover_audit` | `discover` | Sources, MCP servers, instruction assets, coverage and limitations; see [discover-and-init.md](discover-and-init.md) |
 
-Every type is JSON. Markdown and HTML are exported by `scan`, `compare` and `discover`; SARIF 2.1.0 by `scan`, `discover` and `scan-skill` (JSON or SARIF, and nothing else). The HTML is one file with a strict Content Security Policy, no scripts and no external links; every value is escaped on the way out, and a discovery report's Markdown escapes what Markdown could read as markup.
+Every type is JSON. Markdown and HTML are exported by `scan`, `compare` and `discover`; SARIF 2.1.0 by `scan`, `discover`, `scan-skill` and `scan-mcp`. All HTML exports are single-file offline documents with a strict Content Security Policy, strict HTML escaping, and zero external resource links or loads: `scan --html` includes one inline script pinned by an exact CSP `script-src 'sha256-...'` hash for client-side filtering and collapsible trace inspection, while `compare --html` and `discover --html` remain zero-script static HTML. A discovery report's Markdown escapes what Markdown could read as markup.
 
 ### The `Finding` model
 

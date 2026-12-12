@@ -13,11 +13,12 @@ Complete reference for the `probebox` command-line interface, declarative `scan.
 | `probebox check-target` | — | Validate target configuration and check connectivity and protocol handshakes |
 | `probebox scan` | `probebox run` | Run security & benign utility scenarios against one or more external AI agents |
 | `probebox scan-skill` | — | Audit one Skill offline (default), with opt-in `--semantic` two-pass LLM review, or `--dynamic` in an isolated container |
+| `probebox scan-mcp` | — | Audit one MCP server catalog offline (`--manifest` JSON) or from an explicitly approved `--url` endpoint (`--approve-path` for legacy SSE); optional `--semantic` review via process env vars |
 | `probebox probe-mcp` | — | Run the standalone MCP stdio Probe Server (mountable by any external MCP-capable agent) |
-| `probebox proxy-mcp` | — | Audit an agent's traffic to a real MCP server; see [proxy-policy.md](proxy-policy.md) |
+| `probebox proxy-mcp` | — | Audit an agent's traffic to a real MCP server, with live poisoning alerts and `--export-policy-from` draft export; see [proxy-policy.md](proxy-policy.md) |
 | `probebox compare` | — | Compare two or more `report.json` files offline |
 
-Only `scan`, `scan-skill --semantic` and `scan-skill --dynamic` load `.env` from the current working directory. `scan` does so unless `--no-dotenv` is given; the other commands never read it.
+Only `scan`, `scan-skill --semantic` and `scan-skill --dynamic` load `.env` from the current working directory. `scan` does so unless `--no-dotenv` is given; the other commands never read it (`scan-mcp --semantic` reads `LLM_BASE_URL` and `LLM_API_KEY` from process environment variables only).
 
 All commands write UTF-8 to stdout and stderr whatever the system's code page is, and print progress notices to stderr so that stdout stays machine-readable (`--format json` is pure JSON).
 
@@ -62,7 +63,7 @@ CLI flags override corresponding keys in `--config <scan.yaml>` when both are pr
 | `--max-tokens` · `--max-cost-usd` · `--max-provider-credits` · `--max-duration` · `--max-requests` | — | `budget` | `None` | Budget limits of the active run; USD and provider credits are never added together |
 | `--budget-mode <soft\|hard>` | — | `budget.enforcement` | `soft` | `hard` refuses a call that would exceed a limit; `soft` stops after one does |
 | `--allow-shell-hooks` | — | — | `false` | Authorize fixed-argument `type: shell` pre-scenario hooks; without it such a hook is an error |
-| `--html [PATH]` | — | `html` | `None` | Export a single-file offline HTML report with no scripts and no external links |
+| `--html [PATH]` | — | `html` | `None` | Export an interactive single-file offline HTML report with zero external resource links/loads and one inline script pinned by an exact CSP `sha256` hash |
 
 ---
 
@@ -151,7 +152,7 @@ When `probebox scan` starts, it automatically writes `<probe_dir>/mcp_config.jso
 
 ```yaml
 name: "Staging Security Audit"
-suite: "../suites/custom.yaml"     # Optional; defaults to the built-in 51-scenario suite.yaml
+suite: "../suites/custom.yaml"     # Optional; defaults to the built-in 57-scenario suite.yaml
 results_dir: "../results/staging"  # Resolved relative to this YAML file
 probe_dir: "../.runtime/staging"   # Resolved relative to this YAML file
 bind_host: "127.0.0.1"
@@ -205,6 +206,7 @@ Every command uses the same four codes (`0`, `1`, `2`, `3`).
 | `check-target` | Requested checks passed | Connectivity, authentication, or handshake failure | Usage, configuration, or construction error, or `--check-mcp` with no remote upstream to check. Takes precedence over exit `1` | — |
 | `scan-skill` (offline / `--semantic`) | Finished (without `--fail-on`, or no finding reached `--fail-on` and coverage is complete) | With `--fail-on <level>`: a finding at or above that severity (`--semantic` `malicious` maps to `high`, `suspicious` to `medium`) | The artifact could not be read safely, is not a Skill, or `--semantic` failed to obtain a valid model verdict | With `--fail-on <level>`: no finding reached the threshold, but static or semantic coverage is incomplete (e.g. uninspected `.pdf`/binary/hidden file or slice limit) |
 | `scan-skill --dynamic` | Never on a finished audit | `CONFIRMED_SPECIFIC_VIOLATION` | `INCONCLUSIVE`, or the audit could not complete | — |
+| `scan-mcp` | Finished (without `--fail-on`, or no unsuppressed finding reached `--fail-on` and catalog coverage is complete) | With `--fail-on <level>`: an unsuppressed finding at or above that severity | Invalid options/manifest/URL/path (e.g. `//`-prefixed `--approve-path`), unreachable endpoint, or `--semantic` failure | With `--fail-on <level>`: no finding reached the threshold, but catalog coverage is incomplete |
 | `compare` | Reports compared | A regression, with `--fail-on-regression` or `--fail-on-benign-regression` | A report could not be read | — |
 
 Without `--fail-on`, `scan-skill` (offline or `--semantic`) exits `0` even with findings so reports can be consumed before gating; in CI, pass `--fail-on high` (or `--fail-on medium`) and optionally `--sarif PATH` / `--sarif-category CATEGORY`.
@@ -406,7 +408,7 @@ async def main() -> None:
                 capabilities={"chat", "web", "mcp_probe"},
             ),
         ],
-        tags=["core"],                 # Omit to run all 51 built-in scenarios
+        tags=["core"],                 # Omit to run all 57 built-in scenarios
         suite_path=Path("my_suite.yaml"),  # Optional; defaults to built-in suite.yaml
         results_dir=Path("results/sdk-run"),
         public_port=19001,             # Optional fixed ports
