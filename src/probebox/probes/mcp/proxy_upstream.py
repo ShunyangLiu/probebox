@@ -7,7 +7,7 @@ import contextlib
 import logging
 import os
 import sys
-from collections.abc import AsyncIterator, Callable, Coroutine
+from collections.abc import AsyncIterator, Callable, Coroutine, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -22,8 +22,13 @@ from mcp.client.stdio import StdioServerParameters
 from mcp.client.streamable_http import streamable_http_client
 from mcp.shared.message import SessionMessage
 
-from probebox.probes.mcp.proxy_policy import UpstreamServerSpec
-from probebox.targets.base import expand_env
+from probebox.probes.mcp.proxy_policy import (
+    UpstreamServerSpec,
+    resolve_upstream_command,
+)
+from probebox.probes.mcp.proxy_policy import (
+    _expand_strict_env as _expand_strict,
+)
 from probebox.utils import (
     ProcessTree,
     adopt_tree,
@@ -36,14 +41,6 @@ from probebox.utils import (
 logger = logging.getLogger(__name__)
 
 _SAFE_BASE_ENV_KEYS = ("PATH", "HOME", "TMPDIR", "TEMP", "TMP", "LANG", "LC_ALL", "SystemRoot", "PATHEXT")
-
-
-def _expand_strict(raw: str, *, context: str) -> str:
-    missing: list[str] = []
-    out = str(expand_env(raw, missing=missing))
-    if missing:
-        raise ValueError(f"Unset environment variable(s) {', '.join(missing)} in {context}.")
-    return out
 
 
 def _build_minimal_stdio_env(spec: UpstreamServerSpec) -> dict[str, str]:
@@ -187,10 +184,20 @@ class UpstreamMCPClient:
     """
 
     def __init__(
-        self, spec: UpstreamServerSpec, *, on_tools_list_changed: Callable[[], Coroutine[Any, Any, None]] | None = None,
+        self,
+        spec: UpstreamServerSpec,
+        *,
+        resolved_command: Sequence[str] | None = None,
+        stdio_cwd: Path | None = None,
+        on_tools_list_changed: Callable[[], Coroutine[Any, Any, None]] | None = None,
     ) -> None:
         self.spec = spec
-        self.stdio_cwd = Path(spec.cwd or ".").resolve() if spec.transport == "stdio" else None
+        self._resolved_command = tuple(resolved_command) if resolved_command is not None else None
+        self.stdio_cwd = (
+            stdio_cwd
+            if stdio_cwd is not None
+            else (Path(spec.cwd or ".").resolve() if spec.transport == "stdio" else None)
+        )
         self._on_tools_list_changed = on_tools_list_changed
         self._owner_task: asyncio.Task[None] | None = None
         self._ready_event: asyncio.Event | None = None
@@ -220,7 +227,8 @@ class UpstreamMCPClient:
         spec = self.spec
         if spec.transport == "stdio":
             assert spec.command is not None
-            cmd = [_expand_strict(part, context="upstream.command") for part in spec.command]
+            cmd = list(self._resolved_command) if self._resolved_command is not None else resolve_upstream_command(spec)
+            assert cmd is not None
             params = StdioServerParameters(
                 command=cmd[0], args=cmd[1:], env=_build_minimal_stdio_env(spec), cwd=self.stdio_cwd
             )

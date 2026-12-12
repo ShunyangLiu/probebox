@@ -39,6 +39,7 @@ from probebox.probes.mcp.proxy_policy import (
     UpstreamServerSpec,
     compute_proxy_policy_digest,
     compute_upstream_identity_digest,
+    resolve_upstream_command,
 )
 from probebox.probes.mcp.proxy_runtime_calls import _CallToolsMixin
 from probebox.probes.mcp.proxy_runtime_common import Request
@@ -79,7 +80,13 @@ class MCPProxyRuntime(_ListToolsMixin, _CallToolsMixin):
 
         self.upstream = upstream
         self.policy = policy
-        self.upstream_digest = compute_upstream_identity_digest(upstream)
+        self._resolved_command = resolve_upstream_command(upstream)
+        self._stdio_cwd = Path(upstream.cwd or ".").resolve() if upstream.transport == "stdio" else None
+        self.upstream_digest = compute_upstream_identity_digest(
+            upstream,
+            resolved_command=self._resolved_command,
+            resolved_cwd=self._stdio_cwd,
+        )
         self.policy_digest = compute_proxy_policy_digest(policy, upstream)
         self._audit = ProxyAuditLog(audit_log_path)
         self.audit_log_path = self._audit.path
@@ -92,6 +99,8 @@ class MCPProxyRuntime(_ListToolsMixin, _CallToolsMixin):
         self.notifier = ToolListChangeNotifier()
         self.pool = _UpstreamSessionPool(
             upstream,
+            resolved_command=self._resolved_command,
+            stdio_cwd=self._stdio_cwd,
             on_tools_list_changed=self._on_upstream_list_changed,
             on_session_reset=self._forget_session_catalog,
             max_sessions=max_upstream_sessions,

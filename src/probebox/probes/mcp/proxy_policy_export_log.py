@@ -15,6 +15,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from probebox.probes.mcp.proxy_policy import is_valid_upstream_digest
+
 _OBSERVE = "observe"
 
 # One observation source and tool: (local upstream configuration digest, self-reported name, tool name).
@@ -129,8 +131,14 @@ class ObserveState:
 
 
 def source_of(event: Mapping[str, Any]) -> tuple[str | None, str | None]:
-    """The policy-independent local upstream identity digest and self-reported name one event came from."""
-    return clean_text(event.get("upstream_digest")) or None, clean_text(event.get("upstream_server_name")) or None
+    """The policy-independent local upstream identity digest and self-reported name one event came from.
+
+    A missing or malformed `upstream_digest` (anything other than the 64-character lowercase hex
+    SHA-256 emitted at runtime) yields `None`, so export fails closed to manual review.
+    """
+    raw_digest = clean_text(event.get("upstream_digest"))
+    digest = raw_digest if is_valid_upstream_digest(raw_digest) else None
+    return digest, clean_text(event.get("upstream_server_name")) or None
 
 
 def read_observe_log(path: Path, *, strict: bool = False) -> tuple[ObserveState, int]:

@@ -547,13 +547,14 @@ def test_approve_path_rejects_protocol_relative_double_slash_prefix(monkeypatch,
 # --------------------------------------------------------------------------- the proxy policy export
 
 
+_OBSERVE_UPSTREAM_DIGEST = "deadbeef" * 8
 OBSERVE_LOG = [
     {"event_type": "call_tool", "mode": "observe", "tool_name": "read_file", "call_outcome": "ok",
      "forwarded": True, "blocked": False, "tool_error": False, "upstream_server_name": "demo",
-     "policy_digest": "abc123def456", "upstream_digest": "deadbeef12345678"},
+     "policy_digest": "abc123def456", "upstream_digest": _OBSERVE_UPSTREAM_DIGEST},
     {"event_type": "call_tool", "mode": "observe", "tool_name": "write_file", "call_outcome": "ok",
      "forwarded": True, "blocked": False, "tool_error": False, "upstream_server_name": "demo",
-     "policy_digest": "abc123def456", "upstream_digest": "deadbeef12345678"},
+     "policy_digest": "abc123def456", "upstream_digest": _OBSERVE_UPSTREAM_DIGEST},
 ]
 
 
@@ -571,7 +572,7 @@ def test_the_proxy_cli_exports_a_loadable_draft_to_a_file_and_to_stdout(monkeypa
     assert code == 0 and out == "" and "Wrote policy draft to" in err
     policy = load_proxy_policy(draft)
     assert (policy.mode, policy.expected_server_name, policy.expected_upstream_digest) == (
-        "audit_readonly", "demo", "deadbeef12345678")
+        "audit_readonly", "demo", _OBSERVE_UPSTREAM_DIGEST)
     assert [rule.name for rule in policy.allowed_tools] == ["read_file"]
     assert "write/execute-like" in draft.read_text(encoding="utf-8")
 
@@ -580,6 +581,18 @@ def test_the_proxy_cli_exports_a_loadable_draft_to_a_file_and_to_stdout(monkeypa
     assert yaml.safe_load(out)["allowed_tools"] == [{"name": "read_file",
                                                      "note": "locally confirmed read-only; observed 1 "
                                                              "successful call(s) in observe mode"}]
+
+    # A log carrying a malformed/truncated upstream_digest is kept for manual review instead of
+    # emitting an allowlist that runtime verification would always reject.
+    bad_log = tmp_path / "bad_digest.jsonl"
+    bad_event = {**OBSERVE_LOG[0], "upstream_digest": "deadbeef12345678"}
+    bad_log.write_text(json.dumps(bad_event) + "\n", encoding="utf-8")
+    code, out, err = _run(monkeypatch, capsys, "proxy-mcp", "--export-policy-from", str(bad_log),
+                          "--confirm", "read_file")
+    assert code == 0 and "0 tool(s) allowed" in err
+    parsed_bad = yaml.safe_load(out)
+    assert parsed_bad == {"mode": "audit_readonly", "allowed_tools": []}
+    assert "upstream_digest" in out
 
 
 def test_the_policy_export_refuses_to_overwrite_the_log_it_reads(monkeypatch, capsys, tmp_path):
