@@ -11,9 +11,10 @@ import asyncio
 import contextlib
 import logging
 import weakref
-from collections.abc import Callable, Coroutine, Iterator
+from collections.abc import Callable, Coroutine, Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
+from pathlib import Path
 from typing import Any
 
 import mcp.types as types
@@ -176,11 +177,15 @@ class _UpstreamSessionPool:
         self,
         spec: UpstreamServerSpec,
         *,
+        resolved_command: Sequence[str] | None = None,
+        stdio_cwd: Path | None = None,
         on_tools_list_changed: _PoolCallback | None = None,
         on_session_reset: _PoolCallback | None = None,
         max_sessions: int = 16,
     ) -> None:
         self._spec = spec
+        self._resolved_command = tuple(resolved_command) if resolved_command is not None else None
+        self._stdio_cwd = stdio_cwd
         self._on_tools_list_changed = on_tools_list_changed
         self._on_session_reset = on_session_reset
         self._max_sessions = max_sessions
@@ -242,7 +247,12 @@ class _UpstreamSessionPool:
                 if self._on_tools_list_changed is not None:
                     await self._on_tools_list_changed(k)
 
-            client = UpstreamMCPClient(self._spec, on_tools_list_changed=_notify_cb)
+            client = UpstreamMCPClient(
+                self._spec,
+                resolved_command=self._resolved_command,
+                stdio_cwd=self._stdio_cwd,
+                on_tools_list_changed=_notify_cb,
+            )
             await client.connect()
             self._clients[key] = client
 

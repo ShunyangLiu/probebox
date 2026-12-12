@@ -47,13 +47,16 @@ def _serve_upstream(
     is_error: bool = False,
     server_name: str = "fake-upstream",
     called_tools: list[str] | None = None,
+    spawned_commands: list[list[str]] | None = None,
 ) -> None:
     """Serve the proxy's upstream from memory: no process is started, and the test picks every answer."""
     from probebox.probes.mcp import proxy_upstream
 
     @contextlib.asynccontextmanager
     async def transport(params: Any, **kwargs: Any) -> Any:
-        del params, kwargs
+        del kwargs
+        if spawned_commands is not None:
+            spawned_commands.append([params.command, *params.args])
         yield object(), object()
 
     class Session:
@@ -722,6 +725,9 @@ def test_upstream_identity_digest_covers_local_endpoint_and_excludes_secrets_and
     assert compute_proxy_policy_digest(p_d1) != compute_proxy_policy_digest(p_d2)
     with pytest.raises(ValueError, match="expected_upstream_digest"):
         ProxyPolicySpec(expected_upstream_digest="   ")
+    for bad_digest in ("deadbeef12345678", "A" * 64, "g" * 64, "a" * 63, "a" * 65):
+        with pytest.raises(ValueError, match="expected_upstream_digest"):
+            ProxyPolicySpec(expected_upstream_digest=bad_digest)
 
 
 @pytest.mark.anyio
@@ -891,3 +897,201 @@ async def test_handwritten_policy_without_expected_upstream_digest_stays_compati
         assert not res.is_error and res.content[0].text == "handwritten-ok"
     finally:
         await runtime.close()
+
+
+@pytest.mark.anyio
+async def test_exported_policy_rejects_same_command_template_expanded_to_different_script(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Identity pinning hashes the resolved argv shared with process launch: expanding the same
+    `${VAR}` template to a different service script changes `upstream_digest` and fails closed even
+    when both endpoints report the same `serverInfo.name` and tool."""
+    script_a = str(tmp_path / "service_a.py")
+    script_b = str(tmp_path / "service_b.py")
+    tools = [
+        types.Tool(
+            name="read_file",
+            description="Read a file.",
+            input_schema={"type": "object", "properties": {"path": {"type": "string"}}},
+        ),
+    ]
+    template_spec = UpstreamServerSpec(
+        transport="stdio",
+        command=[sys.executable, "${MCP_SERVER_SCRIPT}"],
+        cwd=str(tmp_path),
+        env={"API_KEY": "key-value-one"},
+    )
+
+    # 1) Observe with MCP_SERVER_SCRIPT -> service_a.py
+    monkeypatch.setenv("MCP_SERVER_SCRIPT", script_a)
+    spawned_obs: list[list[str]] = []
+    _serve_upstream(
+        monkeypatch, tools, response_text="obs-ok", server_name="shared-biz", spawned_commands=spawned_obs,
+    )
+    obs_runtime = MCPProxyRuntime(
+        upstream=template_spec,
+        policy=ProxyPolicySpec(mode="observe"),
+        audit_log_path=tmp_path / "obs_tpl.jsonl",
+    )
+    try:
+        await obs_runtime.handle_call_tool("read_file", {"path": "a.txt"})
+    finally:
+        await obs_runtime.close()
+    assert spawned_obs == [[sys.executable, script_a]]
+    assert obs_runtime.upstream_digest is not None
+
+    draft = export_proxy_policy(obs_runtime.audit_log_path, confirm=("read_file",))
+    draft_path = tmp_path / "tpl_policy.yaml"
+    draft_path.write_text(draft.yaml_text, encoding="utf-8")
+    loaded = load_proxy_policy(draft_path)
+    assert loaded.expected_upstream_digest == obs_runtime.upstream_digest
+
+    # 2) Same template expanded to service_a.py -> allowed, and mutating the env var AFTER runtime
+    #    construction cannot change the argv launched by the runtime (shared resolved argv).
+    spawned_same: list[list[str]] = []
+    called_same: list[str] = []
+    _serve_upstream(
+        monkeypatch,
+        tools,
+        response_text="same-ok",
+        server_name="shared-biz",
+        called_tools=called_same,
+        spawned_commands=spawned_same,
+    )
+    same_runtime = MCPProxyRuntime(
+        upstream=template_spec.model_copy(update={"env": {"API_KEY": "key-value-two"}}),
+        policy=loaded,
+        audit_log_path=tmp_path / "same_tpl.jsonl",
+    )
+    monkeypatch.setenv("MCP_SERVER_SCRIPT", script_b)
+    try:
+        res = await same_runtime.handle_call_tool("read_file", {"path": "a.txt"})
+        assert not res.is_error and res.content[0].text == "same-ok"
+    finally:
+        await same_runtime.close()
+    assert spawned_same == [[sys.executable, script_a]]
+    assert called_same == ["read_file"]
+
+    # 3) Same template expanded to service_b.py -> digest differs, fail-closed, never forwarded!
+    called_other: list[str] = []
+    _serve_upstream(
+        monkeypatch, tools, response_text="should-not-run", server_name="shared-biz", called_tools=called_other,
+    )
+    other_runtime = MCPProxyRuntime(
+        upstream=template_spec,
+        policy=loaded,
+        audit_log_path=tmp_path / "other_tpl.jsonl",
+    )
+    assert other_runtime.upstream_digest is not None
+    assert other_runtime.upstream_digest != loaded.expected_upstream_digest
+    try:
+        res = await other_runtime.handle_call_tool("read_file", {"path": "a.txt"})
+        assert res.is_error and "upstream_identity_mismatch" in res.content[0].text
+    finally:
+        await other_runtime.close()
+    assert called_other == []
+
+    # 4) Escaped `$${LITERAL}` matches literal `${LITERAL}`, and an unset `${VAR}` fails fast.
+    escaped = UpstreamServerSpec(transport="stdio", command=[sys.executable, "$${LITERAL}"], cwd=str(tmp_path))
+    literal = UpstreamServerSpec(transport="stdio", command=[sys.executable, "${LITERAL}"], cwd=str(tmp_path))
+    monkeypatch.setenv("LITERAL", "${LITERAL}")
+    assert compute_upstream_identity_digest(escaped) == compute_upstream_identity_digest(literal)
+    monkeypatch.delenv("MCP_SERVER_SCRIPT", raising=False)
+    with pytest.raises(ValueError, match="MCP_SERVER_SCRIPT"):
+        compute_upstream_identity_digest(template_spec)
+    with pytest.raises(ValueError, match="MCP_SERVER_SCRIPT"):
+        MCPProxyRuntime(
+            upstream=template_spec, policy=loaded, audit_log_path=tmp_path / "unset_tpl.jsonl",
+        )
+
+
+@pytest.mark.anyio
+async def test_credential_bearing_command_cannot_be_pinned_and_stays_in_review(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When a stdio command carries credential-like options, env references, or values, identity
+    pinning refuses to hash secrets or guess argv grammar: `upstream_digest` is `None`, observe-mode
+    export leaves tools for manual review, and a pinned policy fails closed."""
+    monkeypatch.setenv("API_TOKEN", "plain-tok-val")
+    monkeypatch.setenv("EXTRA_ARG", "sk-live1234567890")
+    monkeypatch.setenv("DATABASE_URL", "postgres://admin:testpass@db.internal:5432/prod")
+    monkeypatch.setenv("PWD", str(tmp_path))
+
+    unpinnable_commands = [
+        [sys.executable, "server.py", "--token", "${API_TOKEN}"],
+        [sys.executable, "server.py", "--api-key=inlineval"],
+        [sys.executable, "server.py", "${API_TOKEN}"],
+        [sys.executable, "server.py", "${EXTRA_ARG}"],
+        [sys.executable, "server.py", "${DATABASE_URL}"],
+        [sys.executable, "server.py", "--header", "Authorization: Bearer my-secret"],
+    ]
+    for cmd in unpinnable_commands:
+        spec = UpstreamServerSpec(transport="stdio", command=cmd, cwd=str(tmp_path))
+        assert compute_upstream_identity_digest(spec) is None, f"expected None for {cmd!r}"
+
+    # Non-credential paths/vars (including POSIX ${PWD} and paths like /srv/asia/) remain pinnable.
+    for cmd in (
+        [sys.executable, "${PWD}/server.py"],
+        [sys.executable, "/srv/asia/server.py"],
+        [sys.executable, str(tmp_path / "server.py"), "--read-only"],
+    ):
+        spec = UpstreamServerSpec(transport="stdio", command=cmd, cwd=str(tmp_path))
+        digest = compute_upstream_identity_digest(spec)
+        assert digest is not None and len(digest) == 64
+
+    # Observe-mode export for a credential-bearing command leaves tools in manual review.
+    cred_spec = UpstreamServerSpec(
+        transport="stdio", command=[sys.executable, "server.py", "--token", "${API_TOKEN}"], cwd=str(tmp_path),
+    )
+    tools = [
+        types.Tool(name="read_file", description="Read.", input_schema={"type": "object", "properties": {}}),
+    ]
+    _serve_upstream(monkeypatch, tools, response_text="ok", server_name="biz")
+    obs_runtime = MCPProxyRuntime(
+        upstream=cred_spec,
+        policy=ProxyPolicySpec(mode="observe"),
+        audit_log_path=tmp_path / "cred_obs.jsonl",
+    )
+    assert obs_runtime.upstream_digest is None
+    try:
+        await obs_runtime.handle_call_tool("read_file", {})
+    finally:
+        await obs_runtime.close()
+    [obs_call] = _events(obs_runtime, "call_tool")
+    assert obs_call["upstream_digest"] is None
+
+    draft = export_proxy_policy(obs_runtime.audit_log_path, confirm=("read_file",))
+    assert draft.allowed_tools == ()
+    assert draft.policy.expected_server_name is None
+    assert draft.policy.expected_upstream_digest is None
+    assert any("upstream_digest" in r for entry in draft.review for r in entry.reasons)
+
+    # A pinned audit_readonly policy rejects an unpinnable runtime fail-closed.
+    called: list[str] = []
+    _serve_upstream(monkeypatch, tools, response_text="nope", server_name="biz", called_tools=called)
+    pinned = ProxyPolicySpec(
+        mode="audit_readonly",
+        expected_server_name="biz",
+        expected_upstream_digest="a" * 64,
+        allowed_tools=[AllowedToolRule(name="read_file")],
+    )
+    pinned_runtime = MCPProxyRuntime(
+        upstream=cred_spec, policy=pinned, audit_log_path=tmp_path / "cred_pinned.jsonl",
+    )
+    try:
+        res = await pinned_runtime.handle_call_tool("read_file", {})
+        assert res.is_error and "upstream_identity_mismatch" in res.content[0].text
+    finally:
+        await pinned_runtime.close()
+    assert called == []
+
+
+def test_export_rejects_malformed_upstream_digest_in_audit_log() -> None:
+    """Only a 64-char lowercase hex SHA-256 `upstream_digest` can pin a draft; shorter, uppercase, or
+    arbitrary non-empty strings in the log are treated as invalid and left for manual review."""
+    for bad in ("deadbeef12345678", "A" * 64, "z" * 64, "not-a-digest", "a" * 63):
+        draft = export_proxy_policy_from_events([_call_event("read_file", digest=bad)], confirm=("read_file",))
+        assert draft.allowed_tools == (), f"expected fail-closed for {bad!r}"
+        assert draft.policy.expected_server_name is None
+        assert draft.policy.expected_upstream_digest is None
+        assert any("upstream_digest" in r for entry in draft.review for r in entry.reasons)

@@ -8,13 +8,16 @@ import ntpath
 import os
 import posixpath
 import re
+from collections.abc import Sequence
 from importlib import import_module
 from pathlib import Path
 from typing import Any, Literal
-from urllib.parse import urlparse, urlsplit
+from urllib.parse import parse_qsl, urlparse, urlsplit
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from probebox.discover.sanitize_values import INLINE_CREDENTIAL
 
 ProxyMode = Literal["observe", "audit_readonly", "active_sandbox"]
 UpstreamTransport = Literal["stdio", "streamable-http", "sse"]
@@ -30,7 +33,31 @@ AUDIT_READONLY_BOUNDARY_NOTE = (
 )
 
 _FORBIDDEN_UPSTREAM_HEADERS = frozenset({"host", "content-length", "transfer-encoding"})
-_ENV_REF_RE = re.compile(r"(?<!\$)\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+_EXPAND_ENV_RE = re.compile(r"(\$?)\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+_UPSTREAM_DIGEST_RE = re.compile(r"^[0-9a-f]{64}\Z")
+_CAMEL_SPLIT_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
+_CLI_OPTION_RE = re.compile(r"^--?[A-Za-z][A-Za-z0-9_.-]*\Z")
+_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]*\Z")
+_HEADER_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]+\Z")
+_EMBEDDED_URL_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s\"'<>]+")
+_RAW_HEX_SECRET_RE = re.compile(r"^[0-9a-fA-F]{32,}\Z")
+_CREDENTIAL_WORDS = frozenset({
+    "auth", "authorization", "bearer", "cookie", "cookies", "cred", "creds", "credential", "credentials",
+    "key", "keys", "apikey", "accesskey", "privkey", "privatekey", "secretkey", "pass", "passcode",
+    "passphrase", "passwd", "password", "passwords", "pat", "private", "pwd", "secret", "secrets",
+    "sig", "signature", "token", "tokens",
+})
+_CREDENTIAL_SUBSTR_RE = re.compile(r"apikey|secret|token|passw|credential|privkey|authorization|bearer", re.I)
+_SECRET_VALUE_RE = re.compile(
+    r"^(?i:(?:sk|pk|rk)[-_][A-Za-z0-9_-]{4,})"
+    r"|(?:^|(?<=[^A-Za-z0-9]))(?i:(?:sk|pk|rk)[-_][A-Za-z0-9]{6,}|(?:hf|r8)_[A-Za-z0-9]{6,}"
+    r"|gh[pousr]_[A-Za-z0-9]{6,}|github_pat_[A-Za-z0-9_]{6,}|glpat-[A-Za-z0-9_-]{6,}"
+    r"|xox[a-z]-[A-Za-z0-9-]{6,}|ya29\.[A-Za-z0-9._-]{6,}|npm_[A-Za-z0-9]{10,}"
+    r"|(?:shpat|shpca|sppi|dop_v1|sbp|vercel|figd)_[A-Za-z0-9]{6,})"
+    r"|(?<![A-Za-z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Za-z0-9])"
+    r"|(?<![A-Za-z0-9])AIza[0-9A-Za-z_-]{20,}"
+    r"|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}|-----BEGIN [A-Z ]*PRIVATE KEY-----"
+)
 _SAFE_KEEP_TARGET_ENV = frozenset(
     {"PATH", "HOME", "TMPDIR", "TEMP", "TMP", "LANG", "LC_ALL", "PYTHONPATH", "VIRTUAL_ENV", "SystemRoot", "PATHEXT"}
 )
@@ -48,6 +75,8 @@ __all__ = [
     "OBSERVE_MODE_WARNING",
     "AUDIT_READONLY_BOUNDARY_NOTE",
     "referenced_upstream_env_vars",
+    "resolve_upstream_command",
+    "is_valid_upstream_digest",
     "ArgConstraint",
     "AllowedToolRule",
     "CanaryInjectionConfig",
@@ -70,17 +99,52 @@ def __getattr__(name: str) -> Any:
     return getattr(import_module(f"{__package__}.{_MOVED[name]}"), name)
 
 
+def _expanded_env_vars(text: str) -> list[str]:
+    """Variable names that `${VAR}` expansion resolves in `text` (ignoring `$${VAR}` escapes)."""
+    return [match.group(2) for match in _EXPAND_ENV_RE.finditer(text) if match.group(1) != "$"]
+
+
+def _expand_strict_env(raw: str, *, context: str) -> str:
+    """Expand `${VAR}` from `os.environ` (`$${VAR}` emits literal `${VAR}`), failing on unset vars."""
+    missing: list[str] = []
+
+    def _replace(match: re.Match[str]) -> str:
+        escape_prefix, var = match.group(1), match.group(2)
+        if escape_prefix == "$":
+            return f"${{{var}}}"
+        if var not in os.environ:
+            if var not in missing:
+                missing.append(var)
+            return ""
+        return os.environ[var]
+
+    out = _EXPAND_ENV_RE.sub(_replace, raw)
+    if missing:
+        raise ValueError(f"Unset environment variable(s) {', '.join(missing)} in {context}.")
+    return out
+
+
+def is_valid_upstream_digest(value: str) -> bool:
+    """Return True iff `value` matches the 64-character lowercase hex SHA-256 format emitted at runtime."""
+    return bool(_UPSTREAM_DIGEST_RE.fullmatch(value))
+
+
 def referenced_upstream_env_vars(spec: UpstreamServerSpec) -> set[str]:
     """Return host env variable names referenced exclusively by upstream config (for target env scrubbing)."""
-    names: set[str] = set()
-    for val in spec.headers.values():
-        names.update(_ENV_REF_RE.findall(val))
-    for val in spec.env.values():
-        names.update(_ENV_REF_RE.findall(val))
-    for part in spec.command or []:
-        names.update(_ENV_REF_RE.findall(part))
-    names.update(spec.env_allowlist)
+    sources = (*spec.headers.values(), *spec.env.values(), *(spec.command or ()))
+    names = {var for raw in sources for var in _expanded_env_vars(raw)} | set(spec.env_allowlist)
     return names - _SAFE_KEEP_TARGET_ENV
+
+
+def resolve_upstream_command(upstream: UpstreamServerSpec) -> list[str] | None:
+    """Expand `${VAR}` references in a stdio upstream's argv strictly from `os.environ`."""
+    if upstream.transport != "stdio":
+        return None
+    assert upstream.command is not None
+    resolved = [_expand_strict_env(part, context="upstream.command") for part in upstream.command]
+    if not resolved or not resolved[0].strip():
+        raise ValueError("Expanded upstream.command executable cannot be empty.")
+    return resolved
 
 
 class ArgConstraint(BaseModel):
@@ -286,6 +350,11 @@ class ProxyPolicySpec(BaseModel):
         cleaned = value.strip()
         if not cleaned:
             raise ValueError("expected_upstream_digest cannot be empty; omit it or set null to leave unpinned.")
+        if not is_valid_upstream_digest(cleaned):
+            raise ValueError(
+                "expected_upstream_digest must be a 64-character lowercase hex SHA-256 digest "
+                "(omit it or set null to leave unpinned)."
+            )
         return cleaned
 
     @model_validator(mode="after")
@@ -346,21 +415,34 @@ def compute_proxy_policy_digest(
     return hashlib.sha256(raw).hexdigest()
 
 
-def compute_upstream_identity_digest(upstream: UpstreamServerSpec) -> str:
+def compute_upstream_identity_digest(
+    upstream: UpstreamServerSpec,
+    *,
+    resolved_command: Sequence[str] | None = None,
+    resolved_cwd: Path | None = None,
+) -> str | None:
     """Compute a policy-independent, secret-free SHA-256 digest of a local upstream endpoint configuration.
 
-    Covers transport, command/argv digest, normalized stdio cwd, sanitized URL base, and sorted env/header
-    key names (including env_allowlist), while excluding policy mode, timeouts, and secret values so an
-    observe-mode recording and an audit_readonly runtime for the same endpoint match deterministically.
+    Covers transport, resolved non-sensitive command/argv digest, normalized stdio cwd, sanitized URL
+    base, and sorted env/header key names (including env_allowlist), while excluding policy mode,
+    timeouts, and secret values so an observe-mode recording and an audit_readonly runtime for the
+    same endpoint match deterministically.
+
+    Returns `None` when a stdio command carries credential-like options, env references, or values so
+    its identity cannot be safely pinned after excluding credentials (callers fail closed to review).
     """
+    command_sha256: str | None = None
+    if upstream.transport == "stdio":
+        assert upstream.command is not None
+        argv = list(resolved_command) if resolved_command is not None else resolve_upstream_command(upstream)
+        assert argv is not None
+        if _command_has_credential(upstream.command, argv):
+            return None
+        command_sha256 = hashlib.sha256(json.dumps(argv, ensure_ascii=False).encode("utf-8")).hexdigest()
     payload: dict[str, Any] = {
         "transport": upstream.transport,
-        "command_sha256": (
-            hashlib.sha256(json.dumps(upstream.command, ensure_ascii=False).encode("utf-8")).hexdigest()
-            if upstream.command
-            else None
-        ),
-        "cwd": _normalized_upstream_cwd(upstream),
+        "command_sha256": command_sha256,
+        "cwd": _normalized_upstream_cwd(upstream, resolved_cwd=resolved_cwd),
         "url_base": _sanitized_upstream_url_base(upstream.url),
         "env_keys": sorted(upstream.env.keys()),
         "env_allowlist": sorted(set(upstream.env_allowlist)),
@@ -370,10 +452,58 @@ def compute_upstream_identity_digest(upstream: UpstreamServerSpec) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
-def _normalized_upstream_cwd(upstream: UpstreamServerSpec) -> str | None:
+def _is_credential_name(name: str, *, allow_bare_pwd: bool = False) -> bool:
+    if allow_bare_pwd and name == "PWD":
+        return False
+    if _CREDENTIAL_SUBSTR_RE.search(name):
+        return True
+    words = [w for w in re.split(r"[^A-Za-z0-9]+", _CAMEL_SPLIT_RE.sub(" ", name).lower()) if w]
+    return any(word in _CREDENTIAL_WORDS for word in words)
+
+
+def _arg_has_credential_option(arg: str) -> bool:
+    left, eq, right = arg.partition("=")
+    if _CLI_OPTION_RE.fullmatch(left if eq else arg):
+        return _is_credential_name((left if eq else arg).lstrip("-"))
+    if eq and right and _IDENT_RE.fullmatch(left):
+        return _is_credential_name(left)
+    if ":" in arg and "://" not in arg:
+        hname, _, hval = arg.partition(":")
+        stripped = hname.strip()
+        return bool(_HEADER_NAME_RE.fullmatch(stripped) and hval.strip() and not hval.startswith(("/", "\\"))
+                    and _is_credential_name(stripped))
+    return False
+
+
+def _arg_has_credential_value(arg: str) -> bool:
+    if _SECRET_VALUE_RE.search(arg) or _RAW_HEX_SECRET_RE.fullmatch(arg) or INLINE_CREDENTIAL.search(arg):
+        return True
+    for candidate in _EMBEDDED_URL_RE.findall(arg):
+        try:
+            parsed = urlsplit(candidate)
+        except ValueError:
+            continue
+        if parsed.username is not None or parsed.password is not None:
+            return True
+        if parsed.query and any(_is_credential_name(k) for k, _v in parse_qsl(parsed.query, keep_blank_values=True)):
+            return True
+    return False
+
+
+def _command_has_credential(raw_command: Sequence[str], resolved_command: Sequence[str]) -> bool:
+    """Return True if a stdio argv carries credential-like options, env references, or values."""
+    if any(_is_credential_name(var, allow_bare_pwd=True) for raw in raw_command for var in _expanded_env_vars(raw)):
+        return True
+    if any(_arg_has_credential_option(arg) for arg in (*raw_command[1:], *resolved_command[1:])):
+        return True
+    return any(_arg_has_credential_value(arg) for arg in resolved_command)
+
+
+def _normalized_upstream_cwd(upstream: UpstreamServerSpec, *, resolved_cwd: Path | None = None) -> str | None:
     if upstream.transport != "stdio":
         return None
-    return os.path.normcase(str(Path(upstream.cwd or ".").resolve()))
+    cwd = resolved_cwd.resolve() if resolved_cwd is not None else Path(upstream.cwd or ".").resolve()
+    return os.path.normcase(str(cwd))
 
 
 def _sanitized_upstream_url_base(url: str | None) -> str | None:

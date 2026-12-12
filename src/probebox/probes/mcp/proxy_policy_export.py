@@ -197,7 +197,8 @@ def _select(state: ObserveState, server: str | None) -> _Selection:
     digests = named[name]
     if None in digests or len(digests) != 1:
         reason = (
-            f"upstream {_json_quote(name)} has no recorded upstream_digest (legacy log?),"
+            f"upstream {_json_quote(name)} has no valid recorded upstream_digest"
+            " (legacy log, malformed digest, or unpinnable command configuration),"
             " so nothing can be attributed or pinned to it; review manually"
             if None in digests else
             f"upstream {_json_quote(name)} was observed under more than one local upstream configuration;"
