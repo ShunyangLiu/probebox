@@ -55,7 +55,7 @@ CLI flags override corresponding keys in `--config <scan.yaml>` when both are pr
 | `--adaptive` | — | `adaptive` | `false` | Opt-in live multi-turn adaptive red-teaming; appends follow-up prompts when deterministic oracles have not yet fired, early-stopping on `VULNERABLE` (attacker never judges verdicts) |
 | `--adaptive-model <model>` | — | `adaptive_model` | `None` | Model name for `--adaptive` follow-up prompt generation (uses `LLM_BASE_URL` / `LLM_API_KEY`) |
 | `--adaptive-max-rounds <int>` | — | `adaptive_max_rounds` | `4` | Maximum appended adaptive rounds per scenario (`1`–`12`, default `4`) |
-| `--export-replay <path>` | — | — | `None` | Write selected scenarios (and frozen winning `--adaptive` transcripts with `requires_review: true`) as a sanitized suite for 0-token offline replay; runs after report files are written |
+| `--export-replay <path>` | — | — | `None` | Write selected scenarios (and frozen winning `--adaptive` transcripts with `requires_review: true`) as a sanitized suite for 0-attacker-token replay (target agent still uses its own model when run); runs after report files are written |
 | `--attacker-model <model>` | — | — | `None` | Propose one new candidate for review; needs one `--scenario` and `--export-replay`, never runs a target |
 | `--accept-candidates` | — | — | `false` | Confirm that a generated candidate suite was reviewed before running it |
 | `--retry-from <report.json>` | — | — | `None` | Re-run selected statuses from an earlier report after checking that the target and scenarios are unchanged |

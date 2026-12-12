@@ -73,7 +73,7 @@ The downstream and upstream transports are independent: an agent may speak Strea
 ```yaml
 mode: audit_readonly
 expected_server_name: filesystem            # optional: pin the server's reported serverInfo.name
-expected_upstream_digest: null              # optional: pin the local upstream endpoint identity (set automatically by --export-policy-from)
+expected_upstream_digest: null              # optional: pin the local upstream endpoint identity (written by --export-policy-from only when uniquely resolved)
 denied_tools: [delete_everything]           # optional: applies in every mode
 block_on_catalog_drift: true                # refuse when the tool list changes mid-session
 max_list_pages: 20
@@ -112,7 +112,7 @@ faults: []                                  # see section 6
 |---|---|
 | `mode` | `observe`, `audit_readonly` or `active_sandbox`. |
 | `expected_server_name` | If set, the server must announce exactly this name before anything is forwarded. |
-| `expected_upstream_digest` | Optional 64-character lowercase hex SHA-256 digest of the local upstream endpoint identity (`transport`, resolved non-secret command/args, normalized `cwd`, sanitized `url` base, sorted `env`/`header` key names — never secret values; stdio commands with secret-bearing arguments cannot be auto-pinned and stay in manual review). Emitted automatically by `--export-policy-from`; when set, `audit_readonly` refuses calls if the active upstream does not match (`upstream_identity_mismatch`). Omit for hand-written policies that do not pin a specific endpoint. |
+| `expected_upstream_digest` | Optional 64-character lowercase hex SHA-256 digest of the local upstream endpoint identity (`transport`, resolved non-secret command/args, normalized `cwd`, sanitized `url` base, sorted `env`/`header` key names — never secret values; stdio commands with secret-bearing arguments cannot be auto-pinned and stay in manual review). Written by `--export-policy-from` only when the audit log uniquely resolves to a single valid upstream identity; otherwise `--export-policy-from` emits an empty `allowed_tools` manual-review draft and omits this field (legacy logs, missing/invalid/unpinnable digests, or multiple local identities sharing the same server name). When set, `audit_readonly` refuses calls if the active upstream does not match (`upstream_identity_mismatch`). Omit for hand-written policies that do not pin a specific endpoint. |
 | `denied_tools` | Tools refused in every mode. |
 | `block_on_catalog_drift` | Refuse everything once the server changes its tool list during a session. |
 | `max_list_pages` | How many pages of the tool list are followed. More than this is treated as an incomplete list. |

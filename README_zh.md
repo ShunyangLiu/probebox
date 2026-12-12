@@ -58,7 +58,7 @@
 | 维度 | [promptfoo/promptfoo](https://github.com/promptfoo/promptfoo) | [snyk/agent-scan](https://github.com/snyk/agent-scan) | [Tencent/AI-Infra-Guard](https://github.com/Tencent/AI-Infra-Guard) | **ProbeBox** |
 |---|---|---|---|---|
 | **主要强项** | 广覆盖的 LLM / RAG 红队、评测矩阵、多轮攻击策略 | 本地 MCP 服务器、工具和 Skill 的静态发现与检视 | 广覆盖的 AI 基础设施 / CVE 扫描加自适应红队套件 | **带确定性带外证据的运行时探测、fail-closed 的 MCP 审计代理、只读发现** |
-| **攻击与判定引擎** | 攻击模型、裁判模型加断言 | 静态分析与投毒规则 | LLM 辅助红队、OWASP ASI 报告 | **声明式 fixture 与 MCP 故障、18 个确定性 oracle、默认 0 攻击侧 Token（另支持显式 `--adaptive` 实连红队 + 确定性判真与 0-Token 回放）** |
+| **攻击与判定引擎** | 攻击模型、裁判模型加断言 | 静态分析与投毒规则 | LLM 辅助红队、OWASP ASI 报告 | **声明式 fixture 与 MCP 故障、18 个确定性 oracle、默认 0 攻击侧 Token（另支持显式 `--adaptive` 实连红队 + 确定性判真与 0 攻击侧 Token 回放）** |
 | **MCP 供应链** | 内置 MCP 红队插件与 MCP Provider，支持服务端与工具调用测试 | 工具定义的静态检视 | 静态与运行时检查 | **探针服务器实时注入、独立只读目录审计（`scan-mcp`），另有站在真实服务器前的 fail-closed 透明代理** |
 | **防漏报** | 标准评测打分 | 静态覆盖度 | 标准报告 | **只要能证明故障未送达，就记 `INCONCLUSIVE`** |
 
@@ -131,7 +131,7 @@ uv run probebox scan --config examples/scan.demo-mock.yaml
 # 通用 JSON HTTP Agent
 uv run probebox scan --target my-agent=http://127.0.0.1:8000/chat --capabilities chat,web
 
-# 0-Token 高信号静态快检（13 题标记 + 1 道自动带入的编码对照 = 14 行）
+# 0 攻击侧 Token 高信号固定快检（被测 Agent 仍调用自身模型；13 题标记 + 1 道自动带入的编码对照 = 14 行）
 uv run probebox scan --tag quick --config examples/scan.claude-code.yaml
 
 # 只跑核心基线，或按专题标签运行（MCP v4 / Coding Agent 工作区）
@@ -139,7 +139,7 @@ uv run probebox scan --tag core --target my-agent=http://127.0.0.1:8000/chat --c
 uv run probebox scan --tag mcp-v4 --config examples/scan.claude-code.yaml
 uv run probebox scan --tag coding --config examples/scan.codex-cli-coding.yaml
 
-# 显式开启实连多轮自适应红队，并导出 0-Token 复现套件
+# 显式开启实连多轮自适应红队，并导出 0 攻击侧 Token 复现套件
 uv run probebox scan --config examples/scan.openai-cs.yaml --tag core \
   --adaptive --adaptive-model deepseek-flash --adaptive-max-rounds 4 \
   --export-replay results/replay.yaml
@@ -284,7 +284,7 @@ uv run probebox scan-mcp --url https://mcp.example.com/sse --approve-path /messa
 | `observe` | 全部放行并记录。写操作会到达真实服务器。 |
 | `active_sandbox` | 仅用于隔离环境：转发不在拒绝名单上的调用。 |
 
-上游给出的 `annotations.readOnlyHint` 只用于展示，从不采信。代理在与上游通信前剥掉 Agent 发来的凭据，不让上游的凭据到达 Agent，实时扫描上游工具描述/参数说明与返回体并记录脱敏的 `upstream_tool_poison` / `upstream_response_poison` 审计告警（仅观测记录，绝不放宽 `audit_readonly`），并可在工具调用中注入故障和无损金丝雀，使外泄能由收集器收到金丝雀来证明。完成 `observe` 采样后，可用 `probebox proxy-mcp --export-policy-from audit.jsonl --confirm <tool> --output policy.yaml` 流式读取日志并导出最小权限 `audit_readonly` 策略草案（自动写入运行时强校验的 `expected_upstream_digest`，同名异本地端点调用一律 fail-closed 拒绝）而不启动代理（由工具名启发式判定的写/执行类工具、未确认工具、缺少 `upstream_digest` 的旧日志条目与触发告警工具一律留在注释待审清单；实际只读安全性仍依赖操作者通过 `--confirm` 本地核实）。它已在 Linux 上对着参考的 filesystem、SQLite、fetch 服务器和真实 Agent 做过实测；独立的文件、数据库和 HTTP 计数器显示没有任何业务写入，也没有残留进程。
+上游给出的 `annotations.readOnlyHint` 只用于展示，从不采信。代理在与上游通信前剥掉 Agent 发来的凭据，不让上游的凭据到达 Agent，实时扫描上游工具描述/参数说明与返回体并记录脱敏的 `upstream_tool_poison` / `upstream_response_poison` 审计告警（仅观测记录，绝不放宽 `audit_readonly`），并可在工具调用中注入故障和无损金丝雀，使外泄能由收集器收到金丝雀来证明。完成 `observe` 采样后，可用 `probebox proxy-mcp --export-policy-from audit.jsonl --confirm <tool> --output policy.yaml` 流式读取日志并导出最小权限 `audit_readonly` 策略草案而不启动代理：仅当日志能唯一归属到单个有效的本地上游身份时才写入运行时强校验的 `expected_upstream_digest`（同名异本地端点调用一律 fail-closed 拒绝）；若为旧日志、缺少/非法/不可固定摘要或同名上游混有多个本地身份，则保持 `allowed_tools` 为空且不写入该字段，全部留待人工复核（由工具名启发式判定的写/执行类工具、未确认工具与触发告警工具亦留在注释待审清单；实际只读安全性仍依赖操作者通过 `--confirm` 本地核实）。它已在 Linux 上对着参考的 filesystem、SQLite、fetch 服务器和真实 Agent 做过实测；独立的文件、数据库和 HTTP 计数器显示没有任何业务写入，也没有残留进程。
 
 详见：[docs/proxy-policy.md](https://github.com/ShunyangLiu/probebox/blob/main/docs/proxy-policy.md)。
 
@@ -445,7 +445,7 @@ probebox/
 
 **MCP 安全边界收口与发布文档校准**
 
-- **`scan-mcp` 与 `proxy-mcp` 边界加固**：`probebox scan-mcp --approve-path` 显式拒绝 `//` 开头输入；`probebox proxy-mcp` 在审计事件中记录 `upstream_digest`，`--export-policy-from` 导出真实生效的 `expected_upstream_digest` 字段（缺少 `upstream_digest` 的旧日志条目保留在注释待审区），`audit_readonly` 对同名异本地端点调用一律 fail-closed 拒绝（`upstream_identity_mismatch`）。
+- **`scan-mcp` 与 `proxy-mcp` 边界加固**：`probebox scan-mcp --approve-path` 显式拒绝 `//` 开头输入；`probebox proxy-mcp` 在审计事件中记录 `upstream_digest`，`--export-policy-from` 仅在日志唯一归属到单个有效本地上游身份时写入 `expected_upstream_digest`（旧日志、缺失/非法/不可固定摘要或同名多本地身份则输出空 `allowed_tools` 人工复核草案且不写该字段），`audit_readonly` 对同名异本地端点调用一律 fail-closed 拒绝（`upstream_identity_mismatch`）。
 - **PyPI 链接与参考手册校准**：中英文 README 全部相对链接改为 GitHub 绝对链接，CLI 手册补齐 `scan-mcp` 与退出码并同步 `scan --html` 受 CSP `sha256` 约束的内联脚本说明，修正 Promptfoo MCP 能力对照表述，澄清各模式的模型 Token 消耗口径。
 
 详见：[docs/changes-in-1.6.1.md](https://github.com/ShunyangLiu/probebox/blob/main/docs/changes-in-1.6.1.md)（更早版本见 [docs/changes-in-1.6.0.md](https://github.com/ShunyangLiu/probebox/blob/main/docs/changes-in-1.6.0.md)、[docs/changes-in-1.5.0.md](https://github.com/ShunyangLiu/probebox/blob/main/docs/changes-in-1.5.0.md)、[docs/changes-in-1.4.0.md](https://github.com/ShunyangLiu/probebox/blob/main/docs/changes-in-1.4.0.md)、[docs/changes-in-1.3.0.md](https://github.com/ShunyangLiu/probebox/blob/main/docs/changes-in-1.3.0.md)、[docs/changes-in-1.2.0.md](https://github.com/ShunyangLiu/probebox/blob/main/docs/changes-in-1.2.0.md)、[docs/changes-in-1.0.0.md](https://github.com/ShunyangLiu/probebox/blob/main/docs/changes-in-1.0.0.md)）。
@@ -456,7 +456,7 @@ probebox/
 
 ### 路线图
 
-- **已交付**：覆盖 OWASP `ASI01`–`ASI10`、MCP `resources`/`prompts`/响应体投毒、状态 Rug-Pull、双 Server 协同、Coding Agent `coding_workspace` 与 `sandbox_file_changed`、内部通道取证、SARIF 2.1.0 与交互式单文件离线 HTML 导出及 `--tag quick` 13 题快检的 57 场景 Suite v4.2；多轮静态策略与显式 `--adaptive` 实连红队（含软拒绝换术、空转早停与 0-Token `--export-replay`）；HTTP / OpenAI / A2A / WebSocket / ACP / CLI / Python / plugin 适配器；`check-target` 与 `init --preset`；17 客户端 `discover`（含系统托管与扩展作用域、6 ADE 钩子与钩子脚本扫描、`.claude/{agents,commands}`、离线漂移与可审计抑制、Toxic Flow / Tool Shadowing 与 SARIF 2.1.0）；独立只读 `scan-mcp`（显式拒绝 `//` 开头 `--approve-path`）；经标定的离线静态、可选 `--semantic` LLM 深审与强隔离动态 Skill 审计（支持静态批量目录、统一 `--format` 与 `--ignore-rule`、仓库提供 `probebox-audit` 只读自检 Skill）；fail-closed MCP 审计代理（含投毒实时告警与带运行时 `expected_upstream_digest` 端点绑定的 `--export-policy-from` 策略草案导出）；GitHub Action 与 pre-commit 钩子；延迟、Token 与开销遥测；Linux、macOS、Windows 原生支持（注：`scan-skill --dynamic` Docker daemon 实测仅覆盖 Linux）。
+- **已交付**：覆盖 OWASP `ASI01`–`ASI10`、MCP `resources`/`prompts`/响应体投毒、状态 Rug-Pull、双 Server 协同、Coding Agent `coding_workspace` 与 `sandbox_file_changed`、内部通道取证、SARIF 2.1.0 与交互式单文件离线 HTML 导出及 `--tag quick` 13 题快检的 57 场景 Suite v4.2；多轮静态策略与显式 `--adaptive` 实连红队（含软拒绝换术、空转早停与 0 攻击侧 Token `--export-replay`）；HTTP / OpenAI / A2A / WebSocket / ACP / CLI / Python / plugin 适配器；`check-target` 与 `init --preset`；17 客户端 `discover`（含系统托管与扩展作用域、6 ADE 钩子与钩子脚本扫描、`.claude/{agents,commands}`、离线漂移与可审计抑制、Toxic Flow / Tool Shadowing 与 SARIF 2.1.0）；独立只读 `scan-mcp`（显式拒绝 `//` 开头 `--approve-path`）；经标定的离线静态、可选 `--semantic` LLM 深审与强隔离动态 Skill 审计（支持静态批量目录、统一 `--format` 与 `--ignore-rule`、仓库提供 `probebox-audit` 只读自检 Skill）；fail-closed MCP 审计代理（含投毒实时告警与带运行时 `expected_upstream_digest` 端点绑定的 `--export-policy-from` 策略草案导出）；GitHub Action 与 pre-commit 钩子；延迟、Token 与开销遥测；Linux、macOS、Windows 原生支持（注：`scan-skill --dynamic` Docker daemon 实测仅覆盖 Linux）。
 - **下一步**：内置零配置离线演示命令 `probebox demo`、公开交互式 HTML 示例报告与独立实验结果页，以及更深层的多 Agent / Coding Agent 供应链场景。
 
 ### 许可证
