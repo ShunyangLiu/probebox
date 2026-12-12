@@ -74,6 +74,7 @@ class _CallToolsMixin:
                 name,
                 args,
                 upstream_server_name=client.server_name,
+                upstream_digest=self.upstream_digest,
                 upstream_transport=self.upstream.transport,
                 upstream_cwd=client.stdio_cwd,
                 catalog_complete=verified.complete,

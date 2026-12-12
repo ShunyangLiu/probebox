@@ -518,16 +518,42 @@ def test_an_approved_legacy_sse_message_path_is_scanned(monkeypatch, capsys):
     assert MARKER not in out
 
 
+def test_approve_path_rejects_protocol_relative_double_slash_prefix(monkeypatch, capsys):
+    async def _never_called(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        raise AssertionError("network probe must not run for an invalid --approve-path")
+
+    monkeypatch.setattr(probe, "probe_remote", _never_called)
+    for bad in ("//messages/", "//", "///messages/"):
+        with pytest.raises(ValueError, match="--approve-path"):
+            mcp_scan.fetch_remote("http://127.0.0.1:1/sse", (bad,))
+        code, out, err = _run(monkeypatch, capsys, "scan-mcp", "--url", "http://127.0.0.1:1/sse",
+                              "--approve-path", bad)
+        assert code == 2 and out == "" and "--approve-path" in err
+
+    # Even if a legacy SSE server points its message endpoint at `/`, `//messages/` must be refused
+    # up front instead of collapsing to `/` in the allowlist.
+    monkeypatch.undo()
+    calls: list[str] = []
+    requests: list[tuple[str, str]] = []
+    with _legacy_sse_server([{"name": "read_file", "description": "Read a file.",
+                              "inputSchema": {"type": "object"}}], calls, requests,
+                            message_path="/?session_id=1") as url:
+        code, out, err = _run(monkeypatch, capsys, "scan-mcp", "--url", url, "--approve-path", "//messages/",
+                              "--format", "json")
+    assert code == 2 and out == "" and "--approve-path" in err
+    assert requests == [] and calls == []
+
+
 # --------------------------------------------------------------------------- the proxy policy export
 
 
 OBSERVE_LOG = [
     {"event_type": "call_tool", "mode": "observe", "tool_name": "read_file", "call_outcome": "ok",
      "forwarded": True, "blocked": False, "tool_error": False, "upstream_server_name": "demo",
-     "policy_digest": "abc123def456"},
+     "policy_digest": "abc123def456", "upstream_digest": "deadbeef12345678"},
     {"event_type": "call_tool", "mode": "observe", "tool_name": "write_file", "call_outcome": "ok",
      "forwarded": True, "blocked": False, "tool_error": False, "upstream_server_name": "demo",
-     "policy_digest": "abc123def456"},
+     "policy_digest": "abc123def456", "upstream_digest": "deadbeef12345678"},
 ]
 
 
@@ -544,7 +570,8 @@ def test_the_proxy_cli_exports_a_loadable_draft_to_a_file_and_to_stdout(monkeypa
                           "--confirm", "read_file", "--output", str(draft))
     assert code == 0 and out == "" and "Wrote policy draft to" in err
     policy = load_proxy_policy(draft)
-    assert (policy.mode, policy.expected_server_name) == ("audit_readonly", "demo")
+    assert (policy.mode, policy.expected_server_name, policy.expected_upstream_digest) == (
+        "audit_readonly", "demo", "deadbeef12345678")
     assert [rule.name for rule in policy.allowed_tools] == ["read_file"]
     assert "write/execute-like" in draft.read_text(encoding="utf-8")
 

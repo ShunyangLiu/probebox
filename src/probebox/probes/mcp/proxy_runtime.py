@@ -38,6 +38,7 @@ from probebox.probes.mcp.proxy_policy import (
     ProxyPolicySpec,
     UpstreamServerSpec,
     compute_proxy_policy_digest,
+    compute_upstream_identity_digest,
 )
 from probebox.probes.mcp.proxy_runtime_calls import _CallToolsMixin
 from probebox.probes.mcp.proxy_runtime_common import Request
@@ -78,6 +79,7 @@ class MCPProxyRuntime(_ListToolsMixin, _CallToolsMixin):
 
         self.upstream = upstream
         self.policy = policy
+        self.upstream_digest = compute_upstream_identity_digest(upstream)
         self.policy_digest = compute_proxy_policy_digest(policy, upstream)
         self._audit = ProxyAuditLog(audit_log_path)
         self.audit_log_path = self._audit.path
@@ -216,6 +218,7 @@ class MCPProxyRuntime(_ListToolsMixin, _CallToolsMixin):
             "downstream_identity": req.pool_key[0],
             "mode": self.policy.mode,
             "policy_digest": self.policy_digest,
+            "upstream_digest": self.upstream_digest,
             **fields,
         }
 

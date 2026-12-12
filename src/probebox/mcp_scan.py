@@ -222,8 +222,8 @@ def fetch_remote(url: str, approve_paths: tuple[str, ...] = ()) -> Catalog:
     if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
         raise ValueError("--url must name an http(s) MCP endpoint")
     for path in approve_paths:
-        if not path.startswith("/") or ".." in path:
-            raise ValueError("--approve-path must name a path on the --url endpoint, starting with '/'")
+        if not path.startswith("/") or path.startswith("//") or ".." in path:
+            raise ValueError("--approve-path must name a path on the --url endpoint, starting with a single '/'")
     approved = tuple(_wire_path(reference) for reference in (url, *approve_paths))
     with probe.capture_catalog() as sink:
         result = asyncio.run(probe.probe_remote(("http", "sse"), url, {}, approved_paths=approved))
