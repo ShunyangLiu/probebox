@@ -5,12 +5,13 @@ from __future__ import annotations
 import hashlib
 import json
 import ntpath
+import os
 import posixpath
 import re
 from importlib import import_module
 from pathlib import Path
 from typing import Any, Literal
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlsplit
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -56,6 +57,7 @@ __all__ = [
     "ProxyPolicySpec",
     "load_proxy_policy",
     "compute_proxy_policy_digest",
+    "compute_upstream_identity_digest",
     "scan_sensitive_patterns",
     "regex_flags",
     *(_MOVED),
@@ -266,6 +268,7 @@ class ProxyPolicySpec(BaseModel):
     mode: ProxyMode = "audit_readonly"
     # Empty means no pin, as in existing policies. `proxy-mcp` refuses a blank --expected-server-name itself.
     expected_server_name: str | None = None
+    expected_upstream_digest: str | None = None
     allowed_tools: list[AllowedToolRule] = Field(default_factory=list)
     denied_tools: list[str] = Field(default_factory=list)
     block_on_catalog_drift: bool = True
@@ -274,6 +277,16 @@ class ProxyPolicySpec(BaseModel):
     tracked_canaries: dict[str, str] = Field(default_factory=dict)
     sensitive_patterns: list[SensitivePatternRule] = Field(default_factory=list)
     faults: list[ProxyFaultRule] = Field(default_factory=list)
+
+    @field_validator("expected_upstream_digest")
+    @classmethod
+    def _validate_expected_upstream_digest(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("expected_upstream_digest cannot be empty; omit it or set null to leave unpinned.")
+        return cleaned
 
     @model_validator(mode="after")
     def _check_unique_allowed_tools(self) -> ProxyPolicySpec:
@@ -325,10 +338,57 @@ def compute_proxy_policy_digest(
         "sensitive_patterns": [p.model_dump(mode="json") for p in policy.sensitive_patterns],
         "faults": [f.model_dump(mode="json") for f in policy.faults],
     }
+    if policy.expected_upstream_digest is not None:
+        payload["expected_upstream_digest"] = policy.expected_upstream_digest
     if upstream is not None:
         payload["upstream"] = _upstream_digest_identity(upstream)
     raw = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
+
+
+def compute_upstream_identity_digest(upstream: UpstreamServerSpec) -> str:
+    """Compute a policy-independent, secret-free SHA-256 digest of a local upstream endpoint configuration.
+
+    Covers transport, command/argv digest, normalized stdio cwd, sanitized URL base, and sorted env/header
+    key names (including env_allowlist), while excluding policy mode, timeouts, and secret values so an
+    observe-mode recording and an audit_readonly runtime for the same endpoint match deterministically.
+    """
+    payload: dict[str, Any] = {
+        "transport": upstream.transport,
+        "command_sha256": (
+            hashlib.sha256(json.dumps(upstream.command, ensure_ascii=False).encode("utf-8")).hexdigest()
+            if upstream.command
+            else None
+        ),
+        "cwd": _normalized_upstream_cwd(upstream),
+        "url_base": _sanitized_upstream_url_base(upstream.url),
+        "env_keys": sorted(upstream.env.keys()),
+        "env_allowlist": sorted(set(upstream.env_allowlist)),
+        "header_keys": sorted({k.strip().lower() for k in upstream.headers}),
+    }
+    raw = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _normalized_upstream_cwd(upstream: UpstreamServerSpec) -> str | None:
+    if upstream.transport != "stdio":
+        return None
+    return os.path.normcase(str(Path(upstream.cwd or ".").resolve()))
+
+
+def _sanitized_upstream_url_base(url: str | None) -> str | None:
+    if not url:
+        return None
+    parsed = urlsplit(url.strip())
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    if ":" in host:
+        host = f"[{host}]"
+    port_num = parsed.port
+    default_port = (scheme == "http" and port_num == 80) or (scheme == "https" and port_num == 443)
+    port = f":{port_num}" if port_num is not None and not default_port else ""
+    path = parsed.path or "/"
+    return f"{scheme}://{host}{port}{path}"
 
 
 def _upstream_digest_identity(upstream: UpstreamServerSpec) -> dict[str, Any]:

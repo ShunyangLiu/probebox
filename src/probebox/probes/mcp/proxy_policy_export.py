@@ -10,10 +10,11 @@ carried a canary, recorded a policy violation, returned an MCP error or drew a p
 poisoning alert keeps the complete set of hit tool names beside its capped detail list, so no tool escapes
 review by sitting past the cap; an alert whose scope cannot be recovered leaves the whole catalog to review.
 
-The export is one upstream's: observations are grouped by the local upstream configuration digest and the
-upstream's self-reported name, so two endpoints reporting one name are never pooled, and a log that names
-more than one upstream -- or one name seen under more than one local configuration -- withholds every
-allowlist entry and the `expected_server_name` pin. An upstream whose name was redacted is never pinned.
+The export is one upstream's: observations are grouped by the policy-independent local upstream identity
+digest (`upstream_digest`) and the upstream's self-reported name, so two endpoints reporting one name are
+never pooled, and a log that names more than one upstream -- or misses `upstream_digest` or mixes local
+configurations -- withholds every allowlist entry and both `expected_server_name` and
+`expected_upstream_digest` pins. An upstream whose name was redacted is never pinned.
 The log is read one line at a time and only per-tool totals are kept. Its YAML loads back through
 `load_proxy_policy`.
 """
@@ -156,6 +157,8 @@ def _draft(
     body: dict[str, Any] = {"mode": "audit_readonly"}
     if selection.target is not None:
         body["expected_server_name"] = selection.target
+        if selection.digest is not None:
+            body["expected_upstream_digest"] = selection.digest
     body["allowed_tools"] = [_allowed_rule_body(rule) for rule in allowed]
     policy = ProxyPolicySpec.model_validate(body)
     yaml_text = _render_yaml(
@@ -194,8 +197,8 @@ def _select(state: ObserveState, server: str | None) -> _Selection:
     digests = named[name]
     if None in digests or len(digests) != 1:
         reason = (
-            f"upstream {_json_quote(name)} has no recorded local upstream configuration digest, so nothing can"
-            " be attributed to it"
+            f"upstream {_json_quote(name)} has no recorded upstream_digest (legacy log?),"
+            " so nothing can be attributed or pinned to it; review manually"
             if None in digests else
             f"upstream {_json_quote(name)} was observed under more than one local upstream configuration;"
             " export one local upstream at a time and review manually"
@@ -319,10 +322,13 @@ def _render_yaml(
         f" malformed lines skipped: {skipped_lines}",
     ]
     if target is None:
-        header.append("# No tool is allowed and expected_server_name is not pinned: " + "; ".join(blockers))
+        header.append(
+            "# No tool is allowed and expected_server_name/expected_upstream_digest are not pinned: "
+            + "; ".join(blockers)
+        )
     else:
-        header.append(f"# Exported from local upstream configuration {digest}; expected_server_name is the")
-        header.append("# upstream's self-reported name, so use this draft for the endpoint this log came from.")
+        header.append(f"# Pinned to local upstream configuration {_json_quote(digest or '')} (expected_upstream_digest)")
+        header.append("# and self-reported expected_server_name; runtime audit_readonly fails closed on mismatch.")
         if ignored_events:
             header.append(f"# {ignored_events} event(s) of other upstreams were ignored for this draft.")
     text = "\n".join([*header, "", yaml.safe_dump(_policy_body(policy), sort_keys=False, allow_unicode=True)])
@@ -341,6 +347,8 @@ def _policy_body(policy: ProxyPolicySpec) -> dict[str, Any]:
     body: dict[str, Any] = {"mode": policy.mode}
     if policy.expected_server_name:
         body["expected_server_name"] = policy.expected_server_name
+    if policy.expected_upstream_digest:
+        body["expected_upstream_digest"] = policy.expected_upstream_digest
     body["allowed_tools"] = [_allowed_rule_body(rule) for rule in policy.allowed_tools]
     return body
 

@@ -34,6 +34,7 @@ def authorize_tool_call(
     arguments: Mapping[str, Any],
     *,
     upstream_server_name: str | None = None,
+    upstream_digest: str | None = None,
     upstream_transport: UpstreamTransport = "stdio",
     upstream_cwd: Path | None = None,
     catalog_complete: bool = True,
@@ -77,6 +78,15 @@ def authorize_tool_call(
         return closed("catalog_drifted", f"Upstream MCP tool catalog mutated unexpectedly before '{tool_name}'")
     if not tool_in_catalog:
         return decision(False, "unknown_tool", f"{tool} is absent from the verified upstream catalog.")
+
+    expected_upstream = policy.expected_upstream_digest
+    if expected_upstream is not None and upstream_digest != expected_upstream:
+        return decision(
+            False,
+            "upstream_identity_mismatch",
+            f"Upstream local identity digest {upstream_digest!r} does not match "
+            f"expected_upstream_digest {expected_upstream!r}.",
+        )
 
     expected_server = policy.expected_server_name
     if expected_server and upstream_server_name != expected_server:

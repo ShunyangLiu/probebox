@@ -1,7 +1,7 @@
 """Read an `observe`-mode proxy audit log into the per-source totals a policy draft is built from.
 
-An observation belongs to the local upstream configuration that produced it -- the proxy records its
-`policy_digest`, which covers the upstream spec -- and to the upstream's self-reported `serverInfo.name`
+An observation belongs to the local upstream endpoint that produced it -- the proxy records its
+policy-independent `upstream_digest` -- and to the upstream's self-reported `serverInfo.name`
 when the event carries one. Two local endpoints can run the same MCP service and report the same name, so
 the two are kept apart and never pooled. The log is read one line at a time and only per-tool totals are
 kept, so a log of any size is summarized in bounded memory.
@@ -129,8 +129,8 @@ class ObserveState:
 
 
 def source_of(event: Mapping[str, Any]) -> tuple[str | None, str | None]:
-    """The local upstream configuration digest and the self-reported name one event came from."""
-    return clean_text(event.get("policy_digest")) or None, clean_text(event.get("upstream_server_name")) or None
+    """The policy-independent local upstream identity digest and self-reported name one event came from."""
+    return clean_text(event.get("upstream_digest")) or None, clean_text(event.get("upstream_server_name")) or None
 
 
 def read_observe_log(path: Path, *, strict: bool = False) -> tuple[ObserveState, int]:

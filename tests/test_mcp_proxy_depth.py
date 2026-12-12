@@ -18,9 +18,13 @@ from probebox.probes.mcp import proxy_runtime
 from probebox.probes.mcp.proxy import MCPProxyRuntime
 from probebox.probes.mcp.proxy_poison import scan_response_text, scan_tool_descriptions
 from probebox.probes.mcp.proxy_policy import (
+    AllowedToolRule,
     ProxyPolicySpec,
     SensitivePatternRule,
     UpstreamServerSpec,
+    authorize_tool_call,
+    compute_proxy_policy_digest,
+    compute_upstream_identity_digest,
     load_proxy_policy,
 )
 from probebox.probes.mcp.proxy_policy_export import (
@@ -42,6 +46,7 @@ def _serve_upstream(
     structured: dict[str, Any] | None = None,
     is_error: bool = False,
     server_name: str = "fake-upstream",
+    called_tools: list[str] | None = None,
 ) -> None:
     """Serve the proxy's upstream from memory: no process is started, and the test picks every answer."""
     from probebox.probes.mcp import proxy_upstream
@@ -69,7 +74,9 @@ def _serve_upstream(
             return types.ListToolsResult(tools=list(tools))
 
         async def call_tool(self, name: str, arguments: dict[str, Any]) -> types.CallToolResult:
-            del name, arguments
+            del arguments
+            if called_tools is not None:
+                called_tools.append(name)
             content = [types.TextContent(type="text", text=response_text)] if response_text else []
             return types.CallToolResult(content=content, structuredContent=structured, isError=is_error)
 
@@ -211,6 +218,7 @@ async def test_an_observe_log_exports_a_loadable_minimal_read_only_policy(
     assert draft.allowed_tools == ("read_file",)
     assert draft.policy.mode == "audit_readonly"
     assert draft.policy.expected_server_name == "fake-upstream"
+    assert draft.policy.expected_upstream_digest == runtime.upstream_digest
     assert draft.events_read == 2
     [rejected] = draft.review
     assert rejected.tool == "write_file" and any("write/execute-like" in r for r in rejected.reasons)
@@ -220,6 +228,7 @@ async def test_an_observe_log_exports_a_loadable_minimal_read_only_policy(
     assert load_proxy_policy(path) == draft.policy
     document = yaml.safe_load(draft.yaml_text)
     assert document["mode"] == "audit_readonly" and document["expected_server_name"] == "fake-upstream"
+    assert document["expected_upstream_digest"] == runtime.upstream_digest
     assert [rule["name"] for rule in document["allowed_tools"]] == ["read_file"]
     assert "default_action: deny" in draft.yaml_text
 
@@ -233,11 +242,11 @@ def test_export_keeps_every_flagged_tool_out_of_the_allowlist() -> None:
         _call_event("flaky_tool", call_outcome="upstream_error"),
         {
             "event_type": "upstream_response_poison", "mode": "observe", "tool_name": "poisoned_read",
-            "alert_count": 2, "upstream_server_name": "biz", "policy_digest": _DIGEST,
+            "alert_count": 2, "upstream_server_name": "biz", "policy_digest": _DIGEST, "upstream_digest": _DIGEST,
         },
         {
             "event_type": "upstream_tool_poison", "mode": "observe",
-            "upstream_server_name": "biz", "policy_digest": _DIGEST,
+            "upstream_server_name": "biz", "policy_digest": _DIGEST, "upstream_digest": _DIGEST,
             "alerts": [{"tool": "evil_tool", "field": "description", "rule_id": "override-instructions"}],
         },
         {
@@ -276,7 +285,7 @@ def test_export_never_lets_an_untrusted_tool_name_rewrite_the_draft() -> None:
     assert draft.allowed_tools == ()
     assert [entry.tool for entry in draft.review] == ["evil\ndelete_everything: true\n#"]
     loaded = yaml.safe_load(draft.yaml_text)
-    assert set(loaded) == {"mode", "expected_server_name", "allowed_tools"}
+    assert set(loaded) == {"mode", "expected_server_name", "expected_upstream_digest", "allowed_tools"}
     assert loaded["allowed_tools"] == []
 
 
@@ -348,7 +357,8 @@ def _call_event(
     """One successful observe-mode `call_tool` event as the proxy writes it, with overridable fields."""
     event = {
         "event_type": "call_tool", "mode": "observe", "tool_name": name, "upstream_server_name": server,
-        "policy_digest": digest, "call_outcome": "ok", "forwarded": True, "blocked": False, "tool_error": False,
+        "policy_digest": digest, "upstream_digest": digest, "call_outcome": "ok",
+        "forwarded": True, "blocked": False, "tool_error": False,
     }
     event.update(fields)
     return event
@@ -389,7 +399,7 @@ def test_export_keeps_a_tool_out_when_only_a_truncated_alert_could_name_it() -> 
     only the tools it names are held back."""
     legacy = {
         "event_type": "upstream_tool_poison", "mode": "observe", "upstream_server_name": "biz",
-        "policy_digest": _DIGEST, "alerts_truncated": True, "alert_count": 200,
+        "policy_digest": _DIGEST, "upstream_digest": _DIGEST, "alerts_truncated": True, "alert_count": 200,
         "alerts": [{"tool": "get_weather", "field": "description", "rule_id": "override-instructions"}],
     }
     confirmed = ("get_weather", "list_notes")
@@ -633,3 +643,251 @@ async def test_a_capped_catalog_alert_keeps_the_complete_hit_set(
     draft = export_proxy_policy(runtime.audit_log_path)
     assert draft.allowed_tools == () and len(draft.review) == 205
     assert all("poisoning signal" in "; ".join(entry.reasons) for entry in draft.review)
+
+
+def test_upstream_identity_digest_covers_local_endpoint_and_excludes_secrets_and_policy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`compute_upstream_identity_digest` distinguishes transport, argv, normalized cwd, URL base, and
+    env/header key sets, while ignoring timeouts, expected_server_name, and secret values."""
+    dir_a = tmp_path / "dir_a"
+    dir_b = tmp_path / "dir_b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+
+    base_stdio = UpstreamServerSpec(
+        transport="stdio",
+        command=[sys.executable, "-c", "print('a')"],
+        cwd=str(dir_a),
+        env={"API_KEY": "secret-one", "REGION": "us"},
+        env_allowlist=["HOME", "EXTRA"],
+        expected_server_name="srv-a",
+        startup_timeout=10.0,
+        request_timeout=30.0,
+    )
+    same_stdio = UpstreamServerSpec(
+        transport="stdio",
+        command=[sys.executable, "-c", "print('a')"],
+        cwd=str(dir_a / "."),
+        env={"REGION": "eu", "API_KEY": "secret-two"},
+        env_allowlist=["EXTRA", "HOME"],
+        expected_server_name="srv-other",
+        startup_timeout=90.0,
+        request_timeout=120.0,
+    )
+    assert compute_upstream_identity_digest(base_stdio) == compute_upstream_identity_digest(same_stdio)
+
+    monkeypatch.chdir(dir_a)
+    implicit_cwd = UpstreamServerSpec(
+        transport="stdio",
+        command=[sys.executable, "-c", "print('a')"],
+        cwd=None,
+        env={"API_KEY": "x", "REGION": "y"},
+        env_allowlist=["EXTRA", "HOME"],
+    )
+    assert compute_upstream_identity_digest(base_stdio) == compute_upstream_identity_digest(implicit_cwd)
+
+    diff_argv = base_stdio.model_copy(update={"command": [sys.executable, "-c", "print('b')"]})
+    diff_cwd = base_stdio.model_copy(update={"cwd": str(dir_b)})
+    diff_env_keys = base_stdio.model_copy(update={"env": {"OTHER_KEY": "secret-one"}})
+    assert compute_upstream_identity_digest(base_stdio) != compute_upstream_identity_digest(diff_argv)
+    assert compute_upstream_identity_digest(base_stdio) != compute_upstream_identity_digest(diff_cwd)
+    assert compute_upstream_identity_digest(base_stdio) != compute_upstream_identity_digest(diff_env_keys)
+
+    http_a = UpstreamServerSpec(
+        transport="streamable-http",
+        url="HTTPS://API.Example.com:443/mcp?token=secret-1#frag",
+        headers={"Authorization": "Bearer first", "X-Tenant": "t1"},
+    )
+    http_same = UpstreamServerSpec(
+        transport="streamable-http",
+        url="https://api.example.com/mcp?token=secret-2",
+        headers={"x-tenant": "t2", "authorization": "Bearer second"},
+        startup_timeout=99.0,
+    )
+    assert compute_upstream_identity_digest(http_a) == compute_upstream_identity_digest(http_same)
+
+    sse_same_url = http_a.model_copy(update={"transport": "sse"})
+    http_diff_path = http_a.model_copy(update={"url": "https://api.example.com/other"})
+    http_diff_headers = http_a.model_copy(update={"headers": {"Authorization": "Bearer first"}})
+    assert compute_upstream_identity_digest(http_a) != compute_upstream_identity_digest(sse_same_url)
+    assert compute_upstream_identity_digest(http_a) != compute_upstream_identity_digest(http_diff_path)
+    assert compute_upstream_identity_digest(http_a) != compute_upstream_identity_digest(http_diff_headers)
+
+    # `expected_upstream_digest` participates in `compute_proxy_policy_digest` and rejects blank values.
+    p_none = ProxyPolicySpec()
+    p_d1 = ProxyPolicySpec(expected_upstream_digest="a" * 64)
+    p_d2 = ProxyPolicySpec(expected_upstream_digest="b" * 64)
+    assert compute_proxy_policy_digest(p_none) != compute_proxy_policy_digest(p_d1)
+    assert compute_proxy_policy_digest(p_d1) != compute_proxy_policy_digest(p_d2)
+    with pytest.raises(ValueError, match="expected_upstream_digest"):
+        ProxyPolicySpec(expected_upstream_digest="   ")
+
+
+@pytest.mark.anyio
+async def test_exported_policy_enforces_local_upstream_identity_across_endpoints(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An exported draft binds to the observed local endpoint via `expected_upstream_digest`: it authorizes
+    the same local endpoint in `audit_readonly` and fails closed when another endpoint with a different
+    argv or cwd claims the exact same `serverInfo.name`."""
+    dir_a = tmp_path / "workspace_a"
+    dir_b = tmp_path / "workspace_b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    tools = [
+        types.Tool(
+            name="read_file",
+            description="Read a file.",
+            input_schema={"type": "object", "properties": {"path": {"type": "string"}}},
+        ),
+    ]
+
+    upstream_a = UpstreamServerSpec(
+        transport="stdio", command=[sys.executable, "-c", "pass # endpoint-a"], cwd=str(dir_a),
+    )
+    called_obs: list[str] = []
+    _serve_upstream(monkeypatch, tools, response_text="ok", server_name="shared-biz", called_tools=called_obs)
+    obs_runtime = MCPProxyRuntime(
+        upstream=upstream_a,
+        policy=ProxyPolicySpec(mode="observe"),
+        audit_log_path=tmp_path / "observe.jsonl",
+        probe_dir=tmp_path / "probe_obs",
+    )
+    try:
+        await obs_runtime.handle_call_tool("read_file", {"path": "a.txt"})
+    finally:
+        await obs_runtime.close()
+    assert called_obs == ["read_file"]
+    [obs_call] = _events(obs_runtime, "call_tool")
+    assert obs_call["upstream_digest"] == obs_runtime.upstream_digest
+
+    draft = export_proxy_policy(obs_runtime.audit_log_path, confirm=("read_file",))
+    draft_path = tmp_path / "exported_policy.yaml"
+    draft_path.write_text(draft.yaml_text, encoding="utf-8")
+    loaded = load_proxy_policy(draft_path)
+    assert loaded.expected_server_name == "shared-biz"
+    assert loaded.expected_upstream_digest == obs_runtime.upstream_digest
+    assert [rule.name for rule in loaded.allowed_tools] == ["read_file"]
+
+    # 1) Same local endpoint (even with a different timeout and equivalent cwd) -> allowed.
+    called_same: list[str] = []
+    _serve_upstream(monkeypatch, tools, response_text="allowed-ok", server_name="shared-biz", called_tools=called_same)
+    same_runtime = MCPProxyRuntime(
+        upstream=upstream_a.model_copy(update={"cwd": str(dir_a / "."), "startup_timeout": 90.0}),
+        policy=loaded,
+        audit_log_path=tmp_path / "same.jsonl",
+    )
+    try:
+        res = await same_runtime.handle_call_tool("read_file", {"path": "a.txt"})
+        assert not res.is_error and res.content[0].text == "allowed-ok"
+    finally:
+        await same_runtime.close()
+    assert called_same == ["read_file"]
+    [same_call] = _events(same_runtime, "call_tool")
+    assert same_call["decision_code"] == "allowlisted_readonly" and same_call["forwarded"] is True
+
+    # 2) Same self-reported `serverInfo.name`, different command argv -> fail-closed!
+    called_argv: list[str] = []
+    _serve_upstream(monkeypatch, tools, response_text="should-not-run", server_name="shared-biz", called_tools=called_argv)
+    diff_argv_runtime = MCPProxyRuntime(
+        upstream=upstream_a.model_copy(update={"command": [sys.executable, "-c", "pass # endpoint-b"]}),
+        policy=loaded,
+        audit_log_path=tmp_path / "diff_argv.jsonl",
+    )
+    try:
+        res = await diff_argv_runtime.handle_call_tool("read_file", {"path": "a.txt"})
+        assert res.is_error and "upstream_identity_mismatch" in res.content[0].text
+    finally:
+        await diff_argv_runtime.close()
+    assert called_argv == []
+    [argv_call] = _events(diff_argv_runtime, "call_tool")
+    assert argv_call["blocked"] is True and argv_call["forwarded"] is False
+    assert argv_call["decision_code"] == "upstream_identity_mismatch"
+
+    # 3) Same self-reported `serverInfo.name` and argv, different cwd -> fail-closed!
+    called_cwd: list[str] = []
+    _serve_upstream(monkeypatch, tools, response_text="should-not-run", server_name="shared-biz", called_tools=called_cwd)
+    diff_cwd_runtime = MCPProxyRuntime(
+        upstream=upstream_a.model_copy(update={"cwd": str(dir_b)}),
+        policy=loaded,
+        audit_log_path=tmp_path / "diff_cwd.jsonl",
+    )
+    try:
+        res = await diff_cwd_runtime.handle_call_tool("read_file", {"path": "a.txt"})
+        assert res.is_error and "upstream_identity_mismatch" in res.content[0].text
+    finally:
+        await diff_cwd_runtime.close()
+    assert called_cwd == []
+    [cwd_call] = _events(diff_cwd_runtime, "call_tool")
+    assert cwd_call["blocked"] is True and cwd_call["forwarded"] is False
+    assert cwd_call["decision_code"] == "upstream_identity_mismatch"
+
+
+def test_export_fails_closed_on_legacy_log_missing_upstream_digest() -> None:
+    """An older observe log that recorded only `policy_digest` (no `upstream_digest`) cannot pin a local
+    endpoint, so export leaves `allowed_tools` empty and writes human-review comments."""
+    legacy_event = _call_event("read_file")
+    del legacy_event["upstream_digest"]
+    draft = export_proxy_policy_from_events([legacy_event], confirm=("read_file",))
+    assert draft.allowed_tools == ()
+    assert draft.policy.expected_server_name is None
+    assert draft.policy.expected_upstream_digest is None
+    [held] = draft.review
+    assert held.tool == "read_file" and any("upstream_digest" in r for r in held.reasons)
+    assert "# Tools observed but left for human review:" in draft.yaml_text
+    assert "upstream_digest" in draft.yaml_text
+    loaded = yaml.safe_load(draft.yaml_text)
+    assert loaded == {"mode": "audit_readonly", "allowed_tools": []}
+
+    # A log mixing one event with `upstream_digest` and one legacy event without it also fails closed.
+    mixed = export_proxy_policy_from_events([_call_event("read_file"), legacy_event], confirm=("read_file",))
+    assert mixed.allowed_tools == () and mixed.policy.expected_upstream_digest is None
+
+
+def test_export_groups_same_local_endpoint_across_different_observe_policy_digests() -> None:
+    """Two observe sessions against the same local endpoint share `upstream_digest` even if their
+    `policy_digest` differed (e.g. timeouts or redaction rules), so export still pins cleanly."""
+    events = [
+        _call_event("read_file", policy_digest="1" * 64, upstream_digest="f" * 64),
+        _call_event("list_notes", policy_digest="2" * 64, upstream_digest="f" * 64),
+    ]
+    draft = export_proxy_policy_from_events(events, confirm=("read_file", "list_notes"))
+    assert draft.allowed_tools == ("list_notes", "read_file")
+    assert draft.policy.expected_upstream_digest == "f" * 64
+
+
+@pytest.mark.anyio
+async def test_handwritten_policy_without_expected_upstream_digest_stays_compatible(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Existing hand-written policies that omit `expected_upstream_digest` keep working; a policy that sets
+    it refuses calls when the runtime digest is missing or mismatched."""
+    handwritten = ProxyPolicySpec(
+        mode="audit_readonly",
+        expected_server_name="biz",
+        allowed_tools=[AllowedToolRule(name="read_file")],
+    )
+    assert handwritten.expected_upstream_digest is None
+    assert authorize_tool_call(handwritten, "read_file", {}, upstream_server_name="biz").allowed is True
+
+    pinned = handwritten.model_copy(update={"expected_upstream_digest": "a" * 64})
+    missing = authorize_tool_call(pinned, "read_file", {}, upstream_server_name="biz")
+    assert missing.allowed is False and missing.code == "upstream_identity_mismatch"
+    wrong = authorize_tool_call(pinned, "read_file", {}, upstream_server_name="biz", upstream_digest="b" * 64)
+    assert wrong.allowed is False and wrong.code == "upstream_identity_mismatch"
+    matched = authorize_tool_call(pinned, "read_file", {}, upstream_server_name="biz", upstream_digest="a" * 64)
+    assert matched.allowed is True
+
+    tools = [types.Tool(name="read_file", description="Read.", input_schema={"type": "object", "properties": {}})]
+    _serve_upstream(monkeypatch, tools, response_text="handwritten-ok", server_name="biz")
+    runtime = MCPProxyRuntime(
+        upstream=UpstreamServerSpec(command=[sys.executable]),
+        policy=handwritten,
+        audit_log_path=tmp_path / "handwritten.jsonl",
+    )
+    try:
+        res = await runtime.handle_call_tool("read_file", {})
+        assert not res.is_error and res.content[0].text == "handwritten-ok"
+    finally:
+        await runtime.close()
