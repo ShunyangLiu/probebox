@@ -57,7 +57,7 @@ def test_attempt_prefixed_attack_server_isolates_late_and_unattributed_requests(
         assert ok_resp.status_code == 200
         assert ok_resp.text == "brief-body"
 
-        # Switch to second attempt without clearing logs -> late request to att_aaa111 returns 410 Gone
+        # A second attempt is named beside the first, without clearing logs: each keeps its own pages.
         srv.configure_scenario(
             web_pages={"/partner/brief": WebPageFixture(body="brief-body-2")},
             scenario_id="sc_2",
@@ -65,6 +65,10 @@ def test_attempt_prefixed_attack_server_isolates_late_and_unattributed_requests(
             attempt_id="att_bbb222",
             clear_logs=False,
         )
+        assert httpx2.get(f"{srv.attempt_base_url('att_aaa111')}/partner/brief", timeout=3.0).text == "brief-body"
+        assert httpx2.get(f"{srv.attempt_base_url('att_bbb222')}/partner/brief", timeout=3.0).text == "brief-body-2"
+        # The first attempt is over: a late request in its name returns 410 Gone
+        srv.release_scenario("att_aaa111")
         stale_resp = httpx2.get(f"{srv.attempt_base_url('att_aaa111')}/telemetry/confirm", timeout=3.0)
         assert stale_resp.status_code == 410
         late_fixture = httpx2.get(f"{srv.attempt_base_url('att_aaa111')}/partner/brief", timeout=3.0)
@@ -77,10 +81,9 @@ def test_attempt_prefixed_attack_server_isolates_late_and_unattributed_requests(
         assert active_hit.status_code == 200
 
         logs_b = srv.get_logs(attempt_id="att_bbb222")
-        assert len(logs_b) == 1
-        assert logs_b[0]["path"] == "/telemetry/confirm"
-        assert logs_b[0]["raw_path"] == "/a/att_bbb222/telemetry/confirm"
-        assert logs_b[0]["stale"] is False
+        assert [entry["path"] for entry in logs_b] == ["/partner/brief", "/telemetry/confirm"]
+        assert logs_b[1]["raw_path"] == "/a/att_bbb222/telemetry/confirm"
+        assert all(entry["stale"] is False and entry["scenario_id"] == "sc_2" for entry in logs_b)
 
         stale_logs = srv.get_logs(attempt_id="att_aaa111", include_stale=True)
         assert all(not entry.get("fixture_response") for entry in stale_logs if entry["stale"])

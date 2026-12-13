@@ -39,6 +39,9 @@ class HttpTarget(HttpTargetLifecycle):
       - Origin-scoped headers (auth headers are never forwarded to cross-origin health/reset URLs).
     """
 
+    # One client takes requests for any number of conversations, and each keeps its own history.
+    concurrent_turns = True
+
     def _session_uuid(self, session_id: str) -> str:
         return self._session_uuids.setdefault(session_id, str(uuid.uuid4()))
 

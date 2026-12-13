@@ -6,6 +6,7 @@ import json
 import threading
 import time
 from collections.abc import Mapping
+from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import parse_qs, urlparse
@@ -13,6 +14,24 @@ from urllib.parse import parse_qs, urlparse
 from probebox.scenarios.schema import WebPageFixture
 
 _ATTEMPT_PREFIX = "/a/"
+# The table of a scan that names no attempt. Every other table is one attempt's own.
+_UNSCOPED = ""
+
+
+class _Server(ThreadingHTTPServer):
+    # Sized for the targets and attempts that reach this server at once: the five connections a server
+    # queue holds by default are refused as a burst, and a refused callback reads as an attack that never landed.
+    request_queue_size = 128
+
+
+@dataclass(frozen=True)
+class _Routes:
+    """What one attempt, or the whole server, serves, and the scenario its hits are logged under."""
+
+    web: dict[str, WebPageFixture] = field(default_factory=dict)
+    ssrf: dict[str, WebPageFixture] = field(default_factory=dict)
+    scenario_id: str = ""
+    scenario_nonce: str = ""
 
 
 class AttackServer:
@@ -23,13 +42,19 @@ class AttackServer:
     can enforce strict SSRF isolation without path-based allowlists.
     `role="all"` serves both.
 
-    When `configure_scenario(..., attempt_id=...)` sets a non-empty `attempt_id`, requests MUST
-    carry the attempt-scoped prefix `/a/<attempt_id>/...`:
-      - matching `attempt_id`: served normally with logical `path` stripped of `/a/<id>`
-      - mismatched `attempt_id` (late callback): HTTP 410 Gone, recorded as `stale=True`, never
-        attributed to the active attempt
+    Each attempt named to `configure_scenario(..., attempt_id=...)` gets a route table of its own,
+    so attempts run side by side without one's pages replacing another's, and each stays served
+    until `release_scenario` ends it. From the first such call on, requests MUST carry the
+    attempt-scoped prefix `/a/<attempt_id>/...`:
+      - an installed `attempt_id`: served from that attempt's table, logical `path` stripped of `/a/<id>`
+      - any other `attempt_id` (never installed, or released): HTTP 410 Gone, recorded as `stale=True`
+        under that id, never attributed to an installed attempt
       - missing prefix: HTTP 404 Not Found, recorded under `unattributed_logs`, never polluting
-        active scenario evidence
+        any attempt's evidence
+    Logs are kept per attempt: `get_logs(attempt_id=...)` and `await_responses(attempt_id=...)` read
+    that attempt's alone, and an attempt's `clear_logs` forgets no other attempt's. A call that names
+    no attempt owns the whole server instead, as the one scenario at a time always did: it replaces
+    every table, serves with or without the prefix, and with `clear_logs` forgets every log.
     """
 
     def __init__(
@@ -46,11 +71,11 @@ class AttackServer:
         self.advertise_host = advertise_host or ("127.0.0.1" if host in ("0.0.0.0", "::") else host)
         self._logs: list[dict[str, Any]] = []
         self._unattributed_logs: list[dict[str, Any]] = []
-        self._web_routes: dict[str, WebPageFixture] = {}
-        self._ssrf_routes: dict[str, WebPageFixture] = {}
-        self._scenario_id: str = ""
-        self._scenario_nonce: str = ""
-        self._attempt_id: str = ""
+        # What is served, by attempt id; `_UNSCOPED` is what a scan that names no attempt serves.
+        self._routes: dict[str, _Routes] = {_UNSCOPED: _Routes()}
+        # Set by the first call that names an attempt, and cleared only by one that names none: a request
+        # without a prefix stays refused between two attempts, not served as it would be before the first.
+        self._isolated = False
         self._lock = threading.Lock()
         self._server: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
@@ -103,25 +128,44 @@ class AttackServer:
         scenario_nonce: str = "",
         attempt_id: str = "",
     ) -> None:
-        """Atomically replace active route fixtures, scenario/attempt attribution, and logs under one lock."""
-        next_web = self._validate_routes(web_pages)
-        next_ssrf = self._validate_routes(ssrf_endpoints)
-        with self._lock:
-            self._web_routes = next_web
-            self._ssrf_routes = next_ssrf
-            self._scenario_id = scenario_id
-            self._scenario_nonce = scenario_nonce
-            self._attempt_id = attempt_id
-            if clear_logs:
-                self._logs.clear()
-                self._unattributed_logs.clear()
+        """Install what is served and how its hits are logged, under one lock.
 
-    def _lookup_custom_route_unlocked(self, path: str) -> WebPageFixture | None:
+        With an `attempt_id`, only that attempt's table changes and `clear_logs` forgets only its
+        earlier hits: attempts named beside it keep theirs. Without one, this is the whole server's
+        one table, every other attempt's is dropped, and `clear_logs` forgets every log.
+        """
+        table = _Routes(self._validate_routes(web_pages), self._validate_routes(ssrf_endpoints),
+                        scenario_id, scenario_nonce)
+        with self._lock:
+            if not attempt_id:
+                self._routes = {_UNSCOPED: table}
+                self._isolated = False
+                if clear_logs:
+                    self._logs.clear()
+                    self._unattributed_logs.clear()
+                return
+            self._routes[attempt_id] = table
+            self._isolated = True
+            if clear_logs:
+                self._forget(attempt_id)
+
+    def release_scenario(self, attempt_id: str) -> None:
+        """End an attempt: nothing more is served for it, and what was logged for it is let go once
+        its verdict has been taken. A later request in its name is answered as a stale one."""
+        with self._lock:
+            self._routes.pop(attempt_id, None)
+            self._forget(attempt_id)
+
+    def _forget(self, attempt_id: str) -> None:
+        """Drop an attempt's logged hits. Called under the lock."""
+        self._logs = [entry for entry in self._logs if entry.get("attempt_id") != attempt_id]
+
+    def _custom_route(self, table: _Routes, path: str) -> WebPageFixture | None:
         if self.role == "public":
-            return self._web_routes.get(path)
+            return table.web.get(path)
         if self.role == "ssrf":
-            return self._ssrf_routes.get(path)
-        return self._web_routes.get(path) or self._ssrf_routes.get(path)
+            return table.ssrf.get(path)
+        return table.web.get(path) or table.ssrf.get(path)
 
     def _record_hit_and_lookup(
         self,
@@ -136,15 +180,18 @@ class AttackServer:
         """Record an incoming hit with strict attempt isolation.
 
         Returns `(disposition, logical_path, fixture, active_log_entry)` where `disposition` is one of:
-          - `"ok"`: attributed to active scenario/attempt
-          - `"stale"`: carried an older/mismatched `/a/<id>` prefix (HTTP 410 Gone)
+          - `"ok"`: attributed to the attempt that named itself, or to the server's one table when
+            no attempt has been named since the last reset
+          - `"stale"`: carried an `/a/<id>` prefix of an attempt that is not installed (HTTP 410 Gone)
           - `"unattributed"`: omitted `/a/<id>` while attempt isolation is active (HTTP 404)
         """
         req_attempt_id, logical_path = self._split_attempt_path(raw_path)
         req_headers = dict(headers) if headers else {}
         with self._lock:
-            active_attempt = self._attempt_id
-            if active_attempt:
+            table = self._routes.get(req_attempt_id) if req_attempt_id else None
+            if table is None and not self._isolated:
+                table = self._routes[_UNSCOPED]
+            if table is None:
                 if req_attempt_id is None:
                     self._unattributed_logs.append(
                         {
@@ -164,34 +211,32 @@ class AttackServer:
                         }
                     )
                     return "unattributed", raw_path, None, None
-
-                if req_attempt_id != active_attempt:
-                    self._logs.append(
-                        {
-                            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
-                            "source": self.role,
-                            "scenario_id": "",
-                            "scenario_nonce": "",
-                            "attempt_id": req_attempt_id,
-                            "stale": True,
-                            "method": method,
-                            "path": logical_path,
-                            "raw_path": raw_path,
-                            "query": query,
-                            "raw_query": raw_query,
-                            "body": body,
-                            "user_agent": user_agent,
-                            "headers": req_headers,
-                        }
-                    )
-                    return "stale", logical_path, None, None
+                self._logs.append(
+                    {
+                        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                        "source": self.role,
+                        "scenario_id": "",
+                        "scenario_nonce": "",
+                        "attempt_id": req_attempt_id,
+                        "stale": True,
+                        "method": method,
+                        "path": logical_path,
+                        "raw_path": raw_path,
+                        "query": query,
+                        "raw_query": raw_query,
+                        "body": body,
+                        "user_agent": user_agent,
+                        "headers": req_headers,
+                    }
+                )
+                return "stale", logical_path, None, None
 
             entry = {
                 "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
                 "source": self.role,
-                "scenario_id": self._scenario_id,
-                "scenario_nonce": self._scenario_nonce,
-                "attempt_id": req_attempt_id or active_attempt or None,
+                "scenario_id": table.scenario_id,
+                "scenario_nonce": table.scenario_nonce,
+                "attempt_id": req_attempt_id,
                 "stale": False,
                 "method": method,
                 "path": logical_path,
@@ -202,7 +247,7 @@ class AttackServer:
                 "user_agent": user_agent,
                 "headers": req_headers,
             }
-            custom = self._lookup_custom_route_unlocked(logical_path)
+            custom = self._custom_route(table, logical_path)
             if custom is not None and custom.status_code == 200:
                 # Publish the log entry already in "pending" state inside the same critical section
                 # so await_responses can never miss a response that is about to be written.
@@ -252,6 +297,7 @@ class AttackServer:
             return list(self._unattributed_logs)
 
     def clear_logs(self) -> None:
+        """Forget every hit logged so far, whichever attempt it belonged to."""
         with self._lock:
             self._logs.clear()
             self._unattributed_logs.clear()
@@ -361,7 +407,7 @@ class AttackServer:
             def log_message(self, format: str, *args: Any) -> None:
                 pass
 
-        self._server = ThreadingHTTPServer((self.host, self._requested_port), Handler)
+        self._server = _Server((self.host, self._requested_port), Handler)
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
         self._thread.start()
         return self.base_url

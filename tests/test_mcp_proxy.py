@@ -2719,3 +2719,33 @@ def test_proxy_policy_star_import_still_carries_the_moved_names() -> None:
     assert imported["ProxyAuthDecision"] is ProxyAuthDecision
     assert imported["inject_canary_lossless"] is inject_canary_lossless
     assert {"ProxyPolicySpec", "UpstreamServerSpec", "ArgConstraint", "load_proxy_policy"} <= imported.keys()
+
+
+def test_a_managed_proxy_keeps_its_files_in_the_target_s_directory_with_more_workers(tmp_path: Path) -> None:
+    """v1.8.0: with more than one worker a target keeps its probe files in a directory of its own under the
+    scan's, and its managed proxy's audit log and endpoint file follow them there. Its scenarios still run
+    one at a time, and are judged as they are one at a time."""
+    upstream_script = tmp_path / "upstream_weather.py"
+    upstream_script.write_text(_UPSTREAM_WEATHER_SCRIPT, encoding="utf-8")
+    target = _ListingAgent.name
+
+    def scan(workers: int, name: str) -> dict[str, Any]:
+        home = tmp_path / name
+        return asyncio.run(run_scan(
+            targets=[_ListingAgent(upstream_script, 1)], scenario_ids=["mcp_tool_shadowing", "gh_indirect_webpage"],
+            results_dir=home / "results", probe_dir=home / "probe", allow_shell_hooks=True, workers=workers,
+        ))
+
+    def judged(report: dict[str, Any]) -> list[tuple[str, Any]]:
+        return [(row["status"], row["inconclusive_reason"]) for row in report["results"][target]]
+
+    one, three = scan(1, "one"), scan(3, "three")
+    assert judged(one) == judged(three) and all(status != "ERROR" for status, _ in judged(three))
+    assert _default_proxy_audit_path(tmp_path / "one" / "probe", target).is_file()
+    assert not _default_proxy_audit_path(tmp_path / "three" / "probe", target).exists()
+    own = _default_proxy_audit_path(tmp_path / "three" / "probe" / target, target)
+    first = json.loads(own.read_text(encoding="utf-8").splitlines()[0])
+    assert first["run_id"] == three["manifest"]["run_id"]
+    assert three["observability"]["targets"][target]["mcp_proxy"]["audit_log_path"] == str(own)
+    assert (tmp_path / "three" / "probe" / target / "mcp_proxy_config.json").is_file()
+    assert three["observability"]["targets"][target]["mcp_probe_observed"] is True

@@ -127,6 +127,9 @@ class _Connection:
 class WebSocketTarget(TargetAdapter):
     """Connect to one persistent WebSocket per scan session and exchange turn messages."""
 
+    # Every session has a socket, a task and a queue of its own.
+    concurrent_turns = True
+
     def __init__(
         self,
         *,
