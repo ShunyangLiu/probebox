@@ -1,0 +1,66 @@
+name: Bug Report
+description: Report a bug or unexpected behavior in ProbeBox (do NOT use for security vulnerabilities)
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! If this is a **security vulnerability in ProbeBox itself**, please use [Private Vulnerability Reporting](https://github.com/ShunyangLiu/probebox/security/advisories/new) instead of a public issue.
+  - type: input
+    id: version
+    attributes:
+      label: ProbeBox Version
+      description: Output of `python -c "import probebox; print(probebox.__version__)"`
+      placeholder: "1.7.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System
+      options:
+        - Linux
+        - macOS
+        - Windows
+    validations:
+      required: true
+  - type: input
+    id: python
+    attributes:
+      label: Python Version
+      placeholder: "3.13"
+    validations:
+      required: true
+  - type: dropdown
+    id: command
+    attributes:
+      label: Command / Component
+      options:
+        - probebox demo
+        - probebox discover
+        - probebox init / check-target
+        - probebox scan
+        - probebox scan-skill
+        - probebox scan-mcp
+        - probebox proxy-mcp
+        - probebox compare / HTML / SARIF report
+        - GitHub Action / pre-commit
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to Reproduce
+      description: Minimal command, sanitized config (remove all API keys/secrets), and error output.
+      render: bash
+    validations:
+      required: true

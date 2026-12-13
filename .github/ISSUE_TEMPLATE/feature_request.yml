@@ -1,0 +1,38 @@
+name: Feature / Scenario Request
+description: Propose a new attack scenario, agent adapter, Skill/MCP rule, or CLI improvement
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: category
+    attributes:
+      label: Proposal Category
+      options:
+        - New attack scenario or benign control
+        - New agent adapter / preset / example config
+        - New Skill or MCP audit rule
+        - Discovery client support
+        - Reporting / CI / CLI improvement
+        - Documentation / Other
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: Use Case or Security Gap
+      description: What real-world agent workflow, risk, or workflow friction does this address?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Design / Observable Evidence
+      description: For security scenarios, describe what out-of-band evidence (callback, sandbox write, MCP trace, canary) would confirm the finding deterministically.
+    validations:
+      required: true
+  - type: checkboxes
+    id: contribution
+    attributes:
+      label: Willingness to Contribute
+      options:
+        - label: I would be interested in submitting a PR for this

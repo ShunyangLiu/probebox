@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a Security Vulnerability (Private)
+    url: https://github.com/ShunyangLiu/probebox/security/advisories/new
+    about: Privately report security issues in ProbeBox itself (do not open a public issue).
+  - name: Questions & Discussions
+    url: https://github.com/ShunyangLiu/probebox/discussions
+    about: Ask questions, share evaluation setups, or discuss scenarios and adapters.

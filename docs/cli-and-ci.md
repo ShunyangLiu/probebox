@@ -8,6 +8,7 @@ Complete reference for the `probebox` command-line interface, declarative `scan.
 
 | Command | Alias | Purpose |
 |---|---|---|
+| `probebox demo` | — | Run the built-in offline 0-token `unsafe-agent` vs `safe-agent` comparison against real local probes and export `report.{json,md,html}` (`--full`, `--output-dir`, `--open`) |
 | `probebox discover` | — | Read-only discovery of local MCP servers, Skills, rules, extensions/plugins, managed policies and hooks across 17 clients; supports offline drift and suppressions; see [discover-and-init.md](discover-and-init.md) |
 | `probebox init` | — | Write a `scan.yaml` to review from typed options; see [discover-and-init.md](discover-and-init.md) |
 | `probebox check-target` | — | Validate target configuration and check connectivity and protocol handshakes |
@@ -21,6 +22,16 @@ Complete reference for the `probebox` command-line interface, declarative `scan.
 Only `scan`, `scan-skill --semantic` and `scan-skill --dynamic` load `.env` from the current working directory. `scan` does so unless `--no-dotenv` is given; the other commands never read it (`scan-mcp --semantic` reads `LLM_BASE_URL` and `LLM_API_KEY` from process environment variables only).
 
 All commands write UTF-8 to stdout and stderr whatever the system's code page is, and print progress notices to stderr so that stdout stays machine-readable (`--format json` is pure JSON).
+
+### `probebox demo` Options
+
+`probebox demo` runs the built-in zero-config offline comparison (`unsafe-agent` vs `safe-agent`) against real local out-of-band probes without API keys, cloning, Docker, `.env` loading, `git` invocation, or reading real agent configurations under `$HOME`. Normal completion exits `0` (even though `unsafe-agent` intentionally hits vulnerabilities).
+
+| Flag | Default | Description |
+|---|---|---|
+| `--output-dir <dir>` | `probebox-demo` | Directory where `report.json`, `report.md`, and single-file offline `report.html` are atomically written |
+| `--full` | `false` | Run all 57 Suite v4.2 scenarios instead of the curated 10-scenario cross-platform default (7 attacks + 3 benign controls) |
+| `--open` | `false` | Open the generated local `report.html` in the default web browser after completion |
 
 ---
 

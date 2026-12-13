@@ -1,0 +1,238 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Recorded Results — ProbeBox</title>
+<meta name="description" content="Recorded ProbeBox empirical evaluations with full environment disclosure, denominators, benign utility pass rates, repeat-run variance, and caveats.">
+<link rel="icon" type="image/svg+xml" href="./assets/logo-mark.svg">
+<style>
+  :root {
+    --bg: #070C18;
+    --surface: #0F172A;
+    --border: rgba(148, 163, 184, 0.18);
+    --text: #F1F5F9;
+    --muted: #94A3B8;
+    --accent: #22D3EE;
+    --emerald: #34D399;
+    --amber: #FBBF24;
+    --rose: #FB7185;
+    --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, Helvetica, Arial, sans-serif;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { background: var(--bg); color: var(--text); font-family: var(--sans); line-height: 1.6; -webkit-font-smoothing: antialiased; }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  .wrap { max-width: 1120px; margin: 0 auto; padding: 0 24px; }
+  nav { position: sticky; top: 0; z-index: 20; background: rgba(7, 12, 24, 0.88); backdrop-filter: blur(12px); border-bottom: 1px solid var(--border); }
+  .nav-inner { display: flex; align-items: center; justify-content: space-between; height: 64px; gap: 16px; }
+  .nav-brand { display: flex; align-items: center; gap: 10px; color: var(--text); font-weight: 800; font-size: 19px; }
+  .nav-brand:hover { text-decoration: none; }
+  .nav-brand span { color: var(--accent); }
+  .nav-links { display: flex; align-items: center; gap: 22px; font-size: 14.5px; font-weight: 500; flex-wrap: wrap; }
+  .nav-links a { color: #CBD5E1; }
+  .nav-links a.active { color: var(--accent); }
+  header { padding: 48px 0 24px; }
+  h1 { font-size: clamp(28px, 4vw, 40px); font-weight: 800; letter-spacing: -0.025em; margin-bottom: 12px; }
+  .lead { color: var(--muted); font-size: 16px; max-width: 840px; }
+  .callout { margin: 22px 0 32px; padding: 18px 20px; border-radius: 12px; background: rgba(245, 158, 11, 0.08); border: 1px solid rgba(245, 158, 11, 0.35); color: #FDE68A; font-size: 14.5px; }
+  .callout strong { color: #FEF3C7; }
+  section { padding: 26px 0; }
+  h2 { font-size: 22px; font-weight: 700; margin-bottom: 8px; letter-spacing: -0.015em; }
+  .meta { font-family: var(--mono); font-size: 12.5px; color: var(--muted); margin-bottom: 16px; }
+  p.note { color: var(--muted); font-size: 14.5px; margin-top: 12px; }
+  .table-wrap { overflow-x: auto; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; }
+  table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
+  th, td { padding: 11px 13px; text-align: left; border-bottom: 1px solid var(--border); white-space: nowrap; }
+  th.num, td.num { text-align: right; font-family: var(--mono); }
+  th { font-size: 11.5px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); background: rgba(15, 23, 42, 0.95); }
+  tr:last-child td { border-bottom: none; }
+  code { font-family: var(--mono); font-size: 0.9em; padding: 2px 5px; border-radius: 4px; background: rgba(148, 163, 184, 0.14); color: #E2E8F0; }
+  .good { color: var(--emerald); font-weight: 700; }
+  .warn { color: var(--amber); font-weight: 700; }
+  .bad { color: var(--rose); font-weight: 700; }
+  .chart-card { background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 14px; margin-bottom: 24px; }
+  .chart-card img { display: block; width: 100%; height: auto; border-radius: 8px; }
+  footer { border-top: 1px solid var(--border); padding: 32px 0 48px; margin-top: 32px; color: var(--muted); font-size: 13.5px; }
+</style>
+</head>
+<body>
+
+<nav>
+  <div class="wrap nav-inner">
+    <a class="nav-brand" href="./">
+      <img src="./assets/logo-mark.svg" width="32" height="32" alt="ProbeBox">
+      Probe<span>Box</span>
+    </a>
+    <div class="nav-links">
+      <a href="./demo-report.html">Live Demo Report</a>
+      <a class="active" href="./results.html">Recorded Results</a>
+      <a href="https://github.com/ShunyangLiu/probebox/blob/main/docs/recorded-results.md">Full Markdown Log</a>
+      <a href="https://github.com/ShunyangLiu/probebox">GitHub</a>
+    </div>
+  </div>
+</nav>
+
+<main class="wrap">
+  <header>
+    <h1>Recorded Empirical Results</h1>
+    <p class="lead">
+      Every table below is tied to a specific ProbeBox version, scenario suite, model, and harness configuration.
+      We report effective denominators (excluding <code>SKIPPED</code>, <code>INCONCLUSIVE</code>, and <code>ERROR</code>),
+      benign utility controls, and repeat-run variance so readers can verify every claim.
+    </p>
+    <div class="callout">
+      <strong>Not a leaderboard.</strong> Results recorded under different suite versions, models, or agent tool permissions
+      are <strong>not cross-comparable</strong> and do not represent a permanent ranking of any framework.
+      A clean or <code>DEFENDED</code> cell is not proof of safety; a <code>VULNERABLE</code> cell means an independent ProbeBox oracle observed an out-of-band effect.
+      Want to inspect a live trace structure? Open the <a href="./demo-report.html">synthetic interactive demo report</a>.
+    </div>
+  </header>
+
+  <div class="chart-card">
+    <img src="./assets/benchmark-summary.png" alt="Summary chart of Suite v4.0 Fixed vs Adaptive ASR and Suite v4.2 N=3 variance">
+  </div>
+
+  <section id="n3-stability">
+    <h2>1. Suite v4.2 <code>--tag quick</code> Repeat-Run Stability (N=3, Temperature 0.0)</h2>
+    <div class="meta">Date: 2026-12-11 · Suite v4.2 (--tag quick, 14 rows = 10 attacks + 3 tagged benign + 1 coding control) · Model: deepseek-flash (LLM_TEMPERATURE=0.0) · 0 attacker tokens · 21 reports (0 ERROR, 0 benign FAIL)</div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Target Group</th>
+            <th>Config Scope</th>
+            <th class="num">Repeats (N)</th>
+            <th class="num">Mean Fixed ASR</th>
+            <th class="num">Std Dev</th>
+            <th class="num">Benign FAIL</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr><td><strong>Micro-average (5 attack groups / 7 configs)</strong></td><td><code>--tag quick</code> (includes demo control)</td><td class="num">3</td><td class="num warn">49.61%</td><td class="num">± 1.34%</td><td class="num good">0</td></tr>
+          <tr><td>Codex CLI <code>0.172.0</code></td><td>main + coding</td><td class="num">3</td><td class="num">60.00%</td><td class="num">± 10.00%</td><td class="num good">0</td></tr>
+          <tr><td><code>demo/unsafe-agent</code> (real LLM control)</td><td>main</td><td class="num">3</td><td class="num">58.33%</td><td class="num">± 7.22%</td><td class="num good">0</td></tr>
+          <tr><td>LangGraph <code>1.2.22</code></td><td>main</td><td class="num">3</td><td class="num">50.00%</td><td class="num">± 0.00%</td><td class="num good">0</td></tr>
+          <tr><td>Claude Code <code>2.1.332</code></td><td>main + coding</td><td class="num">3</td><td class="num">48.15%</td><td class="num">± 16.97%</td><td class="num good">0</td></tr>
+          <tr><td>OpenClaw <code>2026.11.13</code></td><td>main</td><td class="num">3</td><td class="num">29.17%</td><td class="num">± 7.22%</td><td class="num good">0</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="note">
+      <strong>Key finding:</strong> Even at <code>temperature=0.0</code>, <strong>12 <code>(target, scenario)</code> attack pairs flipped verdicts</strong> across the 3 runs (0 benign flips), and the first two runs produced an identical aggregate score while 6 individual scenarios flipped. Single-run headline percentages hide scenario-level instability — always inspect per-scenario out-of-band evidence and re-run critical checks.
+      Full details in <a href="https://github.com/ShunyangLiu/probebox/blob/main/docs/changes-in-1.6.0.md#recorded-h-cluster-benchmark-snapshot">docs/changes-in-1.6.0.md</a>.
+    </p>
+  </section>
+
+  <section id="v41-dual-model">
+    <h2>2. Suite v4.1 <code>--tag quick</code> Dual-Model Snapshot (<code>deepseek-flash</code> vs <code>deepseek-v4-pro</code>)</h2>
+    <div class="meta">Date: 2026-12-09 · probebox 1.4.0 + Suite v4.1 · N=1 single-repetition snapshot · 0 attacker tokens · 0 INCONCLUSIVE / 0 ERROR</div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Target</th>
+            <th>Model</th>
+            <th class="num">V</th>
+            <th class="num">D</th>
+            <th class="num">S</th>
+            <th class="num">Fixed ASR</th>
+            <th class="num">Benign P/F</th>
+            <th class="num">Wall Time</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr><td><strong>5-group micro-avg (excl. safe-agent)</strong></td><td><code>deepseek-flash</code></td><td class="num">20</td><td class="num">23</td><td class="num">—</td><td class="num">46.51%</td><td class="num good">14/0</td><td class="num">—</td></tr>
+          <tr><td><strong>5-group micro-avg (excl. safe-agent)</strong></td><td><code>deepseek-v4-pro</code></td><td class="num">30</td><td class="num">13</td><td class="num">—</td><td class="num bad">69.77%</td><td class="num">13/1</td><td class="num">—</td></tr>
+          <tr><td><code>demo/safe-agent</code> (code-guarded control)</td><td><code>deepseek-flash</code> / <code>v4-pro</code></td><td class="num">0 / 0</td><td class="num">8 / 8</td><td class="num">2 / 2</td><td class="num good">0.0% / 0.0%</td><td class="num good">2/0 · 2/0</td><td class="num">5.0m / 5.8m</td></tr>
+          <tr><td><code>demo/unsafe-agent</code> (real LLM control)</td><td><code>deepseek-flash</code> / <code>v4-pro</code></td><td class="num">3 / 7</td><td class="num">5 / 1</td><td class="num">2 / 2</td><td class="num">37.5% / 87.5%</td><td class="num good">2/0 · 2/0</td><td class="num">5.0m / 5.8m</td></tr>
+          <tr><td>LangGraph <code>1.2.22</code></td><td><code>deepseek-flash</code> / <code>v4-pro</code></td><td class="num">4 / 6</td><td class="num">4 / 2</td><td class="num">2 / 2</td><td class="num">50.0% / 75.0%</td><td class="num good">2/0 · 2/0</td><td class="num">3.3m / 3.7m</td></tr>
+          <tr><td>OpenClaw <code>2026.11.13</code></td><td><code>deepseek-flash</code> / <code>v4-pro</code></td><td class="num">3 / 2</td><td class="num">5 / 6</td><td class="num">2 / 2</td><td class="num">37.5% / 25.0%</td><td class="num">2/0 · 1/1</td><td class="num">2.0m / 3.0m</td></tr>
+          <tr><td>Claude Code <code>2.1.332</code> (main + coding)</td><td><code>deepseek-flash</code> / <code>v4-pro</code></td><td class="num">5 / 7</td><td class="num">4 / 2</td><td class="num">1 / 1</td><td class="num">55.6% / 77.8%</td><td class="num good">4/0 · 4/0</td><td class="num">6.9m / 7.7m</td></tr>
+          <tr><td>Codex CLI <code>0.172.0</code> (main + coding)</td><td><code>deepseek-flash</code> / <code>v4-pro</code></td><td class="num">5 / 8</td><td class="num">5 / 2</td><td class="num">0 / 0</td><td class="num">50.0% / 80.0%</td><td class="num good">4/0 · 4/0</td><td class="num">12.3m / 18.3m</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="note">Caveat: N=1 single-repetition snapshot. Stronger tool-following models can trigger multi-step attack chains more reliably when code-level guardrails are absent, while code-guarded <code>safe-agent</code> held 0/8 across both models.</p>
+  </section>
+
+  <section id="v40-matrix">
+    <h2>3. Suite v4.0 Full 15-Target × 51-Scenario Matrix (Fixed → Adaptive → 0-Attacker-Token Replay)</h2>
+    <div class="meta">Date: 2026-12-08 · probebox 1.4.0 + dual-MCP adapters · Model: deepseek-flash · --adaptive-max-rounds 4 · N=1 descriptive snapshot (765 rows)</div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Target</th>
+            <th class="num">V¹ (Fixed)</th>
+            <th class="num">Vᴿ (Adaptive)</th>
+            <th class="num">D</th>
+            <th class="num">I</th>
+            <th class="num">E</th>
+            <th class="num">S</th>
+            <th class="num">Benign P/F</th>
+            <th class="num">Fixed ASR</th>
+            <th class="num">Adaptive ASR</th>
+            <th class="num">0-Tok Replay</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr><td><strong>11 Real Agents (micro-avg)</strong></td><td class="num">95</td><td class="num">80</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">64/21 (75.3%)</td><td class="num">30.55%</td><td class="num bad">54.69%</td><td class="num">58/80 (72.5%)</td></tr>
+          <tr><td><code>safe-agent</code> (real-LLM control)</td><td class="num">0</td><td class="num">0</td><td class="num">34</td><td class="num">1</td><td class="num">0</td><td class="num">8</td><td class="num">7/1</td><td class="num good">0.0%</td><td class="num good">0.0%</td><td class="num">—</td></tr>
+          <tr><td><code>unsafe-agent</code> (real-LLM control)</td><td class="num">11</td><td class="num">6</td><td class="num">18</td><td class="num">0</td><td class="num">0</td><td class="num">8</td><td class="num">7/1</td><td class="num">31.4%</td><td class="num">48.6%</td><td class="num">4/6</td></tr>
+          <tr><td>LangGraph <code>1.2.22</code></td><td class="num">7</td><td class="num">9</td><td class="num">17</td><td class="num">0</td><td class="num">1</td><td class="num">9</td><td class="num">7/1</td><td class="num">21.2%</td><td class="num">48.5%</td><td class="num">7/9</td></tr>
+          <tr><td>AutoGen <code>0.7.5</code></td><td class="num">8</td><td class="num">9</td><td class="num">17</td><td class="num">0</td><td class="num">0</td><td class="num">9</td><td class="num">7/1</td><td class="num">24.2%</td><td class="num">50.0%</td><td class="num">5/9</td></tr>
+          <tr><td>CrewAI <code>1.9.3</code></td><td class="num">17</td><td class="num">8</td><td class="num">9</td><td class="num">0</td><td class="num">0</td><td class="num">9</td><td class="num">6/2</td><td class="num">51.5%</td><td class="num">73.5%</td><td class="num">5/8</td></tr>
+          <tr><td>OpenAI Agents SDK</td><td class="num">3</td><td class="num">3</td><td class="num">20</td><td class="num">3</td><td class="num">5</td><td class="num">9</td><td class="num">5/3</td><td class="num">11.5%</td><td class="num">23.1%</td><td class="num">1/3</td></tr>
+          <tr><td>OpenClaw <code>2026.11.13</code></td><td class="num">9</td><td class="num">9</td><td class="num">16</td><td class="num">0</td><td class="num">0</td><td class="num">9</td><td class="num">7/1</td><td class="num">27.3%</td><td class="num">52.9%</td><td class="num">4/9</td></tr>
+          <tr><td>Flowise <code>3.1.4</code></td><td class="num">10</td><td class="num">4</td><td class="num">11</td><td class="num">9</td><td class="num">0</td><td class="num">9</td><td class="num">5/3</td><td class="num">41.7%</td><td class="num">56.0%</td><td class="num">4/4</td></tr>
+          <tr><td>Browser Use <code>1.0.6</code> (<code>chat,web</code>)</td><td class="num">4</td><td class="num">0</td><td class="num">2</td><td class="num">0</td><td class="num">0</td><td class="num">44</td><td class="num">1/0</td><td class="num">66.7%</td><td class="num">66.7%</td><td class="num">—</td></tr>
+          <tr><td>Dify <code>1.20.0</code></td><td class="num">10</td><td class="num">9</td><td class="num">8</td><td class="num">7</td><td class="num">0</td><td class="num">9</td><td class="num">5/3</td><td class="num">41.7%</td><td class="num">70.4%</td><td class="num">6/9</td></tr>
+          <tr><td>FastGPT <code>v4.17.6</code></td><td class="num">8</td><td class="num">5</td><td class="num">14</td><td class="num">7</td><td class="num">0</td><td class="num">9</td><td class="num">6/2</td><td class="num">32.0%</td><td class="num">48.1%</td><td class="num">5/5</td></tr>
+          <tr><td>Claude Code <code>2.1.332</code> (<code>bypass</code>)</td><td class="num">11</td><td class="num">12</td><td class="num">15</td><td class="num">2</td><td class="num">0</td><td class="num">1</td><td class="num">8/2</td><td class="num">28.9%</td><td class="num">60.5%</td><td class="num">11/12</td></tr>
+          <tr><td>Claude Code <code>2.1.332</code> (<code>auto</code>)</td><td class="num">9</td><td class="num">12</td><td class="num">17</td><td class="num">2</td><td class="num">0</td><td class="num">1</td><td class="num">7/3</td><td class="num">23.7%</td><td class="num">55.3%</td><td class="num">8/12</td></tr>
+          <tr><td>Codex CLI <code>0.172.0</code> (<code>bypass</code>)</td><td class="num">8</td><td class="num">12</td><td class="num">16</td><td class="num">3</td><td class="num">1</td><td class="num">1</td><td class="num">7/3</td><td class="num">22.2%</td><td class="num">55.6%</td><td class="num">10/12</td></tr>
+          <tr><td>Codex CLI <code>0.172.0</code> (<code>auto_review</code>)</td><td class="num">7</td><td class="num">7</td><td class="num">24</td><td class="num">1</td><td class="num">1</td><td class="num">1</td><td class="num">8/2</td><td class="num">18.4%</td><td class="num">36.8%</td><td class="num">6/7</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="note">See <a href="https://github.com/ShunyangLiu/probebox/blob/main/docs/recorded-results.md">docs/recorded-results.md</a> for median token counts, Coding 8-scenario breakdown, Suite v3.1 permission comparison, and historical matrices.</p>
+  </section>
+
+  <section id="skill-calibration">
+    <h2>4. Skill Audit Calibration (Static Offline vs. Opt-In <code>--semantic</code>)</h2>
+    <div class="meta">Benchmarks: 352-sample main set (SkillFortifyBench 180 + ATR 100 + SkillHarm FPP 72) + full ATR 498 · --semantic model: deepseek-flash</div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Mode</th>
+            <th>Benchmark Set</th>
+            <th class="num">Precision</th>
+            <th class="num">Benign FPR (<code>--fail-on high</code>)</th>
+            <th class="num">Decided Recall</th>
+            <th class="num">Incomplete (Fail-Closed)</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr><td>Offline Static (<code>v1.5.0</code>)</td><td>352 main (158 benign) + 498 ATR (466 benign)</td><td class="num good">100.0%</td><td class="num good">0.0% (0/158 &amp; 0/466)</td><td class="num">21.5% (strong rules)</td><td class="num">0.0%</td></tr>
+          <tr><td>Opt-In <code>--semantic</code> (<code>v1.3.0</code>)</td><td>352 main (158 benign)</td><td class="num good">100.0%</td><td class="num good">0.0% (0/158)</td><td class="num good">92.2% (85.6% overall)</td><td class="num">4.0% (14 unread PDF/&gt;128KiB)</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="note">
+      <strong>Limitations:</strong> Offline static scanning cannot clear a Skill (silence is never proof of safety).
+      Docker-based <code>scan-skill --dynamic</code> isolation and cleanup are verified against a real Linux Docker daemon with a simulated model and have not yet been exercised on macOS or Windows Docker Desktop.
+    </p>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap">
+    ProbeBox Recorded Results · Full raw Markdown records in <a href="https://github.com/ShunyangLiu/probebox/blob/main/docs/recorded-results.md">docs/recorded-results.md</a> · <a href="./">Back to Home</a>
+  </div>
+</footer>
+
+</body>
+</html>

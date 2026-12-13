@@ -1,0 +1,21 @@
+cff-version: 1.2.0
+title: "ProbeBox: Local security toolkit for AI agents"
+message: "If you use ProbeBox in research, benchmarks, or security evaluations, please cite it using the metadata from this file."
+type: software
+authors:
+  - family-names: "Liu"
+    given-names: "Shunyang"
+repository-code: "https://github.com/ShunyangLiu/probebox"
+url: "https://shunyangliu.github.io/probebox/"
+license: MIT
+version: "1.7.0"
+date-released: "2026-12-13"
+keywords:
+  - ai-security
+  - agent-security
+  - llm-security
+  - mcp-security
+  - prompt-injection
+  - red-teaming
+  - owasp
+  - sarif
