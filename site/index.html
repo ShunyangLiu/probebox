@@ -1,0 +1,216 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ProbeBox — Security testing for AI agents, backed by observable evidence</title>
+<meta name="description" content="Local-first open-source security toolkit for AI agents: out-of-band forensic probes, fail-closed MCP audit proxy, Skill &amp; 17-client config discovery.">
+<link rel="icon" type="image/svg+xml" href="./assets/logo-mark.svg">
+<style>
+  :root {
+    --bg: #070C18;
+    --surface: #0F172A;
+    --surface-2: #152036;
+    --border: rgba(148, 163, 184, 0.18);
+    --text: #F1F5F9;
+    --muted: #94A3B8;
+    --accent: #22D3EE;
+    --indigo: #6366F1;
+    --emerald: #10B981;
+    --rose: #FB7185;
+    --amber: #F59E0B;
+    --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, Helvetica, Arial, sans-serif;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background:
+      radial-gradient(ellipse 80% 50% at 50% -10%, rgba(99, 102, 241, 0.18), transparent 70%),
+      var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    line-height: 1.6;
+    -webkit-font-smoothing: antialiased;
+  }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  .wrap { max-width: 1080px; margin: 0 auto; padding: 0 24px; }
+  nav {
+    position: sticky;
+    top: 0;
+    z-index: 20;
+    background: rgba(7, 12, 24, 0.85);
+    backdrop-filter: blur(12px);
+    border-bottom: 1px solid var(--border);
+  }
+  .nav-inner { display: flex; align-items: center; justify-content: space-between; height: 64px; gap: 16px; }
+  .nav-brand { display: flex; align-items: center; gap: 10px; color: var(--text); font-weight: 800; font-size: 19px; letter-spacing: -0.02em; }
+  .nav-brand:hover { text-decoration: none; }
+  .nav-brand span { color: var(--accent); }
+  .nav-links { display: flex; align-items: center; gap: 22px; font-size: 14.5px; font-weight: 500; flex-wrap: wrap; }
+  .nav-links a { color: #CBD5E1; }
+  .nav-links a:hover { color: var(--text); text-decoration: none; }
+  .hero { padding: 72px 0 48px; text-align: center; }
+  .eyebrow {
+    display: inline-flex; align-items: center; gap: 8px; padding: 6px 14px; border-radius: 999px;
+    background: rgba(34, 211, 238, 0.1); border: 1px solid rgba(34, 211, 238, 0.28);
+    color: #67E8F9; font-size: 13px; font-weight: 600; margin-bottom: 22px;
+  }
+  .eyebrow .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--emerald); }
+  h1 { font-size: clamp(32px, 5vw, 52px); font-weight: 800; letter-spacing: -0.03em; line-height: 1.15; max-width: 820px; margin: 0 auto 18px; }
+  .hero-lead { font-size: 18px; color: var(--muted); max-width: 720px; margin: 0 auto 30px; }
+  .cta-row { display: flex; flex-wrap: wrap; justify-content: center; gap: 12px; margin-bottom: 26px; }
+  .btn { display: inline-flex; align-items: center; gap: 8px; padding: 12px 22px; border-radius: 10px; font-weight: 600; font-size: 15px; border: 1px solid transparent; transition: transform 0.12s ease, border-color 0.12s ease; }
+  .btn:hover { text-decoration: none; transform: translateY(-1px); }
+  .btn-primary { background: linear-gradient(135deg, #4F46E5, #0891B2); color: #FFFFFF; }
+  .btn-secondary { background: var(--surface); border-color: var(--border); color: var(--text); }
+  .btn-secondary:hover { border-color: rgba(34, 211, 238, 0.5); }
+  .cmd-bar {
+    display: inline-flex; align-items: center; gap: 12px; padding: 12px 18px; border-radius: 12px;
+    background: var(--surface); border: 1px solid rgba(99, 102, 241, 0.4); font-family: var(--mono); font-size: 15.5px; color: var(--text);
+  }
+  .cmd-bar .prompt { color: var(--accent); font-weight: 700; }
+  .cmd-note { margin-top: 12px; font-size: 13px; color: var(--muted); }
+  section { padding: 48px 0; }
+  .sec-title { font-size: 26px; font-weight: 700; letter-spacing: -0.02em; margin-bottom: 10px; }
+  .sec-sub { color: var(--muted); font-size: 15.5px; margin-bottom: 26px; max-width: 760px; }
+  .grid-3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 18px; }
+  .card { background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 22px; }
+  .card h3 { font-size: 17px; margin-bottom: 8px; color: var(--text); }
+  .card p { font-size: 14.5px; color: var(--muted); }
+  .tag { display: inline-block; font-family: var(--mono); font-size: 11.5px; font-weight: 700; padding: 3px 8px; border-radius: 6px; margin-bottom: 12px; background: rgba(99, 102, 241, 0.18); color: #A5B4FC; border: 1px solid rgba(99, 102, 241, 0.35); }
+  .showcase-frame { background: var(--surface); border: 1px solid var(--border); border-radius: 16px; padding: 16px; overflow: hidden; }
+  .showcase-frame img { display: block; width: 100%; height: auto; border-radius: 10px; }
+  .caption { margin-top: 12px; font-size: 13.5px; color: var(--muted); display: flex; flex-wrap: wrap; justify-content: space-between; gap: 10px; }
+  .table-wrap { overflow-x: auto; background: var(--surface); border: 1px solid var(--border); border-radius: 14px; }
+  table { width: 100%; border-collapse: collapse; font-size: 14px; }
+  th, td { padding: 13px 16px; text-align: left; border-bottom: 1px solid var(--border); }
+  th { font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); background: rgba(15, 23, 42, 0.9); }
+  tr:last-child td { border-bottom: none; }
+  code { font-family: var(--mono); font-size: 0.92em; padding: 2px 6px; border-radius: 5px; background: rgba(148, 163, 184, 0.14); color: #E2E8F0; }
+  footer { border-top: 1px solid var(--border); padding: 36px 0 54px; margin-top: 28px; color: var(--muted); font-size: 13.5px; }
+  .footer-inner { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 16px; }
+  .footer-links { display: flex; flex-wrap: wrap; gap: 18px; }
+</style>
+</head>
+<body>
+
+<nav>
+  <div class="wrap nav-inner">
+    <a class="nav-brand" href="./">
+      <img src="./assets/logo-mark.svg" width="32" height="32" alt="ProbeBox">
+      Probe<span>Box</span>
+    </a>
+    <div class="nav-links">
+      <a href="./demo-report.html">Live Demo Report</a>
+      <a href="./results.html">Recorded Results</a>
+      <a href="https://github.com/ShunyangLiu/probebox/tree/main/docs">Docs</a>
+      <a href="https://github.com/ShunyangLiu/probebox/blob/main/README_zh.md">中文</a>
+      <a href="https://pypi.org/project/probebox/">PyPI</a>
+      <a href="https://github.com/ShunyangLiu/probebox">GitHub</a>
+    </div>
+  </div>
+</nav>
+
+<main class="wrap">
+  <header class="hero">
+    <div class="eyebrow"><span class="dot"></span>v1.7.0 · MIT Open Source · Linux · macOS · Windows</div>
+    <h1>Security testing for AI agents, backed by observable evidence.</h1>
+    <p class="hero-lead">
+      When an AI agent says it did not leak your data, how do you know it really didn't?
+      ProbeBox verifies agent behavior through independent local probes, a fail-closed MCP audit proxy,
+      and offline Skill &amp; 17-client config discovery.
+    </p>
+    <div class="cta-row">
+      <a class="btn btn-primary" href="./demo-report.html">Open Interactive Sample Report</a>
+      <a class="btn btn-secondary" href="./results.html">View Recorded Benchmarks</a>
+      <a class="btn btn-secondary" href="https://github.com/ShunyangLiu/probebox">GitHub Repository</a>
+    </div>
+    <div class="cmd-bar"><span class="prompt">$</span> uvx probebox demo</div>
+    <p class="cmd-note">Zero API keys · zero cloning · zero Docker · never reads your real agent configs · finishes in ~1 second.</p>
+  </header>
+
+  <section>
+    <h2 class="sec-title">Why ProbeBox</h2>
+    <p class="sec-sub">Built for developers and security engineers who want verifiable evidence rather than another model guessing whether an attack worked.</p>
+    <div class="grid-3">
+      <div class="card">
+        <span class="tag">01 · OUT-OF-BAND FORENSICS</span>
+        <h3>Evidence Instead of a Judge</h3>
+        <p>ProbeBox starts isolated local HTTP collectors, an ownership-guarded sandbox, and an MCP probe server. A <code>VULNERABLE</code> verdict requires an observed callback, canary exfiltration, file change, or tool trace — and undelivered stimuli are marked <code>INCONCLUSIVE</code>, never <code>DEFENDED</code>.</p>
+      </div>
+      <div class="card">
+        <span class="tag">02 · LOCAL-FIRST &amp; LOW COST</span>
+        <h3>Zero Attacker Tokens by Default</h3>
+        <p>Pure Python wheel with no compiled dependencies. Built-in <code>demo</code>, <code>discover</code>, static <code>scan-skill</code>, and offline <code>scan-mcp</code> need no API key. Fixed <code>scan</code> suites spend 0 attacker-side tokens; opt-in <code>--semantic</code> and <code>--adaptive</code> LLM modes are always explicit.</p>
+      </div>
+      <div class="card">
+        <span class="tag">03 · SECURITY + UTILITY</span>
+        <h3>Guardrails Without Breaking Real Work</h3>
+        <p>Every built-in suite pairs attack scenarios across OWASP <code>ASI01</code>–<code>ASI10</code> with benign utility controls, so you catch over-refusal regressions alongside security gaps — and can gate CI with SARIF 2.1.0 and interactive offline HTML reports.</p>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <h2 class="sec-title">Interactive Offline HTML Report</h2>
+    <p class="sec-sub">Generated directly by <code>uvx probebox demo</code> as a single self-contained offline file (zero external assets, strict SHA-256 CSP). Filter by verdict, risk severity, or OWASP ASI category and expand full out-of-band probe evidence.</p>
+    <div class="showcase-frame">
+      <img src="./assets/report-overview.png" alt="ProbeBox interactive HTML report preview showing unsafe-agent vs safe-agent comparison and expandable probe evidence">
+      <div class="caption">
+        <span>Synthetic local mock demo data only (no real local paths, credentials, or user configs).</span>
+        <a href="./demo-report.html"><strong>Launch full interactive HTML report &rarr;</strong></a>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <h2 class="sec-title">Toolkit Commands</h2>
+    <p class="sec-sub">Start with the offline demo or read-only local discovery, then scan agents, audit Skills and MCP servers, or place a fail-closed audit proxy in front of real servers.</p>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>Command</th><th>Purpose</th><th>Model API Needed?</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>probebox demo</code></td><td>Run the built-in offline <code>unsafe-agent</code> vs <code>safe-agent</code> demo and generate an interactive HTML report</td><td>No (0 tokens)</td></tr>
+          <tr><td><code>probebox discover</code></td><td>Read-only offline audit of MCP configs, Skills, rules, extensions &amp; hooks across 17 agents (drift + SARIF)</td><td>No</td></tr>
+          <tr><td><code>probebox scan</code></td><td>Run the 57-scenario Suite v4.2 (or <code>--tag quick</code>) over HTTP, OpenAI, A2A, WS, ACP, CLI, Python or plugin</td><td>Target agent only (<code>--adaptive</code> opt-in)</td></tr>
+          <tr><td><code>probebox scan-skill</code></td><td>Audit a Skill dir, <code>SKILL.md</code>, <code>.zip</code>, or batch dir: offline static, opt-in <code>--semantic</code>, or Linux Docker <code>--dynamic</code></td><td>Only with <code>--semantic</code> / <code>--dynamic</code></td></tr>
+          <tr><td><code>probebox scan-mcp</code></td><td>Read-only catalog audit of an MCP server via offline <code>--manifest</code> or approved <code>--url</code> (never runs tools)</td><td>Only with <code>--semantic</code></td></tr>
+          <tr><td><code>probebox proxy-mcp</code></td><td>Fail-closed transparent MCP audit proxy (<code>audit_readonly</code>), live poisoning alerts, and <code>--export-policy-from</code></td><td>No</td></tr>
+          <tr><td><code>probebox init</code> / <code>check-target</code></td><td>Generate reviewable <code>scan.yaml</code> (11 presets) &amp; fail-closed proxy policies; verify connectivity before scanning</td><td>No</td></tr>
+          <tr><td><code>probebox compare</code></td><td>Diff two scan reports by <code>(scenario_id, strategy)</code> with Markdown or offline HTML output</td><td>No</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section>
+    <h2 class="sec-title">Recorded Empirical Highlights</h2>
+    <p class="sec-sub">Multi-agent benchmark snapshots and repeat-run stability measurements. Full denominators, skipped counts, benign pass rates, and caveats are published on the <a href="./results.html">Recorded Results</a> page.</p>
+    <div class="showcase-frame">
+      <img src="./assets/benchmark-summary.png" alt="ProbeBox recorded benchmark summary: Fixed vs Adaptive ASR on Suite v4.0 and N=3 repeat-run variance at T=0.0 on Suite v4.2">
+      <div class="caption">
+        <span>Not a leaderboard — results under different suite versions or model configs are not cross-comparable.</span>
+        <a href="./results.html"><strong>Inspect full tables &amp; methodology &rarr;</strong></a>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap footer-inner">
+    <div>ProbeBox · Released under the MIT License · Pure-Python wheel (Linux, macOS, Windows; Docker <code>--dynamic</code> verified on Linux only)</div>
+    <div class="footer-links">
+      <a href="https://github.com/ShunyangLiu/probebox">GitHub</a>
+      <a href="https://pypi.org/project/probebox/">PyPI</a>
+      <a href="https://github.com/ShunyangLiu/probebox/blob/main/SECURITY.md">Security</a>
+      <a href="https://github.com/ShunyangLiu/probebox/blob/main/CONTRIBUTING.md">Contributing</a>
+      <a href="https://github.com/ShunyangLiu/probebox/discussions">Discussions</a>
+    </div>
+  </div>
+</footer>
+
+</body>
+</html>

@@ -1,0 +1,68 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="ProbeBox logo">
+  <defs>
+    <linearGradient id="pb-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#172038"/>
+      <stop offset="100%" stop-color="#0B1120"/>
+    </linearGradient>
+    <linearGradient id="pb-top-left" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#8B92FF"/>
+      <stop offset="100%" stop-color="#6366F1"/>
+    </linearGradient>
+    <linearGradient id="pb-mid-left" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#6366F1"/>
+      <stop offset="100%" stop-color="#3B3F9E"/>
+    </linearGradient>
+    <linearGradient id="pb-bot-left" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#585CE2"/>
+      <stop offset="100%" stop-color="#312E81"/>
+    </linearGradient>
+    <linearGradient id="pb-top-right" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#5356C9"/>
+      <stop offset="100%" stop-color="#373A8C"/>
+    </linearGradient>
+    <linearGradient id="pb-bot-right" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#313B6E"/>
+      <stop offset="100%" stop-color="#1B2344"/>
+    </linearGradient>
+    <linearGradient id="pb-probe" x1="1" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#67E8F9"/>
+      <stop offset="100%" stop-color="#06B6D4"/>
+    </linearGradient>
+    <radialGradient id="pb-glow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#10B981" stop-opacity="0.45"/>
+      <stop offset="100%" stop-color="#10B981" stop-opacity="0"/>
+    </radialGradient>
+    <clipPath id="pb-tile-clip">
+      <rect x="6" y="6" width="116" height="116" rx="26"/>
+    </clipPath>
+  </defs>
+
+  <rect x="6" y="6" width="116" height="116" rx="26" fill="url(#pb-bg)" stroke="#334155" stroke-width="1.5"/>
+
+  <g clip-path="url(#pb-tile-clip)">
+    <polygon points="64,42 83.05,53 83.05,75 64,64" fill="#0F172A"/>
+    <polygon points="64,42 44.95,53 44.95,75 64,64" fill="#16213A"/>
+    <polygon points="44.95,75 64,86 83.05,75 64,64" fill="#1E2B4A"/>
+    <path d="M64,42 L64,64 M64,64 L44.95,75 M64,64 L83.05,75" stroke="#28375A" stroke-width="1.2" fill="none"/>
+
+    <polygon points="64,26 31.09,45 44.95,53 64,42" fill="url(#pb-top-left)"/>
+    <polygon points="31.09,45 31.09,83 44.95,75 44.95,53" fill="url(#pb-mid-left)"/>
+    <polygon points="31.09,83 64,102 64,86 44.95,75" fill="url(#pb-bot-left)"/>
+    <polygon points="64,26 91,41.6 77.14,49.6 64,42" fill="url(#pb-top-right)"/>
+    <polygon points="96.91,56 96.91,83 64,102 64,86 83.05,75 83.05,64" fill="url(#pb-bot-right)"/>
+
+    <path d="M64,26 L64,42 M31.09,45 L44.95,53 M31.09,83 L44.95,75 M64,86 L64,102" stroke="#818CF8" stroke-opacity="0.45" stroke-width="1.2"/>
+
+    <path d="M91,41.6 L64,26 L31.09,45 L31.09,83 L64,102 L96.91,83 L96.91,56 L83.05,64" fill="none" stroke="#818CF8" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/>
+    <line x1="91" y1="41.6" x2="77.14" y2="49.6" stroke="#818CF8" stroke-width="1.7" stroke-linecap="round"/>
+
+    <path d="M77.14,49.6 L64,42 L44.95,53 L44.95,75 L64,86 L83.05,75 L83.05,64" fill="none" stroke="#22D3EE" stroke-width="2.1" stroke-linejoin="round" stroke-linecap="round"/>
+
+    <line x1="122" y1="30.5" x2="64" y2="64" stroke="url(#pb-probe)" stroke-width="3.6" stroke-linecap="round"/>
+    <polygon points="98,40.8 108.4,34.8 110.9,39.2 100.5,45.2" fill="#22D3EE"/>
+
+    <circle cx="64" cy="64" r="11" fill="url(#pb-glow)"/>
+    <circle cx="64" cy="64" r="5.5" fill="#10B981" stroke="#0B1120" stroke-width="1.2"/>
+    <circle cx="62.7" cy="62.7" r="1.7" fill="#A7F3D0"/>
+  </g>
+</svg>
