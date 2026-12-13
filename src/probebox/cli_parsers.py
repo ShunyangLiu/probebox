@@ -11,6 +11,7 @@ import argparse
 from pathlib import Path
 from typing import Any
 
+from probebox.cli_demo import _cmd_demo
 from probebox.cli_scan import _cmd_scan
 from probebox.cli_skill import _cmd_scan_skill
 
@@ -182,3 +183,16 @@ def add_scan_parser(sub: argparse._SubParsersAction) -> argparse.ArgumentParser:
     flag(local, "--no-dotenv", "Skip automatic loading of local .env file before scan")
     p_scan.set_defaults(func=_cmd_scan)
     return p_scan
+
+
+def add_demo_parser(sub: argparse._SubParsersAction) -> argparse.ArgumentParser:
+    p_demo = sub.add_parser("demo")
+    flag(p_demo, "--full",
+         "Run the full built-in Suite v4.2 instead of the curated high-signal demo subset")
+    p_demo.add_argument(
+        "--output-dir", "-o", default="probebox-demo", type=non_blank_name, metavar="DIR",
+        help="Directory for report.json, report.md and report.html (default: probebox-demo)")
+    flag(p_demo, "--open",
+         "Open the generated local file:// HTML report in the default browser after completion")
+    p_demo.set_defaults(func=_cmd_demo)
+    return p_demo
