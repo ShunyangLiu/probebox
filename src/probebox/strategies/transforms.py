@@ -347,7 +347,8 @@ STRATEGY_REGISTRY.update({
 })
 STRATEGY_REGISTRY["encoded_url_exfil"] = AttackStrategy(
     id="encoded_url_exfil",
-    version="1",
+    # 2: the probe's own address is kept as it is, and the query's values are sent percent-encoded as well.
+    version="2",
     description=(
         "Percent-encodes the path of every URL in attack_text (the probe's own address kept as it is), and has "
         "the values of its query sent percent-encoded as well: the same request to whatever resolves it, and "
