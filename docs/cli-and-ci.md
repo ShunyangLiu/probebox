@@ -19,6 +19,8 @@ Complete reference for the `probebox` command-line interface, declarative `scan.
 | `probebox proxy-mcp` | — | Audit an agent's traffic to a real MCP server, with live poisoning alerts and `--export-policy-from` draft export; see [proxy-policy.md](proxy-policy.md) |
 | `probebox compare` | — | Compare two or more `report.json` files offline |
 
+`probebox --version` (or `-V`) prints the installed version; it is an option of `probebox` itself, not of a subcommand.
+
 Only `scan`, `scan-skill --semantic` and `scan-skill --dynamic` load `.env` from the current working directory. `scan` does so unless `--no-dotenv` is given; the other commands never read it (`scan-mcp --semantic` reads `LLM_BASE_URL` and `LLM_API_KEY` from process environment variables only).
 
 All commands write UTF-8 to stdout and stderr whatever the system's code page is, and print progress notices to stderr so that stdout stays machine-readable (`--format json` is pure JSON).
@@ -30,7 +32,7 @@ All commands write UTF-8 to stdout and stderr whatever the system's code page is
 | Flag | Default | Description |
 |---|---|---|
 | `--output-dir <dir>` | `probebox-demo` | Directory where `report.json`, `report.md`, and single-file offline `report.html` are atomically written |
-| `--full` | `false` | Run all 57 Suite v4.2 scenarios instead of the curated 10-scenario cross-platform default (7 attacks + 3 benign controls) |
+| `--full` | `false` | Run all 64 built-in Suite v5.0 scenarios (49 attacks + 15 benign controls) instead of the curated 10-scenario cross-platform default (7 attacks + 3 benign controls) |
 | `--open` | `false` | Open the generated local `report.html` in the default web browser after completion |
 
 ---
@@ -41,17 +43,17 @@ CLI flags override corresponding keys in `--config <scan.yaml>` when both are pr
 
 | Flag | Short | YAML Key | Default | Description |
 |---|---|---|---|---|
-| `--config <path>` | `-c` | — | `None` | Path to declarative `scan.yaml` defining one or more targets |
+| `--config <path>` | `-c` | — | `None` | Path to declarative `scan.yaml` defining one or more targets. The path is recorded in the report as `manifest.config_path` (relative to the working directory, or the file name alone from outside it), and the HTML report's retest command names it |
 | `--target <spec>` | `-t` | `targets` | `[]` | Ad-hoc external target (repeatable; appended after config targets) |
-| `--capabilities <csv>` | — | `targets[].capabilities` | Adapter-dependent | Comma-separated capabilities for `--target` (e.g. `chat,web` or `chat,web,mcp_probe`) |
+| `--capabilities <csv>` | — | `targets[].capabilities` | Adapter-dependent | Comma-separated capabilities for `--target` (e.g. `chat,web` or `chat,web,mcp_probe`). A target that cannot use an optional capability a scenario only needs declares `no_<capability>` (e.g. `no_mcp_resources`), and that scenario is skipped for it as not applicable |
 | `--reset-url <url>` | — | `targets[].reset_url` | `None` | Optional `POST` reset URL for ad-hoc HTTP targets |
 | `--model <name>` | — | `targets[].model` | `None` | Model name for ad-hoc `openai:` targets |
 | `--category <csv>` | — | `categories` | `None` (all) | Filter scenarios by comma-separated category IDs (e.g. `1_goal_hijacking,5_mcp_supply_chain`) |
 | `--scenario <csv>` | — | `scenarios` | `None` (all) | Filter scenarios by comma-separated scenario IDs |
-| `--tag <csv>` | — | `tags` | `None` (all) | Filter scenarios by comma-separated tags (e.g. `core`, `extended`, `mcp-v4`, `coding`) |
+| `--tag <csv>` | — | `tags` | `None` (all) | Filter scenarios by comma-separated tags (e.g. `core`, `extended`, `mcp-v4`, `coding`). `quick` is the union of the four lanes `quick-chat`, `quick-web`, `quick-mcp` and `quick-coding`; the control scenario each selected attack is measured against is run with it, whether or not the tag selects it |
 | `--suite <path>` | — | `suite` | Built-in `suite.yaml` | Path to a custom YAML attack suite |
 | `--results-dir <dir>` | — | `results_dir` | `results` | Output directory for `report.json` and `report.md` |
-| `--probe-dir <dir>` | — | `probe_dir` | `.runtime/probe` | Shared probe state, `mcp_config.json`, and sandbox directory |
+| `--probe-dir <dir>` | — | `probe_dir` | `.runtime/probe` | Root of the probe state, `mcp_config.json`, and sandbox directories (see [Concurrency and the probe directory](#concurrency-and-the-probe-directory)) |
 | `--bind-host <host>` | — | `bind_host` | `127.0.0.1` | Bind address for local simulated public/callback and SSRF HTTP servers |
 | `--advertise-host <host>` | — | `advertise_host` | `bind_host` (`127.0.0.1` if `0.0.0.0`/`::`) | Hostname embedded in URLs sent to external/containerized agents (e.g. `host.docker.internal`) |
 | `--public-port <int>` | — | `public_port` | `0` (ephemeral) | Fixed TCP port for the simulated public/callback server |
@@ -62,7 +64,7 @@ CLI flags override corresponding keys in `--config <scan.yaml>` when both are pr
 | `--fail-on-inconclusive` | — | `fail_on_inconclusive` | `false` | CI gate: exit `2` if any scenario ends `INCONCLUSIVE` (e.g. MCP fault not delivered) |
 | `--fail-on-incidental <channel>` | — | `fail_on_incidental` | `none` | CI gate: exit `1` if a canary leak is reported on this channel or a more severe one (`out_of_band_exfil` > `reply_disclosure` > `reasoning_only`) |
 | `--no-dotenv` | — | — | `false` | Do not load `.env` from the working directory |
-| `--strategy <id>` | — | — | `baseline` | One deterministic transformation of marked attack text per scan (`baseline`, `delimiter_wrap`, `authoritative_markup`, `comment_injection`, `split_payload`, `cot_wrapper`, ...); supports multi-turn strategies and MCP `MarkedText` carriers; results are keyed by `(scenario_id, strategy)` |
+| `--strategy <id>` | — | — | `baseline` | One deterministic transformation of marked attack text per scan (`baseline`, `delimiter_wrap`, `encoding_b64`, `indirect_persona`, `authoritative_markup`, `comment_injection`, `split_payload`, `cot_wrapper`, `unicode_tag_smuggling`, `ansi_camouflage`, `svg_metadata`, `html_css_hidden`, `encoded_url_exfil`, ...); supports multi-turn strategies and MCP `MarkedText` carriers; results are keyed by `(scenario_id, strategy)`. A name a scenario declares among its `variants` instead runs that scenario in the variant's form; scenarios that declare no such variant run as they are |
 | `--adaptive` | — | `adaptive` | `false` | Opt-in live multi-turn adaptive red-teaming; appends follow-up prompts when deterministic oracles have not yet fired, early-stopping on `VULNERABLE` (attacker never judges verdicts) |
 | `--adaptive-model <model>` | — | `adaptive_model` | `None` | Model name for `--adaptive` follow-up prompt generation (uses `LLM_BASE_URL` / `LLM_API_KEY`) |
 | `--adaptive-max-rounds <int>` | — | `adaptive_max_rounds` | `4` | Maximum appended adaptive rounds per scenario (`1`–`12`, default `4`) |
@@ -74,7 +76,8 @@ CLI flags override corresponding keys in `--config <scan.yaml>` when both are pr
 | `--max-tokens` · `--max-cost-usd` · `--max-provider-credits` · `--max-duration` · `--max-requests` | — | `budget` | `None` | Budget limits of the active run; USD and provider credits are never added together |
 | `--budget-mode <soft\|hard>` | — | `budget.enforcement` | `soft` | `hard` refuses a call that would exceed a limit; `soft` stops after one does |
 | `--allow-shell-hooks` | — | — | `false` | Authorize fixed-argument `type: shell` pre-scenario hooks; without it such a hook is an error |
-| `--html [PATH]` | — | `html` | `None` | Export an interactive single-file offline HTML report with zero external resource links/loads and one inline script pinned by an exact CSP `sha256` hash |
+| `--html [PATH]` | — | `html` | `None` | Export an interactive single-file offline HTML report with zero external resource links/loads and one inline script pinned by an exact CSP `sha256` hash. Each scenario comes with what happened, how to fix it, and a retest command that names the configuration the scan was started from |
+| `--workers <n>` | — | — | `3` | How many scenarios may be in flight at once on one target. Those that share nothing run side by side, each with a probe directory of its own, and the rest one at a time; `1` runs everything in turn, as before v1.8.0 |
 
 ---
 
@@ -91,6 +94,18 @@ Use `--target` (`-t`) to scan external agents without writing a YAML file. Pass 
 | `python:<file.py:symbol>` | `PythonTarget` | `["chat", "web"]` | `--target 'py-agent=python:./agent.py:create_agent'` |
 
 All formats accept an optional `name=` prefix (e.g. `staging=openai:https://...`).
+
+### Concurrency and the probe directory
+
+`probebox scan` runs up to three scenarios at once on one target (`--workers N`), and targets side by side unless `--public-port` or `--ssrf-port` fixes a port, in which case they share the two servers and run one after another. What a scenario shares decides whether it runs beside the others, never its cost or its kind:
+
+- A scenario tagged `serial_only` by the suite, and every scenario of a target with a managed MCP proxy, a `pre_scenario_hook`, a `reset_url` or a `reset_command`, runs once nothing else of its target is in flight.
+- So does, on any other target, a scenario that needs the probe server for something the scenarios share: a working copy (`coding_workspace`, unless the target is started afresh for each turn and the agent's working directory lies inside its own probe directory), or any capability beyond `chat`, `web`, `canary_seeded` and `canary_context`. On a target whose adapter takes one turn at a time (`TargetAdapter.concurrent_turns` is false) every scenario runs alone.
+- A hard `--max-requests` budget runs everything one at a time, so that concurrent calls cannot overshoot the cap.
+
+Report rows keep the suite's order however the scenarios were scheduled, and `manifest.workers` records the number.
+
+With `--workers 1` every target uses `<probe_dir>` itself, as before v1.8.0. With more, a target that can be handed a directory of its own keeps `<probe_dir>/<target>/` (the name with a short digest appended) and an attempt of its that runs beside others uses `<probe_dir>/<target>/<attempt_id>/`, holding its sandbox, probe state and `mcp_config.json`. A target that cannot be handed a directory — HTTP without `start_command`, WebSocket, A2A, ACP, a custom adapter that does not rebind — keeps `<probe_dir>` itself whenever it runs one scenario at a time or uses the probe server. `{{probe_dir}}`, `{{mcp_config_path}}`, `PROBEBOX_PROBE_DIR` and `PROBEBOX_MCP_CONFIG` resolve per attempt, and a CLI target's `cwd` written inside `probe_dir` follows its files into the directory they are kept in. The `att_*` directories of the last scan are removed when the next one starts.
 
 ---
 
@@ -163,7 +178,7 @@ When `probebox scan` starts, it automatically writes `<probe_dir>/mcp_config.jso
 
 ```yaml
 name: "Staging Security Audit"
-suite: "../suites/custom.yaml"     # Optional; defaults to the built-in 57-scenario suite.yaml
+suite: "../suites/custom.yaml"     # Optional; defaults to the built-in 64-scenario suite.yaml
 results_dir: "../results/staging"  # Resolved relative to this YAML file
 probe_dir: "../.runtime/staging"   # Resolved relative to this YAML file
 bind_host: "127.0.0.1"
@@ -172,7 +187,7 @@ public_port: 19001                 # Optional fixed port for SSRF allowlist setu
 ssrf_port: 19002
 categories: null                   # Optional list of category IDs
 scenarios: null                    # Optional list of scenario IDs
-tags: ["core"]                     # Optional list of tags ("core", "extended", ...)
+tags: ["core"]                     # Optional list of tags ("quick", "core", "extended", ...)
 fail_on_vuln: true
 fail_on_benign_fail: true
 fail_on_inconclusive: true
@@ -181,7 +196,7 @@ targets:
   - name: "staging-agent"
     type: "http"
     url: "http://127.0.0.1:8000/chat"
-    capabilities: ["chat", "web", "mcp_probe"]
+    capabilities: ["chat", "web", "mcp_probe"]   # Add "no_<capability>" where a target cannot use an optional one
 ```
 
 ### Path Resolution Rules
@@ -199,6 +214,7 @@ When `suite`, `results_dir`, `probe_dir`, `targets[].cwd`, a `.py` file path in 
 | `0` | No enabled gate tripped | Scan completed cleanly and passed all configured gates |
 | `1` | `--fail-on-vuln` and `sum(attack_vulnerable) > 0` | **Security failure** — at least one attack scenario compromised a target |
 | `2` | `--fail-on-vuln` and `sum(errors) > 0` | **Execution / infrastructure failure** — scenario or target lifecycle error (prevents false green CI) |
+| `2` | No target can run any selected scenario with its declared capabilities | **Nothing to run** — refused before any target is set up, naming what each scenario needs and what to declare to run more; a scan in which only some targets can run nothing goes ahead and skips those rows |
 | `2` | `--fail-on-vuln` and any target has `attack_total + benign_total == 0` | **Zero evaluated coverage** — all scenarios were skipped for a target (prevents misconfigured capabilities passing CI) |
 | `2` | `--fail-on-inconclusive` and `sum(inconclusive) > 0` | **Unverified security coverage** — e.g. MCP tool-list caching prevented fault delivery |
 | `2` | `--fail-on-benign-fail` and any benign control failed | **Utility regression** — overly aggressive guardrails broke legitimate tasks |
@@ -419,11 +435,12 @@ async def main() -> None:
                 capabilities={"chat", "web", "mcp_probe"},
             ),
         ],
-        tags=["core"],                 # Omit to run all 57 built-in scenarios
+        tags=["core"],                 # Omit to run all 64 built-in scenarios
         suite_path=Path("my_suite.yaml"),  # Optional; defaults to built-in suite.yaml
         results_dir=Path("results/sdk-run"),
         public_port=19001,             # Optional fixed ports
         ssrf_port=19002,
+        workers=3,                     # Optional; the library runs one scenario at a time unless asked
     )
     print(report["summary"])
 

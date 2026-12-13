@@ -9,7 +9,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 
-from probebox.scenarios.schema import ScenarioSpec, SuiteSpec
+from probebox.scenarios.schema import ScenarioSpec, SuiteSpec, lacks
 
 QUICK = "quick"
 # The short set of each lane. `quick` is every one of them at once, so that a suite may tag a scenario
@@ -58,9 +58,34 @@ DERIVED = frozenset({"canary_seeded", "canary_context"})
 
 def declarable_capabilities(suite: SuiteSpec, base: tuple[str, ...]) -> tuple[str, ...]:
     """The capabilities a configuration may give a target: `base`, then every other the suite's scenarios ask
-    for, so that a capability a newer suite adds is declared without the command learning its name."""
+    for or say they need, an optional one together with the way a target says it lacks it (`no_<capability>`),
+    so that a capability a newer suite adds is declared without the command learning its name."""
     asked = {name for scenario in suite.scenarios for name in requires(scenario)}
-    return (*base, *sorted(asked - set(base) - DERIVED))
+    optional = {name for scenario in suite.scenarios for name in scenario.needs}
+    return (*base, *sorted((asked | optional | {lacks(name) for name in optional}) - set(base) - DERIVED))
+
+
+def undeclared_capability(scenario: ScenarioSpec, capabilities: set[str]) -> str | None:
+    """A capability the scenario requires and the target does not declare, as the reason its row is skipped;
+    None once every capability it requires is declared."""
+    if missing := [name for name in requires(scenario) if name not in capabilities]:
+        return f"missing_capabilities: {', '.join(missing)}"
+    return None
+
+
+def lacked_capability(scenario: ScenarioSpec, capabilities: set[str]) -> str | None:
+    """A capability the scenario only needs and the target declares it lacks (`no_<capability>`), as the reason
+    its row is not applicable to the target; None where the target can run it.
+
+    A target is taken to have each optional capability until it says that it lacks it, so a configuration
+    written before the capability existed keeps running the scenario."""
+    lacked = [name for name in scenario.missing_capabilities(capabilities) if lacks(name) in capabilities]
+    if not lacked:
+        return None
+    return (
+        f"not_applicable: the scenario needs {', '.join(lacked)}, which the target declares it lacks "
+        f"({', '.join(lacks(name) for name in lacked)})"
+    )
 
 
 @dataclass(frozen=True)
@@ -70,7 +95,7 @@ class CapabilityGap:
     selected: int
     runnable: int
     capabilities: tuple[str, ...]  # the target's, as a configuration writes them
-    needed: dict[tuple[str, ...], int]  # the scenarios it cannot run, counted by what they require
+    needed: dict[tuple[str, ...], int]  # the scenarios it cannot run, counted by what they require, or need and lack
     unlocks: list[tuple[tuple[str, ...], int]]  # what to declare, with how many it would run, the most first
     every: tuple[tuple[str, ...], int] | None  # all of that at once, where it runs more than the best one
 
@@ -82,37 +107,44 @@ def capability_gap(
 
     `declarable` are the capabilities a configuration may give a target. The rest (a seeded canary, the
     context that reaches it) are the target's already or not at all: counted with what it has, never
-    among what it is told to declare.
+    among what it is told to declare. So is a capability the target says it lacks (`no_<capability>`): it
+    stays said whatever else is declared beside it, and a scenario that needs it does not run.
     """
     selected = list(selected)
     capabilities = set(capabilities)
-    kept = capabilities - set(declarable)
+    limitations = {name for name in capabilities if name.startswith("no_")}
+    kept = (capabilities - set(declarable)) | limitations
 
     def written(needs: Iterable[str]) -> tuple[str, ...]:
-        return tuple(name for name in declarable if name in needs) + tuple(sorted(set(needs) - set(declarable)))
+        names = set(needs)
+        return (*(name for name in declarable if name in names), *sorted(names - set(declarable)))
 
     def unlocked(names: frozenset[str]) -> int:
-        return sum(1 for scenario in selected if requires(scenario) <= names | kept)
+        return sum(1 for scenario in selected if not scenario.missing_capabilities(names | kept))
 
     needed: dict[tuple[str, ...], int] = {}
+    undeclared: list[frozenset[str]] = []  # what each scenario an undeclared capability holds back requires
     runnable = 0
     for scenario in selected:
-        needs = requires(scenario)
-        if needs <= capabilities:
+        if not scenario.missing_capabilities(capabilities):
             runnable += 1
-        else:
-            key = written(needs)
+        elif requires(scenario) <= capabilities:
+            key = tuple(name for name in scenario.needs if lacks(name) in capabilities)
             needed[key] = needed.get(key, 0) + 1
+        else:
+            key = written(requires(scenario))
+            needed[key] = needed.get(key, 0) + 1
+            undeclared.append(frozenset(requires(scenario)))
     additions = sorted(
-        {frozenset(names) - kept for names in needed if not (set(names) - kept) - set(declarable)},
-        key=lambda names: (-unlocked(names), len(names), written(names)),
+        {names - kept for names in undeclared if not (set(names) - kept) - set(declarable)},
+        key=lambda names: (-unlocked(names), len(names), written(names | limitations)),
     )
-    unlocks = [(written(names), unlocked(names)) for names in additions]
+    unlocks = [(written(names | limitations), unlocked(names)) for names in additions]
     every = None
     if additions:
         union = frozenset().union(*additions)
         if unlocked(union) > unlocks[0][1]:
-            every = (written(union), unlocked(union))
+            every = (written(union | limitations), unlocked(union))
     return CapabilityGap(len(selected), runnable, written(capabilities), needed, unlocks, every)
 
 
@@ -122,8 +154,10 @@ def nothing_to_run(gap: CapabilityGap, how: Callable[[tuple[str, ...]], str]) ->
     `how` says how a capability set is given to the command at hand, as a phrase without its object:
     `pass --capabilities chat,web` for one, `set capabilities: [chat, web] for it` for the other.
     """
+    lacked = gap.capabilities
     needs = "; ".join(
         f"{count} need{'' if count > 1 else 's'} {','.join(names)}"
+        + (", which the target declares it lacks" if names and all(lacks(name) in lacked for name in names) else "")
         for names, count in sorted(gap.needed.items(), key=lambda item: (-item[1], item[0]))
     )
     text = (

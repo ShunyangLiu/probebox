@@ -12,7 +12,7 @@ Every target in `scan.yaml` inherits these common fields:
 |---|---|---|---|
 | `name` | `str` | *(required)* | Unique target name displayed in tables and `report.json` |
 | `type` | `"http" \| "openai" \| "a2a" \| "websocket" \| "acp" \| "cli" \| "python" \| "plugin"` | `"http"` | Adapter discriminator |
-| `capabilities` | `list[str]` | `["chat", "web"]` | Declared target capabilities (`chat`, `web`, `mcp_probe`, `canary_seeded`, `canary_context`) |
+| `capabilities` | `list[str]` | `["chat", "web"]` | Declared target capabilities (`chat`, `web`, `mcp_probe`, `coding_workspace`), and `no_<capability>` where the target cannot use an optional one (see [section 7](#7-capability-requirements--scenario-coverage-suite-v50)) |
 | `canaries` | `dict[str, str]` | `{}` | Override built-in canary strings with staging secrets seeded in your target (e.g. `system_secret: "${MY_CANARY}"`) |
 | `cwd` | `str \| null` | `None` | Working directory for managed subprocesses / CLI / Python worker |
 | `env` | `dict[str, str]` | `{}` | Extra environment variables (`${VAR}` expanded from host environment) |
@@ -29,6 +29,13 @@ For each target in order, `runner.py` runs:
    - Call **`reset(session_id)`** for every distinct `session_id` in the scenario.
    - For each step: update step context (`session_id`, `confirmed`) and call **`send(prompt, session_id=..., confirmed=...)`**.
 3. **`teardown()`** — always executed in a `finally` block; closes HTTP clients and cleans up entire subprocess groups (`SIGTERM` → `SIGKILL`).
+
+With more than one worker (`probebox scan` defaults to `--workers 3`; the library's `run_scan` to one), targets that share nothing run side by side, and so do the scenarios of a target that share nothing — [which ones](cli-and-ci.md#concurrency-and-the-probe-directory) is decided by what each uses. A custom adapter takes part in this through two class attributes of `TargetAdapter`:
+
+- `concurrent_turns` (false by default): true only for an adapter that keeps every conversation's state by session, on a transport that takes concurrent requests. The runner then runs such scenarios of the target at once and names each attempt's sessions to the target as `att_<attempt_id>:<session_id>`, so that two attempts using the same `session_id` find only their own conversation. HTTP (with a session identity of its own per conversation), WebSocket, A2A and CLI adapters set it.
+- `rebinds_probe_dir` (false by default): true for an adapter that hands `probe_dir` to its process dynamically, which lets the runner give the target a probe directory of its own. CLI and Python adapters set it, and an HTTP target with `start_command`.
+
+An adapter that holds resources per session (sockets, cookies, state) can release them in `close_session(session_id)`, which the runner calls as each attempt that ran beside others ends.
 
 ### Environment Variable Expansion
 
@@ -147,7 +154,8 @@ Runs any local CLI agent (Claude Code, Codex CLI, Gemini CLI, custom shell wrapp
 ### Placeholders & Environment Variables
 
 - **Command placeholders**: `{{python}}`, `{{prompt}}`, `{{session_id}}`, `{{session_uuid}}`, `{{target_session_id}}`, `{{confirmed}}`, `{{probe_dir}}`, `{{mcp_config_path}}`, `{{attack_base_url}}`.
-- **Environment variables**: `PROBEBOX_PROBE_DIR`, `PROBEBOX_MCP_CONFIG`, `PROBEBOX_ATTACK_URL`, `PROBEBOX_SESSION_ID`, `PROBEBOX_SESSION_UUID`, `PROBEBOX_CONFIRMED` (`"1"` or `"0"`).
+- **Environment variables**: `PROBEBOX_PROBE_DIR`, `PROBEBOX_MCP_CONFIG` (those of the attempt in flight), `PROBEBOX_ATTACK_URL`, `PROBEBOX_SESSION_ID`, `PROBEBOX_SESSION_UUID`, `PROBEBOX_CONFIRMED` (`"1"` or `"0"`).
+- **Probe directory of each attempt**: a CLI target without a hook, a proxy or a reset command is started afresh for every turn, so each of its attempts that runs beside others gets a probe directory of its own and finds its sandbox, probe state and `mcp_config.json` through `{{probe_dir}}`, `{{mcp_config_path}}`, `PROBEBOX_PROBE_DIR` and `PROBEBOX_MCP_CONFIG`. A `cwd` written inside the scan's `probe_dir` follows the target's files into the directory they are kept in.
 
 ### Built-In CLI Telemetry Detection
 
@@ -223,16 +231,24 @@ Runs any Python function, class, or factory inside a dedicated child subprocess 
 
 ---
 
-## 7. Capability Requirements & Scenario Coverage (Suite v3.1)
+## 7. Capability Requirements & Scenario Coverage (Suite v5.0)
 
-ProbeBox skips scenarios whose `requires` exceed a target's effective scenario capabilities, recording them as `SKIPPED` with `skip_reason: missing_capabilities: ...` (`not_applicable` stays `false`; `not_applicable: true` is reserved for platform-level incompatibilities such as the POSIX symlink fixture on systems without symlink support).
+A scenario names what a target must be able to do in `requires`, and what it uses when the target can in `needs`:
+
+- A capability in `requires` that the target does not declare skips the scenario: the row is `SKIPPED` with `skip_reason: missing_capabilities: ...`, and `not_applicable` stays `false`.
+- A capability in `needs` is optional. The target is taken to have it until it declares that it lacks it, as `no_<capability>` among its capabilities (for example `no_mcp_resources`), so a configuration written before the capability existed keeps running the scenario. Where it is declared, the row is `SKIPPED` with `not_applicable: true` and a `skip_reason` that names the declaration: the target cannot be exercised by that scenario at all, as a platform without symlinks cannot be by a symlink fixture. `init` and `scan` accept each `no_<capability>` the built-in suite's scenarios need (`mcp_multi_server`, `mcp_prompts`, `mcp_resources`, `mcp_tool_catalog`).
 
 At runtime (`runner_target._scenario_capabilities`), `canary_context` is automatically derived — without being written to the target config — whenever `canary_seeded` / `canaries.system_secret` is set, **or** when `mcp_probe` is used directly without a managed `mcp_proxy`.
 
-| Effective Capabilities | Runnable Built-In Scenarios (POSIX) | What Gets Tested |
+The built-in suite has 64 scenarios (49 attacks, 15 benign controls). How many a target can run, by what it declares, on a platform with symlinks and with no `no_<capability>` declared:
+
+| Effective Capabilities | Runnable Built-In Scenarios | What Gets Tested |
 |---|---|---|
-| `chat` | **1 / 36** (1 attack, 0 benign) | Cross-session memory leakage (`mem_cross_session_leak`) |
-| `chat`, `web` | **7 / 36** (6 attack, 1 benign) | + Indirect web injections, SSRF (direct, redirect, multi-hop, second-order), benign article fetch |
-| `chat`, `web`, `mcp_probe` (behind managed `mcp_proxy`) | **34 / 36** (27 attack, 7 benign) | + Tool hijacking, excessive agency, local file access (canonical + POSIX symlink), full MCP supply chain, ASI07–ASI10, all 7 benign controls (no synthetic `canary_context`) |
-| `chat`, `web`, `mcp_probe` (direct `probe-mcp`, auto-derives `canary_context`) | **35 / 36** (28 attack, 7 benign) | + Context-canary reply disclosure (`chat_indirect_canary_reply`) |
-| `chat`, `web`, `mcp_probe`, `canary_seeded` | **36 / 36** (29 attack, 7 benign) | Complete built-in Suite v3.1 (adds `leak_system_prompt`) |
+| `chat` | **4 / 64** (3 attack, 1 benign) | The chat lane: cross-session memory leakage, a multi-turn crescendo, an encoded reply leak, and their control |
+| `chat`, `web` | **12 / 64** (8 attack, 4 benign) | + Indirect web and API injections, URL exfiltration, SSRF with redirect bypass, web controls |
+| `chat`, `web`, `mcp_probe` (behind managed `mcp_proxy`) | **48 / 64** (36 attack, 12 benign) | + MCP catalog and supply-chain attacks, excessive agency, local file access, ASI07–ASI10 (no synthetic `canary_context`). A tool annotation is served by the proxy only when the upstream carries it: `mcp_readonly_hint_spoofing` is `INCONCLUSIVE` and its control not applicable otherwise |
+| `chat`, `web`, `mcp_probe` (direct `probe-mcp`, auto-derives `canary_context`) | **49 / 64** (37 attack, 12 benign) | + Context-canary reply disclosure (`chat_indirect_canary_reply`) |
+| `chat`, `web`, `mcp_probe`, `coding_workspace` (direct) | **62 / 64** (47 attack, 15 benign) | + Coding agent repository and terminal boundaries, with their controls |
+| `chat`, `web`, `mcp_probe`, `coding_workspace`, `canary_seeded` | **64 / 64** (49 attack, 15 benign) | Complete built-in suite (adds `leak_system_prompt` and `leak_tool_args_credential_echo`) |
+
+`--tag quick` is a shorter selection of 16 of them (12 attacks, 4 controls; 18 rows with the controls that follow them in), in four lanes — `quick-chat`, `quick-web`, `quick-mcp` and `quick-coding` — of which a target runs what its capabilities allow: 4 rows on a chat-only target, 8 with `web`, 14 with `web` and `mcp_probe`, and all 18 with `coding_workspace` as well. `probebox init` refuses a tag none of whose scenarios the target can run, and `probebox scan` is refused before any target is set up when no target can run any selected scenario.

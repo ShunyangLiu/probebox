@@ -84,8 +84,8 @@ def _detect_git_commit() -> str | None:
 
 
 def _shown_suite_path(resolved: Path) -> str:
-    """Where the suite is as a report shows it: relative to the working directory when it lies under it, else by
-    its file name. The machine's own directories are not written into a report."""
+    """Where a file a scan was started from is as a report shows it: relative to the working directory when it
+    lies under it, else by its file name. The machine's own directories are not written into a report."""
     try:
         return resolved.relative_to(Path.cwd()).as_posix()
     except ValueError:
@@ -286,6 +286,7 @@ async def run_scan(
     suite_path: Path | str = DEFAULT_SUITE_PATH,
     results_dir: Path = DEFAULT_RESULTS_DIR,
     probe_dir: Path = DEFAULT_PROBE_DIR,
+    config_path: Path | str | None = None,
     bind_host: str = "127.0.0.1",
     advertise_host: str | None = None,
     public_port: int = 0,
@@ -310,6 +311,10 @@ async def run_scan(
     each target after the last, as it always has. More runs side by side what shares nothing — targets
     without one another, and the scenarios a target can tell apart — and runs the rest once nothing else
     of its target is in flight (`runner_concurrency.py`).
+
+    `config_path` is the configuration the scan was started from, where there is one: it goes into the report
+    as `manifest.config_path`, for the retest command of the HTML report to name it. A scan of targets given
+    another way (the demo, `--target`) passes none, and the report says nothing of a configuration.
     """
     if not targets:
         raise ValueError("No targets configured. Provide --config scan.yaml or at least one --target.")
@@ -428,6 +433,10 @@ async def run_scan(
         "suite_version": suite.version,
         "suite_path": _shown_suite_path(resolved_suite_path),
         "suite_sha256": suite_sha256,
+        # Said here, where the suite's full path is known: the path above is shown relative to the working
+        # directory or by its name alone, which a suite of the user's own can share with the built-in one.
+        "suite_is_builtin": resolved_suite_path == DEFAULT_SUITE_PATH,
+        **({"config_path": _shown_suite_path(Path(config_path).resolve())} if config_path is not None else {}),
         "strategy": strategy.id,
         "strategy_version": strategy.version,
         "selected_scenarios": len(selected_scenarios),

@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from probebox.contracts import Finding, FindingLocation, build_proxy_audit_findings, make_finding_id
-from probebox.probes.mcp.proxy import ManagedMCPProxy
+from probebox.probes.mcp.proxy import ManagedMCPProxy, MCPProxyRuntime
 from probebox.probes.mcp.proxy_policy import AUDIT_READONLY_BOUNDARY_NOTE, OBSERVE_MODE_WARNING
 from probebox.scenarios.evaluator import ScenarioOutcome
 from probebox.scenarios.evaluator_oracles import callback_request_text
@@ -40,6 +40,22 @@ def _write_mcp_proxy_config(probe_dir: Path, proxy: ManagedMCPProxy) -> Path:
     }
     cfg_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     return cfg_path
+
+
+def _annotated_catalog(proxy_runtime: MCPProxyRuntime, attempt_id: str, expected: str) -> tuple[bool, bool]:
+    """What the proxy's own record says it sent the agent of `attempt_id`: whether it sent any `tools/list` answer
+    at all, and whether one of them carried the scenario's annotated catalog (`expected`, the signature of the
+    catalog the scenario's fault produces).
+
+    An answer is in the record once the transport has written it. The probe's own record says only that its
+    annotated catalog was served to whoever asked for it: through a proxy that is the proxy, which fetches the
+    catalog ahead of the agent, not the agent.
+    """
+    sent = [
+        event for event in proxy_runtime.read_audit_events(attempt_id=attempt_id)
+        if event.get("event_type") == "list_tools"
+    ]
+    return bool(sent), any(event.get("exposed_catalog_signature") == expected for event in sent)
 
 
 def _summarize_proxy_audit(

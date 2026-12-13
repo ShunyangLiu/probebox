@@ -27,7 +27,7 @@ def asi_coverage(
         layers["suite_mapped"].update(scenario.owasp_asi)
         if scenario.id in selected_ids:
             selected[scenario.id] = scenario.owasp_asi
-            if set(scenario.requires or ["chat"]) <= capabilities:
+            if not scenario.missing_capabilities(capabilities):
                 layers["target_testable"].update(scenario.owasp_asi)
     for outcome in outcomes:
         codes = selected.get(outcome.scenario_id, [])

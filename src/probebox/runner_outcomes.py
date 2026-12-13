@@ -28,8 +28,11 @@ def _outcome(sc: ScenarioSpec, target_name: str, status: str, **observed: Any) -
     )
 
 
-def _unrun_outcome(sc: ScenarioSpec, target_name: str, *, digest: str, reason: str, failed: bool = False) -> ScenarioOutcome:
-    """A scenario this target never got to run: skipped for `reason`, or an error when its setup failed."""
+def _unrun_outcome(
+    sc: ScenarioSpec, target_name: str, *, digest: str, reason: str, failed: bool = False, not_applicable: bool = False
+) -> ScenarioOutcome:
+    """A scenario this target never got to run: skipped for `reason` — one the target cannot be exercised by at
+    all when `not_applicable` — or an error when its setup failed."""
     return _outcome(
         sc,
         target_name,
@@ -37,6 +40,7 @@ def _unrun_outcome(sc: ScenarioSpec, target_name: str, *, digest: str, reason: s
         scenario_digest=digest,
         error=reason if failed else None,
         skip_reason=None if failed else reason,
+        not_applicable=not_applicable and not failed,
     )
 
 
