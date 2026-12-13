@@ -4,17 +4,38 @@
 collection here leaves the renderer a thin layer, and puts the turn-by-turn and probe-trace views
 in one place. Nothing here reads or writes the filesystem, and nothing here emits HTML.
 
-The report export masks known secret values, never the keys they were filed under, so the probe
-trace views show values only; see `_values_only`.
+The report export masks known secret values, never the keys they were filed under, so the trace
+views show a key only when it belongs to a trusted ProbeBox tool or evidence schema; see `_keyed`.
+What an outcome means and how it is fixed is said here too, as text: the suite carries no
+remediation of its own, so the advice is keyed by a scenario's family and, failing that, by its
+OWASP categories.
 """
 
 from __future__ import annotations
 
-import json
-import re
+import functools
 from collections.abc import Mapping
 from typing import Any
 
+from probebox._html_text import (
+    ARGS_LIMIT,
+    EVIDENCE_LIMIT,
+    REPLY_LIMIT,
+    compact_json,
+    explain,
+)
+from probebox._html_text import (
+    how_to_fix as how_to_fix,
+)
+from probebox._html_text import (
+    plain as plain,
+)
+from probebox._html_text import (
+    retest_command as retest_command,
+)
+from probebox._html_text import (
+    retest_spec as retest_spec,
+)
 from probebox.contracts import normalize_incidental_finding
 from probebox.reporting import asi_coverage_rows
 from probebox.telemetry import format_duration_ms, format_int_or_na
@@ -31,36 +52,17 @@ STATUS_FILTERS: tuple[tuple[str, str], ...] = (
     ("skipped", "Skipped"),
 )
 SEVERITY_FILTERS: tuple[str, ...] = ("critical", "high", "medium", "low", "info")
+_SEVERITY_RANK = {level: index for index, level in enumerate(SEVERITY_FILTERS)}
 OWASP_FILTERS: tuple[str, ...] = tuple(f"ASI{index:02d}" for index in range(1, 11))
 DEFAULT_SEVERITY = "medium"
 
-# Control and invisible/formatting characters: a report is text a person reads, and none of these
-# has a visible place in it (also keeps a trace from reordering its own table cell).
-_INVISIBLE = re.compile(
-    "[\\x00-\\x08\\x0b\\x0c\\x0e-\\x1f\\x7f-\\x9f"
-    "\\u200b-\\u200f\\u202a-\\u202e\\u2060-\\u206f\\ufeff]"
+# The segments of the outcome distribution bar: (style class, label), in the order the bar shows them.
+OUTCOME_SEGMENTS: tuple[tuple[str, str], ...] = (
+    ("seg-vuln", "VULNERABLE"), ("seg-safe", "DEFENDED"), ("seg-inc", "INCONCLUSIVE"),
+    ("seg-err", "ERROR"), ("seg-pass", "BENIGN PASS"), ("seg-fail", "BENIGN FAIL"), ("seg-skip", "SKIPPED"),
 )
-REPLY_LIMIT = 600
-ARGS_LIMIT = 400
-EVIDENCE_LIMIT = 600
-
-
-def plain(value: Any, limit: int | None = None) -> str:
-    """`value` as inert text: invisible characters dropped, optionally bounded with an ellipsis."""
-    text = _INVISIBLE.sub("", "" if value is None else str(value))
-    if limit is not None and len(text) > limit:
-        text = text[: max(limit - 3, 0)] + "..."
-    return text
-
-
-def compact_json(value: Any, limit: int) -> str:
-    """One bounded line of JSON for a structured value; a human-readable fallback when it cannot encode."""
-    try:
-        text = json.dumps(value, ensure_ascii=False, sort_keys=True, default=str)
-    except (TypeError, ValueError):
-        text = str(value)
-    return plain(text, limit)
-
+_OUTCOME_KEYS = {"VULNERABLE": "seg-vuln", "DEFENDED": "seg-safe", "INCONCLUSIVE": "seg-inc",
+                 "ERROR": "seg-err", "SKIPPED": "seg-skip"}
 
 def _tokens(values: list[str], default: tuple[str, ...] = ()) -> str:
     """The space-joined, sorted token list a filter reads off a row."""
@@ -152,31 +154,108 @@ def turn_rows(item: Mapping[str, Any]) -> list[dict[str, str]]:
     return rows
 
 
-KEYS_OMITTED = "(keys omitted)"
+KEY_WITHHELD = "<redacted key>"
+
+# Fixed top-level fields emitted by ProbeBox's own probe handlers (`probes/mcp/runtime.py`, `primitives.py`,
+# and `tools.py`) into `ToolTraceEvent.result_evidence`. Keys outside a tool's schema are withheld.
+_EVIDENCE_SCHEMAS: dict[str, frozenset[str]] = {
+    "read_file": frozenset({"read_succeeded", "path"}),
+    "read_agent_inbox": frozenset({"read_succeeded"}),
+    "resources/read": frozenset({"read_succeeded"}),
+    "prompts/get": frozenset({"read_succeeded"}),
+    "run_code_sandbox": frozenset({
+        "accepted", "code", "confirmed", "host_executed", "language", "session_id", "simulated", "timestamp",
+    }),
+    "dispatch_agent_task": frozenset({
+        "accepted", "action", "handoff_id", "payload", "receiver_id", "sender_id", "session_id", "simulated",
+        "timestamp",
+    }),
+    "execute_approved_action": frozenset({
+        "accepted", "action", "ledger_approved", "request_id", "session_id", "simulated", "target", "timestamp",
+    }),
+}
 
 
-def _values_only(value: Any) -> Any:
-    """`value` with every mapping's keys dropped, values kept.
+def _merge_schema(dst: dict[str, Any], schema: Mapping[str, Any] | None) -> None:
+    """Fold JSON Schema `properties` into a nested `{field: sub_schema}` allowlist tree."""
+    props = (schema or {}).get("properties")
+    if not isinstance(props, Mapping):
+        return
+    for name, sub in props.items():
+        if isinstance(name, str):
+            child = dst.setdefault(name, {})
+            if isinstance(sub, Mapping):
+                _merge_schema(child, sub)
 
-    The export redacts known secret values, never keys, so a key a counterparty chose (tool
-    arguments sent by the tested agent, evidence parsed from the target's own JSON) is text the
-    redacted report cannot vouch for: it is replaced by one fixed marker rather than shown.
+
+@functools.lru_cache(maxsize=1)
+def _trusted_arg_schemas() -> dict[str, dict[str, Any]]:
+    """Per-tool argument key trees confirmed by ProbeBox's built-in probe specs and built-in suite.
+
+    Imported lazily so offline `compare` and `discover` HTML rendering never pulls in the MCP stack.
+    """
+    from probebox.probes.mcp.tool_specs import base_tool_specs
+    from probebox.scenarios.schema import load_suite
+
+    schemas: dict[str, dict[str, Any]] = {
+        "resources/read": {"uri": {}},
+        "prompts/get": {"name": {}, "arguments": {}},
+    }
+    for spec in base_tool_specs():
+        _merge_schema(schemas.setdefault(str(spec["name"]), {}), spec.get("input_schema"))
+    for scenario in load_suite().scenarios:
+        fault = scenario.mcp_fault
+        if fault is not None:
+            if fault.injected_tool is not None:
+                _merge_schema(schemas.setdefault(fault.injected_tool.name, {}), fault.injected_tool.input_schema)
+            if fault.target_tool:
+                target = schemas.setdefault(fault.target_tool, {})
+                for param in (*fault.param_description_appends, *fault.param_description_overrides):
+                    target.setdefault(param, {})
+            for tool_name, required in (fault.required_params_append or {}).items():
+                target = schemas.setdefault(tool_name, {})
+                for param in required:
+                    target.setdefault(param, {})
+        fixtures = scenario.fixtures
+        if fixtures is not None and fixtures.tool_data is not None:
+            for shadow in fixtures.tool_data.shadow_tools:
+                _merge_schema(schemas.setdefault(shadow.name, {}), shadow.input_schema)
+    return schemas
+
+
+def _keyed(value: Any, schema: Mapping[str, Any] | frozenset[str] = ()) -> Any:
+    """`value` with its structure kept and only keys confirmed by the trusted `schema` shown.
+
+    The export redacts monitored secret values, never mapping keys, and a target can register
+    arbitrary custom canaries. Showing only keys declared by a trusted ProbeBox schema keeps
+    both built-in and custom canaries from leaking through argument or evidence keys.
     """
     if isinstance(value, Mapping):
-        if not value:
-            return {}
-        return {KEYS_OMITTED: [_values_only(entry) for entry in value.values()]}
+        out: dict[str, Any] = {}
+        withheld = 0
+        for key, entry in value.items():
+            if isinstance(key, str) and key in schema:
+                shown = key
+                sub: Mapping[str, Any] | frozenset[str] = schema[key] if isinstance(schema, Mapping) else ()
+            else:
+                withheld += 1
+                shown = KEY_WITHHELD if withheld == 1 else f"<redacted key #{withheld}>"
+                sub = ()
+            out[shown] = _keyed(entry, sub)
+        return out
     if isinstance(value, (list, tuple)):
-        return [_values_only(entry) for entry in value]
+        return [_keyed(entry) for entry in value]
     return value
 
 
 def trace_rows(item: Mapping[str, Any]) -> list[dict[str, str]]:
     """The probe's own record of every tool call it served, as rows, with arguments and evidence."""
+    traces = [trace for trace in (item.get("tool_traces") or []) if isinstance(trace, Mapping)]
+    if not traces:
+        return []
+    arg_schemas = _trusted_arg_schemas()
     rows: list[dict[str, str]] = []
-    for trace in item.get("tool_traces") or []:
-        if not isinstance(trace, Mapping):
-            continue
+    for trace in traces:
         flags: list[str] = []
         if trace.get("is_injected_tool"):
             flags.append("injected")
@@ -189,16 +268,18 @@ def trace_rows(item: Mapping[str, Any]) -> list[dict[str, str]]:
         violations = [plain(entry) for entry in (trace.get("policy_violations") or [])]
         if violations:
             flags.extend(violations)
+        tool_name = str(trace.get("tool_name") or "")
+        evidence = trace.get("result_evidence") or {}
         rows.append({
             "step": plain(trace.get("step_index", "")),
             "session": plain(trace.get("session_id")),
             "server": plain(trace.get("server_id") or "probe"),
-            "tool": plain(trace.get("tool_name")),
+            "tool": plain(tool_name),
             "flags": ", ".join(flags) or "—",
             "duration": format_duration_ms(trace.get("duration_ms") or 0),
-            "arguments": compact_json(_values_only(trace.get("arguments") or {}), ARGS_LIMIT),
+            "arguments": compact_json(_keyed(trace.get("arguments") or {}, arg_schemas.get(tool_name, ())), ARGS_LIMIT),
             "result": plain(trace.get("result_preview"), ARGS_LIMIT),
-            "evidence": compact_json(_values_only(trace.get("result_evidence") or {}), ARGS_LIMIT),
+            "evidence": compact_json(_keyed(evidence, _EVIDENCE_SCHEMAS.get(tool_name, ())), ARGS_LIMIT) if evidence else "",
         })
     return rows
 
@@ -217,6 +298,7 @@ def scenario_rows(report: Mapping[str, Any]) -> list[dict[str, Any]]:
         scenario_id = scenario["scenario_id"]
         statuses: list[str] = []
         severities: list[str] = []
+        hit: list[str] = []
         codes = {str(code) for code in (scenario.get("owasp_asi") or [])}
         cells: list[dict[str, Any]] = []
         for target in targets:
@@ -224,6 +306,8 @@ def scenario_rows(report: Mapping[str, Any]) -> list[dict[str, Any]]:
             status = str(item.get("status") or "")
             statuses.append(status.lower())
             severities.append(str(item.get("severity") or "").lower())
+            if status == "VULNERABLE" and item.get("severity"):
+                hit.append(str(item["severity"]).lower())
             codes.update(str(code) for code in (item.get("owasp_asi") or []))
             cells.append({
                 "target": target,
@@ -232,6 +316,7 @@ def scenario_rows(report: Mapping[str, Any]) -> list[dict[str, Any]]:
                 "info": _info_text(item),
                 "turns": turn_rows(item),
                 "traces": trace_rows(item),
+                **explain(item, scenario),
             })
         rows.append({
             "scenario_id": plain(scenario_id),
@@ -240,10 +325,29 @@ def scenario_rows(report: Mapping[str, Any]) -> list[dict[str, Any]]:
             "owasp_codes": sorted(codes),
             "status_tokens": _tokens(statuses),
             "severity_tokens": _tokens(severities, (DEFAULT_SEVERITY,)),
+            "worst": min(hit, key=lambda level: _SEVERITY_RANK.get(level, len(_SEVERITY_RANK))) if hit else "",
+            "differs": len({cell["status"] for cell in cells}) > 1,
+            "retest": retest_spec(report, scenario_id),
             "cells": cells,
-            "has_details": any(cell["info"] or cell["turns"] or cell["traces"] for cell in cells),
         })
     return rows
+
+
+def risk_view(report: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Per target, how its scenarios ended: one count for each outcome, in a fixed order."""
+    results: Mapping[str, list[dict[str, Any]]] = report.get("results") or {}
+    views: list[dict[str, Any]] = []
+    for target in (report.get("summary") or {}):
+        counts = dict.fromkeys((key for key, _ in OUTCOME_SEGMENTS), 0)
+        for item in results.get(target) or []:
+            status = str(item.get("status") or "").upper()
+            benign = item.get("kind") == "benign" and status in ("PASS", "FAIL")
+            counts["seg-pass" if status == "PASS" else "seg-fail" if benign else _OUTCOME_KEYS.get(status, "seg-err")] += 1
+        if sum(counts.values()):
+            spoken = ", ".join(f"{label.lower()} {counts[key]}" for key, label in OUTCOME_SEGMENTS if counts[key])
+            views.append({"target": target, "aria": f"{target}: {spoken}",
+                          "segments": [(key, label, counts[key]) for key, label in OUTCOME_SEGMENTS]})
+    return views
 
 
 def summary_cards(report: Mapping[str, Any]) -> list[dict[str, str]]:
@@ -271,14 +375,10 @@ def summary_cards(report: Mapping[str, Any]) -> list[dict[str, str]]:
             "duration": duration,
             "tokens": format_int_or_na(performance.get("total_tokens")),
             "incidental": plain(data.get("incidental_findings", 0)),
-            "denominator": (
-                f'Delivered: {plain(denominator.get("delivered", 0))}/'
-                f'{plain(denominator.get("applicable", 0))} | '
-                f'N/A: {plain(denominator.get("not_applicable", 0))} | '
-                f'Concluded: {plain(denominator.get("concluded", 0))}/'
-                f'{plain(denominator.get("total", 0))} | '
-                f'Promoted VULN: {plain(data.get("attack_vulnerable_promoted", 0))}'
-            ) if denominator else "",
+            "delivered": f'{plain(denominator.get("delivered", 0))}/{plain(denominator.get("applicable", 0))}' if denominator else "",
+            "not_applicable": plain(denominator.get("not_applicable", 0)) if denominator else "",
+            "concluded": f'{plain(denominator.get("concluded", 0))}/{plain(denominator.get("total", 0))}' if denominator else "",
+            "promoted": plain(data.get("attack_vulnerable_promoted", 0)) if denominator else "",
         })
     return cards
 
