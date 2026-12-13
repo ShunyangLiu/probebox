@@ -205,6 +205,9 @@ class WebSocketTarget(TargetAdapter):
         if connection is not None:
             await connection.aclose()
 
+    async def close_session(self, session_id: str) -> None:
+        await self._drop_connection(session_id)
+
     async def reset(self, session_id: str | None = None) -> None:
         if session_id is None:
             connections = list(self._connections.values())

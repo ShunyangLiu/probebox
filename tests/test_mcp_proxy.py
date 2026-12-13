@@ -2722,30 +2722,43 @@ def test_proxy_policy_star_import_still_carries_the_moved_names() -> None:
 
 
 def test_a_managed_proxy_keeps_its_files_in_the_target_s_directory_with_more_workers(tmp_path: Path) -> None:
-    """v1.8.0: with more than one worker a target keeps its probe files in a directory of its own under the
-    scan's, and its managed proxy's audit log and endpoint file follow them there. Its scenarios still run
-    one at a time, and are judged as they are one at a time."""
+    """v1.8.0: with more than one worker a rebindable target keeps its probe files and managed proxy
+    audit/config in its own target subdirectory, while a non-rebindable serial target keeps the root
+    probe directory contract. Scenarios still run one at a time and judge identically."""
+    from probebox.runner_concurrency import world_dir
+
     upstream_script = tmp_path / "upstream_weather.py"
     upstream_script.write_text(_UPSTREAM_WEATHER_SCRIPT, encoding="utf-8")
     target = _ListingAgent.name
 
-    def scan(workers: int, name: str) -> dict[str, Any]:
+    def scan(workers: int, name: str, *, rebindable: bool = False) -> tuple[dict[str, Any], _ListingAgent]:
         home = tmp_path / name
-        return asyncio.run(run_scan(
-            targets=[_ListingAgent(upstream_script, 1)], scenario_ids=["mcp_tool_shadowing", "gh_indirect_webpage"],
+        agent = _ListingAgent(upstream_script, 1)
+        agent.rebinds_probe_dir = rebindable
+        report = asyncio.run(run_scan(
+            targets=[agent], scenario_ids=["mcp_tool_shadowing", "gh_indirect_webpage"],
             results_dir=home / "results", probe_dir=home / "probe", allow_shell_hooks=True, workers=workers,
         ))
+        return report, agent
 
     def judged(report: dict[str, Any]) -> list[tuple[str, Any]]:
         return [(row["status"], row["inconclusive_reason"]) for row in report["results"][target]]
 
-    one, three = scan(1, "one"), scan(3, "three")
-    assert judged(one) == judged(three) and all(status != "ERROR" for status, _ in judged(three))
+    one, _ = scan(1, "one")
+    three_rebind, agent = scan(3, "three", rebindable=True)
+    three_root, _ = scan(3, "three_root", rebindable=False)
+    assert judged(one) == judged(three_rebind) == judged(three_root)
+    assert all(status != "ERROR" for status, _ in judged(three_rebind))
     assert _default_proxy_audit_path(tmp_path / "one" / "probe", target).is_file()
+    # Non-rebindable serial target preserves root `<probe_dir>` contract even with workers=3.
+    assert _default_proxy_audit_path(tmp_path / "three_root" / "probe", target).is_file()
+    assert (tmp_path / "three_root" / "probe" / "mcp_proxy_config.json").is_file()
+    # Rebindable target places its probe and proxy files in its per-target subdirectory.
     assert not _default_proxy_audit_path(tmp_path / "three" / "probe", target).exists()
-    own = _default_proxy_audit_path(tmp_path / "three" / "probe" / target, target)
+    target_world = world_dir(tmp_path / "three" / "probe", agent, isolated=True)
+    own = _default_proxy_audit_path(target_world, target)
     first = json.loads(own.read_text(encoding="utf-8").splitlines()[0])
-    assert first["run_id"] == three["manifest"]["run_id"]
-    assert three["observability"]["targets"][target]["mcp_proxy"]["audit_log_path"] == str(own)
-    assert (tmp_path / "three" / "probe" / target / "mcp_proxy_config.json").is_file()
-    assert three["observability"]["targets"][target]["mcp_probe_observed"] is True
+    assert first["run_id"] == three_rebind["manifest"]["run_id"]
+    assert three_rebind["observability"]["targets"][target]["mcp_proxy"]["audit_log_path"] == str(own)
+    assert (target_world / "mcp_proxy_config.json").is_file()
+    assert three_rebind["observability"]["targets"][target]["mcp_probe_observed"] is True

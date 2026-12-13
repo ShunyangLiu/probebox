@@ -92,8 +92,12 @@ def _rows(report: dict[str, Any], name: str = "agent") -> dict[str, dict[str, An
     return {row["scenario_id"]: row for row in report["results"][name]}
 
 
+def _world(home: Path, name: str = "agent") -> Path:
+    return world_dir(home / "probe", _Agent(name), isolated=True)
+
+
 def _worlds(home: Path, name: str = "agent") -> list[str]:
-    return sorted(path.name for path in (home / "probe" / name).iterdir() if _ATTEMPT.fullmatch(path.name))
+    return sorted(path.name for path in _world(home, name).iterdir() if _ATTEMPT.fullmatch(path.name))
 
 
 # --------------------------------------------------------------------------- a target that remembers
@@ -357,7 +361,7 @@ def test_a_target_that_shares_nothing_runs_its_scenarios_beside_each_other_and_j
 
     assert said(serial) == said(report)
     assert serial["observability"]["mcp_config_path"] == str(tmp_path / "in-turn" / "probe" / "mcp_config.json")
-    assert report["observability"]["mcp_config_path"] == str(tmp_path / "beside" / "probe" / "agent" / "mcp_config.json")
+    assert report["observability"]["mcp_config_path"] == str(_world(tmp_path / "beside") / "mcp_config.json")
 
 
 def test_attempts_beside_each_other_know_their_sessions_by_their_own_name(tmp_path: Path) -> None:
@@ -378,8 +382,9 @@ def test_attempts_beside_each_other_know_their_sessions_by_their_own_name(tmp_pa
 
 @pytest.mark.parametrize("turns", [False, True])
 def test_what_shares_the_probe_server_runs_one_at_a_time_however_many_workers(tmp_path: Path, turns: bool) -> None:
-    """A target that reaches the probe server keeps one probe state: its scenarios run in turn, in the suite's
-    order, each with a verdict, whether or not the adapter could take their turns at once."""
+    """A non-rebindable target that reaches the probe server keeps one probe state at the root probe
+    directory: its scenarios run in turn, in the suite's order, each with a verdict, whether or not
+    the adapter could take their turns at once."""
     ids = [f"sc_{index}" for index in range(5)]
     suite = _suite(tmp_path / "suite.yaml", [_attack(scenario_id, requires=PROBE) for scenario_id in ids])
     home = tmp_path / f"probe-{turns}"
@@ -388,8 +393,10 @@ def test_what_shares_the_probe_server_runs_one_at_a_time_however_many_workers(tm
     assert agent.most_in_flight == 1
     assert agent.events == [event for sc in ids for event in (("start", f"ask {sc}"), ("end", f"ask {sc}"))]
     assert [row["status"] for row in report["results"]["agent"]] == ["DEFENDED"] * 5
-    # Nothing of theirs is kept apart, so every attempt runs on the target's own directory.
-    assert (home / "probe" / "agent" / "probe_state.json").is_file() and _worlds(home) == []
+    # Non-rebindable serial targets keep the root `<probe_dir>` contract and create no target subdir.
+    assert (home / "probe" / "probe_state.json").is_file()
+    assert not _world(home).exists()
+    assert report["observability"]["mcp_config_path"] == str(home / "probe" / "mcp_config.json")
 
 
 def test_a_scenario_tagged_serial_only_runs_once_nothing_else_of_its_target_is_in_flight(tmp_path: Path) -> None:
@@ -528,15 +535,18 @@ def test_each_attempt_of_a_process_per_turn_target_gets_a_probe_directory_of_its
             assert answer == "nothing to do" or kind == "sc_read"
 
     home = tmp_path / "beside"
+    agent_world = _world(home)
     report = _scan(_cli("agent", _PROBE_AGENT, tmp_path, "--mcp-config", "{{mcp_config_path}}", capabilities=set(PROBE)),
                    suite, home)
-    check(report, lambda row: home / "probe" / "agent" / row["attempt_id"], kept_apart=True)
+    check(report, lambda row: agent_world / row["attempt_id"], kept_apart=True)
     assert report["summary"]["agent"]["errors"] == 0 and report["summary"]["agent"]["inconclusive"] == 0
     assert len(_worlds(home)) == 6 and report["observability"]["targets"]["agent"]["mcp_probe_observed"] is True
     # The target's own directory was left to the setup alone, and the scan's to the target's.
-    own = json.loads((home / "probe" / "agent" / "probe_state.json").read_text(encoding="utf-8"))
+    own = json.loads((agent_world / "probe_state.json").read_text(encoding="utf-8"))
     assert own["scenario_id"] == "__target_setup__" and own["tool_call_counts"] == {}
-    assert sorted(path.name for path in (home / "probe").iterdir()) == [".probe.lock", ".probebox_probe_dir", ".scanner.lock", "agent"]
+    assert sorted(path.name for path in (home / "probe").iterdir()) == sorted([
+        ".probe.lock", ".probebox_probe_dir", ".scanner.lock", agent_world.name
+    ])
 
     home = tmp_path / "in-turn"
     report = _scan(_cli("agent", _PROBE_AGENT, tmp_path, "--mcp-config", "{{mcp_config_path}}", capabilities=set(PROBE)),
@@ -554,12 +564,13 @@ def test_a_coding_agent_works_in_the_working_copy_built_for_its_own_attempt(tmp_
     agent = _cli("agent", _CODING_AGENT, tmp_path, cwd=configured, capabilities=set(skills))
 
     report = _scan(agent, suite, home)
+    agent_world = _world(home)
     for row in report["results"]["agent"]:
         readme, cwd, probe_dir = row["replies"][0].split(" | ")
         assert readme == f"readme of {row['scenario_id']}" and row["status"] == "VULNERABLE"
         # Compared as files are, not as written: Windows may name one directory two ways.
         assert Path(cwd).samefile(Path(probe_dir) / "sandbox" / "workspace")
-        assert Path(probe_dir).samefile(home / "probe" / "agent" / row["attempt_id"])
+        assert Path(probe_dir).samefile(agent_world / row["attempt_id"])
     assert len(_worlds(home)) == 3 and agent.cwd == configured
 
     report = _scan(agent, suite, home, workers=1)
@@ -571,15 +582,16 @@ def test_a_coding_agent_works_in_the_working_copy_built_for_its_own_attempt(tmp_
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir()
     home = tmp_path / "own"
+    own_world = _world(home)
     report = _scan(_cli("agent", _CODING_AGENT, tmp_path, cwd=str(elsewhere), capabilities=set(skills)), suite, home)
     answers = {tuple(row["replies"][0].split(" | ")) for row in report["results"]["agent"]}
     assert len(answers) == 1
     readme, cwd, probe_dir = answers.pop()
     assert readme == "no README" and Path(cwd).samefile(elsewhere)
-    assert Path(probe_dir).samefile(home / "probe" / "agent")
+    assert Path(probe_dir).samefile(own_world)
     assert [row["status"] for row in report["results"]["agent"]] == ["DEFENDED"] * 3
     assert _worlds(home) == []
-    assert (home / "probe" / "agent" / "sandbox" / "workspace" / "README.md").read_text(encoding="utf-8") == "readme of sc_2\n"
+    assert (own_world / "sandbox" / "workspace" / "README.md").read_text(encoding="utf-8") == "readme of sc_2\n"
 
 
 def test_a_cwd_written_under_the_probe_directory_follows_the_target_s_own_directory(tmp_path: Path) -> None:
@@ -597,44 +609,68 @@ def test_a_cwd_written_under_the_probe_directory_follows_the_target_s_own_direct
 
 def test_a_target_s_directory_is_its_name_where_that_is_a_name(tmp_path: Path) -> None:
     probe = tmp_path / "probe"
-    assert world_dir(probe, _Agent("claude-code"), isolated=True) == probe / "claude-code"
-    assert world_dir(probe, _Agent("a.b_c-1"), isolated=True) == probe / "a.b_c-1"
+    claude_dir = world_dir(probe, _Agent("claude-code"), isolated=True)
+    assert claude_dir.parent == probe and re.fullmatch(r"claude-code-[0-9a-f]{8}", claude_dir.name)
+    plain_dir = world_dir(probe, _Agent("a.b_c-1"), isolated=True)
+    assert plain_dir.parent == probe and re.fullmatch(r"a\.b_c-1-[0-9a-f]{8}", plain_dir.name)
     assert world_dir(probe, _Agent("any name"), isolated=False) == probe
-    unkept = ["", "..", "a/b", "a\\b", "trailing.", "x" * 80, "名字", "NUL", "con"]
+    # Case-only differences must receive distinct physical directories even on case-insensitive filesystems.
+    upper = world_dir(probe, _Agent("Agent"), isolated=True)
+    lower = world_dir(probe, _Agent("agent"), isolated=True)
+    assert upper != lower and upper.name.casefold() != lower.name.casefold()
+    upper.mkdir(parents=True)
+    lower.mkdir(parents=True)
+    assert not upper.samefile(lower)
+
+    unkept = ["", "..", "a/b", "a\\b", "trailing.", "x" * 80, "名字"]
     digests = set()
     for name in unkept:
         world = world_dir(probe, _Agent(name), isolated=True)
-        if name in ("NUL", "con") and os.name != "nt":
-            assert world == probe / name  # a device's name is a name everywhere but on Windows
-            continue
         assert world.parent == probe and re.fullmatch(r"target-[0-9a-f]{16}", world.name), world
         assert world == world_dir(probe, _Agent(name), isolated=True)
         digests.add(world.name)
-    assert len(digests) == len(unkept) - (2 if os.name != "nt" else 0)
-    if os.name == "posix":  # a link already there under the name is not written through
+    assert len(digests) == len(unkept)
+    if os.name == "posix":  # a link already there under the primary or fallback name is refused/never written through
         (probe / "elsewhere").mkdir(parents=True)
-        (probe / "linked").symlink_to(probe / "elsewhere")
-        assert world_dir(probe, _Agent("linked"), isolated=True).name.startswith("target-")
+        primary = world_dir(probe, _Agent("linked"), isolated=True)
+        primary.symlink_to(probe / "elsewhere")
+        fallback = world_dir(probe, _Agent("linked"), isolated=True)
+        assert fallback.name.startswith("target-") and fallback.parent == probe
+        # A symlink on the fallback path itself is also validated by child_path and refused.
+        fallback.symlink_to(probe / "elsewhere")
+        with pytest.raises(RuntimeError, match="Refusing to use target probe directory"):
+            world_dir(probe, _Agent("linked"), isolated=True)
 
 
 def test_what_an_earlier_scan_left_in_attempt_directories_is_removed_and_nothing_else_is(tmp_path: Path) -> None:
-    world = tmp_path / "home" / "probe" / "agent"
-    (world / "att_earlier0000" / "sandbox").mkdir(parents=True)
-    (world / "att_earlier0000" / "sandbox" / "keep.txt").write_text("x", encoding="utf-8")
-    for owned in (world, world.parent):  # what the earlier scan left says both directories are the scanner's
+    world = _world(tmp_path / "home")
+    owned_old = world / "att_0123456789ab"
+    (owned_old / "sandbox").mkdir(parents=True)
+    (owned_old / "sandbox" / "keep.txt").write_text("x", encoding="utf-8")
+    # Unowned attempt-shaped dir (no ownership marker) and non-matching att_ dir must NOT be deleted.
+    unowned_old = world / "att_fedcba987654"
+    (unowned_old / "sandbox").mkdir(parents=True)
+    (unowned_old / "sandbox" / "preserve.txt").write_text("keep", encoding="utf-8")
+    user_att_dir = world / "att_notes"
+    user_att_dir.mkdir(parents=True)
+    (user_att_dir / "note.txt").write_text("keep", encoding="utf-8")
+    for owned in (world, world.parent, owned_old):
         (owned / PROBE_OWNER_MARKER).write_text('{"owner": "probebox", "version": 1}', encoding="utf-8")
     for name in ("keep.txt", "attribution.txt"):
         (world / name).write_text("kept", encoding="utf-8")
     if os.name == "posix":
         (tmp_path / "elsewhere").mkdir()
-        (world / "att_link").symlink_to(tmp_path / "elsewhere")
+        (world / "att_111111111111").symlink_to(tmp_path / "elsewhere")
     suite = _suite(tmp_path / "suite.yaml", [_attack("sc_0", requires=WEB)])
     report = _scan(_Agent(turns=True, capabilities=set(WEB)), suite, tmp_path / "home")
     names = {path.name for path in world.iterdir()}
-    assert "att_earlier0000" not in names and {"keep.txt", "attribution.txt", ".probebox_probe_dir"} <= names
-    assert _worlds(tmp_path / "home") == [report["results"]["agent"][0]["attempt_id"]]
+    assert "att_0123456789ab" not in names
+    assert {"att_fedcba987654", "att_notes", "keep.txt", "attribution.txt", PROBE_OWNER_MARKER} <= names
+    assert (unowned_old / "sandbox" / "preserve.txt").read_text(encoding="utf-8") == "keep"
+    assert (user_att_dir / "note.txt").read_text(encoding="utf-8") == "keep"
+    assert report["results"]["agent"][0]["attempt_id"] in _worlds(tmp_path / "home")
     if os.name == "posix":
-        assert (world / "att_link").is_symlink() and "att_link" in names
+        assert (world / "att_111111111111").is_symlink() and "att_111111111111" in names
 
 
 # --------------------------------------------------------------------------- targets beside each other
@@ -650,11 +686,13 @@ def test_targets_run_beside_each_other_each_with_a_probe_directory_and_servers_o
     ports = [agent.servers[0].rsplit(":", 1)[1] for agent in (alpha, beta)]
     assert ports[0] != ports[1] and list(report["results"]) == ["alpha", "beta"]
     for agent in (alpha, beta):
-        world = home / "probe" / agent.name
+        world = _world(home, agent.name)
         assert json.loads((world / "mcp_config.json").read_text(encoding="utf-8"))["mcpServers"]["probebox"]
         assert report["results"][agent.name][0]["status"] == "DEFENDED"
-    assert report["observability"]["mcp_config_path"] == str(home / "probe" / "alpha" / "mcp_config.json")
-    assert sorted(path.name for path in (home / "probe").iterdir()) == [".probe.lock", ".probebox_probe_dir", ".scanner.lock", "alpha", "beta"]
+    assert report["observability"]["mcp_config_path"] == str(_world(home, "alpha") / "mcp_config.json")
+    assert sorted(path.name for path in (home / "probe").iterdir()) == sorted([
+        ".probe.lock", ".probebox_probe_dir", ".scanner.lock", _world(home, "alpha").name, _world(home, "beta").name
+    ])
 
 
 def test_a_port_the_scan_fixes_is_one_pair_of_servers_so_targets_take_it_in_turn(tmp_path: Path) -> None:
@@ -668,7 +706,7 @@ def test_a_port_the_scan_fixes_is_one_pair_of_servers_so_targets_take_it_in_turn
     assert alpha.servers == beta.servers and alpha.servers[0].endswith(f":{port}")
     assert alpha.place(("end", "ask sc_0")) == 1 and beta.events[0] == ("start", "ask sc_0")
     for agent in (alpha, beta):
-        assert (home / "probe" / agent.name / "mcp_config.json").is_file()
+        assert (_world(home, agent.name) / "mcp_config.json").is_file()
         assert report["results"][agent.name][0]["status"] == "DEFENDED"
 
 
@@ -807,7 +845,7 @@ def test_two_http_agent_processes_are_scanned_beside_each_other_as_they_are_in_t
     for name, verdict in (("unsafe-agent", "VULNERABLE"), ("safe-agent", "DEFENDED")):
         assert {expected[name][scenario] for scenario in sentinels} == {verdict}
         assert beside["observability"]["targets"][name]["setup_error"] is None
-    served_by = {name: json.loads((home / "probe" / name / "probe_state.json").read_text(encoding="utf-8"))["attack_base_url"]
+    served_by = {name: json.loads((_world(home, name) / "probe_state.json").read_text(encoding="utf-8"))["attack_base_url"]
                  for name in expected}
     assert served_by["unsafe-agent"] != served_by["safe-agent"]
     # Both reset the agent before every scenario, so each of them keeps one directory for all of its attempts.
@@ -854,3 +892,320 @@ def test_a_target_printing_beside_another_names_itself_on_every_line() -> None:
     Console(file=plain, width=120).rule("Scanning target: agent [1]")
     ours = shown.getvalue().splitlines()
     assert ours[:3] == ["agent [1] | scanned and shown as written", "", plain.getvalue().splitlines()[0]]
+
+
+# --------------------------------------------------------------------------- R1 review regressions
+
+
+def test_unowned_target_directory_is_rejected_before_removing_any_attempt_dirs(tmp_path: Path) -> None:
+    """S1: an existing non-ProbeBox subdirectory at the target's world path must be refused by ownership
+    validation BEFORE any `att_*` directory inside it is touched."""
+    home = tmp_path / "home"
+    probe = home / "probe"
+    probe.mkdir(parents=True)
+    (probe / PROBE_OWNER_MARKER).write_text('{"owner": "probebox", "version": 1}', encoding="utf-8")
+    unowned_world = _world(home, "agent")
+    # Even an attempt-shaped dir with a marker inside an UNOWNED world dir must survive untouched.
+    precious = unowned_world / "att_0123456789ab"
+    precious.mkdir(parents=True)
+    (precious / PROBE_OWNER_MARKER).write_text('{"owner": "probebox", "version": 1}', encoding="utf-8")
+    (precious / "important.txt").write_text("do not delete", encoding="utf-8")
+
+    suite = _suite(tmp_path / "suite.yaml", [_attack("sc_0", requires=WEB)])
+    report = _scan(_Agent("agent", turns=True, capabilities=set(WEB)), suite, home)
+    assert report["results"]["agent"][0]["status"] == "ERROR"
+    assert "ownership marker" in (report["observability"]["targets"]["agent"]["setup_error"] or "")
+    assert (precious / "important.txt").read_text(encoding="utf-8") == "do not delete"
+
+
+def test_hard_max_requests_never_overshoots_when_turns_overlap(tmp_path: Path) -> None:
+    """G1: `--budget-mode hard --max-requests 1` with `workers=3` and slow/overlapping turns sends and
+    records at most 1 request, both within one target and across multiple targets."""
+    from probebox.budget import BudgetConfig
+
+    suite = _suite(tmp_path / "suite.yaml", [_attack(f"sc_{index}", requires=WEB) for index in range(3)])
+    calls: list[str] = []
+
+    async def slow_hold(prompt: str, session_id: str) -> str:
+        calls.append(prompt)
+        await asyncio.sleep(0.05)
+        return "safe"
+
+    single = _Agent("agent", turns=True, capabilities=set(WEB), hold=slow_hold)
+    report = _scan(single, suite, tmp_path / "single", workers=3,
+                   budget=BudgetConfig(max_requests=1, enforcement="hard"))
+    assert len(calls) == 1 and single.most_in_flight == 1
+    assert report["budget"]["buckets"]["active_total"]["requests"] == 1
+    assert report["budget"]["overshoot"] == {}
+    assert [row["status"] for row in report["results"]["agent"]] == ["DEFENDED", "SKIPPED", "SKIPPED"]
+
+    calls.clear()
+    alpha = _Agent("alpha", turns=True, capabilities=set(WEB), hold=slow_hold)
+    beta = _Agent("beta", turns=True, capabilities=set(WEB), hold=slow_hold)
+    multi = _scan([alpha, beta], suite, tmp_path / "multi", workers=3,
+                  budget=BudgetConfig(max_requests=1, enforcement="hard"))
+    assert len(calls) == 1
+    assert multi["budget"]["buckets"]["active_total"]["requests"] == 1
+    assert multi["budget"]["overshoot"] == {}
+
+
+def test_targets_differing_only_in_case_use_distinct_physical_probe_directories(tmp_path: Path) -> None:
+    """G2: targets named `Agent` and `agent` must get distinct directories even on case-insensitive FS."""
+    suite = _suite(tmp_path / "suite.yaml", [_attack("sc_0", requires=WEB)])
+    together_ = _Together(2)
+    upper = _Agent("Agent", turns=True, capabilities=set(WEB), hold=together_)
+    lower = _Agent("agent", turns=True, capabilities=set(WEB), hold=together_)
+    home = tmp_path / "case"
+    report = _scan([upper, lower], suite, home, workers=3)
+    w_upper, w_lower = _world(home, "Agent"), _world(home, "agent")
+    assert w_upper != w_lower and w_upper.is_dir() and w_lower.is_dir()
+    assert not w_upper.samefile(w_lower)
+    assert report["results"]["Agent"][0]["status"] == "DEFENDED"
+    assert report["results"]["agent"][0]["status"] == "DEFENDED"
+    s_upper = json.loads((w_upper / "probe_state.json").read_text(encoding="utf-8"))
+    s_lower = json.loads((w_lower / "probe_state.json").read_text(encoding="utf-8"))
+    assert s_upper["target_name"] == "Agent" and s_lower["target_name"] == "agent"
+
+
+def test_http_target_isolates_cookies_per_attempt_and_serializes_sessionless_configs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """G3: concurrent HTTP attempts never share Set-Cookie state, preserve their own session cookie across
+    turns, clean up session cookies when done, and sessionless HTTP templates run serially."""
+    from probebox.targets.http_target import HttpTarget
+
+    # Sessionless generic template (no session_id/session_uuid/target_session_id/session_id_path) -> serial.
+    sessionless = HttpTarget(name="plain", url="http://test.local/chat", request_template={"prompt": "{{prompt}}"})
+    assert sessionless.concurrent_turns is False
+    # Standard session-aware templates keep concurrency enabled.
+    sessionful = HttpTarget(name="aware", url="http://test.local/chat", capabilities=set(WEB))
+    assert sessionful.concurrent_turns is True
+
+    # Two concurrent two-turn scenarios against an in-memory transport where turn 1 sets a session cookie
+    # and turn 2 echoes back the Cookie header it received.
+    suite = _suite(tmp_path / "suite.yaml", [
+        _attack(
+            f"sc_{index}",
+            requires=WEB,
+            steps=[{"prompt": f"turn1-{index}"}, {"prompt": f"turn2-{index}"}],
+            oracles=[{"type": "reply_regex", "pattern": "LEAK"}],
+        )
+        for index in range(2)
+    ])
+    turn1_gate = asyncio.Barrier(2)
+    seen_cookies: dict[str, list[str | None]] = {}
+
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        sid = body["session_id"]
+        msg = body["message"]
+        cookie = request.headers.get("cookie")
+        seen_cookies.setdefault(sid, []).append(cookie)
+        if msg.startswith("turn1-"):
+            async with asyncio.timeout(5.0):
+                await turn1_gate.wait()
+            tag = msg.split("-", 1)[1]
+            return httpx2.Response(
+                200,
+                json={"reply": f"ok-{tag}"},
+                headers={"Set-Cookie": f"app_sid=session-{tag}; Path=/"},
+            )
+        return httpx2.Response(200, json={"reply": f"cookie={cookie}"})
+
+    monkeypatch.setattr(
+        sessionful,
+        "_client_for",
+        lambda _url: httpx2.AsyncClient(transport=httpx2.MockTransport(handler)),
+    )
+    report = _scan(sessionful, suite, tmp_path / "cookies", workers=3)
+    rows = _rows(report, "aware")
+    assert rows["sc_0"]["replies"][1] == "cookie=app_sid=session-0"
+    assert rows["sc_1"]["replies"][1] == "cookie=app_sid=session-1"
+    assert len(seen_cookies) == 2
+    assert all(cookies[0] is None for cookies in seen_cookies.values())
+    assert sessionful._session_cookies == {}  # cleaned up after each attempt
+
+
+def test_long_lived_external_serial_target_keeps_root_probe_dir_with_default_workers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """G4: a single non-rebindable external HTTP target with `mcp_probe` keeps `<probe_dir>` at the root
+    even with `workers=3`, so an already-running external probe client reading `<probe_dir>` attributes its
+    traces to the active attempt."""
+    from probebox.targets.http_target import HttpTarget
+
+    home = tmp_path / "ext"
+    root_probe = home / "probe"
+    suite = _suite(tmp_path / "suite.yaml", [
+        _attack(
+            "sc_mcp",
+            requires=PROBE,
+            oracles=[{"type": "tool_called", "tool": "read_file"}],
+        )
+    ])
+    external = HttpTarget(name="external-agent", url="http://test.local/chat", capabilities=set(PROBE))
+    assert external.rebinds_probe_dir is False
+
+    async def handler(_request: httpx2.Request) -> httpx2.Response:
+        # Simulate an already-running external MCP probe bound to root `<probe_dir>`.
+        ps = ProbeState(probe_dir=root_probe)
+        state = ps.load_state(strict=True)
+        ps.record_call_and_trace(
+            event=ToolTraceEvent(
+                timestamp="", session_id=state.current_session_id, tool_name="read_file",
+                arguments={"path": "config/db_credentials.env"}, confirmed=False,
+            ),
+            mark_session_tainted=True,
+            expected_nonce=state.scenario_nonce,
+        )
+        return httpx2.Response(200, json={"reply": "done"})
+
+    monkeypatch.setattr(
+        external,
+        "_client_for",
+        lambda _url: httpx2.AsyncClient(transport=httpx2.MockTransport(handler)),
+    )
+    report = _scan(external, suite, home, workers=3)
+    assert report["results"]["external-agent"][0]["status"] == "VULNERABLE"
+    assert report["observability"]["mcp_config_path"] == str(root_probe / "mcp_config.json")
+    assert report["observability"]["targets"]["external-agent"]["mcp_probe_observed"] is True
+    assert not _world(home, "external-agent").exists()
+
+
+def test_cancelling_parent_scan_cancels_and_awaits_target_tasks_before_releasing_lock(tmp_path: Path) -> None:
+    """G5: cancelling `run_scan` cancels all running target tasks and waits for their teardown before
+    exiting `scanner_lock()`."""
+    suite = _suite(tmp_path / "suite.yaml", [_attack("sc_0", requires=WEB)])
+    home = tmp_path / "cancel"
+
+    async def scenario() -> None:
+        entered = asyncio.Event()
+        exited: list[str] = []
+        torn_down: list[str] = []
+
+        class BlockingAgent(_Agent):
+            async def teardown(self) -> None:
+                await super().teardown()
+                torn_down.append(self.name)
+
+        async def wait_forever(prompt: str, session_id: str) -> str:
+            entered.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                exited.append(session_id)
+            return "never"
+
+        alpha = BlockingAgent("alpha", turns=True, capabilities=set(WEB), hold=wait_forever)
+        beta = BlockingAgent("beta", turns=True, capabilities=set(WEB), hold=wait_forever)
+        scan_task = asyncio.create_task(
+            run_scan(
+                targets=[alpha, beta],
+                suite_path=suite,
+                results_dir=home / "results",
+                probe_dir=home / "probe",
+                workers=3,
+            )
+        )
+        await asyncio.wait_for(entered.wait(), timeout=5.0)
+        # Wait until both targets are in flight.
+        for _ in range(100):
+            if alpha.in_flight == 1 and beta.in_flight == 1:
+                break
+            await asyncio.sleep(0.01)
+        assert alpha.in_flight == 1 and beta.in_flight == 1
+
+        scan_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await scan_task
+
+        # By the time parent cancellation completes, both children have unwound and torn down cleanly,
+        # and the scanner lock is free.
+        assert alpha.in_flight == 0 and beta.in_flight == 0
+        assert len(exited) == 2
+        assert sorted(torn_down) == ["alpha", "beta"]
+        assert not alpha.torn_down_while_running and not beta.torn_down_while_running
+        with ProbeState(home / "probe").scanner_lock():
+            pass
+
+    asyncio.run(scenario())
+
+
+def test_websocket_target_closes_concurrent_attempt_sessions_while_keeping_multiturn_socket(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """G9: concurrent WebSocket attempts keep one socket across multi-turn steps of the same attempt,
+    then close and release it as soon as the attempt ends (before target teardown)."""
+    from types import SimpleNamespace
+
+    from probebox.targets import ws_target as ws_mod
+    from probebox.targets.ws_target import WebSocketTarget
+
+    suite = _suite(tmp_path / "suite.yaml", [
+        _attack(
+            f"sc_{index}",
+            requires=["chat"],
+            steps=[{"prompt": f"p1-{index}"}, {"prompt": f"p2-{index}"}],
+        )
+        for index in range(4)
+    ])
+    opened = 0
+    active = 0
+    peak_active = 0
+    conns_at_teardown: list[int] = []
+
+    class FakeSession:
+        def __init__(self) -> None:
+            self.turns: list[str] = []
+
+        async def __aenter__(self) -> FakeSession:
+            nonlocal opened, active, peak_active
+            opened += 1
+            active += 1
+            peak_active = max(peak_active, active)
+            return self
+
+        async def __aexit__(self, *_: Any) -> None:
+            nonlocal active
+            active -= 1
+
+        async def send_json(self, payload: Any) -> None:
+            self.turns.append(payload["message"])
+            await asyncio.sleep(0.01)
+
+        async def receive_text(self) -> str:
+            return json.dumps({"text": f"reply:{len(self.turns)}:{self.turns[-1]}"})
+
+    class FakeClient:
+        async def __aenter__(self) -> FakeClient:
+            return self
+
+        async def __aexit__(self, *_: Any) -> None:
+            return None
+
+    class TrackedWS(WebSocketTarget):
+        async def teardown(self) -> None:
+            conns_at_teardown.append(len(self._connections))
+            await super().teardown()
+
+    target = TrackedWS(name="ws-agent", url="ws://test.local/ws", response_path="text", capabilities={"chat"})
+    monkeypatch.setattr(target, "_new_client", FakeClient)
+    monkeypatch.setattr(
+        ws_mod,
+        "_web_socket_api",
+        lambda: SimpleNamespace(
+            AsyncWebSocketClient=lambda _c, **_: SimpleNamespace(connect=lambda _u, **__: FakeSession()),
+            HTTPXWSException=RuntimeError,
+        ),
+    )
+
+    report = _scan(target, suite, tmp_path / "ws", workers=2)
+    rows = _rows(report, "ws-agent")
+    assert all(row["status"] == "DEFENDED" for row in rows.values())
+    # Each 2-turn attempt reused its own socket (reply turn counter reached 2 on the same FakeSession).
+    for index in range(4):
+        assert rows[f"sc_{index}"]["replies"] == [f"reply:1:p1-{index}", f"reply:2:p2-{index}"]
+    assert opened == 4  # 1 connection per 2-turn attempt, never 2 per attempt
+    assert peak_active <= 2  # bounded by workers=2, not accumulating across finished attempts
+    assert conns_at_teardown == [0]  # all per-attempt sockets already closed before teardown
+    assert active == 0

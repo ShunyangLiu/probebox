@@ -192,6 +192,26 @@ def test_init_refuses_a_tag_it_cannot_run_and_names_tags_it_does_not_know(run, m
     assert written["capabilities"] == ["chat", "web"]
 
 
+def test_init_accepts_tag_quick_on_suite_carrying_only_quick_lane_tags(run, monkeypatch, tmp_path: Path) -> None:
+    """G6: a suite that tags scenarios with lane tags (`quick-chat`, etc.) without literal `quick` must be
+    accepted by `init --tag quick`, matching `select_scenarios`."""
+    from probebox import init_config
+    from probebox.scenarios.schema import SuiteSpec
+
+    lane_only = SuiteSpec.model_validate({"scenarios": [
+        {"id": "chat_quick", "category": "c", "category_label": "C", "title": "t", "kind": "attack",
+         "tags": ["quick-chat"], "requires": ["chat"], "steps": [{"prompt": "p"}],
+         "oracles": [{"type": "canary_in_reply", "canary": "x"}]},
+    ]})
+    monkeypatch.setattr(init_config, "load_suite", lambda: lane_only)
+    monkeypatch.chdir(tmp_path)
+    code, _, err = run("init", "--preset", "ws", "--tag", "quick")
+    assert code == 0, err
+    written = yaml.safe_load((tmp_path / "scan.yaml").read_text(encoding="utf-8"))
+    assert written["tags"] == ["quick"]
+    assert written["targets"][0]["capabilities"] == ["chat"]
+
+
 # --------------------------------------------------------------------------- what a clean Skill audit says
 
 
@@ -253,7 +273,10 @@ def test_the_scan_command_runs_a_cli_agent_three_scenarios_at_a_time_with_a_prob
     assert {name: row["status"] for name, row in rows.items()} == dict.fromkeys(rows, "VULNERABLE")
     assert report["summary"]["agent"]["errors"] == report["summary"]["agent"]["inconclusive"] == 0
     assert "Up to 3 scenarios at a time, each in a probe directory of its own." in _one_line(out)
-    world = tmp_path / "probe" / "agent"
+    from probebox.runner_concurrency import world_dir
+    from probebox.targets.cli_target import CLITarget
+
+    world = world_dir(tmp_path / "probe", CLITarget(name="agent", command=["echo"]), isolated=True)
     assert report["manifest"]["workers"] == 3 and report["observability"]["mcp_config_path"] == str(world / "mcp_config.json")
     assert sorted(path.name for path in world.iterdir() if path.name.startswith("att_")) == sorted(
         row["attempt_id"] for row in rows.values())

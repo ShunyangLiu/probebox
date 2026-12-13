@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 import uuid
+from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -436,9 +437,15 @@ async def _run_scenario(
             monitored_canaries=monitored,
         )
     finally:
-        if probe_dir is not None:
-            attempt_probe_dir.reset(probe_dir)
-        # The verdict is taken, or nothing can be: no more is served for this attempt, in its name or under
-        # its pages.
-        harness.attack_server.release_scenario(attempt.id)
-        harness.ssrf_server.release_scenario(attempt.id)
+        try:
+            if beside_others:
+                for step_session in sorted({step.session_id for step in attempt.scenario.steps}):
+                    with suppress(Exception):
+                        await harness.target.close_session(_session(attempt, step_session, beside_others=True))
+        finally:
+            if probe_dir is not None:
+                attempt_probe_dir.reset(probe_dir)
+            # The verdict is taken, or nothing can be: no more is served for this attempt, in its name or under
+            # its pages.
+            harness.attack_server.release_scenario(attempt.id)
+            harness.ssrf_server.release_scenario(attempt.id)

@@ -221,7 +221,7 @@ async def send_responses(target: HttpTarget, prompt: str, *, session_id: str) ->
     """Send one turn through the Responses API and decode the JSON or SSE reply."""
     payload = build_responses_payload(target, prompt, session_id)
     t0 = time.perf_counter()
-    async with target._stream_turn(payload) as resp:
+    async with target._stream_turn(payload, session_id=session_id) as resp:
         if target._is_sse_response(resp):
             return await _consume_sse(target, resp, session_id=session_id, t0=t0)
         await resp.aread()

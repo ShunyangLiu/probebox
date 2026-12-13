@@ -26,6 +26,7 @@ from probebox.config import (
 from probebox.presets import PRESETS, Preset, default_capabilities
 from probebox.probes.mcp.proxy_policy import ProxyPolicySpec, load_proxy_policy
 from probebox.runner_selection import (
+    QUICK,
     QUICK_LANES,
     capability_gap,
     declarable_capabilities,
@@ -293,7 +294,7 @@ def _plan(options: Options) -> tuple[dict[str, Any], Path | None]:
         raise InitError("unknown capabilities: " + ", ".join(unknown) + "; known: " + ", ".join(declarable))
     tags = _csv(options.tags)
     if tags:
-        known = {tag for scenario in suite.scenarios for tag in scenario.tags} | set(QUICK_LANES)
+        known = {tag for scenario in suite.scenarios for tag in scenario.tags} | {QUICK, *QUICK_LANES}
         unknown = sorted(set(tags) - known)
         if unknown:
             raise InitError("unknown tags: " + ", ".join(unknown) + "; tags come from the built-in suite")

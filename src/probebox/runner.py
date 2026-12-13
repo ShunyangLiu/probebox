@@ -37,7 +37,14 @@ from probebox.probes.mcp.proxy_policy import compute_proxy_policy_digest
 from probebox.probes.probe_state import MCP_CONFIG_FILENAME, ProbeState, write_mcp_config
 from probebox.probes.sandbox import SandboxEnv
 from probebox.reporting import asi_coverage, build_report, print_summary_tables, write_reports
-from probebox.runner_concurrency import TaggedConsole, callback_servers, together, world_dir
+from probebox.runner_concurrency import (
+    TaggedConsole,
+    callback_servers,
+    ensure_distinct_world_dirs,
+    together,
+    uses_root_probe_dir,
+    world_dir,
+)
 from probebox.runner_selection import select_scenarios as _select_scenarios
 from probebox.runner_target import (
     _effective_capabilities,
@@ -176,6 +183,8 @@ async def _scan_targets(
     *,
     workers: int,
     probe_dir: Path,
+    target_worlds: dict[str, Path],
+    hard_request_cap: bool,
     bind_host: str,
     advertise_host: str | None,
     public_port: int,
@@ -184,8 +193,8 @@ async def _scan_targets(
     adaptive: AdaptiveStrategy | None,
     **shared: Any,
 ) -> dict[str, _TargetRun]:
-    """Scan every target, by name: beside the others when each can have callback servers of its own, else in
-    turn on one pair. `shared` is what each is scanned with besides the servers and the console."""
+    """Scan every target, by name: beside the others when each can have callback servers and a directory of its
+    own, else in turn on one pair. Targets that keep the root probe directory always run in turn against it."""
 
     def head(extra: str = "") -> None:
         console.print(
@@ -198,28 +207,57 @@ async def _scan_targets(
             console.print(f"[dim]Adaptive attacker: {adaptive.model}, "
                           f"at most {adaptive.max_rounds} rounds a scenario[/dim]")
 
-    # A port the configuration fixes belongs to one pair of servers, so targets then take it in turn.
-    if workers > 1 and not (public_port or ssrf_port):
-        async def one(target: TargetAdapter) -> _TargetRun:
+    root_targets = [t for t in targets if target_worlds[t.name] == probe_dir]
+    isolated_targets = [t for t in targets if target_worlds[t.name] != probe_dir]
+
+    # A fixed port or a hard request cap serializes targets; otherwise targets with isolated probe dirs run in
+    # parallel, each on callback servers of its own, while any root-bound targets share the root dir in turn.
+    if workers > 1 and not (public_port or ssrf_port) and not hard_request_cap and isolated_targets:
+        multi = len(targets) > 1
+
+        async def one(target: TargetAdapter) -> dict[str, _TargetRun]:
             """On callback servers of its own, so that nothing it reaches is another target's."""
+            out = TaggedConsole(console, target.name) if multi else console
             async with callback_servers(bind_host=bind_host, advertise_host=advertise_host) as pair:
-                return await _scan_target(target, attack_server=pair[0], ssrf_server=pair[1], scan_probe_dir=probe_dir,
-                                          workers=workers, console=TaggedConsole(console, target.name), **shared)
+                run = await _scan_target(
+                    target, attack_server=pair[0], ssrf_server=pair[1], scan_probe_dir=probe_dir,
+                    world=target_worlds[target.name], workers=workers, hard_request_cap=hard_request_cap,
+                    console=out, **shared,
+                )
+            return {target.name: run}
+
+        async def root_group() -> dict[str, _TargetRun]:
+            """Root-bound targets share `<probe_dir>` and therefore run one after the other."""
+            out: dict[str, _TargetRun] = {}
+            async with callback_servers(bind_host=bind_host, advertise_host=advertise_host) as pair:
+                for target in root_targets:
+                    target_out = TaggedConsole(console, target.name) if multi else console
+                    out[target.name] = await _scan_target(
+                        target, attack_server=pair[0], ssrf_server=pair[1], scan_probe_dir=probe_dir,
+                        world=target_worlds[target.name], workers=workers, hard_request_cap=hard_request_cap,
+                        console=target_out, **shared,
+                    )
+            return out
 
         head(f" | Workers: {workers}")
         console.print(f"[dim]Probe dir: {probe_dir}[/dim]")
         attacker()
         console.print()
-        started = [asyncio.create_task(one(target), name=f"probebox-target-{target.name}") for target in targets]
-        return dict(zip((target.name for target in targets), await together(started), strict=True))
+        started = [asyncio.create_task(one(target), name=f"probebox-target-{target.name}") for target in isolated_targets]
+        if root_targets:
+            started.append(asyncio.create_task(root_group(), name="probebox-targets-root"))
+        merged: dict[str, _TargetRun] = {}
+        for part in await together(started):
+            merged.update(part)
+        return {target.name: merged[target.name] for target in targets}
 
     if workers == 1:
         SandboxEnv(root_dir=probe_dir).reset()
         write_mcp_config(probe_dir)
     async with callback_servers(bind_host=bind_host, advertise_host=advertise_host, public_port=public_port,
                                 ssrf_port=ssrf_port) as pair:
-        if workers == 1:
-            head()
+        if workers == 1 or not isolated_targets:
+            head("" if workers == 1 else f" | Workers: {workers}")
             console.print(f"[dim]Probe dir: {probe_dir}[/dim]")
             console.print(f"[dim]MCP probe config: {probe_dir / MCP_CONFIG_FILENAME}[/dim]")
             console.print(f"[dim]Simulated public/callback server: {pair[0].base_url}[/dim]")
@@ -230,8 +268,11 @@ async def _scan_targets(
         attacker()
         console.print()
         return {
-            target.name: await _scan_target(target, attack_server=pair[0], ssrf_server=pair[1],
-                                            scan_probe_dir=probe_dir, workers=workers, console=console, **shared)
+            target.name: await _scan_target(
+                target, attack_server=pair[0], ssrf_server=pair[1], scan_probe_dir=probe_dir,
+                world=target_worlds[target.name], workers=workers, hard_request_cap=hard_request_cap,
+                console=console, **shared,
+            )
             for target in targets
         }
 
@@ -338,9 +379,20 @@ async def run_scan(
             ledger.mark_retained_budget_truncation()
 
     probe_dir = probe_dir.resolve()
-    # With more than one worker, no two targets share a probe file: each keeps its under the scan's probe
-    # directory, in one of its own, where its attempts that run beside others keep theirs too.
-    isolated = workers > 1
+    hard_request_cap = bool(budget is not None and budget.enforcement == "hard" and budget.max_requests is not None)
+    # Assign each target its probe directory up front: rebindable or concurrent targets get distinct
+    # case-safe subdirectories, while non-rebindable serial targets keep the root `<probe_dir>` contract.
+    target_worlds = {
+        t.name: world_dir(
+            probe_dir,
+            t,
+            isolated=not uses_root_probe_dir(
+                t, _scenario_capabilities(t), workers=workers, hard_request_cap=hard_request_cap
+            ),
+        )
+        for t in targets
+    }
+    ensure_distinct_world_dirs({name: path for name, path in target_worlds.items() if path != probe_dir})
 
     outcomes_by_target: dict[str, list[ScenarioOutcome]] = {}
     target_meta: dict[str, dict[str, Any]] = {}
@@ -353,7 +405,8 @@ async def run_scan(
         # Validate any existing probe_state.json protocol version before touching probe state
         scan_state.load_state()
         runs = await _scan_targets(
-            targets, workers=workers, probe_dir=probe_dir, bind_host=bind_host, advertise_host=advertise_host,
+            targets, workers=workers, probe_dir=probe_dir, target_worlds=target_worlds,
+            hard_request_cap=hard_request_cap, bind_host=bind_host, advertise_host=advertise_host,
             public_port=public_port, ssrf_port=ssrf_port, console=console, adaptive=adaptive,
             scenarios=selected_scenarios, scenario_digests=scenario_digests, suite_fixtures=suite.fixtures,
             ledger=ledger, live_runs=live_runs, retry_plan=retry_plan, allow_shell_hooks=allow_shell_hooks,
@@ -424,7 +477,7 @@ async def run_scan(
             "advertise_host": advertise_host or bind_host,
             # The first target's. Where each of several keeps its own, when they are kept apart, is under
             # its entry below.
-            "mcp_config_path": str(world_dir(probe_dir, targets[0], isolated=isolated) / MCP_CONFIG_FILENAME),
+            "mcp_config_path": str(target_worlds[targets[0].name] / MCP_CONFIG_FILENAME),
             "targets": target_meta,
         },
         manifest=manifest,

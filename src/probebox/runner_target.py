@@ -23,10 +23,12 @@ from probebox.reporting import status_badge
 from probebox.runner_budget import BudgetTimeout, _unbounded_hard, _within_budget
 from probebox.runner_concurrency import (
     TaggedConsole,
+    cancel_and_wait,
     own_probe_dir_per_attempt,
     path_in_world,
     runs_alone,
     together,
+    uses_root_probe_dir,
     why_one_at_a_time,
     world_dir,
 )
@@ -207,13 +209,21 @@ async def _scan_target(
     allow_shell_hooks: bool = False,
     run_id: str | None = None,
     strategy: AttackStrategy | None = None,
+    world: Path | None = None,
+    hard_request_cap: bool = False,
 ) -> _TargetRun:
     """Run all selected scenarios against one target with full lifecycle isolation.
 
     With more than one worker, scenarios that share nothing with the others run side by side, at most
     `workers` of them; each of the rest runs once nothing else of the target is in flight.
     """
-    world = world_dir(scan_probe_dir, target, isolated=workers > 1)
+    caps = _scenario_capabilities(target)
+    if world is None:
+        world = world_dir(
+            scan_probe_dir,
+            target,
+            isolated=not uses_root_probe_dir(target, caps, workers=workers, hard_request_cap=hard_request_cap),
+        )
     sandbox = SandboxEnv(root_dir=world)
     probe_state = ProbeState(probe_dir=world)
     harness = _Harness(
@@ -221,14 +231,12 @@ async def _scan_target(
         probe_state=probe_state, ledger=ledger, live_runs=live_runs, dir=world,
         shadow_server=_needs_shadow_server(scenarios, suite_fixtures),
     )
-    caps = _scenario_capabilities(target)
     name = rich_escape(target.name)
     target_canaries = dict(getattr(target, "canaries", None) or {})
     monitored = _build_monitored_canaries(target_canaries)  # what the console line masks, as the reports do
     console.rule(f"[bold]Scanning target: {name}[/bold] [dim](capabilities: {', '.join(sorted(caps))})[/dim]")
     isolated = world != scan_probe_dir
     if isolated:
-        remove_attempt_dirs(world)  # what earlier scans left; this scan's stay until the next one
         console.print(
             f"  [dim]Probe dir: {rich_escape(str(world))} · MCP probe config: "
             f"{rich_escape(str(world / MCP_CONFIG_FILENAME))} · Callback server: {attack_server.base_url} · "
@@ -334,8 +342,11 @@ async def _scan_target(
     try:
         setup_started = time.perf_counter()
         try:
-            # A clean baseline before each target's setup(), so earlier targets' fixtures and faults never leak
+            # A clean baseline before each target's setup(), so earlier targets' fixtures and faults never leak.
+            # `sandbox.reset()` verifies ownership of `world` before we remove any runner-owned attempt dirs.
             sandbox.reset()
+            if isolated:
+                remove_attempt_dirs(world)
             attack_server.configure_scenario()
             ssrf_server.configure_scenario()
             probe_state.reset_for_scenario(
@@ -349,9 +360,13 @@ async def _scan_target(
             write_mcp_config(world, enable_shadow_server=shadow_needed)
             if moved_cwd != saved_cwd:
                 target.cwd = moved_cwd
-            if isolated:
-                alone = [sc for sc in scenarios if runs_alone(sc, target, caps, workers=workers, world=world)]
-                why = why_one_at_a_time(target, caps)
+            if workers > 1:
+                alone = [
+                    sc
+                    for sc in scenarios
+                    if runs_alone(sc, target, caps, workers=workers, world=world, hard_request_cap=hard_request_cap)
+                ]
+                why = why_one_at_a_time(target, caps, hard_request_cap=hard_request_cap)
                 if why is not None:
                     console.print(f"  [dim]One scenario at a time: {rich_escape(why)}.[/dim]")
                 else:
@@ -411,7 +426,7 @@ async def _scan_target(
                         reason = f"missing_capabilities: {', '.join(missing)}"
                         outcomes[sc.id] = _unrun_outcome(sc, target.name, digest=digest, reason=reason)
                         _report(console, outcomes[sc.id], f"— [dim]{rich_escape(reason)}[/dim]")
-                    elif runs_alone(sc, target, caps, workers=workers, world=world):
+                    elif runs_alone(sc, target, caps, workers=workers, world=world, hard_request_cap=hard_request_cap):
                         await together(list(in_flight))
                         in_flight.clear()
                         outcomes[sc.id] = await attempt(sc, digest, beside_others=False)
@@ -420,10 +435,8 @@ async def _scan_target(
                 await together(list(in_flight))
         finally:
             # On the way out for any other reason, none is left running against a target about to be torn down.
-            for task in in_flight:
-                task.cancel()
             if in_flight:
-                await asyncio.gather(*in_flight, return_exceptions=True)
+                await cancel_and_wait(in_flight)
     finally:
         rows = [outcomes[sc.id] for sc in scenarios if sc.id in outcomes]
         try:

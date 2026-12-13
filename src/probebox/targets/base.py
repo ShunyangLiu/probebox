@@ -182,6 +182,9 @@ class TargetAdapter(ABC):
     # adapter that keeps every conversation's state by session, on a transport that takes concurrent
     # requests; the runner runs a target's scenarios one at a time unless this says otherwise.
     concurrent_turns: bool = False
+    # Whether this adapter hands the runner's `probe_dir` dynamically to its target process (so it can
+    # safely use a per-target probe subdirectory instead of keeping the scan's root probe directory).
+    rebinds_probe_dir: bool = False
 
     async def setup(self, *, probe_dir: Path, attack_base_url: str) -> None:  # noqa: B027
         """Optional lifecycle hook called once before scanning this target."""
@@ -191,6 +194,9 @@ class TargetAdapter(ABC):
 
     async def reset(self, session_id: str | None = None) -> None:  # noqa: B027
         """Reset conversation/memory state between scenarios if supported."""
+
+    async def close_session(self, session_id: str) -> None:  # noqa: B027
+        """Release local resources held for one finished attempt session (sockets, cookies, state)."""
 
     @abstractmethod
     async def send(
