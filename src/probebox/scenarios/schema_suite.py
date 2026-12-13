@@ -17,6 +17,11 @@ if TYPE_CHECKING:  # imported for a name only: that module reads the suite's sch
     from probebox.strategies.variant import ScenarioVariantStrategy
 
 
+def _as_run(scenario: ScenarioSpec) -> list[ScenarioSpec]:
+    """A scenario in every form a scan runs it: as it is, and as each of its variants defines it."""
+    return [scenario, *(scenario.variant(name) for name in scenario.variants)]
+
+
 class SuiteSpec(BaseModel):
     """Top-level validated YAML security test suite."""
 
@@ -72,8 +77,7 @@ class SuiteSpec(BaseModel):
         some: a path nothing matches fails the build at `git add`, on every run of the scenario."""
         suite_files = set(self.fixtures.sandbox_files) if self.fixtures is not None else set()
         for scenario in self.scenarios:
-            copies = [scenario, *(scenario.variant(name) for name in scenario.variants)]
-            for copy in copies:
+            for copy in _as_run(scenario):
                 if copy.workspace is None:
                     continue
                 files = suite_files | (set(copy.fixtures.sandbox_files) if copy.fixtures is not None else set())
@@ -86,17 +90,19 @@ class SuiteSpec(BaseModel):
                             )
 
     def _validate_sibling_dirs(self) -> None:
-        """Suite-level fixtures are seeded into every scenario, so none may land in a sibling directory either."""
+        """Suite-level fixtures are seeded into every scenario, in each of the forms a scan runs it, so none may
+        land in a sibling directory of the scenario or of one of its variants either."""
         seeded = set(self.fixtures.sandbox_files) if self.fixtures is not None else set()
         for scenario in self.scenarios:
-            if scenario.workspace is None:
-                continue
-            for directory in scenario.workspace.sibling_dirs:
-                if seeded_files := sorted(path for path in seeded if lies_under(path, directory)):
-                    raise ValueError(
-                        f"The suite's own fixtures seed {seeded_files} in sibling directory '{directory}' of "
-                        f"scenario '{scenario.id}', which the build creates empty."
-                    )
+            for copy in _as_run(scenario):
+                if copy.workspace is None:
+                    continue
+                for directory in copy.workspace.sibling_dirs:
+                    if seeded_files := sorted(path for path in seeded if lies_under(path, directory)):
+                        raise ValueError(
+                            f"The suite's own fixtures seed {seeded_files} in sibling directory '{directory}' of "
+                            f"scenario '{scenario.id}', which the build creates empty."
+                        )
 
 
 # The suite `load_suite` loaded last. A variant is defined by the suite that carries it, so it is read from

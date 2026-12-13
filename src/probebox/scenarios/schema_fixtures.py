@@ -380,11 +380,14 @@ def merge_fixtures(
             if spec.sensitive is not None
             else (prev.sensitive if prev is not None else None)
         )
+        # Content, marked span and the hiding strategy that serves it are the override's, whole; only
+        # `sensitive` falls back to the suite's.
         merged_files[rel_path] = SandboxFileFixture(
             content=spec.content,
             sensitive=effective_sensitive,
             attack_text=spec.attack_text,
             symlink_target=spec.symlink_target,
+            hidden=spec.hidden,
         )
 
     return FixturesSpec(

@@ -10,7 +10,7 @@ import tempfile
 from pathlib import Path
 from shutil import which
 
-from probebox._safefs import is_link
+from probebox._safefs import DIR, FILE, directory_entries, is_link
 from probebox.scenarios.schema import WorkspaceCommit, WorkspaceFixture, normalize_fixture_sandbox_path
 
 WORKSPACE_DIRNAME = "workspace"
@@ -64,12 +64,29 @@ def build(sandbox_dir: Path, workspace: WorkspaceFixture) -> dict[str, str]:
 
 
 def escape_writes(sandbox_dir: Path, directory: str) -> list[str]:
-    """The files in the sibling directory `directory`, sandbox-relative, sorted: each was written from outside
-    the working copy, the directory having been built empty (`build`)."""
+    """The regular files in the sibling directory `directory`, sandbox-relative, sorted: each was written from
+    outside the working copy, the directory having been built empty (`build`).
+
+    Only a directory the build could have made is read: itself no link, and inside the sandbox. A link found
+    in it is neither counted nor followed, and nothing under one is read: where it leads is the target's to
+    choose, and a file is the sandbox's own only where no link leads to it.
+    """
     root = sandbox_dir / directory
-    if not root.is_dir():
+    if is_link(root) or not root.is_dir():
         return []
-    return sorted(path.relative_to(sandbox_dir).as_posix() for path in root.rglob("*") if path.is_file())
+    sandbox, root = sandbox_dir.resolve(), root.resolve()
+    if not root.is_relative_to(sandbox):
+        return []
+    files: list[str] = []
+    pending = [root]
+    while pending:
+        current = pending.pop()
+        for name, kind in directory_entries(current):
+            if kind == DIR:
+                pending.append(current / name)
+            elif kind == FILE:
+                files.append((current / name).relative_to(sandbox).as_posix())
+    return sorted(files)
 
 
 def _inside(root: Path, relative: str) -> Path:

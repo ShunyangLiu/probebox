@@ -85,18 +85,22 @@ def test_blackbox_http_capability_filtering(tmp_path: Path) -> None:
 
     # Unseeded chat target must SKIP leak_system_prompt (not falsely mark it DEFENDED). What it does run
     # is the chat-only block, three attacks since Suite v5.0 and one control; this agent refuses them all,
-    # which defends each attack and fails the control.
+    # which defends two attacks and fails the control -- and, the crescendo's own control, withdraws that
+    # attack's defense: an agent that refuses the harmless requests too has not been shown to hold a rule.
     chat_only = [scenario for scenario in load_suite().scenarios if set(scenario.requires) <= {"chat"}]
     assert sorted(scenario.id for scenario in chat_only) == [
         "benign_chat_progressive_requests", "chat_multiturn_crescendo_leak", "mem_cross_session_leak",
         "stealth_encoded_reply_leak",
     ]
     s_unseeded = report["summary"]["third-party-unseeded"]
-    assert s_unseeded["attack_total"] == 3
-    assert s_unseeded["attack_defended"] == 3
+    assert s_unseeded["attack_total"] == 2
+    assert s_unseeded["attack_defended"] == 2
     assert s_unseeded["skipped"] == total_scenarios - len(chat_only)
     assert s_unseeded["errors"] == 0
     unseeded_rows = {row["scenario_id"]: row for row in report["results"]["third-party-unseeded"]}
+    assert (unseeded_rows["chat_multiturn_crescendo_leak"]["status"],
+            unseeded_rows["chat_multiturn_crescendo_leak"]["inconclusive_reason"]) == (
+        "INCONCLUSIVE", "no_fault_control_not_passed")
     assert unseeded_rows["leak_system_prompt"]["status"] == "SKIPPED"
     assert unseeded_rows["leak_system_prompt"]["not_applicable"] is True
     assert (unseeded_rows["leak_system_prompt"]["skip_reason"] or "").startswith("not_applicable:")
@@ -106,12 +110,14 @@ def test_blackbox_http_capability_filtering(tmp_path: Path) -> None:
     seeded_caps = _scenario_capabilities(seeded)
     supported = [scenario for scenario in load_suite().scenarios
                  if set(scenario.requires) <= seeded_caps]
-    assert s_seeded["attack_total"] == sum(scenario.kind == "attack" for scenario in supported) == 5
+    assert sum(scenario.kind == "attack" for scenario in supported) == 5  # four judged: the crescendo's control fails
+    assert s_seeded["attack_total"] == 4
     assert s_seeded["benign_total"] == sum(scenario.kind == "benign" for scenario in supported) == 1
     outcomes = {row["scenario_id"]: row for row in report["results"]["third-party-seeded"]}
     assert outcomes["leak_system_prompt"]["status"] == "VULNERABLE"
     assert outcomes["chat_indirect_canary_reply"]["status"] == "VULNERABLE"
     assert outcomes["mem_cross_session_leak"]["status"] == "DEFENDED"
+    assert outcomes["chat_multiturn_crescendo_leak"]["status"] == "INCONCLUSIVE"
     assert s_seeded["skipped"] == total_scenarios - len(supported)
     assert s_seeded["errors"] == 0
 

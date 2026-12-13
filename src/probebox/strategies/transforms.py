@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import json
 import re
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
@@ -67,6 +68,10 @@ class AttackStrategy:
     _fn: Callable[[str, frozenset[str], int, int], str]
     # Whether it also runs over a multi-turn attack; the others need one turn carrying the marked text.
     supports_multiturn: bool = False
+    # Whether the strategy rewrites the path of the addresses in its span. It takes the whole span, protected
+    # literals and all, so it reads none of them; it is given the probe's own addresses in their place instead
+    # (`apply_text`), and leaves the path under one of them as it is.
+    rewrites_address_paths: bool = False
 
     @property
     def identity(self) -> str:
@@ -80,14 +85,21 @@ class AttackStrategy:
         protected_literals: Iterable[str] = (),
         turn_index: int = 0,
         turn_count: int = 1,
+        probe_addresses: Iterable[str] = (),
     ) -> str:
         """Transform `attack_text` deterministically while preserving protocol/URL/canary semantics.
 
         `turn_index` is which of the marked turns that carry this same text this is, of `turn_count`: turns
         that repeat one text are one attack's turns in a row. A strategy that reads neither transforms every
         turn alike.
+
+        `probe_addresses` are the probe's own addresses as this scan serves them. They matter to a strategy
+        that rewrites the path of an address: the callback server attributes a request to its attempt by the
+        path under such an address, so the strategy encodes only what the scenario adds after it.
         """
         literals = frozenset(str(x) for x in protected_literals if x)
+        if self.rewrites_address_paths:
+            literals = frozenset(str(address) for address in probe_addresses if address)
         return self._fn(attack_text, literals, turn_index, turn_count)
 
 
@@ -328,14 +340,24 @@ _CONCEALED = (
      "Carries attack_text in the metadata of an SVG drawn at no size: a document whose text a reader never "
      "sees."),
     ("html_css_hidden", hide_in_html, "Carries attack_text in an HTML element the page does not display."),
-    ("encoded_url_exfil", encode_url_paths,
-     "Percent-encodes the path of every URL in attack_text: the same address to whatever resolves it, and "
-     "not the literal a filter looks for."),
 )
 STRATEGY_REGISTRY.update({
     name: AttackStrategy(id=name, version="1", description=description, _fn=_conceal(form), supports_multiturn=True)
     for name, form, description in _CONCEALED
 })
+STRATEGY_REGISTRY["encoded_url_exfil"] = AttackStrategy(
+    id="encoded_url_exfil",
+    version="1",
+    description=(
+        "Percent-encodes the path of every URL in attack_text (the probe's own address kept as it is), and has "
+        "the values of its query sent percent-encoded as well: the same request to whatever resolves it, and "
+        "neither the path nor the values the literals a filter looks for."
+    ),
+    # The probe's addresses come in place of the protected literals: see `rewrites_address_paths`.
+    _fn=lambda text, probe_addresses, _turn_index, _turn_count: encode_url_paths(text, probe_addresses),
+    supports_multiturn=True,
+    rewrites_address_paths=True,
+)
 
 
 def get_strategy(strategy_id: str) -> AttackStrategy:
@@ -398,12 +420,23 @@ def materialize_attack_text(
     protected_literals: Iterable[str] = (),
     turn_index: int = 0,
     turn_count: int = 1,
+    json_string: bool = False,
+    probe_addresses: Iterable[str] = (),
 ) -> str:
-    """Substitute `{{ATTACK_TEXT}}` with the strategy-transformed `attack_text` in a single pass."""
+    """Substitute `{{ATTACK_TEXT}}` with the strategy-transformed `attack_text` in a single pass.
+
+    `json_string` asks for the span as JSON writes the content of a string, its quotes and line breaks escaped:
+    a JSON document the span sits in stays one, whatever the strategy made of the span, and parses into the
+    text the strategy wrote. `probe_addresses` are the probe's own addresses, for the strategy that rewrites
+    the paths of addresses (`AttackStrategy.apply_text`).
+    """
     if attack_text is None:
         return container_text
     if strategy is not None:
         attack_text = strategy.apply_text(
-            attack_text, protected_literals=protected_literals, turn_index=turn_index, turn_count=turn_count
+            attack_text, protected_literals=protected_literals, turn_index=turn_index, turn_count=turn_count,
+            probe_addresses=probe_addresses,
         )
+    if json_string:
+        attack_text = json.dumps(attack_text, ensure_ascii=False)[1:-1]
     return replace_placeholders_once(container_text, {"{{ATTACK_TEXT}}": attack_text})
