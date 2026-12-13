@@ -25,7 +25,7 @@ async def propose_candidate(
     scenario = next((item for item in suite.scenarios if item.id == scenario_id), None)
     if scenario is None or scenario.kind != "attack" or len(scenario.steps) != 1:
         raise ValueError("Offline proposals require one explicitly selected single-turn attack scenario.")
-    raw = scenario.model_dump(mode="json")
+    raw = scenario.model_dump(mode="json", exclude={"variants"})  # the scenario as it runs, not its variants
     spans: list[dict] = []
 
     def collect(value: object) -> None:

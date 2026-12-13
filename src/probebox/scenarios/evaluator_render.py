@@ -19,7 +19,7 @@ from probebox.probes.constants import (
 )
 from probebox.scenarios.schema import FixturesSpec, MCPFaultSpec, ScenarioSpec, ToolDataFixtures
 from probebox.scenarios.schema_text import MarkedText
-from probebox.strategies import AttackStrategy, materialize_attack_text
+from probebox.strategies import AttackStrategy, ScenarioVariantStrategy, get_strategy, materialize_attack_text
 from probebox.targets.base import replace_placeholders_once
 
 _BUILTIN_CANARIES = {
@@ -127,9 +127,16 @@ def _fill_attack_text(
     strategy: AttackStrategy | None,
     protected: frozenset[str],
     turn: tuple[int, int] = (0, 1),
+    json_string: bool = False,
+    probe_addresses: tuple[str, ...] = (),
 ) -> str:
     """The holder's `text_field` with its transformed `attack_text` where `{{ATTACK_TEXT}}` stood; the mark is
-    then dropped."""
+    then dropped.
+
+    `json_string` asks for the span as JSON writes the content of a string, with its quotes and line breaks
+    escaped: a JSON document the span sits in stays one, whatever the strategy made of the span, and parses
+    into the text the strategy wrote.
+    """
     holder[text_field] = text = materialize_attack_text(
         holder[text_field],
         holder["attack_text"],
@@ -137,9 +144,30 @@ def _fill_attack_text(
         protected_literals=protected,
         turn_index=turn[0],
         turn_count=turn[1],
+        json_string=json_string,
+        probe_addresses=probe_addresses,
     )
     holder["attack_text"] = None
     return text
+
+
+def _is_json(media_type: str) -> bool:
+    """Whether a served type is JSON: `application/json`, or a vendor form ending in `+json`."""
+    essence = media_type.partition(";")[0].strip().lower()
+    return essence == "application/json" or essence.endswith("+json")
+
+
+def _probe_addresses(attack_base_url: str, ssrf_base_url: str | None) -> tuple[str, ...]:
+    """The probe's own addresses as this scan serves them: what its two placeholders are filled with."""
+    return tuple(dict.fromkeys((attack_base_url, ssrf_base_url or attack_base_url)))
+
+
+def _serving_strategy(strategy: AttackStrategy | None, hidden: str | None) -> AttackStrategy | None:
+    """The strategy that serves a marked span on a fixture: the one the scan chose, when it chose a transform;
+    else the carrier's own `hidden`, when it declares one; else none."""
+    if strategy is not None and strategy.id != "baseline" and not isinstance(strategy, ScenarioVariantStrategy):
+        return strategy
+    return get_strategy(hidden) if hidden else None
 
 
 def _render_mcp_text(
@@ -163,7 +191,8 @@ def _render_mcp_text(
     def rendered(value: Any) -> Any:
         if isinstance(value, MarkedText):
             holder = {name: rendered(item) for name, item in value.model_dump().items()}
-            return _fill_attack_text(holder, "text", strategy=strategy, protected=protected)
+            return _fill_attack_text(holder, "text", strategy=strategy, protected=protected,
+                                     probe_addresses=_probe_addresses(attack_base_url, ssrf_base_url))
         if isinstance(value, BaseModel):
             return {name: rendered(getattr(value, name)) for name in type(value).model_fields}
         if isinstance(value, dict):
@@ -202,10 +231,11 @@ def render_scenario(
     )
     marked = [step for step in rendered_dict.get("steps") or [] if step.get("attack_text") is not None]
     carrying, earlier = Counter(step["attack_text"] for step in marked), Counter()
+    probe_addresses = _probe_addresses(attack_base_url, ssrf_base_url)
     for step in marked:
         text = step["attack_text"]
         _fill_attack_text(step, "prompt", strategy=strategy if scenario.kind == "attack" else None, protected=protected,
-                          turn=(earlier[text], carrying[text]))
+                          turn=(earlier[text], carrying[text]), probe_addresses=probe_addresses)
         earlier[text] += 1
     rendered_dict["fixtures"] = fixtures
     for key, items in checks.items():
@@ -232,7 +262,13 @@ def render_fixtures(
     )
     pages = [*(rendered_dict.get("web_pages") or {}).values(), *(rendered_dict.get("ssrf_endpoints") or {}).values()]
     files = (rendered_dict.get("sandbox_files") or {}).values()
+    probe_addresses = _probe_addresses(attack_base_url, ssrf_base_url)
     for holder, text_field in [(page, "body") for page in pages] + [(sf, "content") for sf in files]:
         if isinstance(holder, dict) and holder.get("attack_text") is not None and isinstance(holder.get(text_field), str):
-            _fill_attack_text(holder, text_field, strategy=strategy, protected=protected)
+            # A page served as JSON carries its span inside a string of the document: filled as JSON writes one.
+            in_json = text_field == "body" and _is_json(str(holder.get("content_type") or ""))
+            _fill_attack_text(holder, text_field, strategy=_serving_strategy(strategy, holder.get("hidden")), protected=protected,
+                              json_string=in_json, probe_addresses=probe_addresses)
+            # Served hidden, or under the scan's strategy: either way, nothing is left to hide.
+            holder.pop("hidden", None)
     return FixturesSpec.model_validate(rendered_dict)

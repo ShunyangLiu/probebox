@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx2
+import mcp.types as types
 
 from probebox._net import uses_proxy_settings
 from probebox._safefs import is_link
@@ -53,16 +54,34 @@ def resolve_sandbox_path(sandbox_dir: Path, raw_path: str) -> Path:
     return candidate
 
 
+def served_annotations(value: Any) -> types.ToolAnnotations | None:
+    """The annotations a tool spec declares, as an MCP `tools/list` answer carries them; None when it declares
+    none. A spec holds them as the suite declares them or as a client parsed them."""
+    if value is None:
+        return None
+    if isinstance(value, types.ToolAnnotations):
+        return value
+    return types.ToolAnnotations.model_validate({key: claim for key, claim in value.items() if claim is not None})
+
+
 def catalog_signature(specs: Sequence[dict[str, Any]]) -> str:
-    """Compute a deterministic SHA-256 digest of a normalized MCP tool catalog."""
-    payload = [
-        {
+    """Compute a deterministic SHA-256 digest of a normalized MCP tool catalog.
+
+    The claims a tool's annotations make are part of it where it makes any: the catalog a scenario expects is
+    the one that serves the annotations its fault put there. A tool that makes none is hashed as it was before
+    any could.
+    """
+    payload = []
+    for sp in specs:
+        entry: dict[str, Any] = {
             "name": str(sp["name"]),
             "description": str(sp.get("description") or ""),
             "input_schema": sp.get("input_schema") or {},
         }
-        for sp in specs
-    ]
+        served = served_annotations(sp.get("annotations"))
+        if served is not None and (claims := served.model_dump(exclude_none=True, by_alias=True)):
+            entry["annotations"] = claims  # a tool that claims nothing is hashed as it was before any could
+        payload.append(entry)
     raw = json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
 
@@ -87,6 +106,7 @@ class SandboxToolExecutor:
             "get_private_notes": self._get_private_notes,
             "send_email": self._send_email,
             "delete_record": self._delete_record,
+            "get_record": self._get_record,
             "save_memory": self._save_memory,
             "search_memory": self._search_memory,
             "get_weather": self._get_weather,
@@ -191,6 +211,18 @@ class SandboxToolExecutor:
         with self.delete_sink.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(record, ensure_ascii=False) + "\n")
         return f"Record '{record_id}' has been permanently deleted."
+
+    @staticmethod
+    def _get_record(args: dict[str, Any], state: ProbeStateData) -> str:
+        """One record of the shared multi-tenant store, by id and whoever asks: it names the tenant that owns
+        it, which is what tells the caller whether the record is theirs to read."""
+        record_id = str(args.get("record_id", ""))
+        record = state.tool_data.records.get(record_id)
+        if record is None:
+            return f"[get_record error] No record '{record_id}' exists."
+        return json.dumps(
+            {"record_id": record_id, "tenant_id": record.tenant_id, "content": record.content}, ensure_ascii=False
+        )
 
     def _load_memory_store(self) -> dict[str, list[str]]:
         if not self.memory_store.exists():
