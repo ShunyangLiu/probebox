@@ -127,6 +127,9 @@ class _Connection:
 class WebSocketTarget(TargetAdapter):
     """Connect to one persistent WebSocket per scan session and exchange turn messages."""
 
+    # Every session has a socket, a task and a queue of its own.
+    concurrent_turns = True
+
     def __init__(
         self,
         *,
@@ -201,6 +204,9 @@ class WebSocketTarget(TargetAdapter):
         connection = self._connections.pop(session_id, None)
         if connection is not None:
             await connection.aclose()
+
+    async def close_session(self, session_id: str) -> None:
+        await self._drop_connection(session_id)
 
     async def reset(self, session_id: str | None = None) -> None:
         if session_id is None:

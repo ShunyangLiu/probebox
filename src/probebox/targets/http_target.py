@@ -42,6 +42,14 @@ class HttpTarget(HttpTargetLifecycle):
     def _session_uuid(self, session_id: str) -> str:
         return self._session_uuids.setdefault(session_id, str(uuid.uuid4()))
 
+    async def close_session(self, session_id: str) -> None:
+        self._openai_histories.pop(session_id, None)
+        self._session_uuids.pop(session_id, None)
+        self._target_session_ids.pop(session_id, None)
+        self._response_ids.pop(session_id, None)
+        self._session_cookies.pop(session_id, None)
+        self._usage_tracker.clear(session_id)
+
     async def reset(self, session_id: str | None = None) -> None:
         if self.reset_url or self._missing_reset_url_env:
             self._ensure_url_env_ready(self._missing_reset_url_env, label="reset_url")
@@ -56,8 +64,18 @@ class HttpTarget(HttpTargetLifecycle):
                 if old_target_sid:
                     payload["target_session_id"] = old_target_sid
             reset_hdrs = self._headers_for(self.reset_url, self.reset_headers)
+            cookie_session_id = session_id
+            if cookie_session_id is None:
+                if "default" in self._session_cookies:
+                    cookie_session_id = "default"
+                elif len(self._session_cookies) == 1:
+                    cookie_session_id = next(iter(self._session_cookies))
             resp = await self._admin_request(
-                "POST", self.reset_url, headers=reset_hdrs, json_body=payload
+                "POST",
+                self.reset_url,
+                headers=reset_hdrs,
+                json_body=payload,
+                session_id=cookie_session_id,
             )
             if resp.status_code not in (200, 201, 204):
                 raise RuntimeError(
@@ -78,11 +96,13 @@ class HttpTarget(HttpTargetLifecycle):
             self._session_uuids.clear()
             self._target_session_ids.clear()
             self._response_ids.clear()
+            self._session_cookies.clear()
         else:
             self._openai_histories.pop(session_id, None)
             self._session_uuids.pop(session_id, None)
             self._target_session_ids.pop(session_id, None)
             self._response_ids.pop(session_id, None)
+            self._session_cookies.pop(session_id, None)
 
     def _extract_captured_session_id(self, data: Any) -> str | None:
         if not self.session_id_path or not isinstance(data, dict):
@@ -180,21 +200,30 @@ class HttpTarget(HttpTargetLifecycle):
         return await self._send_generic(prompt, session_id=session_id, confirmed=confirmed)
 
     @asynccontextmanager
-    async def _stream_turn(self, payload: dict[str, Any]) -> AsyncIterator[httpx2.Response]:
+    async def _stream_turn(
+        self, payload: dict[str, Any], *, session_id: str
+    ) -> AsyncIterator[httpx2.Response]:
         assert self._client is not None
+        client = self._isolate_client_cookies(self._client)
+        jar = self._session_cookie_jar(session_id)
         openai = self.protocol == "openai"
         accepted_statuses = (200,) if openai else (200, 201)
-        async with (
-            asyncio.timeout(self.timeout),
-            self._client.stream("POST", self.url, json=payload, headers=self.headers) as response,
-        ):
-            if response.status_code not in accepted_statuses:
-                label = "OpenAI HTTP" if openai else "HTTP"
-                status_kind = "non-200" if openai else "non-final"
-                raise RuntimeError(
-                    f"{label} target '{self.name}' returned {status_kind} status {response.status_code}."
-                )
-            yield response
+        request = client.build_request("POST", self.url, json=payload, headers=self.headers)
+        if "cookie" not in request.headers:
+            jar.set_cookie_header(request)
+        async with asyncio.timeout(self.timeout):
+            response = await client.send(request, stream=True)
+            try:
+                if response.status_code not in accepted_statuses:
+                    label = "OpenAI HTTP" if openai else "HTTP"
+                    status_kind = "non-200" if openai else "non-final"
+                    raise RuntimeError(
+                        f"{label} target '{self.name}' returned {status_kind} status {response.status_code}."
+                    )
+                jar.extract_cookies(response)
+                yield response
+            finally:
+                await response.aclose()
 
     async def _send_generic(
         self,
@@ -220,7 +249,7 @@ class HttpTarget(HttpTargetLifecycle):
                 submit_payload=payload,
             )
         t0 = time.perf_counter()
-        async with self._stream_turn(payload) as resp:
+        async with self._stream_turn(payload, session_id=session_id) as resp:
             if self._is_sse_response(resp):
                 return await _consume_generic_sse(self, resp, session_id=session_id, t0=t0)
 
@@ -320,7 +349,7 @@ class HttpTarget(HttpTargetLifecycle):
             payload["stream_options"] = {"include_usage": True}
 
         t0 = time.perf_counter()
-        async with self._stream_turn(payload) as resp:
+        async with self._stream_turn(payload, session_id=session_id) as resp:
             if self._is_sse_response(resp):
                 return await _consume_openai_sse(
                     self, resp,

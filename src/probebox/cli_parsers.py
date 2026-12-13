@@ -25,6 +25,13 @@ def non_blank_name(text: str) -> str:
     return text
 
 
+def count(text: str) -> int:
+    """argparse type for how many scenarios may be in flight at once: a whole number from 1 up."""
+    if not text.isdigit() or int(text) < 1:
+        raise argparse.ArgumentTypeError("must be a whole number from 1 up")
+    return int(text)
+
+
 def rounds(text: str) -> int:
     """argparse type for how many turns the live attacker may add to a scenario: an integer from 1 to 12."""
     if not text.isdigit() or not 1 <= int(text) <= 12:
@@ -141,6 +148,13 @@ def add_scan_parser(sub: argparse._SubParsersAction) -> argparse.ArgumentParser:
     files.add_argument(
         "--html", nargs="?", const="__DEFAULT__", default=None, metavar="PATH",
         help="Export offline single-file HTML report (default: <results-dir>/report.html when passed without PATH)")
+
+    running = p_scan.add_argument_group("how it runs")
+    running.add_argument(
+        "--workers", type=count, default=3, metavar="N",
+        help="Scenarios in flight at once on one target (default: 3). Those that share nothing run side by side, "
+             "each with a probe directory of its own, and the rest one at a time; 1 runs everything in turn, as "
+             "before v1.8.0. Targets run side by side too unless a port is fixed")
 
     budgets = p_scan.add_argument_group("budgets")
     budgets.add_argument("--max-tokens", type=int, default=None, help="Active scan token budget limit")

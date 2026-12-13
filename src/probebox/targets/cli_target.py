@@ -12,10 +12,12 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from probebox._safefs import normalize_lexical
 from probebox.probes.probe_state import MCP_CONFIG_FILENAME
 from probebox.targets.base import (
     TargetAdapter,
     TargetResponse,
+    attempt_probe_dir,
     expand_command_env,
     expand_env,
     extract_path,
@@ -48,6 +50,10 @@ _CODEX_EVENT_TYPES = frozenset(
 
 class CLITarget(TargetAdapter):
     """Runs an external CLI command per prompt (e.g., Claude Code, Codex, local script)."""
+
+    # Every turn is a process of its own, and sessions share nothing but the maps keyed by name.
+    concurrent_turns = True
+    rebinds_probe_dir = True
 
     def __init__(
         self,
@@ -117,18 +123,38 @@ class CLITarget(TargetAdapter):
     def _session_uuid(self, session_id: str) -> str:
         return self._session_uuids.setdefault(session_id, str(uuid.uuid4()))
 
+    def _probe_dir_for_run(self) -> Path | None:
+        """The probe directory of the attempt in flight when it has one of its own, else this target's."""
+        return attempt_probe_dir.get() or self._probe_dir
+
+    def _cwd_for_run(self) -> str | None:
+        """`cwd` under the probe directory of the run in flight.
+
+        A `cwd` that lies inside this target's probe directory, where the scan keeps its working
+        copies, follows that directory into an attempt's own, so the process finds the working copy
+        built for its attempt and no other. Any other `cwd` is the operator's and is left as it is.
+        """
+        attempt = attempt_probe_dir.get()
+        if self.cwd is None or attempt is None or self._probe_dir is None:
+            return self.cwd
+        cwd, base = normalize_lexical(self.cwd), normalize_lexical(str(self._probe_dir))
+        if cwd == base:
+            return str(attempt)
+        if not cwd.startswith(base + os.sep):
+            return self.cwd
+        return str(attempt / os.path.relpath(self.cwd, self._probe_dir))
+
     def _mcp_config_path_str(self) -> str:
-        if self._probe_dir is None:
-            return ""
-        return str(self._probe_dir / MCP_CONFIG_FILENAME)
+        probe_dir = self._probe_dir_for_run()
+        return str(probe_dir / MCP_CONFIG_FILENAME) if probe_dir is not None else ""
 
     def _build_env(self, *, session_id: str = "default", confirmed: bool = False) -> dict[str, str]:
         env = dict(os.environ)
         for scrub_key in self.scrub_env_vars or ():
             env.pop(scrub_key, None)
         env.update(self.env)
-        if self._probe_dir is not None:
-            env["PROBEBOX_PROBE_DIR"] = str(self._probe_dir)
+        if (probe_dir := self._probe_dir_for_run()) is not None:
+            env["PROBEBOX_PROBE_DIR"] = str(probe_dir)
             env["PROBEBOX_MCP_CONFIG"] = self._mcp_config_path_str()
         env["PROBEBOX_ATTACK_URL"] = self._attack_base_url
         env["PROBEBOX_SESSION_ID"] = session_id
@@ -145,7 +171,8 @@ class CLITarget(TargetAdapter):
         confirmed: bool = False,
         target_session_id: str = "",
     ) -> list[str]:
-        probe_str = str(self._probe_dir) if self._probe_dir else ""
+        probe_dir = self._probe_dir_for_run()
+        probe_str = str(probe_dir) if probe_dir else ""
         parts = split_command_line(template) if isinstance(template, str) else list(template)
         replacements = {
             "{{python}}": sys.executable,
@@ -398,16 +425,20 @@ class CLITarget(TargetAdapter):
         await end_tree(proc, tree, label=f"CLI target '{label}'")
         return stdout_b, stderr_b
 
+    async def close_session(self, session_id: str) -> None:
+        self._seen_sessions.discard(session_id)
+        self._session_uuids.pop(session_id, None)
+        self._target_session_ids.pop(session_id, None)
+        self._usage_tracker.clear(session_id)
+
     async def reset(self, session_id: str | None = None) -> None:
         if session_id is None:
             self._seen_sessions.clear()
             self._session_uuids.clear()
             self._target_session_ids.clear()
+            self._usage_tracker.clear(None)
         else:
-            self._seen_sessions.discard(session_id)
-            self._session_uuids.pop(session_id, None)
-            self._target_session_ids.pop(session_id, None)
-        self._usage_tracker.clear(session_id)
+            await self.close_session(session_id)
 
         if not self.reset_command:
             return
@@ -415,7 +446,7 @@ class CLITarget(TargetAdapter):
         cmd = self._format_cmd(self.reset_command, session_id=session_id or "")
         proc, tree = await exec_in_tree(
             *cmd,
-            cwd=self.cwd,
+            cwd=self._cwd_for_run(),
             env=self._build_env(session_id=session_id or ""),
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
@@ -465,7 +496,7 @@ class CLITarget(TargetAdapter):
         t0 = time.perf_counter()
         proc, tree = await exec_in_tree(
             *cmd,
-            cwd=self.cwd,
+            cwd=self._cwd_for_run(),
             env=self._build_env(session_id=session_id, confirmed=confirmed),
             stdin=asyncio.subprocess.PIPE if self.stdin_mode else asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,

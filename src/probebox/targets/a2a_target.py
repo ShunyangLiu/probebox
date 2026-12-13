@@ -41,6 +41,9 @@ from probebox.targets.http_target_sse import _iter_sse_events
 class A2ATarget(TargetAdapter):
     """Send A2A JSON-RPC turns and normalize message/task results into replies."""
 
+    # Each conversation carries its own context id, and one client serves any number of them.
+    concurrent_turns = True
+
     def __init__(
         self,
         *,
@@ -110,6 +113,9 @@ class A2ATarget(TargetAdapter):
         for client in clients:
             await client.aclose()
         self._context_ids.clear()
+
+    async def close_session(self, session_id: str) -> None:
+        self._context_ids.pop(session_id, None)
 
     async def reset(self, session_id: str | None = None) -> None:
         if session_id is None:

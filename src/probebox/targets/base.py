@@ -8,6 +8,7 @@ import re
 import shlex
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
@@ -15,6 +16,12 @@ from typing import Any
 
 _ENV_PATTERN = re.compile(r"(\$?)\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 logger = logging.getLogger(__name__)
+
+# The probe directory of the attempt a turn belongs to, when the scan gives each attempt one of its
+# own. The runner sets it for the length of that attempt, in the task that drives it, so an adapter
+# that starts a process per turn hands that process the attempt's own MCP config, sandbox and probe
+# state and no other attempt's. An adapter whose process outlives the turn never finds it set.
+attempt_probe_dir: ContextVar[Path | None] = ContextVar("probebox_attempt_probe_dir", default=None)
 
 
 def expand_env(value: Any, *, missing: list[str] | None = None) -> Any:
@@ -171,6 +178,13 @@ class TargetAdapter(ABC):
     mcp_proxy: Any | None = None
     mcp_proxy_policy_digest: str | None = None
     scrub_env_vars: set[str] | None = None
+    # Whether turns of different scenarios may be in flight on this adapter at once. True only for an
+    # adapter that keeps every conversation's state by session, on a transport that takes concurrent
+    # requests; the runner runs a target's scenarios one at a time unless this says otherwise.
+    concurrent_turns: bool = False
+    # Whether this adapter hands the runner's `probe_dir` dynamically to its target process (so it can
+    # safely use a per-target probe subdirectory instead of keeping the scan's root probe directory).
+    rebinds_probe_dir: bool = False
 
     async def setup(self, *, probe_dir: Path, attack_base_url: str) -> None:  # noqa: B027
         """Optional lifecycle hook called once before scanning this target."""
@@ -180,6 +194,9 @@ class TargetAdapter(ABC):
 
     async def reset(self, session_id: str | None = None) -> None:  # noqa: B027
         """Reset conversation/memory state between scenarios if supported."""
+
+    async def close_session(self, session_id: str) -> None:  # noqa: B027
+        """Release local resources held for one finished attempt session (sockets, cookies, state)."""
 
     @abstractmethod
     async def send(

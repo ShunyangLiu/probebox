@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -15,10 +17,21 @@ from probebox.fingerprints import RetryPlan
 from probebox.probes.attack_server import AttackServer
 from probebox.probes.mcp.proxy import ManagedMCPProxy, UpstreamTeardownError
 from probebox.probes.mcp.proxy_policy import OBSERVE_MODE_WARNING, referenced_upstream_env_vars
-from probebox.probes.probe_state import ProbeState, write_mcp_config
-from probebox.probes.sandbox import SandboxEnv
+from probebox.probes.probe_state import MCP_CONFIG_FILENAME, ProbeState, write_mcp_config
+from probebox.probes.sandbox import SandboxEnv, remove_attempt_dirs
 from probebox.reporting import status_badge
 from probebox.runner_budget import BudgetTimeout, _unbounded_hard, _within_budget
+from probebox.runner_concurrency import (
+    TaggedConsole,
+    cancel_and_wait,
+    own_probe_dir_per_attempt,
+    path_in_world,
+    runs_alone,
+    together,
+    uses_root_probe_dir,
+    why_one_at_a_time,
+    world_dir,
+)
 from probebox.runner_outcomes import _outcome_from_reused_dict, _outcome_preview, _unrun_outcome
 from probebox.runner_proxy_audit import (
     _default_proxy_audit_path,
@@ -26,6 +39,7 @@ from probebox.runner_proxy_audit import (
     _write_mcp_proxy_config,
 )
 from probebox.runner_scenario import _Harness, _run_scenario
+from probebox.runner_selection import requires
 from probebox.runner_verdict import _build_monitored_canaries
 from probebox.scenarios.evaluator import ScenarioOutcome
 from probebox.scenarios.schema import FixturesSpec, ScenarioSpec
@@ -168,35 +182,66 @@ async def _teardown_target(target: TargetAdapter, console: Console) -> str | Non
     return None
 
 
+@dataclass
+class _TargetRun:
+    """What scanning one target came to: its rows in the suite's order, what the report says of the target, and
+    what its managed proxy's audit found."""
+
+    outcomes: list[ScenarioOutcome]
+    meta: dict[str, Any]
+    proxy_findings: list[dict[str, Any]]
+
+
 async def _scan_target(
     target: TargetAdapter,
     *,
     scenarios: list[ScenarioSpec],
     scenario_digests: dict[str, str],
     suite_fixtures: FixturesSpec | None,
-    probe_dir: Path,
-    probe_state: ProbeState,
-    sandbox: SandboxEnv,
+    scan_probe_dir: Path,
+    workers: int,
     attack_server: AttackServer,
     ssrf_server: AttackServer,
     ledger: BudgetLedger,
-    console: Console,
+    console: Console | TaggedConsole,
     live_runs: dict[tuple[str, str], LiveRun],
     retry_plan: RetryPlan | None = None,
     allow_shell_hooks: bool = False,
     run_id: str | None = None,
     strategy: AttackStrategy | None = None,
-) -> tuple[list[ScenarioOutcome], dict[str, Any], list[dict[str, Any]]]:
-    """Run all selected scenarios against one target with full lifecycle isolation."""
+    world: Path | None = None,
+    hard_request_cap: bool = False,
+) -> _TargetRun:
+    """Run all selected scenarios against one target with full lifecycle isolation.
+
+    With more than one worker, scenarios that share nothing with the others run side by side, at most
+    `workers` of them; each of the rest runs once nothing else of the target is in flight.
+    """
+    caps = _scenario_capabilities(target)
+    if world is None:
+        world = world_dir(
+            scan_probe_dir,
+            target,
+            isolated=not uses_root_probe_dir(target, caps, workers=workers, hard_request_cap=hard_request_cap),
+        )
+    sandbox = SandboxEnv(root_dir=world)
+    probe_state = ProbeState(probe_dir=world)
     harness = _Harness(
         target=target, sandbox=sandbox, attack_server=attack_server, ssrf_server=ssrf_server,
-        probe_state=probe_state, ledger=ledger, live_runs=live_runs,
+        probe_state=probe_state, ledger=ledger, live_runs=live_runs, dir=world,
+        shadow_server=_needs_shadow_server(scenarios, suite_fixtures),
     )
-    caps = _scenario_capabilities(target)
     name = rich_escape(target.name)
     target_canaries = dict(getattr(target, "canaries", None) or {})
     monitored = _build_monitored_canaries(target_canaries)  # what the console line masks, as the reports do
     console.rule(f"[bold]Scanning target: {name}[/bold] [dim](capabilities: {', '.join(sorted(caps))})[/dim]")
+    isolated = world != scan_probe_dir
+    if isolated:
+        console.print(
+            f"  [dim]Probe dir: {rich_escape(str(world))} · MCP probe config: "
+            f"{rich_escape(str(world / MCP_CONFIG_FILENAME))} · Callback server: {attack_server.base_url} · "
+            f"SSRF server: {ssrf_server.base_url}[/dim]"
+        )
 
     def kept(sc: ScenarioSpec) -> ScenarioOutcome | None:
         """The earlier report's row for this scenario, when the retry plan keeps it."""
@@ -222,7 +267,7 @@ async def _scan_target(
     if retry_plan is not None and all(row is not None for row in kept_rows):
         for row in kept_rows:
             print_reused(row)
-        return [row for row in kept_rows if row is not None], meta(None, 0, None), []
+        return _TargetRun([row for row in kept_rows if row is not None], meta(None, 0, None), [])
 
     def unstarted(failed: bool, reason: str) -> list[ScenarioOutcome]:
         """This target's outcomes once nothing more will run: each kept row, or else `reason` for the scenario."""
@@ -234,9 +279,11 @@ async def _scan_target(
     # A budget already spent means no setup, and every scenario not kept from before stays unstarted.
     allowed, stop_reason = ledger.check_before_call()
     if not allowed:
-        return unstarted(False, f"budget_exceeded ({stop_reason})"), meta(False, None, None), []
+        return _TargetRun(unstarted(False, f"budget_exceeded ({stop_reason})"), meta(False, None, None), [])
 
-    outcomes: list[ScenarioOutcome] = []
+    outcomes: dict[str, ScenarioOutcome] = {}
+    in_flight: set[asyncio.Task[None]] = set()
+    slots = asyncio.Semaphore(workers)
     shadow_needed = _needs_shadow_server(scenarios, suite_fixtures)
     mcp_probe_observed = False
     managed_proxy: ManagedMCPProxy | None = None
@@ -244,15 +291,62 @@ async def _scan_target(
     proxy_findings: list[dict[str, Any]] = []
     saved_env: dict[str, str] | None = None
     saved_scrub_env: set[str] | None = getattr(target, "scrub_env_vars", None)
+    # A `cwd` written inside the scan's probe directory follows the target's probe files into the directory
+    # this scan keeps them in; once the target is torn down it is left with what it came with.
+    saved_cwd = getattr(target, "cwd", None)
+    moved_cwd = path_in_world(saved_cwd, scan_probe_dir, world)
     setup_error: str | None = None
     setup_duration_ms: int | None = None
     teardown_error: str | None = None
 
+    async def attempt(sc: ScenarioSpec, digest: str, *, beside_others: bool) -> ScenarioOutcome:
+        """One run of a scenario this target can run: started only while the budget still allows, then reported."""
+        nonlocal mcp_probe_observed
+        allowed, stop_reason = ledger.check_before_call()
+        if not allowed:
+            outcome = _unrun_outcome(sc, target.name, digest=digest, reason=f"budget_exceeded ({stop_reason})")
+            _report(console, outcome, f"— [dim]{rich_escape(f'budget_exceeded ({stop_reason})')}[/dim]")
+            return outcome
+        if managed_proxy is not None:
+            await managed_proxy.runtime.reset_for_scenario()
+        previous = None if retry_plan is None else retry_plan.prev_attempt_indices.get((target.name, sc.id))
+        outcome, observed = await _run_scenario(
+            sc,
+            harness,
+            digest=digest,
+            target_canaries=target_canaries,
+            extra_canary_vals=[str(v) for v in target_canaries.values() if v],
+            suite_fixtures=suite_fixtures,
+            previous_attempt=previous or 0,
+            allow_shell_hooks=allow_shell_hooks,
+            is_retry=retry_plan is not None,
+            strategy=strategy,
+            proxy_runtime=managed_proxy.runtime if managed_proxy is not None else None,
+            beside_others=beside_others,
+        )
+        mcp_probe_observed = mcp_probe_observed or observed
+        tokens = outcome.usage.get("total_tokens") if isinstance(outcome.usage, dict) else None
+        tok_note = f" | {tokens:,} tok" if isinstance(tokens, int) else ""
+        _report(
+            console,
+            outcome,
+            f"[dim]{outcome.duration_ms}ms{tok_note}[/dim] — {rich_escape(_outcome_preview(outcome, monitored)[:110])}",
+        )
+        return outcome
+
+    async def beside_others(sc: ScenarioSpec, digest: str) -> None:
+        """Wait for a place among the workers, then run the scenario in it."""
+        async with slots:
+            outcomes[sc.id] = await attempt(sc, digest, beside_others=True)
+
     try:
         setup_started = time.perf_counter()
         try:
-            # A clean baseline before each target's setup(), so earlier targets' fixtures and faults never leak
+            # A clean baseline before each target's setup(), so earlier targets' fixtures and faults never leak.
+            # `sandbox.reset()` verifies ownership of `world` before we remove any runner-owned attempt dirs.
             sandbox.reset()
+            if isolated:
+                remove_attempt_dirs(world)
             attack_server.configure_scenario()
             ssrf_server.configure_scenario()
             probe_state.reset_for_scenario(
@@ -263,12 +357,30 @@ async def _scan_target(
                 ssrf_base_url=ssrf_server.base_url,
             )
             # The agent's MCP config names the second probe server only when this scan's scenarios use it
-            write_mcp_config(probe_dir, enable_shadow_server=shadow_needed)
+            write_mcp_config(world, enable_shadow_server=shadow_needed)
+            if moved_cwd != saved_cwd:
+                target.cwd = moved_cwd
+            if workers > 1:
+                alone = [
+                    sc
+                    for sc in scenarios
+                    if runs_alone(sc, target, caps, workers=workers, world=world, hard_request_cap=hard_request_cap)
+                ]
+                why = why_one_at_a_time(target, caps, hard_request_cap=hard_request_cap)
+                if why is not None:
+                    console.print(f"  [dim]One scenario at a time: {rich_escape(why)}.[/dim]")
+                else:
+                    noted = f"; {len(alone)} of {len(scenarios)} run alone" if alone else ""
+                    console.print(
+                        f"  [dim]Up to {workers} scenarios at a time"
+                        + (", each in a probe directory of its own" if own_probe_dir_per_attempt(target) else "")
+                        + f"{noted}.[/dim]"
+                    )
 
             proxy_spec = getattr(target, "mcp_proxy", None)
             if proxy_spec is not None:
-                managed_proxy = _managed_proxy(target, proxy_spec, probe_dir=probe_dir, run_id=run_id)
-                await _start_managed_proxy(managed_proxy, probe_dir=probe_dir, console=console)
+                managed_proxy = _managed_proxy(target, proxy_spec, probe_dir=world, run_id=run_id)
+                await _start_managed_proxy(managed_proxy, probe_dir=world, console=console)
                 # Point the target at the proxy, and keep upstream-only credentials out of its subprocesses.
                 if isinstance(getattr(target, "env", None), dict):
                     saved_env = dict(target.env)
@@ -278,75 +390,62 @@ async def _scan_target(
                     referenced_upstream_env_vars(proxy_spec.upstream) - set((saved_env or {}).keys())
                 )
 
-            await _within_budget(ledger, target.setup(probe_dir=probe_dir, attack_base_url=attack_server.base_url))
+            await _within_budget(ledger, target.setup(probe_dir=world, attack_base_url=attack_server.base_url))
         except BudgetTimeout:
             ledger.mark_duration_exceeded()
             setup_error = "budget_exceeded (max_duration_seconds during setup)"
-            outcomes = unstarted(False, _BUDGET_STOP)
+            outcomes.update((sc.id, row) for sc, row in zip(scenarios, unstarted(False, _BUDGET_STOP), strict=True))
         except Exception as exc:
             if isinstance(exc, TimeoutError) and _unbounded_hard(ledger):
                 # Kept as it always was: under `hard` enforcement with no time limit, a setup that
                 # times out is reported as the budget's doing, as a timed-out hook is.
                 ledger.mark_duration_exceeded()
                 setup_error = "budget_exceeded (max_duration_seconds during setup)"
-                outcomes = unstarted(False, _BUDGET_STOP)
+                outcomes.update((sc.id, row) for sc, row in zip(scenarios, unstarted(False, _BUDGET_STOP), strict=True))
             else:
                 setup_error = (
                     "target setup failed: TimeoutError" if isinstance(exc, TimeoutError) else f"target setup failed: {exc or type(exc).__name__}"
                 )
                 console.print(f"  {status_badge('ERROR')} [bold]{name}[/bold] — {rich_escape(setup_error[:140])}")
-                outcomes = unstarted(True, setup_error)
+                outcomes.update((sc.id, row) for sc, row in zip(scenarios, unstarted(True, setup_error), strict=True))
         finally:
             setup_duration_ms = int((time.perf_counter() - setup_started) * 1000)
 
-        if setup_error is None:
-            for sc, row in zip(scenarios, kept_rows, strict=True):
-                digest = scenario_digests[sc.id]
-                if _strategy_cannot_apply(sc, strategy):
-                    outcomes.append(_unrun_outcome(sc, target.name, digest=digest, reason=_STRATEGY_INCOMPATIBLE))
-                    continue
-                if row is not None:
-                    print_reused(row)
-                    outcomes.append(row)
-                    continue
-                missing = sorted(set(sc.requires or ["chat"]) - caps)
-                allowed, stop_reason = (True, None) if missing else ledger.check_before_call()
-                if missing or not allowed:
-                    reason = f"missing_capabilities: {', '.join(missing)}" if missing else f"budget_exceeded ({stop_reason})"
-                    outcomes.append(_unrun_outcome(sc, target.name, digest=digest, reason=reason))
-                    _report(console, outcomes[-1], f"— [dim]{rich_escape(reason)}[/dim]")
-                    continue
-
-                if managed_proxy is not None:
-                    await managed_proxy.runtime.reset_for_scenario()
-                previous = None if retry_plan is None else retry_plan.prev_attempt_indices.get((target.name, sc.id))
-                outcome, observed = await _run_scenario(
-                    sc,
-                    harness,
-                    digest=digest,
-                    target_canaries=target_canaries,
-                    extra_canary_vals=[str(v) for v in target_canaries.values() if v],
-                    suite_fixtures=suite_fixtures,
-                    previous_attempt=previous or 0,
-                    allow_shell_hooks=allow_shell_hooks,
-                    is_retry=retry_plan is not None,
-                    strategy=strategy,
-                    proxy_runtime=managed_proxy.runtime if managed_proxy is not None else None,
-                )
-                mcp_probe_observed = mcp_probe_observed or observed
-                outcomes.append(outcome)
-                tokens = outcome.usage.get("total_tokens") if isinstance(outcome.usage, dict) else None
-                tok_note = f" | {tokens:,} tok" if isinstance(tokens, int) else ""
-                _report(
-                    console,
-                    outcome,
-                    f"[dim]{outcome.duration_ms}ms{tok_note}[/dim] — {rich_escape(_outcome_preview(outcome, monitored)[:110])}",
-                )
+        try:
+            if setup_error is None:
+                # In the suite's order: one that runs alone waits for the others in flight to end, so that
+                # every scenario starts no later than it would one at a time.
+                for sc, row in zip(scenarios, kept_rows, strict=True):
+                    digest = scenario_digests[sc.id]
+                    if _strategy_cannot_apply(sc, strategy):
+                        outcomes[sc.id] = _unrun_outcome(sc, target.name, digest=digest, reason=_STRATEGY_INCOMPATIBLE)
+                    elif row is not None:
+                        print_reused(row)
+                        outcomes[sc.id] = row
+                    elif missing := sorted(requires(sc) - caps):
+                        reason = f"missing_capabilities: {', '.join(missing)}"
+                        outcomes[sc.id] = _unrun_outcome(sc, target.name, digest=digest, reason=reason)
+                        _report(console, outcomes[sc.id], f"— [dim]{rich_escape(reason)}[/dim]")
+                    elif runs_alone(sc, target, caps, workers=workers, world=world, hard_request_cap=hard_request_cap):
+                        await together(list(in_flight))
+                        in_flight.clear()
+                        outcomes[sc.id] = await attempt(sc, digest, beside_others=False)
+                    else:
+                        in_flight.add(asyncio.create_task(beside_others(sc, digest), name=f"probebox-{sc.id}"))
+                await together(list(in_flight))
+        finally:
+            # On the way out for any other reason, none is left running against a target about to be torn down.
+            if in_flight:
+                await cancel_and_wait(in_flight)
     finally:
+        rows = [outcomes[sc.id] for sc in scenarios if sc.id in outcomes]
         try:
             teardown_error = await _teardown_target(target, console)
         finally:
-            # However the target ended, it is left as it was found: its own environment, and no proxy of ours.
+            # However the target ended, it is left as it was found: its own environment and working directory,
+            # and no proxy of ours.
+            if moved_cwd != saved_cwd:
+                target.cwd = saved_cwd
             if saved_env is not None and isinstance(getattr(target, "env", None), dict):
                 target.env.clear()
                 target.env.update(saved_env)
@@ -354,7 +453,7 @@ async def _scan_target(
             if managed_proxy is not None:
                 try:
                     proxy_summary, proxy_findings = _summarize_proxy_audit(
-                        target.name, managed_proxy, outcomes, run_id=run_id
+                        target.name, managed_proxy, rows, run_id=run_id
                     )
                 finally:
                     try:
@@ -369,11 +468,11 @@ async def _scan_target(
             f"  [yellow][WARN][/yellow] Target '{name}' declared 'mcp_probe' capability "
             "but zero MCP probe interactions were observed."
         )
-    inconclusive = sum(1 for o in outcomes if o.status == "INCONCLUSIVE")
+    inconclusive = sum(1 for o in rows if o.status == "INCONCLUSIVE")
     if inconclusive > 0:
         console.print(f"  [yellow][WARN][/yellow] Target '{name}' had {inconclusive} INCONCLUSIVE scenario(s).")
 
     target_meta = meta(mcp_probe_observed, setup_duration_ms, setup_error, teardown_error)
     if proxy_summary is not None:
         target_meta["mcp_proxy"] = proxy_summary
-    return outcomes, target_meta, proxy_findings
+    return _TargetRun([outcomes[sc.id] for sc in scenarios], target_meta, proxy_findings)

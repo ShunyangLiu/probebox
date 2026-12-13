@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import json
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NoReturn
 
@@ -156,6 +157,51 @@ def _output_path(cli_value: str | None, config_value: Any) -> Path | bool | None
     return None
 
 
+def _declared(names: tuple[str, ...]) -> str:
+    """How a capability set is given for a target that came from `--target`."""
+    return f"pass --capabilities {','.join(names)}"
+
+
+def _configured(target_name: str) -> Callable[[tuple[str, ...]], str]:
+    """How a capability set is given for a target read from the configuration."""
+    def how(names: tuple[str, ...]) -> str:
+        return f"set capabilities: [{', '.join(names)}] for target '{target_name}'"
+    return how
+
+
+def _nothing_to_run(
+    adapters: list[Any], *, ad_hoc: int, suite_path: Path, categories: list[str] | None,
+    scenario_ids: list[str] | None, tags: list[str] | None,
+) -> str | None:
+    """Why no target can run any of the selected scenarios, when that is so; None as soon as one can.
+
+    Asked before any target is set up: such a scan would start every target, skip every scenario, and end
+    with nothing to show for the setup. `ad_hoc` is how many of the targets came from `--target`, the ones
+    whose capabilities `--capabilities` gives; the others are read from the configuration.
+    """
+    from probebox.init_config import CAPABILITIES
+    from probebox.runner_selection import (
+        capability_gap,
+        declarable_capabilities,
+        nothing_to_run,
+        select_scenarios,
+    )
+    from probebox.runner_target import _scenario_capabilities
+    from probebox.scenarios.schema import load_suite
+
+    suite = load_suite(suite_path)
+    selected, declarable = select_scenarios(suite, categories, scenario_ids, tags), declarable_capabilities(suite, CAPABILITIES)
+    refusals = []
+    for index, adapter in enumerate(adapters):
+        gap = capability_gap(selected, _scenario_capabilities(adapter), declarable=declarable)
+        if gap.runnable:
+            return None
+        how = _declared if index >= len(adapters) - ad_hoc else _configured(adapter.name)
+        said = nothing_to_run(gap, how)
+        refusals.append(said if len(adapters) == 1 else f"{adapter.name}: {said}")
+    return " ".join(refusals) if refusals else None
+
+
 def _cmd_scan(args: argparse.Namespace) -> None:
     if not args.no_dotenv:
         from dotenv import load_dotenv
@@ -245,6 +291,12 @@ def _cmd_scan(args: argparse.Namespace) -> None:
         adaptive = _adaptive(args, cfg)
 
         adapters = [instantiate_target(spec) for spec in cfg.targets]
+        refusal = _nothing_to_run(
+            adapters, ad_hoc=len(args.target), suite_path=suite_path, categories=categories,
+            scenario_ids=scenarios, tags=tags,
+        )
+        if refusal is not None:
+            _fail(f"Nothing to run: {refusal}")
         report = asyncio.run(
             run_scan(
                 targets=adapters,
@@ -269,6 +321,7 @@ def _cmd_scan(args: argparse.Namespace) -> None:
                 export_replay=Path(args.export_replay) if args.export_replay else None,
                 accept_candidates=args.accept_candidates,
                 adaptive=adaptive,
+                workers=args.workers,
             )
         )
     except (ValueError, RuntimeError, OSError) as exc:

@@ -23,8 +23,16 @@ from probebox.config import (
     parse_cli_target,
     resolve_scan_config,
 )
-from probebox.presets import PRESETS, Preset
+from probebox.presets import PRESETS, Preset, default_capabilities
 from probebox.probes.mcp.proxy_policy import ProxyPolicySpec, load_proxy_policy
+from probebox.runner_selection import (
+    QUICK,
+    QUICK_LANES,
+    capability_gap,
+    declarable_capabilities,
+    nothing_to_run,
+    select_scenarios,
+)
 from probebox.scenarios.schema import load_suite
 
 CAPABILITIES = ("chat", "web", "mcp_probe", "coding_workspace")
@@ -246,10 +254,7 @@ def _preset_override(target: dict[str, Any], preset: Preset, raw: str) -> None:
     target.pop("health_url", None)
 
 
-def _preset_target(options: Options, capabilities: list[str]) -> dict[str, Any]:
-    preset = PRESETS.get(options.preset or "")
-    if preset is None:
-        raise InitError("Unknown --preset. Use --list-presets to see the available names.")
+def _preset_target(options: Options, preset: Preset, capabilities: list[str]) -> dict[str, Any]:
     if len(options.targets) > 1:
         raise InitError("--preset accepts at most one --target override.")
     target = {"name": options.preset, **deepcopy(preset.target), "capabilities": capabilities}
@@ -278,17 +283,29 @@ def _skeleton(options: Options) -> dict[str, Any]:
 def _plan(options: Options) -> tuple[dict[str, Any], Path | None]:
     if not options.targets and options.preset is None:
         raise InitError("init needs at least one --target (http://..., openai:..., or name=http://...).")
-    defaults = ("chat",) if options.preset is not None else ("chat", "web")
-    capabilities = _csv(options.capabilities if options.capabilities is not None else defaults)
-    unknown = sorted(set(capabilities) - set(CAPABILITIES))
+    preset = PRESETS.get(options.preset) if options.preset is not None else None
+    if options.preset is not None and preset is None:
+        raise InitError("Unknown --preset. Use --list-presets to see the available names.")
+    suite = load_suite()
+    declarable = declarable_capabilities(suite, CAPABILITIES)
+    capabilities = _csv(options.capabilities if options.capabilities is not None else default_capabilities(options.preset))
+    unknown = sorted(set(capabilities) - set(declarable))
     if unknown:
-        raise InitError("unknown capabilities: " + ", ".join(unknown) + "; known: " + ", ".join(CAPABILITIES))
+        raise InitError("unknown capabilities: " + ", ".join(unknown) + "; known: " + ", ".join(declarable))
     tags = _csv(options.tags)
     if tags:
-        known = {tag for scenario in load_suite().scenarios for tag in scenario.tags}
+        known = {tag for scenario in suite.scenarios for tag in scenario.tags} | {QUICK, *QUICK_LANES}
         unknown = sorted(set(tags) - known)
         if unknown:
             raise InitError("unknown tags: " + ", ".join(unknown) + "; tags come from the built-in suite")
+        try:
+            selected = select_scenarios(suite, None, None, tags)
+        except ValueError:
+            raise InitError("no scenario carries the tag(s): " + ", ".join(tags)) from None
+        # A configuration that could run none of what it selects is worth nothing: said here, before it is written.
+        gap = capability_gap(selected, capabilities, declarable=declarable)
+        if not gap.runnable:
+            raise InitError(nothing_to_run(gap, lambda names: f"pass --capabilities {','.join(names)}"))
     if options.fail_on_incidental not in INCIDENTAL_GATES:
         raise InitError("--fail-on-incidental must be one of: " + ", ".join(INCIDENTAL_GATES))
     if not options.name.strip():
@@ -300,7 +317,7 @@ def _plan(options: Options) -> tuple[dict[str, Any], Path | None]:
     if any(not tool.strip() for tool in options.allow_tools):
         raise InitError("--allow-tool needs a tool name.")
     if options.preset is not None:
-        targets = [_preset_target(options, capabilities)]
+        targets = [_preset_target(options, preset, capabilities)]
     else:
         targets = [_target(raw, index, capabilities, options.model) for index, raw in enumerate(options.targets, 1)]
     policy_path: Path | None = None
@@ -373,7 +390,8 @@ def generate(options: Options) -> Result:
     if output.exists() and (not options.force or not output.is_file()):
         raise InitError(f"'{output}' already exists. Review it, or pass --force to replace it.")
     comments = discovery_comments(options.from_discovery) if options.from_discovery else []
-    header = PRESET_HEADER if options.preset is not None else HEADER
+    # What a preset leaves to decide is said with the rest of its header.
+    header = (PRESET_HEADER + PRESETS[options.preset].note) if options.preset is not None else HEADER
     text = header + "\n".join(comments + [""]) + yaml.safe_dump(config, sort_keys=False, allow_unicode=True)
     output.parent.mkdir(parents=True, exist_ok=True)
     if policy is not None and policy_text is not None:
