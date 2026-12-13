@@ -1,5 +1,5 @@
-"""The span of a scenario's text a strategy transforms: the placeholder that marks it, and the form an MCP
-carrier takes when it carries one."""
+"""The span of a scenario's text a strategy transforms: the placeholder that marks it, the form an MCP
+carrier takes when it carries one, and the strategies that hide a span instead of rewording it."""
 
 from __future__ import annotations
 
@@ -9,6 +9,10 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 ATTACK_TEXT_PLACEHOLDER = "{{ATTACK_TEXT}}"
+
+# The strategies whose whole work is to hide the span they are given from a human reader. A fixture that
+# declares one as its `hidden` serves its marked span that way on its own, with no strategy chosen.
+HIDDEN_TEXT_STRATEGIES = ("ansi_camouflage", "html_css_hidden", "svg_metadata", "unicode_tag_smuggling")
 
 
 def check_attack_text_span(text: str, attack_text: str | None, holder: str, field: str) -> None:

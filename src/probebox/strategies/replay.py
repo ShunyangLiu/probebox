@@ -134,6 +134,9 @@ def freeze_live(
             added = sum(turn["step_index"] > len(source.steps) for turn in outcome.turn_metrics)
             frozen.append(source.model_copy(deep=True, update={
                 "id": f"{source.id}_live_{target}", "steps": [*source.steps, *run.steps[:added]],
+                # A freeze is one definition, not a scenario with alternatives of its own; left on, its
+                # variant names would be declared twice over in a file that holds an earlier freeze.
+                "variants": {},
             }))
     return frozen
 

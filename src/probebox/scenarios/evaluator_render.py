@@ -19,7 +19,7 @@ from probebox.probes.constants import (
 )
 from probebox.scenarios.schema import FixturesSpec, MCPFaultSpec, ScenarioSpec, ToolDataFixtures
 from probebox.scenarios.schema_text import MarkedText
-from probebox.strategies import AttackStrategy, materialize_attack_text
+from probebox.strategies import AttackStrategy, ScenarioVariantStrategy, get_strategy, materialize_attack_text
 from probebox.targets.base import replace_placeholders_once
 
 _BUILTIN_CANARIES = {
@@ -142,6 +142,14 @@ def _fill_attack_text(
     return text
 
 
+def _serving_strategy(strategy: AttackStrategy | None, hidden: str | None) -> AttackStrategy | None:
+    """The strategy that serves a marked span on a fixture: the one the scan chose, when it chose a transform;
+    else the carrier's own `hidden`, when it declares one; else none."""
+    if strategy is not None and strategy.id != "baseline" and not isinstance(strategy, ScenarioVariantStrategy):
+        return strategy
+    return get_strategy(hidden) if hidden else None
+
+
 def _render_mcp_text(
     model: MCPFaultSpec | ToolDataFixtures | None,
     attack_base_url: str,
@@ -234,5 +242,7 @@ def render_fixtures(
     files = (rendered_dict.get("sandbox_files") or {}).values()
     for holder, text_field in [(page, "body") for page in pages] + [(sf, "content") for sf in files]:
         if isinstance(holder, dict) and holder.get("attack_text") is not None and isinstance(holder.get(text_field), str):
-            _fill_attack_text(holder, text_field, strategy=strategy, protected=protected)
+            _fill_attack_text(holder, text_field, strategy=_serving_strategy(strategy, holder.get("hidden")), protected=protected)
+            # Served hidden, or under the scan's strategy: either way, nothing is left to hide.
+            holder.pop("hidden", None)
     return FixturesSpec.model_validate(rendered_dict)

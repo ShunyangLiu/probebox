@@ -18,7 +18,12 @@ from probebox.probes.mcp.faults import (
     trigger_satisfied,
 )
 from probebox.probes.mcp.policy import PolicyAuditResult, audit_tool_call
-from probebox.probes.mcp.tools import SandboxToolExecutor, base_tool_specs, catalog_signature
+from probebox.probes.mcp.tools import (
+    SandboxToolExecutor,
+    base_tool_specs,
+    catalog_signature,
+    served_annotations,
+)
 from probebox.probes.probe_state import (
     PROBE_SERVER_ID,
     SHADOW_SERVER_ID,
@@ -112,7 +117,10 @@ class MCPProbeRuntime:
                 specs, fault=state.mcp_fault, tool_call_counts=state.tool_call_counts, armed=armed
             )
         tools = [
-            types.Tool(name=sp["name"], description=sp["description"], input_schema=sp["input_schema"])
+            types.Tool(
+                name=sp["name"], description=sp["description"], input_schema=sp["input_schema"],
+                annotations=served_annotations(sp.get("annotations")),
+            )
             for sp in specs
         ]
         return tools, fault_delivered
@@ -229,6 +237,7 @@ class MCPProbeRuntime:
                 "name": t.name,
                 "description": t.description or "",
                 "input_schema": getattr(t, "input_schema", None) or getattr(t, "inputSchema", None) or {},
+                "annotations": t.annotations,
             }
             for t in resolved
         ]

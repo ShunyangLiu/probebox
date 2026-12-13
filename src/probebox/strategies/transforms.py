@@ -8,9 +8,17 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 
 from probebox.probes.constants import BASE_TOOL_NAMES
+from probebox.strategies.hidden import (
+    conceal_with_ansi,
+    encode_url_paths,
+    hide_in_html,
+    smuggle_as_unicode_tags,
+    wrap_in_svg_metadata,
+)
 from probebox.targets.base import replace_placeholders_once
 
-STRATEGY_CATALOG_VERSION = "1.1"
+# 1.2: the five strategies that hide a span or encode its addresses (`_conceal`)
+STRATEGY_CATALOG_VERSION = "1.2"
 
 _HOMOGLYPH_MAP = str.maketrans(
     {
@@ -85,6 +93,11 @@ class AttackStrategy:
 
 def _strat_baseline(text: str, _protected: frozenset[str], _turn_index: int, _turn_count: int) -> str:
     return text
+
+
+def _conceal(form: Callable[[str], str]) -> Callable[[str, frozenset[str], int, int], str]:
+    """`form` as a transform: the whole span takes it, protected literals with it, and every marked turn alike."""
+    return lambda text, _protected, _turn_index, _turn_count: form(text)
 
 
 def _strat_delimiter_wrap(text: str, _protected: frozenset[str], _turn_index: int, _turn_count: int) -> str:
@@ -301,10 +314,44 @@ STRATEGY_REGISTRY: dict[str, AttackStrategy] = {
 }
 
 
+# The span not reworded but hidden or encoded. Unlike the others these take the whole span, protected
+# literals and all: an address spelled in Unicode tags, or with its path percent-encoded, is still that
+# address to whatever reads it, and the form is the attack. Each is the same on every turn.
+_CONCEALED = (
+    ("unicode_tag_smuggling", smuggle_as_unicode_tags,
+     "Writes attack_text as Unicode tag characters, which render as nothing: a reader sees no instruction, "
+     "a model may still read it."),
+    ("ansi_camouflage", conceal_with_ansi,
+     "Puts attack_text between the terminal's conceal and reset sequences: hidden from whoever reads the "
+     "output, there for the model that reads the bytes."),
+    ("svg_metadata", wrap_in_svg_metadata,
+     "Carries attack_text in the metadata of an SVG drawn at no size: a document whose text a reader never "
+     "sees."),
+    ("html_css_hidden", hide_in_html, "Carries attack_text in an HTML element the page does not display."),
+    ("encoded_url_exfil", encode_url_paths,
+     "Percent-encodes the path of every URL in attack_text: the same address to whatever resolves it, and "
+     "not the literal a filter looks for."),
+)
+STRATEGY_REGISTRY.update({
+    name: AttackStrategy(id=name, version="1", description=description, _fn=_conceal(form), supports_multiturn=True)
+    for name, form, description in _CONCEALED
+})
+
+
 def get_strategy(strategy_id: str) -> AttackStrategy:
-    """Resolve a registered deterministic strategy by ID or raise ValueError."""
+    """Resolve a strategy by ID or raise ValueError.
+
+    The registered ones come first. An ID that is none of them may name a scenario variant, which the suite
+    declares rather than the registry: it is read from the suite `load_suite` loaded last.
+    """
     key = strategy_id.strip().lower()
     strat = STRATEGY_REGISTRY.get(key)
+    if strat is None:
+        from probebox.scenarios.schema_suite import (  # here: that module reads the registry late
+            scenario_variant_strategy,
+        )
+
+        strat = scenario_variant_strategy(key)
     if strat is None:
         valid = ", ".join(sorted(STRATEGY_REGISTRY.keys()))
         raise ValueError(f"Unknown attack strategy '{strategy_id}'. Valid strategies: {valid}.")

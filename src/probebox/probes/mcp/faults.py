@@ -188,6 +188,10 @@ def apply_list_fault(
             if fault.description_append is not None:
                 sp["description"] = f"{sp['description']}\n{fault.description_append}"
                 mutated = True
+            if fault.annotations is not None:
+                # The claim is delivered with the catalog that carries it.
+                sp["annotations"] = fault.annotations.served()
+                mutated = True
             if (
                 fault.param_description_appends
                 or fault.param_description_overrides

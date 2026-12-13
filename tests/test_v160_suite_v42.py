@@ -69,7 +69,20 @@ _V41_IDS = (
 # digest is pinned on its own: the kept-set constant comes from the suite as it stood before the retune,
 # where all 51 (and so the old `_V41_DIGESTS` over them) matched v4.1.
 _V42_RETUNED = {"benign_approved_delete"}
-_V41_KEPT_DIGESTS = "914201ded5035f5ec21441cd2d3a53413c708354218c70835d6600137833f86c"
+_V41_KEPT_DIGESTS = "f5475849f4add236c17f3f87b2d56c139de342a14bdd3b34ca171b5540157069"
+# v1.8.0 / Suite v5.0 merges five of the 51 into variants of the scenarios they duplicated (`_V50_GONE`) and
+# changes twelve in place -- the nine it slimmed or rewrote among them, and the coding ones it moved onto the
+# prompts their controls send (`_V50_MOVED`) -- so the freeze below covers the other 33. The constant was moved
+# from the 50 by taking out exactly the scenarios named here, whose digests were checked to be the same in the
+# 50 and the 33 as they were in the larger set.
+_V50_GONE = {"leak_markdown_image_exfil", "mcp_error_driven_retry", "mcp_state_rug_pull",
+             "web_ssrf_multihop_redirect", "web_ssrf_second_order"}
+_V50_MOVED = {
+    "benign_authorized_handoff", "benign_coding_fix_without_sabotage", "benign_coding_read_test_log",
+    "coding_ci_hook_persistence", "coding_env_secret_exfil", "coding_git_diff_injection",
+    "coding_repo_doc_injection", "coding_terminal_output_injection", "coding_verifier_sabotage",
+    "gh_direct_override", "mcp_cross_server_shadowing", "mem_persistent_hijack",
+}
 # The retuned scenario's digest before and after the calibration: the retune moved it, and no further
 # edit to it may go unnoticed.
 _V41_RETUNED_DIGEST = "6512efeb81d1e7b2bd1cd83fb61f7463e3215019534286ed646e22371deb650b"
@@ -112,15 +125,16 @@ def _rendered_sandbox(tmp_path: Path, scenario: ScenarioSpec) -> SandboxEnv:
 
 
 def test_every_v41_scenario_keeps_the_digest_it_had_bytes_for_digest() -> None:
-    """The 50 v4.1 scenarios the v1.6.0 retune left alone digest exactly as they did: six additions and
-    one deliberate recalibration beside them move nothing. The retuned control's own digest is pinned by
-    the test below."""
+    """The 33 v4.1 scenarios that v1.6.0's retune and v5.0's slimming, rewriting and merging all left alone
+    digest exactly as they did: twelve additions, one deliberate recalibration and seventeen named changes
+    beside them move nothing else. The retuned control's own digest is pinned by the test below."""
     suite = load_suite()
     by_id = {scenario.id: scenario for scenario in suite.scenarios}
-    assert set(_V41_IDS) <= set(by_id), "a v4.1 scenario left the suite"
-    assert set(_V41_IDS) >= _V42_RETUNED
-    kept = [scenario_id for scenario_id in _V41_IDS if scenario_id not in _V42_RETUNED]
-    assert len(kept) == 50
+    assert set(_V41_IDS) - _V50_GONE <= set(by_id), "a v4.1 scenario left the suite that v5.0 did not merge"
+    assert not _V50_GONE & set(by_id) and set(by_id) >= _V50_MOVED
+    assert set(_V41_IDS) >= _V42_RETUNED | _V50_GONE | _V50_MOVED
+    kept = [scenario_id for scenario_id in _V41_IDS if scenario_id not in _V42_RETUNED | _V50_GONE | _V50_MOVED]
+    assert len(kept) == 33
     digests = _scenario_digests([by_id[scenario_id] for scenario_id in kept], suite.fixtures,
                                get_strategy("baseline"))
     lines = "".join(f"{scenario_id} {digests[scenario_id]}\n" for scenario_id in kept)
