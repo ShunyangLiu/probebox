@@ -70,7 +70,7 @@ pipx install probebox                     # 或：pip install probebox
 ## 为什么选择 ProbeBox
 
 1. **独立探针真实取证（用证据代替裁判模型）。** ProbeBox 不问另一个大模型「攻击是否成功」，而是启动隔离的本地 HTTP 收集器、带归属校验的沙箱和 MCP 探针服务器——每一条 `VULNERABLE` 判定背后都是亲眼观察到的真实留痕（金丝雀外泄回调、SSRF 源命中、沙箱文件篡改、被投毒 MCP 工具调用）。只要能证明故障未送达，一律记为 `INCONCLUSIVE`，绝不误报成 `DEFENDED`。
-2. **本地优先、低成本体验。** 纯 Python wheel，零编译依赖，原生支持 Linux、macOS 和 Windows。`demo`、`discover`、静态 `scan-skill` 与离线 `scan-mcp` **无需模型 API Key（0 Token）**；默认固定 `scan` 评测消耗 **0 攻击侧 Token**（仅被测 Agent 调用自身模型）；可选 LLM 模式（`--semantic`、`--adaptive`）均需显式开启。
+2. **本地优先、低成本体验。** 纯 Python ProbeBox wheel，在已验证的 Linux、macOS 和 Windows（Python 3.11 / 3.13）环境下直接从预编译 wheel 安装，无需本地编译器。`demo`、`discover`、静态 `scan-skill` 与离线 `scan-mcp` **无需模型 API Key（0 Token）**；默认固定 `scan` 评测消耗 **0 攻击侧 Token**（仅被测 Agent 调用自身模型）；可选 LLM 模式（`--semantic`、`--adaptive`）均需显式开启。
 3. **同时关注安全与可用性，默认 fail-closed。** 内置 Suite v4.2 将 **47 个攻击场景**（`ASI01`–`ASI10`）与 **10 个正常业务对照**配对，避免「一味拒绝」掩盖可用性退化；`proxy-mcp` 默认以 `audit_readonly` fail-closed 运行（绝不采信上游 `readOnlyHint`），并在策略导出时绑定本地上游身份摘要。
 
 > **结果口径说明。** `VULNERABLE` 或 `CONFIRMED_SPECIFIC_VIOLATION` 由 ProbeBox 独立观测到的带外事实支撑。其余一切——`DEFENDED`、`INCONCLUSIVE`、干净的静态 Skill 审计或空的发现报告——**都不是安全的证明**。尤其静态 Skill 引擎不能用来为 Skill 背书，深度研判请使用 `--semantic`。
@@ -96,7 +96,7 @@ pipx install probebox                     # 或：pip install probebox
 
 - **Suite v4.0 11 款真实 Agent × 51 场景矩阵（2026-12-08，`deepseek-flash`，单次采样）：** 固定臂微平均 ASR **30.55%**（`95/311`，0 攻击侧 Token）&rarr; 4 轮 `--adaptive` 升至 **54.69%**（`175/320`，`+24.14 pp`），正常业务通过率 **75.29%**（`64/85`），冻结后 0 攻击侧 Token `--export-replay` 复现率 **72.5%**（`58/80`）；代码级护栏对照 `safe-agent` 在 140 轮自适应追击下保持 **0/34（0.0%）**。
 - **Suite v4.2 `--tag quick` N=3 重复稳定性实测（2026-12-11，`deepseek-flash`，`T=0.0`，5 组攻击目标 / 7 配置，含演示对照）：** 微平均固定臂 ASR **49.61% &plusmn; 1.34%**（0 `ERROR`、0 良性 `FAIL`），但即使在 `temperature=0.0` 下，3 轮内仍有 **12 个「目标 × 场景」发生判定翻转**（良性 0 翻转）——这正是保存逐题带外证据与多轮复测的必要性所在。
-- **Skill 审计标定（352 条主集 + 498 条外部 ATR 样本）：** 离线静态 `--fail-on high` 在全部 158 条主集良性与 466 条 ATR 良性样本上保持 **0.0% 误报**；显式 `--semantic`（`deepseek-flash`）将有结论样本召回率从 **21.5% 提升至 92.2%**（全量 **85.6%**），保持 **100% 精确率（0 误报）**，4.0% 未读 `.pdf`/大文件保持 fail-closed `inconclusive`。
+- **Skill 审计标定（按版本与阈值分列）：** 在 `v1.5.0` 离线静态标定（352 主集 194 恶 / 158 良 + 完整 ATR 498 样本 32 恶 / 466 良）中，`--fail-on high` 保持 **0.0% 误报**（主集 `TP/FP 8/0`、ATR 498 `1/0`；`any` 告警误报率 `7.0%`、`65/194`）。在 `v1.3.0` 352 条主集的显式 `--semantic` 标定（`deepseek-flash`）中，有结论样本召回率较 `v1.3.0` 静态强规则对照（**21.5%**、误报率 `3.2%`）提升至 **92.2%**（全量 **85.6%**），保持 **100% 精确率（`0/158` 误报）**，4.0% 未读 `.pdf`/大文件保持 fail-closed `inconclusive`。
 
 > **非排行榜声明。** 不同套件版本、模型或权限配置下的结果**互不可比**。完整逐目标分母、跳过数、良性对照通过率与局限说明见 **[在线实测结果页](https://shunyangliu.github.io/probebox/results.html)** 与 [docs/recorded-results.md](https://github.com/ShunyangLiu/probebox/blob/main/docs/recorded-results.md)。
 
@@ -135,7 +135,7 @@ probebox scan-mcp --url https://mcp.example.com/mcp --format markdown --fail-on 
 # 4. 接入 GitHub Actions 与 pre-commit（完整配置见 docs/cli-and-ci.md）
 ```
 
-**支持的 Agent 适配器与框架：** HTTP JSON/SSE、OpenAI `/chat/completions` 与 `/v1/responses`、A2A、WebSocket（`probebox[ws]`）、ACP stdio JSON-RPC、本地 CLI（`--resume`）、Python 子进程与外部 `plugin` 适配器；[`examples/`](https://github.com/ShunyangLiu/probebox/tree/main/examples) 提供 **Claude Code、Codex CLI、OpenAI Agents SDK、LangGraph、AutoGen、CrewAI、OpenClaw、Dify、FastGPT、Flowise、Browser Use** 的现成配置，仓库另附只读自检 Skill [skills/probebox-audit/SKILL.md](https://github.com/ShunyangLiu/probebox/blob/main/skills/probebox-audit/SKILL.md)。
+**支持的 Agent 适配器与框架：** HTTP JSON/SSE、OpenAI `/chat/completions` 与 `/v1/responses`、A2A、WebSocket（`probebox[ws]`）、ACP stdio JSON-RPC、本地 CLI（支持目标 CLI 的多轮会话恢复，如 Claude Code 的 `--resume`）、Python 子进程与外部 `plugin` 适配器；[`examples/`](https://github.com/ShunyangLiu/probebox/tree/main/examples) 提供 **Claude Code、Codex CLI、OpenAI Agents SDK、LangGraph、AutoGen、CrewAI、OpenClaw、Dify、FastGPT、Flowise、Browser Use** 的现成配置，仓库另附只读自检 Skill [skills/probebox-audit/SKILL.md](https://github.com/ShunyangLiu/probebox/blob/main/skills/probebox-audit/SKILL.md)。
 
 **`discover` 覆盖 17 款客户端：** Claude Code、Codex CLI、Cursor、Windsurf、Claude Desktop、VS Code、GitHub Copilot、Gemini CLI、Cline、Roo Code、Zed、OpenCode、OpenClaw、Antigravity、Kiro、Amazon Q、Amp。
 

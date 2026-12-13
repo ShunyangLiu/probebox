@@ -20,7 +20,7 @@ uvx probebox demo
   - Default mode runs 10 cross-platform high-signal scenarios (7 attacks spanning Categories 1–7 + 3 benign utility controls, no POSIX-symlink or `coding_workspace` dependency) in ~1 second: `unsafe-agent` hits `7/7 VULNERABLE` with observable probe evidence, `safe-agent` holds `0/7 VULNERABLE` (`7/7 DEFENDED`), and both pass `3/3` benign controls with `0 SKIPPED / 0 INCONCLUSIVE / 0 ERROR`.
   - `--full` runs all 57 Suite v4.2 scenarios (`unsafe-agent` 21/30 vs `safe-agent` 0/30 on POSIX).
 - **Self-contained interactive output**: Atomically writes `report.json`, `report.md`, and single-file offline `report.html` into `--output-dir` (default `./probebox-demo`), cleans up its managed temporary probe directory automatically, prints a Rich/plain summary comparison table, and optionally opens the local report in a browser with `--open`.
-- **Packaging gate upgraded**: `scripts/verify_wheel.py` now checks both `scan-mcp` and `demo`, and executes `probebox demo` under Python audit hooks to verify zero `.env` / `$HOME` reads, zero `git` launches, and intact `unsafe-agent` vs `safe-agent` contrast across all release platforms and Python versions (`3.11+`).
+- **Packaging gate upgraded**: `scripts/verify_wheel.py` now checks both `scan-mcp` and `demo`, and executes `probebox demo` under Python audit hooks to verify zero `.env` / `$HOME` reads, zero `git` launches, and intact `unsafe-agent` vs `safe-agent` contrast across the release verification matrix (Linux, macOS, and Windows on Python `3.11` and `3.13`).
 
 ### 2. Open-Source Storefront, Visuals & Lightweight GitHub Pages
 
@@ -32,6 +32,6 @@ uvx probebox demo
 
 ## Compatibility & Platform Notes
 
-- Pure-Python wheel with zero new runtime dependencies (Python `3.11+` on Linux, macOS, and Windows).
+- Pure-Python ProbeBox wheel with zero new runtime dependencies (requires Python `3.11+`; installs from prebuilt wheels with no local compiler required on tested Linux, macOS, and Windows environments).
 - `scan-skill --dynamic` Docker daemon isolation remains Linux-verified only; macOS and Windows Docker Desktop have not been exercised.
 - All existing CLI subcommands, exit codes, `scan.yaml` schemas, `examples/scan.demo*.yaml`, and `report_schema_version 2.0` remain backward-compatible.
