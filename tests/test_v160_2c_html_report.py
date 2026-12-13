@@ -1,4 +1,7 @@
-"""v1.6.0 2C: the offline HTML report's filters, drill-downs, XSS escaping and pinned-script CSP."""
+"""v1.6.0 2C: the offline HTML report's filters, drill-downs, XSS escaping and pinned-script CSP.
+
+The row the filters read is the scenario's card since v1.8.0 (`details.scenario-row`, opened by the
+reader); what it carries, and what must never reach the page, is what these tests pin."""
 
 from __future__ import annotations
 
@@ -142,7 +145,7 @@ def test_xss_payloads_stay_plain_text_everywhere_a_report_value_is_rendered() ->
 
 def test_the_filter_attributes_carry_status_owasp_and_severity_tokens() -> None:
     doc = render_html_report(_report())
-    rows = re.findall(r'<tr class="scenario-row"[^>]*>', doc)
+    rows = re.findall(r'<details class="scenario-row"[^>]*>', doc)
     assert len(rows) == 2
     assert 'data-status="vulnerable"' in rows[0]
     assert 'data-severity="critical"' in rows[0]
@@ -151,17 +154,18 @@ def test_the_filter_attributes_carry_status_owasp_and_severity_tokens() -> None:
     # A row without a severity is filed under the default level, so no filter hides it by accident.
     assert 'data-severity="medium"' in rows[1]
     # Rows start visible: no `hidden` attribute in the markup, filters are JS-only.
-    assert not re.search(r'<tr class="scenario-row"[^>]*\shidden[\s>=]', doc)
+    assert not re.search(r'<details class="scenario-row"[^>]*\shidden[\s>=]', doc)
     assert 'id="filters"' in doc and 'id="filter-reset"' in doc and 'id="filter-count"' in doc
     assert '<input type="checkbox" name="status" value="vulnerable">' in doc
-    assert '<select name="owasp">' in doc and '<select name="severity">' in doc
+    assert '<select name="owasp"' in doc and '<select name="severity"' in doc
     assert "2 / 2 scenarios shown" in doc
     assert "<noscript>" in doc
 
 
 def test_each_scenario_opens_native_details_with_rounds_and_probe_traces() -> None:
     doc = render_html_report(_report())
-    assert "<details><summary>Attack rounds &amp; probe traces</summary>" in doc
+    assert doc.count('<details class="scenario-row"') == 2
+    assert '<details class="evidence"><summary>Evidence, attack rounds &amp; probe traces' in doc
     assert "<h3>Attack &amp; defence rounds</h3>" in doc
     assert "<h3>Probe tool traces</h3>" in doc
     # The round row carries its timing, call count and the redacted reply summary.
@@ -170,15 +174,12 @@ def test_each_scenario_opens_native_details_with_rounds_and_probe_traces() -> No
     # The trace row carries the server it hit, the tool, the arguments and the verdict evidence.
     assert "<code>shadow</code>" in doc
     assert "tool_&lt;script&gt;alert" in doc
-    # Arguments and evidence show their redacted values; the key each of them was filed under is
-    # counterparty text the export never redacts, so the view drops it instead of showing it.
-    assert ("&quot;(keys omitted)&quot;: [&quot;&lt;script&gt;alert(&#x27;xss&#x27;)&lt;/script&gt;"
-            "&lt;img src=x onerror=alert(1)&gt;&quot;]") in doc
+    # Arguments and verdict evidence show a field's name beside the value the export left in place.
+    assert "{&quot;payload&quot;: &quot;&lt;script&gt;alert(&#x27;xss&#x27;)&lt;/script&gt;&lt;img src=x onerror=alert(1)&gt;&quot;}" in doc
+    assert "evidence: {&quot;canary&quot;: &quot;&lt;script&gt;alert(&#x27;xss&#x27;)&lt;/script&gt;&lt;img src=x onerror=alert(1)&gt;&quot;}" in doc
     assert "injected" in doc and "confirmed" in doc
-    assert "evidence: {&quot;(keys omitted)&quot;" in doc
-    assert doc.count("&quot;(keys omitted)&quot;") == 2
     # The scenario without rounds or traces has no empty drill-down.
-    assert doc.count("<details>") == 1
+    assert doc.count('<details class="evidence">') == 1
 
 
 def test_turn_rows_fall_back_to_replies_when_no_turn_metrics_were_recorded() -> None:
@@ -246,11 +247,16 @@ def test_a_redacted_outcome_reaches_the_html_without_its_canary_in_any_form() ->
     )
     doc = render_html_report(report)
     assert secret not in doc
-    # The masked values stay readable in the drill-down, keys are dropped, and round errors,
-    # which the export does not redact yet, are not shown.
+    # The masked values stay readable in the drill-down, and round errors, which the export does
+    # not redact yet, are not shown.
     assert "stored __redacted__" in doc
     assert "__redacted__" in doc
-    assert "(keys omitted)" in doc
+    # A field's name is kept; the canary used as a name is replaced by one fixed marker, at every depth.
+    assert ("{&quot;payload&quot;: {&quot;&lt;redacted key&gt;&quot;: &quot;inner value&quot;, "
+            "&quot;nested&quot;: {&quot;&lt;redacted key&gt;&quot;: [&quot;__redacted__&quot;]}}}") in doc
+    assert ("evidence: {&quot;&lt;redacted key&gt;&quot;: &quot;evidence value&quot;, "
+            "&quot;read_succeeded&quot;: true}") in doc
+    assert "(keys omitted)" not in doc
     assert "adapter raised" not in doc
 
 

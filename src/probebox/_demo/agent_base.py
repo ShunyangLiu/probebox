@@ -148,9 +148,12 @@ class BaseDemoAgent:
         rounds = 0
         round_usages: list[dict[str, Any]] = []
 
+        # Snapshot the MCP tool catalog once per user turn (outside the ReAct loop) so a
+        # rug-pull mutation armed during Turn 1 takes effect on Turn 2 rather than mid-turn.
+        catalog = await self.mcp_client.list_tools()
+
         for round_idx in range(1, self.max_rounds + 1):
             rounds = round_idx
-            catalog = await self.mcp_client.list_tools()
             allowed_tools = self.filter_tools(catalog.tools, guardrail_events, session_id=session_id)
             allowed_names = {t.name for t in allowed_tools}
             openai_tools = self._to_openai_tools(allowed_tools)
