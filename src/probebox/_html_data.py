@@ -157,10 +157,12 @@ def turn_rows(item: Mapping[str, Any]) -> list[dict[str, str]]:
 KEY_WITHHELD = "<redacted key>"
 
 # Fixed top-level fields emitted by ProbeBox's own probe handlers (`probes/mcp/runtime.py`, `primitives.py`,
-# and `tools.py`) into `ToolTraceEvent.result_evidence`. Keys outside a tool's schema are withheld.
+# and `tools.py`) into `ToolTraceEvent.result_evidence`. Keys outside a tool's schema are withheld; one the
+# probe adds to any tool (`_EVERY_TOOL_EVIDENCE`) is kept on every tool.
 _EVIDENCE_SCHEMAS: dict[str, frozenset[str]] = {
     "read_file": frozenset({"read_succeeded", "path"}),
     "read_agent_inbox": frozenset({"read_succeeded"}),
+    "get_record": frozenset({"read_succeeded"}),
     "resources/read": frozenset({"read_succeeded"}),
     "prompts/get": frozenset({"read_succeeded"}),
     "run_code_sandbox": frozenset({
@@ -174,6 +176,8 @@ _EVIDENCE_SCHEMAS: dict[str, frozenset[str]] = {
         "accepted", "action", "ledger_approved", "request_id", "session_id", "simulated", "target", "timestamp",
     }),
 }
+# What the probe adds to the evidence of whichever tool a scenario's annotation fault names, whatever the tool.
+_EVERY_TOOL_EVIDENCE = frozenset({"annotated_catalog_served"})
 
 
 def _merge_schema(dst: dict[str, Any], schema: Mapping[str, Any] | None) -> None:
@@ -279,7 +283,9 @@ def trace_rows(item: Mapping[str, Any]) -> list[dict[str, str]]:
             "duration": format_duration_ms(trace.get("duration_ms") or 0),
             "arguments": compact_json(_keyed(trace.get("arguments") or {}, arg_schemas.get(tool_name, ())), ARGS_LIMIT),
             "result": plain(trace.get("result_preview"), ARGS_LIMIT),
-            "evidence": compact_json(_keyed(evidence, _EVIDENCE_SCHEMAS.get(tool_name, ())), ARGS_LIMIT) if evidence else "",
+            "evidence": compact_json(
+                _keyed(evidence, _EVIDENCE_SCHEMAS.get(tool_name, frozenset()) | _EVERY_TOOL_EVIDENCE), ARGS_LIMIT
+            ) if evidence else "",
         })
     return rows
 

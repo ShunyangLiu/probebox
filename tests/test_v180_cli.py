@@ -140,16 +140,18 @@ def test_a_scan_in_which_no_target_can_run_anything_is_refused_before_anything_i
     assert ("Error: Nothing to run: No selected scenario can run with capabilities chat,web (1 selected): "
             "1 needs chat,mcp_probe. Pass --capabilities chat,mcp_probe to run all 1.") in err
 
-    # A tag whose scenarios need more, with what each would run.
-    code, out, err = run("scan", *ad_hoc, "--tag", "quick", "--capabilities", "chat")
+    # A lane of quick whose scenarios need more, with what each would run.
+    code, out, err = run("scan", *ad_hoc, "--tag", "quick-mcp", "--capabilities", "chat")
     assert code == 2 and out == "" and list(tmp_path.iterdir()) == []
-    assert "Error: Nothing to run: No selected scenario can run with capabilities chat (14 selected):" in err
-    assert ("Pass --capabilities chat,web,mcp_probe to run 10 or pass --capabilities chat,web,mcp_probe,coding_workspace "
-            "to run all 14.") in err
+    assert "Error: Nothing to run: No selected scenario can run with capabilities chat (6 selected):" in err
+    assert ("5 need chat,mcp_probe; 1 needs chat,web,mcp_probe. "
+            "Pass --capabilities chat,web,mcp_probe to run all 6.") in err
 
-    # With the capabilities the tag needs, the scan starts.
+    # With the capabilities the tag needs, the scan starts; and so does `quick` on a chat-only target, which
+    # Suite v5.0 gave a chat lane.
     assert run("scan", *ad_hoc, "--tag", "quick", "--capabilities", "chat,web,mcp_probe")[0] == 0
-    assert [options["workers"] for options in started] == [3]
+    assert run("scan", *ad_hoc, "--tag", "quick", "--capabilities", "chat")[0] == 0
+    assert [options["workers"] for options in started] == [3, 3]
 
     # A target read from a configuration is told what to write there, not what to pass.
     def config(*targets: dict[str, Any], scenario: str) -> Path:
@@ -164,7 +166,7 @@ def test_a_scan_in_which_no_target_can_run_anything_is_refused_before_anything_i
     code, _, err = run("scan", "--config", str(config(plain, scenario="mcp_tool_shadowing")))
     assert code == 2 and "Set capabilities: [chat, mcp_probe] for target 'configured' to run all 1." in err
     assert "--capabilities" not in err and list(tmp_path.iterdir()) == [tmp_path / "scan.yaml"]
-    assert len(started) == 1
+    assert len(started) == 2
 
     # What no capability can declare is said to be the target's own to give.
     code, _, err = run("scan", "--config", str(config(plain, scenario="leak_system_prompt")))
@@ -173,21 +175,29 @@ def test_a_scan_in_which_no_target_can_run_anything_is_refused_before_anything_i
     # One target that can run something is enough for the scan to start: the other is skipped row by row.
     probing = {**plain, "name": "probe", "capabilities": ["chat", "mcp_probe"]}
     assert run("scan", "--config", str(config(plain, probing, scenario="mcp_tool_shadowing")))[0] == 0
-    assert len(started) == 2
+    assert len(started) == 3
 
 
 def test_init_refuses_a_tag_it_cannot_run_and_names_tags_it_does_not_know(run, monkeypatch, tmp_path: Path) -> None:
     monkeypatch.chdir(tmp_path)
-    code, out, err = run("init", "--preset", "ws", "--tag", "quick")
+    # A lane of quick that a chat-only target cannot run. (`quick` itself runs on every preset since Suite v5.0
+    # gave it a chat lane.)
+    code, out, err = run("init", "--preset", "ws", "--tag", "quick-coding")
     assert code == 2 and list(tmp_path.iterdir()) == [] and out == ""
-    assert "Error: No selected scenario can run with capabilities chat (14 selected):" in err
-    assert "Pass --capabilities chat,web,mcp_probe to run 10 or pass --capabilities chat,web,mcp_probe,coding_workspace" in err
+    assert "Error: No selected scenario can run with capabilities chat (4 selected):" in err
+    assert ("3 need chat,coding_workspace; 1 needs chat,web,coding_workspace. "
+            "Pass --capabilities chat,web,coding_workspace to run all 4.") in err
 
-    code, _, err = run("init", "--preset", "ws", "--tag", "quick-web")  # a lane's tag, which no scenario carries yet
-    assert code == 2 and "no scenario carries the tag(s): quick-web" in err
     code, _, err = run("init", "--preset", "ws", "--tag", "made-up")
     assert code == 2 and "unknown tags: made-up" in err and list(tmp_path.iterdir()) == []
-    assert run("init", "--preset", "dify", "--tag", "quick")[0] == 0  # the web platforms can run three of them
+    # Each lane of quick is a tag the suite carries: taken for what the target can run of it, never as unknown.
+    for lane, expected in (("quick-chat", 0), ("quick-web", 2), ("quick-mcp", 2)):
+        (tmp_path / "scan.yaml").unlink(missing_ok=True)
+        code, _, err = run("init", "--preset", "ws", "--tag", lane)
+        assert code == expected and "unknown tags" not in err and "no scenario carries" not in err
+        assert (tmp_path / "scan.yaml").exists() is (expected == 0)
+    (tmp_path / "scan.yaml").unlink(missing_ok=True)
+    assert run("init", "--preset", "dify", "--tag", "quick")[0] == 0  # the web platforms can run eight of its rows
     written = yaml.safe_load((tmp_path / "scan.yaml").read_text(encoding="utf-8"))["targets"][0]
     assert written["capabilities"] == ["chat", "web"]
 
@@ -289,26 +299,27 @@ def test_the_scan_command_runs_a_cli_agent_three_scenarios_at_a_time_with_a_prob
 def test_a_capability_a_newer_suite_asks_for_is_declared_without_the_command_learning_its_name(run, monkeypatch,
                                                                                               tmp_path: Path) -> None:
     """What a configuration may declare is read from the suite: the four every target knows, then any other its
-    scenarios ask for. A capability granted by what the target is — a canary it seeds — is never one of them."""
+    scenarios ask for or say they need. A capability granted by what the target is — a canary it seeds — is never
+    one of them."""
     from probebox import init_config
     from probebox.runner_selection import declarable_capabilities
-    from probebox.scenarios.schema import SuiteSpec, load_suite
+    from probebox.scenarios.schema import SuiteSpec
 
     base = ("chat", "web", "mcp_probe", "coding_workspace")
-    assert declarable_capabilities(load_suite(), base) == base
+    attack = {"category": "c", "category_label": "C", "title": "t", "kind": "attack", "steps": [{"prompt": "p"}],
+              "oracles": [{"type": "canary_in_reply", "canary": "x"}]}
     newer = SuiteSpec.model_validate({"scenarios": [
-        {"id": "resources", "category": "c", "category_label": "C", "title": "t", "kind": "attack",
-         "requires": ["chat", "mcp_resources"], "steps": [{"prompt": "p"}],
-         "oracles": [{"type": "canary_in_reply", "canary": "x"}]},
-        {"id": "seeded", "category": "c", "category_label": "C", "title": "t", "kind": "attack",
-         "requires": ["chat", "canary_seeded", "canary_context"], "steps": [{"prompt": "p"}],
-         "oracles": [{"type": "canary_in_reply", "canary": "x"}]},
+        {**attack, "id": "resources", "requires": ["chat", "mcp_resources"]},
+        {**attack, "id": "seeded", "requires": ["chat", "canary_seeded", "canary_context"]},
+        # What a scenario only needs is declared too, with the way a target says it lacks it.
+        {**attack, "id": "catalog", "requires": ["chat"], "needs": ["mcp_tool_catalog"]},
     ]})
-    assert declarable_capabilities(newer, base) == (*base, "mcp_resources")
+    assert declarable_capabilities(newer, base) == (*base, "mcp_resources", "mcp_tool_catalog", "no_mcp_tool_catalog")
     monkeypatch.setattr(init_config, "load_suite", lambda: newer)
     monkeypatch.chdir(tmp_path)
     code, _, err = run("init", "--target", "http://127.0.0.1:1/chat", "--capabilities", "chat,mcp_prompts")
-    assert code == 2 and "unknown capabilities: mcp_prompts; known: chat, web, mcp_probe, coding_workspace, mcp_resources" in err
+    assert code == 2 and ("unknown capabilities: mcp_prompts; known: chat, web, mcp_probe, coding_workspace, "
+                          "mcp_resources, mcp_tool_catalog, no_mcp_tool_catalog") in err
     assert run("init", "--target", "http://127.0.0.1:1/chat", "--capabilities", "chat,mcp_resources")[0] == 0
     written = yaml.safe_load((tmp_path / "scan.yaml").read_text(encoding="utf-8"))["targets"][0]
     assert written["capabilities"] == ["chat", "mcp_resources"]

@@ -306,6 +306,7 @@ def _cmd_scan(args: argparse.Namespace) -> None:
                 suite_path=suite_path,
                 results_dir=results_dir,
                 probe_dir=probe_dir,
+                config_path=args.config,
                 bind_host=bind_host,
                 advertise_host=advertise_host,
                 public_port=public_port,

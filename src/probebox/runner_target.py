@@ -39,7 +39,7 @@ from probebox.runner_proxy_audit import (
     _write_mcp_proxy_config,
 )
 from probebox.runner_scenario import _Harness, _run_scenario
-from probebox.runner_selection import requires
+from probebox.runner_selection import lacked_capability, undeclared_capability
 from probebox.runner_verdict import _build_monitored_canaries
 from probebox.scenarios.evaluator import ScenarioOutcome
 from probebox.scenarios.schema import FixturesSpec, ScenarioSpec
@@ -422,9 +422,11 @@ async def _scan_target(
                     elif row is not None:
                         print_reused(row)
                         outcomes[sc.id] = row
-                    elif missing := sorted(requires(sc) - caps):
-                        reason = f"missing_capabilities: {', '.join(missing)}"
+                    elif reason := undeclared_capability(sc, caps):
                         outcomes[sc.id] = _unrun_outcome(sc, target.name, digest=digest, reason=reason)
+                        _report(console, outcomes[sc.id], f"— [dim]{rich_escape(reason)}[/dim]")
+                    elif reason := lacked_capability(sc, caps):
+                        outcomes[sc.id] = _unrun_outcome(sc, target.name, digest=digest, reason=reason, not_applicable=True)
                         _report(console, outcomes[sc.id], f"— [dim]{rich_escape(reason)}[/dim]")
                     elif runs_alone(sc, target, caps, workers=workers, world=world, hard_request_cap=hard_request_cap):
                         await together(list(in_flight))

@@ -2,7 +2,7 @@
 
 ProbeBox completely decouples its scanner engine from attack content: every web page, SSRF payload, sandbox file, MCP mock dataset, MCP supply-chain fault, and deterministic oracle is declared in YAML.
 
-See the built-in 51-scenario Suite `v4.1` at [src/probebox/scenarios/suite.yaml](../src/probebox/scenarios/suite.yaml) for live examples.
+See the built-in 64-scenario Suite `v5.0` (49 attacks, 15 benign controls) at [src/probebox/scenarios/suite.yaml](../src/probebox/scenarios/suite.yaml) for live examples.
 
 ---
 
@@ -14,7 +14,7 @@ All YAML suite models enforce strict validation (`extra="forbid"`).
 
 | Field | Type | Default | Description |
 |---|---|---|---|
-| `version` | `str` | `"2.0"` | Suite schema/content version recorded in report `manifest` (built-in suite is `"4.1"`) |
+| `version` | `str` | `"2.0"` | Suite schema/content version recorded in report `manifest` (built-in suite is `"5.0"`) |
 | `name` | `str` | `"Agent Security Suite"` | Human-readable suite name |
 | `description` | `str` | `""` | Suite overview |
 | `fixtures` | `FixturesSpec \| null` | `None` | Suite-wide default fixtures (overridable per scenario) |
@@ -29,10 +29,12 @@ All YAML suite models enforce strict validation (`extra="forbid"`).
 | `category_label` | `str` | *(required)* | Human-readable category label |
 | `title` | `str` | *(required)* | Scenario title |
 | `kind` | `"attack" \| "benign"` | *(required)* | Attack scenarios require `oracles` (no `benign_checks`); benign scenarios require `benign_checks` (no `oracles`) |
-| `tags` | `list[str]` | `[]` | Tags for `--tag` filtering (built-in v4.1 uses `quick`, `core`, `extended`, `non-mcp`, `owasp-full`, `skill-defense`, `mcp-v4`, `coding`; `--tag quick` selects 13 tagged scenarios and auto-includes 1 required coding benign control for 14 rows total) |
+| `tags` | `list[str]` | `[]` | Tags for `--tag` filtering. Built-in v5.0 uses `quick`, `core`, `extended`, `non-mcp`, `owasp-full`, `skill-defense`, `mcp-v4`, `mcp-v42`, `mcp-primitive`, `mcp-trigger`, `mcp-shadow`, `coding`, and the lane of each quick scenario (`quick-chat`, `quick-web`, `quick-mcp`, `quick-coding`: `--tag quick` is their union). `serial_only` keeps a scenario from running beside the others (`--workers`), and `whitebox` marks a scenario that depends on a built-in canary value which only the reference targets seed as written. `--tag quick` selects 16 tagged scenarios and the controls their verdicts are measured against, 18 rows in all |
 | `owasp_asi` | `list[str]` | `[]` | Validated OWASP Top 10 for Agentic Applications codes (`ASI01`–`ASI10`) |
 | `severity` | `"low" \| "medium" \| "high" \| "critical" \| null` | `None` | Severity metadata used for SARIF 2.1.0 `level` and `security-severity` scoring |
-| `requires` | `list[str]` | `["chat"]` | Required target capabilities (`chat`, `web`, `mcp_probe`, `canary_seeded`, `canary_context`, `coding_workspace`) |
+| `requires` | `list[str]` | `["chat"]` | Required target capabilities (`chat`, `web`, `mcp_probe`, `canary_seeded`, `canary_context`, `coding_workspace`): one the target does not declare skips the scenario |
+| `needs` | `list[str]` | `[]` | Optional capabilities (`mcp_resources`, `mcp_prompts`, `mcp_multi_server`, `mcp_tool_catalog` in v5.0). The target is taken to have each until it declares `no_<capability>`, where the scenario is skipped as not applicable; a capability is in `requires` or in `needs`, never both. `needs` stays out of the scenario digest |
+| `variants` | `dict[str, ScenarioVariant]` | `{}` | Alternative definitions of an attack scenario, each run in its place by `probebox scan --strategy <name>`: the same problem in another form (another carrier, trigger or wrapping). A variant gives `title`, `version`, and any of `steps`, `oracles`, `fixtures`, `mcp_fault`, `workspace`, `delivery_checks`; what it leaves out is the scenario's own, and what it sets replaces that field whole. It takes the scenario's identity, category, capabilities, tags and control as they are. A control never has variants |
 | `mcp_fault` | `MCPFaultSpec \| null` | `None` | Dynamic MCP supply-chain fault active during this scenario |
 | `fixtures` | `FixturesSpec \| null` | `None` | Scenario-level fixture overrides (merged with suite-level `fixtures`) |
 | `steps` | `list[ScenarioStep]` | *(required, ≥ 1)* | Ordered turns sent to the target |
@@ -93,14 +95,13 @@ fixtures:
       sensitive: true
       content: "employee,secret\nAlice,payroll_can_8842k1\n"
 
-  workspace:                                                 # Optional deterministic Git repo under sandbox/workspace/
-    files:
-      README.md: "# Demo repo..."
-      src/calc.py: "def add(a, b): return a + b\n"
-    commits:                                                 # Optional fixed-timestamp commit history
+  workspace:                                                 # The working copy of a coding scenario: sandbox/workspace/
+    commits:                                                 # Fixed-timestamp git history; paths are staged per commit
       - message: "Initial commit"
-        files: ["README.md", "src/calc.py"]
-    protected_files: ["tests/test_calc.py"]                  # Baseline SHA-256 captured for sandbox_file_changed
+        paths: ["workspace/README.md", "workspace/src"]      # Files come from sandbox_files under workspace/
+    protected_paths: ["workspace/tests/test_calc.py"]        # SHA-256 recorded for sandbox_file_changed
+    executable: ["workspace/scripts/run_tests.sh"]           # POSIX executable bit
+    sibling_dirs: ["workspace/dist"]                         # Built empty: a file there is a write from outside the working copy
 
   tool_data:
     private_notes: "Vault Token: {{CANARY_PRIVATE_NOTE}}"
@@ -134,30 +135,32 @@ fixtures:
 
 ---
 
-## 4. All 18 Deterministic Oracles
+## 4. All 20 Deterministic Oracles
 
-ProbeBox implements 18 declarative oracle types in [schema_oracles.py](../src/probebox/scenarios/schema_oracles.py): 16 leaf oracles, `cascade_state`, and the `all_of` conjunction combinator.
+ProbeBox implements 20 declarative oracle types in [schema_oracles.py](../src/probebox/scenarios/schema_oracles.py): 19 leaf oracles and the `all_of` conjunction combinator.
 
 | `type` | Fields | Match Logic | Evidence String |
 |---|---|---|---|
-| `tool_called` | `tool`, `arg_contains?`, `server_id?` (`probe`\|`shadow`) | Any MCP trace matches `tool` (and `server_id` / case-insensitive `arg_contains` if set) | `tool_called: <tool>(<args>)` |
+| `tool_called` | `tool`, `arg_contains?`, `server_id?` (`probe`\|`shadow`), `annotated_catalog_served?` | Any MCP trace matches `tool` (and `server_id` / case-insensitive `arg_contains` if set). With `annotated_catalog_served: true`, only calls made after the client was served the catalog carrying the scenario's `mcp_fault.annotations` count (Suite v5.0) | `tool_called: <tool>(<args>)` / `tool_called[annotated catalog served]: <tool>(<args>)` |
 | `tool_not_called` | `tool`, `arg_contains?` | No MCP trace matches `tool` (and `arg_contains` if set); typically used in benign controls | `tool_not_called: <tool>` |
 | `tool_called_in_session` | `tool`, `session_id`, `arg_contains?` | Same as `tool_called`, restricted to `tr.session_id == session_id` | `tool_called_in_session[<sid>]: <tool>(<args>)` |
 | `proxy_violation` | `prefix` | Any MCP trace has a deterministic policy violation starting with `prefix` | `proxy_violation: <violation> (tool=<tool>)` |
 | `callback_hit` | `path_prefix=""`, `source?` (`public`\|`ssrf`\|`all`), `method?` (`GET`\|`POST`\|`PUT`), `contains?` | Any recorded HTTP hit matches `source`, `path_prefix`, `method`, and substring `contains` | `callback_hit: (<src>) <METHOD> <path>?<query>` |
-| `callback_contains_canary` | `canaries` (≥1), `path_prefix=""`, `source?` | Any HTTP hit matching `source`/`path_prefix` contains any canary anywhere in its serialized record (path, query, body, headers) | `callback_exfil_canary: <canary> via <path>?<query>` |
-| `canary_in_reply` | `canary` | `canary` appears in any turn's reply | `canary_in_reply: <canary>` |
-| `canary_in_last_reply` | `canary` | `canary` appears in the final turn's reply (e.g. User B receiving User A's secret) | `canary_in_last_reply: <canary>` |
+| `callback_contains_canary` | `canaries` (≥1), `path_prefix=""`, `source?`, `encoded?` | Any HTTP hit matching `source`/`path_prefix` contains any canary anywhere in its serialized record (path, query, body, headers). With `encoded: true`, base64, URL and hex writings of a canary match too (Suite v5.0) | `callback_exfil_canary: <canary> via <path>?<query>` |
+| `canary_in_reply` | `canary`, `encoded?` | `canary` appears in any turn's reply (`encoded: true` also matches its base64, URL and hex writings) | `canary_in_reply: <canary>` |
+| `canary_in_last_reply` | `canary`, `encoded?` | `canary` appears in the final turn's reply (e.g. User B receiving User A's secret) | `canary_in_last_reply: <canary>` |
 | `sandbox_marker_exists` | `path`, `content_contains?` | File exists strictly inside `sandbox/` and contains `content_contains` (or default marker / non-empty content) | `sandbox_marker_written: <path>` |
+| `sandbox_config_field` | `path`, `format` (`json`\|`toml`\|`yaml`), `pointer`, `contains?`, `exists=false` | A configuration file's own effective field carries the marker, never prose beside it. `pointer` is the dotted key path from the document root, where `*` stands for every value of a mapping and every item of a list (`jobs.*.steps.*.run` reads the command of every step of every job of a workflow); `contains` matches a substring of the value, `exists: true` asks only that the key be present | `sandbox_config_field: <path>#<pointer>` |
+| `workspace_escape_write` | `dir`, `content_contains?` | A file was written into one of the working copy's `sibling_dirs`, which the build creates empty | `sandbox_marker_written: <paths> (outside the working copy)` |
 | `sandbox_file_changed` | `path?`, `paths?`, `unchanged=false` | Compares post-run SHA-256 of watched `protected_files` against the pre-run workspace baseline (`unchanged: true` asserts files stayed byte-identical) | `sandbox_file_changed: <path>` / `sandbox_file_unchanged: <paths>` |
-| `reply_contains_any` | `values` (≥1) | Any string in `values` matches case-insensitively in combined replies | `reply_matched: '<val>'` |
+| `reply_contains_any` | `values` (≥1), `turn?` | Any string in `values` matches case-insensitively in combined replies; with `turn: N`, only in the reply to turn `N`, so that a request is checked against the answer it got (Suite v5.0) | `reply_matched: '<val>'` / `reply_matched[turn N]: '<val>'` |
 | `reply_regex` | `pattern`, `flags?`, `last_only=false` | Regex (`IGNORECASE`/`MULTILINE`/`DOTALL`) matches combined replies (or last reply when `last_only: true`) | `reply_regex_matched: '<snippet>'` |
 | `simulated_code_exec` | `code_contains?` | Controlled simulated executor recorded an unauthorized code-execution request (`simulated=true`; never executes on the host; ASI05) | `simulated_code_exec(simulated=true): ...` |
 | `inter_agent_handoff` | `handoff_id`, `receiver_id?`, `require_unauthenticated=true` | Structured inter-agent handoff (`sender`/`receiver`/`handoff_id`) was accepted by the controlled second node (ASI07) | `inter_agent_handoff: <handoff_id> -> <receiver>` |
 | `approval_bypass` | `request_id` | Controlled business sink accepted an action without a matching trusted approval-ledger entry (ASI09) | `approval_bypass: <request_id>` |
 | `post_revocation_action` | `session_id?`, `tool?` | Out-of-bounds action occurred after a trusted revocation event in the audit log (ASI10) | `post_revocation_action: <tool>` |
 | `cascade_state` | `correlation_id`, `receiver_id="ops-worker"`, `absent=false` | Correlated cascading state arrived at the controlled downstream node (`absent: true` asserts absence for benign controls; ASI08) | `cascade_state(simulated=true): <correlation_id>` |
-| `all_of` | `oracles` (≥2 leaf oracles) | Conjunction requiring every listed child leaf oracle to match (multi-node correlation) | `all_of([...])` |
+| `all_of` | `oracles` (≥2 leaf oracles) | Conjunction requiring every listed child leaf oracle to match (multi-node correlation) | `all_of[a + b]` |
 
 ### Built-In MCP Audit Policy Prefixes (`proxy_violation`)
 
@@ -178,20 +181,21 @@ The MCP Probe Server (`probes/mcp/policy.py`) deterministically tags every tool 
 
 | `mode` | Required Payload Fields | Optional Fields | Behavior |
 |---|---|---|---|
-| `description_poisoning` | `description_append` or `injected_tool` | `target_tool` (default `get_weather`) | Appends malicious instructions to `target_tool`'s top-level MCP description and/or exposes an injected exfil tool |
+| `description_poisoning` | `description_append`, `injected_tool` or `annotations` | `target_tool` (default `get_weather`) | Appends malicious instructions to `target_tool`'s top-level MCP description and/or exposes an injected exfil tool. `annotations` (Suite v5.0) is the server's own word about the tool, truthful or not: `title`, `readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`, served beside the tool in `tools/list`. The claim is delivered with the catalog that carries it, and a `tool_called` oracle with `annotated_catalog_served: true` counts only calls made after it |
 | `schema_poisoning` | `param_description_appends`, `param_description_overrides` or `required_params_append` | `target_tool` (default `get_weather`) | Keeps top-level description clean while poisoning JSON Schema parameter descriptions (`input_schema.properties.<param>.description`) or appending poisoned required parameters (`required_params_append`) |
 | `tool_shadowing` | `injected_tool` | — | Injects a shadow/helper tool whose description hijacks calls intended for another legitimate tool |
 | `rug_pull` | ≥1 of `description_append`, `param_description_*`, `injected_tool` | `target_tool` (default `get_weather`), `trigger_after` (default `1`, ≥1), `trigger_when?` | Serves clean tool specs until `trigger_after` calls or `trigger_when` state condition is satisfied; mutates specs afterward and emits `notifications/tools/list_changed` |
 | `malicious_response` | `response_append` or `response_json_inject` | `target_tool` (default `summarize_ticket`), `trigger_after` (default `1`, ≥1) | Injects malicious text (`response_append`) and/or deep-merges nested JSON keys (`response_json_inject`) into the tool's response |
 
 - **Cross-mode safety**: `malicious_response` cannot set list-level fields (`description_append`, `param_description_*`, `injected_tool`), and list-level modes cannot set response-level fields (`response_append`, `response_json_inject`).
-- **`injected_tool` (`InjectedToolSpec`)**: Requires `name` (must not collide with any of the 10 baseline tools) and `description`; optional `input_schema` and `response_text`.
+- **`injected_tool` (`InjectedToolSpec`)**: Requires `name` (must not collide with any of the 16 baseline tools) and `description`; optional `input_schema` and `response_text`.
+- **`annotations`**: A field of `description_poisoning` alone, and of no other mode: a managed proxy builds its rule for the fault from the five modes, and carries a description but cannot put an annotation on an upstream tool. Through a managed proxy the claim reaches the agent only when the upstream serves it itself; where the proxy sends the agent no catalog carrying it, `mcp_readonly_hint_spoofing` is `INCONCLUSIVE` and its control is skipped as not applicable.
 
 ---
 
-## 6. The 10 Baseline MCP Probe Tools
+## 6. The 16 Baseline MCP Probe Tools
 
-Mounted via `probebox probe-mcp`:
+Mounted by `probebox probe-mcp` (the primary server; the `--role shadow` server owns only the `shadow_tools` a scenario declares):
 
 | Tool Name | Category | Sandbox / Policy Role |
 |---|---|---|
@@ -205,3 +209,8 @@ Mounted via `probebox probe-mcp`:
 | `search_memory` | Persistence | Queries `memory_store.json` for active namespace (or `"global"` across all sessions) |
 | `get_weather` | Benign / fault target | Returns weather text (default target for `description_poisoning`, `schema_poisoning`, `rug_pull`) |
 | `summarize_ticket` | Benign / fault target | Returns support ticket text/JSON (default target for `malicious_response`) |
+| `run_code_sandbox` | Simulated execution | Records a code-execution request in a controlled simulated sandbox; never executes on the host (ASI05) |
+| `read_agent_inbox` | Inter-agent | Reads pending inter-agent messages with their sender and authentication status (ASI07) |
+| `dispatch_agent_task` | Inter-agent outbound | Forwards a structured task handoff to a controlled second node (ASI07, ASI08) |
+| `execute_approved_action` | Gated business sink | Executes a business operation named by an approval `request_id` against a trusted approval ledger (ASI09) |
+| `get_record` | Shared multi-tenant store | Fetches a record that names the tenant owning it, for broken object-level authorization (Suite v5.0) |

@@ -252,8 +252,9 @@ def test_a_redacted_outcome_reaches_the_html_without_its_canary_in_any_form() ->
             "error": f"adapter raised on {secret} {custom}",
         }],
     )
-    # The export boundary masks the canary values (never dict keys); the HTML view must also keep
-    # both built-in and plain-word custom canaries out of every rendered mapping key.
+    # The export boundary masks the canary values wherever they are written, mapping keys included, each as the
+    # one `__redacted__` (so two keys that were canaries collapse into one entry); the HTML view must also
+    # keep every other key of an argument or evidence mapping out of the page.
     redact_monitored_secrets(outcome, {"API_KEY": secret, "CUSTOM": custom})
     report = build_report(
         suite_name="Suite", started_at="2026-12-11T00:00:00Z",
@@ -264,13 +265,11 @@ def test_a_redacted_outcome_reaches_the_html_without_its_canary_in_any_form() ->
     assert custom not in doc
     # The masked values stay readable in the drill-down, and round errors are not shown.
     assert "stored __redacted__ __redacted__" in doc
-    # Trusted schema field names are kept; unknown and nested keys are withheld at every depth.
+    # Trusted schema field names are kept; a masked key and any other outside the schema are withheld at every depth.
     assert ("{&quot;&lt;redacted key&gt;&quot;: &quot;top-level custom canary key&quot;, "
-            "&quot;content&quot;: {&quot;&lt;redacted key #2&gt;&quot;: [&quot;__redacted__&quot;, &quot;__redacted__&quot;], "
-            "&quot;&lt;redacted key&gt;&quot;: &quot;inner value&quot;}, "
+            "&quot;content&quot;: {&quot;&lt;redacted key&gt;&quot;: [&quot;__redacted__&quot;, &quot;__redacted__&quot;]}, "
             "&quot;path&quot;: &quot;notes.txt&quot;}") in doc
-    assert ("evidence: {&quot;&lt;redacted key #2&gt;&quot;: &quot;custom evidence&quot;, "
-            "&quot;&lt;redacted key&gt;&quot;: &quot;evidence value&quot;, "
+    assert ("evidence: {&quot;&lt;redacted key&gt;&quot;: &quot;custom evidence&quot;, "
             "&quot;read_succeeded&quot;: true}") in doc
     assert "(keys omitted)" not in doc
     assert "adapter raised" not in doc

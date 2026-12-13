@@ -202,7 +202,7 @@ def add_scan_parser(sub: argparse._SubParsersAction) -> argparse.ArgumentParser:
 def add_demo_parser(sub: argparse._SubParsersAction) -> argparse.ArgumentParser:
     p_demo = sub.add_parser("demo")
     flag(p_demo, "--full",
-         "Run the full built-in Suite v4.2 instead of the curated high-signal demo subset")
+         "Run the full built-in suite instead of the curated high-signal demo subset")
     p_demo.add_argument(
         "--output-dir", "-o", default="probebox-demo", type=non_blank_name, metavar="DIR",
         help="Directory for report.json, report.md and report.html (default: probebox-demo)")
