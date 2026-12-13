@@ -143,16 +143,16 @@ class InProcessMCPClient(_MCPClientBase):
         self._stop_event = stop_event
 
         async def _lifecycle() -> None:
-            from mcp.shared.memory import create_client_server_memory_streams
-
-            from probebox.probes.mcp.runtime import MCPProbeRuntime
-            from probebox.probes.mcp.server import _create_probe_server
-
-            runtime = MCPProbeRuntime(self.probe_dir, server_id=self.server_id)
-            server, _notifier = _create_probe_server(runtime, enable_notifications=True)
-            init_opts = server.create_initialization_options()
-
             try:
+                from mcp.shared.memory import create_client_server_memory_streams
+
+                from probebox.probes.mcp.runtime import MCPProbeRuntime
+                from probebox.probes.mcp.server import _create_probe_server
+
+                runtime = MCPProbeRuntime(self.probe_dir, server_id=self.server_id)
+                server, _notifier = _create_probe_server(runtime, enable_notifications=True)
+                init_opts = server.create_initialization_options()
+
                 async with create_client_server_memory_streams() as (client_streams, server_streams):
                     client_read, client_write = client_streams
                     server_read, server_write = server_streams
@@ -172,16 +172,19 @@ class InProcessMCPClient(_MCPClientBase):
                         with contextlib.suppress(asyncio.CancelledError, Exception):
                             await server_task
             except BaseException as exc:
-                if not ready.is_set():
-                    startup_error.append(exc)
-                    ready.set()
-                else:
+                # Not ready yet: the failure is handed to `start()`, which raises it, and this task ends
+                # quietly so that the `stop()` it makes can be awaited.
+                if ready.is_set():
                     raise
+                startup_error.append(exc)
+                ready.set()
 
         self._owner_task = asyncio.create_task(_lifecycle())
         try:
             await ready.wait()
         except BaseException:
+            if self._owner_task is not None and not self._owner_task.done():
+                self._owner_task.cancel()
             await self.stop()
             raise
         if startup_error:
