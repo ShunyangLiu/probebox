@@ -153,8 +153,10 @@ def run_demo(*, output_dir: Path, full: bool = False) -> tuple[dict[str, Any], f
                 )
             )
         for name in _REPORTS:
-            # `newline=""` keeps the file as the shared writer wrote it, line endings included.
-            atomic_write(output_dir / name, (stage_dir / name).read_text(encoding="utf-8", newline=""))
+            # `newline=""` keeps the file as the shared writer wrote it, line endings included. It is an
+            # argument of `open` only: `Path.read_text` takes it from Python 3.13, and 3.11 is supported.
+            with (stage_dir / name).open("r", encoding="utf-8", newline="") as staged:
+                atomic_write(output_dir / name, staged.read())
     elapsed_s = time.perf_counter() - started
     return report, elapsed_s
 
