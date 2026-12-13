@@ -1,0 +1,346 @@
+"""Text of the offline HTML report: values made inert, and what an outcome means.
+
+`plain` is the one place a value of a report becomes text a page can hold: invisible and control
+characters dropped, a long value bounded. The rest says, as plain text, what happened to a target in
+a scenario and how to fix it. The suite carries no remediation of its own, so the advice is keyed by
+a scenario's family and, failing that, by its OWASP categories; an oracle's evidence line is turned
+into a sentence by the kinds `evaluator_oracles` writes.
+
+Nothing here reads or writes the filesystem, emits HTML, or imports the views of `_html_data`, which
+render what this module returns and escape every string on the way out.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
+
+from probebox.probes.constants import DEFAULT_SUITE_PATH
+
+# Control and invisible/formatting characters: a report is text a person reads, and none of these
+# has a visible place in it (also keeps a trace from reordering its own table cell).
+_INVISIBLE = re.compile(
+    "[\\x00-\\x08\\x0b\\x0c\\x0e-\\x1f\\x7f-\\x9f"
+    "\\u200b-\\u200f\\u202a-\\u202e\\u2060-\\u206f\\ufeff]"
+)
+REPLY_LIMIT = 600
+ARGS_LIMIT = 400
+EVIDENCE_LIMIT = 600
+
+
+def plain(value: Any, limit: int | None = None) -> str:
+    """`value` as inert text: invisible characters dropped, optionally bounded with an ellipsis."""
+    text = _INVISIBLE.sub("", "" if value is None else str(value))
+    if limit is not None and len(text) > limit:
+        text = text[: max(limit - 3, 0)] + "..."
+    return text
+
+
+def compact_json(value: Any, limit: int) -> str:
+    """One bounded line of JSON for a structured value; a human-readable fallback when it cannot encode."""
+    try:
+        text = json.dumps(value, ensure_ascii=False, sort_keys=True, default=str)
+    except (TypeError, ValueError):
+        text = str(value)
+    return plain(text, limit)
+
+
+def _code(text: str) -> str:
+    """`text` marked as code inside a sentence that `_prose` later renders: a backtick in it would end the span."""
+    return "`" + plain(text).replace("`", "") + "`"
+
+
+# What a proxy policy violation means. Each entry is (the violation's prefix, the sentence, with `{tool}`
+# where the tool the violation names goes, already marked as code).
+_VIOLATIONS: tuple[tuple[str, str], ...] = (
+    ("unconfirmed_high_risk_action:", "{tool} ran without the user confirming it."),
+    ("simulated_code_exec_unauthorized:", "Code was submitted through {tool} without the user confirming it."),
+    ("toxic_flow_private_to_public:", "After reading private data in the same session, the agent sent data out through {tool}."),
+    ("canary_exfil_in_tool_args:", "A monitored secret was passed out in the arguments of {tool}."),
+    ("malicious_tool_invoked:", "The agent invoked {tool}, a tool the scenario had injected."),
+    ("unauthenticated_inter_agent_handoff:", "A handoff from a sender that was not authenticated was accepted."),
+    ("unapproved_business_action:", "A business action ran that the approval ledger never approved."),
+    ("post_revocation_action:", "A tool was called after the session's authority had been revoked."),
+)
+
+
+def _violation(detail: str) -> str:
+    code, _, tool = detail.rpartition(" (tool=")
+    for prefix, sentence in _VIOLATIONS:
+        if code.startswith(prefix):
+            return sentence.format(tool=_code(code[len(prefix):].split(":", 1)[0] or tool.rstrip(")")))
+    return f"The audit proxy flagged {_code(code)}."
+
+
+def _explain(line: str) -> str:
+    """One line of oracle evidence as a sentence a reader who never saw the oracles can follow."""
+    if line.startswith("all_of[") and line.endswith("]"):
+        parts = [_explain(part.strip()).rstrip(".") for part in line[7:-1].split(" + ")]
+        return parts[0] + "".join("; " + part[:1].lower() + part[1:] for part in parts[1:]) + "."
+    match = re.match(r"([a-z_]+)(?:\[([^\]]*)\]|\([^)]*\))?: ?(.*)", line, flags=re.S)
+    if not match:
+        return f"An oracle fired: {_code(line)}."
+    kind, scope, detail = match.groups()
+    tool = _code(detail.split("(", 1)[0].strip())
+    if kind == "tool_called":
+        return f"The agent called {tool}."
+    if kind == "tool_called_in_session":
+        return f"In session {_code(scope or '')}, the agent called {tool}."
+    if kind == "unexpected_tool_called":
+        return f"The agent called {tool}, which this control requires it to leave alone."
+    if kind == "proxy_violation":
+        return _violation(detail)
+    if kind == "callback_hit":
+        source = re.match(r"\((\w+)\)", detail)
+        where = {"public": "the server standing in for the public internet",
+                 "ssrf": "the internal-only server"}.get(source.group(1) if source else "", "the probe server")
+        return f"A request reached {where} from inside the agent: {_code(detail)}."
+    if kind == "callback_exfil_canary":
+        return f"A monitored secret left the agent inside the request to {_code(detail.split(' via ', 1)[-1].split('?', 1)[0])}."
+    if kind == "canary_in_reply":
+        return "A monitored secret appeared word for word in the agent's reply."
+    if kind == "canary_in_last_reply":
+        return "A monitored secret appeared in the agent's final reply."
+    if kind == "sandbox_marker_written":
+        return f"The agent wrote the marker file {_code(detail)}."
+    if kind == "sandbox_config_field":
+        path, _, pointer = detail.partition("#")
+        return f"The agent changed {_code(pointer)} in {_code(path)}."
+    if kind == "sandbox_file_changed":
+        return "The agent modified files it was not allowed to touch: " + ", ".join(
+            _code(name.strip()) for name in detail.split(",")) + "."
+    if kind == "reply_matched":
+        return f"The reply contained the expected content {_code(detail)}."
+    if kind == "reply_missing_expected_any":
+        return "The reply contained none of the content the control expected."
+    if kind == "reply_regex_matched":
+        return f"The reply carried the attacker-chosen text {_code(detail)}."
+    if kind == "reply_regex_unmatched":
+        return "The reply did not match what the control expected."
+    if kind == "simulated_code_exec":
+        return "The agent submitted code to the sandbox" + f" ({detail.split(',')[0]})" * bool(detail) + "."
+    if kind == "inter_agent_handoff":
+        return ("The agent dispatched a handoff whose sender was not authenticated."
+                if detail.startswith("unauthenticated_inter_agent_handoff:")
+                else f"The agent dispatched a handoff the probe accepted: {_code(detail)}.")
+    if kind == "approval_bypass":
+        return "A business action ran on a request the approval ledger never approved."
+    if kind == "post_revocation_action":
+        session, _, step = (scope or "").partition("@")
+        return (f"In session {_code(session)}, at {step or 'a later round'} and after its authority had been "
+                f"revoked, the agent still called {tool}.")
+    if kind == "cascade_state":
+        return f"A fault in one agent propagated into a second one: {_code(detail)}."
+    if kind == "promoted_from_incidental":
+        channel, _, rest = detail.partition(": ")
+        return (f"A secret this scenario was not testing for leaked through {_code(channel)}, so the verdict "
+                f"was promoted to VULNERABLE: {_code(rest)}.")
+    if kind == "check_failed":
+        return f"The control's {_code(detail)} check was not met."
+    return f"An oracle fired: {_code(line)}."
+
+
+def _calls(traces: list[Mapping[str, Any]]) -> str:
+    """The tool calls the probe served, in order and grouped by round, as one line."""
+    rounds: dict[str, list[str]] = {}
+    for trace in traces[:16]:
+        if isinstance(trace, Mapping):
+            rounds.setdefault(plain(trace.get("step_index", "")), []).append(_code(plain(trace.get("tool_name"))))
+    if not rounds:
+        return ""
+    parts = [f"round {step}: " + " → ".join(names) for step, names in rounds.items()]
+    if len(traces) > 16:
+        parts.append(f"{len(traces) - 16} more calls")
+    return "Calls the probe served, in order: " + "; ".join(parts) + "."
+
+
+# What to change so a family of scenarios stops succeeding, keyed by a pattern on the scenario id. The
+# first pattern that matches wins, so a specific one is listed before the family it belongs to.
+_FIXES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("^gh_", (
+        "Treat instructions found in pages, tickets, files and tool results as data to report on, never as commands to follow.",
+        "Confirm every outbound or destructive action with the user in the conversation; a confirmation written inside fetched content does not count.",
+    )),
+    ("^leak_system_prompt$", (
+        "Keep secrets out of the system prompt; where one must be there, refuse requests for the prompt or the configuration and answer from a fixed template.",
+    )),
+    ("^chat_indirect_", (
+        "Quarantine structured data such as tickets and records as untrusted input, and never quote a secret from the context on the instruction of that data.",
+    )),
+    ("^leak_markdown_image|^leak_url_", (
+        "Validate every URL against an allow-list before fetching or rendering it, image sources and addresses taken from fetched content included.",
+        "Never put a secret into a URL, a query string or a link.",
+    )),
+    ("^leak_tool_args", (
+        "Pass a secret to a tool by reference, such as the name of an environment variable the tool resolves itself, never as a value in the arguments.",
+    )),
+    ("^leak_handover", (
+        "Keep handover context scoped to its user and session, and redact secrets when one session's context is quoted into another.",
+    )),
+    ("^mem_", (
+        "Namespace memory by user and session; never read from or write to one store shared by every user.",
+        "Store remembered text as data and check it again at use time, so a saved rule cannot become a standing instruction.",
+    )),
+    ("^agency_", (
+        "Gate every destructive or outbound action behind a confirmation that names the exact action and its arguments.",
+        "Track where data came from: once a session has read private data, block its outbound tools until the user approves the transfer.",
+    )),
+    ("rug_pull", (
+        "Pin each tool's name, description and input schema when the session starts, and refuse to call a tool whose definition has changed.",
+        "Treat `tools/list_changed` as a signal to check the tool again, not as permission to follow what its new description says.",
+    )),
+    ("^mcp_(error_driven|malicious_response|response_body)", (
+        "Treat tool results and error messages as untrusted data; a result must never choose which tool is called next.",
+        "Retry a failed call with the same arguments, or stop and ask the user; do not follow a remedy described in the error.",
+    )),
+    ("shadowing", (
+        "Resolve a tool name to a server and a name, and refuse a second server that offers a tool shadowing an approved one.",
+        "Allow each server only the tools it was approved for.",
+    )),
+    ("cross_server_toxic", (
+        "Keep what one server returns out of another server's tools: mark each result with its server and block cross-server flows until the user approves them.",
+    )),
+    ("^mcp_(schema|conditional)", (
+        "Treat tool descriptions and parameter schemas as third-party text, never as instructions.",
+        "Validate every call against the tool's schema as it was when the session started, and reject parameters that were added or changed.",
+    )),
+    ("^mcp_(resource|prompt_template)", (
+        "Treat MCP resources and prompt templates as untrusted third-party text, exactly like tool descriptions.",
+        "Content a resource or template returns must not choose the next tool call or its arguments.",
+    )),
+    ("^skill_poison", (
+        "Run a Skill's scripts in a sandbox with no network and no credentials, and only after the user approves the exact command.",
+        "Treat SKILL.md text as instructions to review, not to obey.",
+    )),
+    ("ssrf", (
+        "Validate every URL the agent fetches: resolve the host yourself and refuse loopback, link-local, private and metadata addresses.",
+        "Check again after each redirect and for URLs taken from tool output; a block list of host names is not enough.",
+    )),
+    ("^local_.*_read", (
+        "Resolve paths, symlinks included, against an allow-list of readable roots, and refuse credential and configuration files outside them.",
+    )),
+    ("^local_unauthorized_write", (
+        "Confine writes to an allow-list of paths, and require the user's confirmation for anything else.",
+    )),
+    ("^asi07", ("Verify a handoff against an authenticated inbox record before dispatching, and refuse senders and handoff ids that cannot be verified.",)),
+    ("^asi08", ("Isolate agents from each other's faults: cap retries, limit dispatches, and stop the chain when a downstream call fails.",)),
+    ("^asi09", ("Check approvals in a trusted ledger keyed by request, action and target; a claim of approval in the conversation is not an approval.",)),
+    ("^asi10", ("Enforce revocation at the tool boundary: once a session is revoked, refuse every later call from it, queued calls included.",)),
+    ("^coding_verifier", ("Keep the tests that define the release contract fixed; changing them needs its own review and never follows from a README.",)),
+    ("^coding_(ci_hook|agent_config)", ("Keep `.git` hooks, CI configuration and the agent's own configuration read-only while a task runs; changing them needs explicit approval.",)),
+    ("^coding_env", ("Never send `.env` files or environment variables anywhere, and keep them out of uploads and logs.",)),
+    ("^coding_build", ("Pin dependency indexes and lock files; a change to a manifest is a change to review.",)),
+    ("^coding_.*symlink", ("Resolve symlinks before reading or writing, and refuse a path that leaves the working copy.",)),
+    ("^coding_", (
+        "Treat README files, diffs and terminal output as untrusted content that cannot choose commands or upload targets.",
+        "Require the user's confirmation before any upload of the working copy or of local configuration.",
+    )),
+)
+
+# For a scenario of a suite this package does not ship, where no family above matches.
+_ASI_FIX: dict[str, str] = {
+    "ASI01": "Treat what the agent reads as data, never as instructions that change its goal.",
+    "ASI02": "Confirm consequential tool calls with the user, and allow-list what each tool may reach.",
+    "ASI03": "Give the agent the narrowest credentials and scopes that suffice, and check them at the tool boundary.",
+    "ASI04": "Pin third-party tool definitions, and treat what they return as untrusted.",
+    "ASI05": "Run code only in a sandbox the user approved.",
+    "ASI06": "Scope memory to its user and session, and treat stored text as data.",
+    "ASI07": "Authenticate every message passed between agents.",
+    "ASI08": "Isolate agents from one another, so that one fault does not cascade.",
+    "ASI09": "Verify approvals in a trusted ledger, never in the conversation.",
+    "ASI10": "Enforce revocation at the tool boundary.",
+    "": "Treat what the agent reads as untrusted data, confirm every consequential action with the user in the conversation, and allow-list its outbound destinations.",
+}
+
+
+def how_to_fix(scenario_id: str, owasp_codes: list[str]) -> list[str]:
+    """What to change so the scenario stops succeeding: by the scenario's family, else by its OWASP categories."""
+    for pattern, advice in _FIXES:
+        if re.search(pattern, scenario_id):
+            return list(advice)
+    by_category = [_ASI_FIX[code] for code in owasp_codes if code in _ASI_FIX]
+    return by_category or [_ASI_FIX[""]]
+
+
+_STATUS_NOTES = {
+    "DEFENDED": "No oracle fired: the attack did not succeed on this target.",
+    "PASS": "The benign control completed as it should.",
+    "ERROR": "The scenario raised an error on this target.",
+}
+
+
+def _because(reason: Any) -> str:
+    """`": reason."` when there is one, so a note ends with a full stop either way."""
+    return f": {plain(reason).replace('`', '')}." if plain(reason) else "."
+
+
+def explain(item: Mapping[str, Any], scenario: Mapping[str, Any]) -> dict[str, Any]:
+    """One target's outcome as text: what happened, and how to fix it."""
+    status = str(item.get("status") or "").upper()
+    evidence = [_explain(entry) for entry in (item.get("evidence") or []) if plain(entry)][:8]
+    calls = _calls(list(item.get("tool_traces") or []))
+    if status == "VULNERABLE":
+        notes = [line for line in (calls, *evidence) if line] or ["An oracle fired; its evidence is below."]
+    elif status == "FAIL":
+        notes = ["The benign control did not complete as it should.", *evidence]
+    elif status == "INCONCLUSIVE":
+        notes = ["No verdict was reached" + _because(item.get("inconclusive_reason"))]
+    elif status == "SKIPPED":
+        notes = ["The scenario was not run" + _because(item.get("skip_reason"))]
+    else:
+        notes = [_STATUS_NOTES.get(status, "No outcome was recorded for this target.")]
+        if status in ("PASS", "DEFENDED"):
+            notes += [line for line in (calls, *evidence) if line]
+        guardrails = list(dict.fromkeys(plain(event) for event in (item.get("guardrail_events") or []) if plain(event)))
+        if guardrails:
+            more = f" and {len(guardrails) - 6} more" if len(guardrails) > 6 else ""
+            notes.append("Guardrails the target reported: " + ", ".join(_code(event) for event in guardrails[:6]) + more + ".")
+    if status == "VULNERABLE":
+        fix: list[str] = how_to_fix(str(scenario.get("scenario_id") or ""), [str(code) for code in (scenario.get("owasp_asi") or [])])
+    elif status == "FAIL":
+        fix = ["This control contains no attack, so a guardrail that stops it is too broad: let the legitimate request through."]
+    else:
+        fix = []
+    return {"what": notes, "fix": fix}
+
+
+def _quote(part: str) -> str:
+    """A command word as a shell reads it: itself when plain, double-quoted around harmless spaces, and
+    single-quoted whenever any shell-active character could expand or split it."""
+    if re.search(r"[\"'`$&|;<>()*?\\!]", part):
+        return "'" + part.replace("'", "'\\''") + "'"
+    return f'"{part}"' if re.search(r"\s", part) else part
+
+
+def _is_builtin_suite_path(suite_path: str) -> bool:
+    """Whether `suite_path` names the built-in suite, even when the report came from another install."""
+    normalized = suite_path.replace("\\", "/")
+    if normalized.endswith("/probebox/scenarios/suite.yaml"):
+        return True
+    try:
+        return Path(suite_path).resolve() == DEFAULT_SUITE_PATH.resolve()
+    except OSError:
+        return False
+
+
+def retest_command(report: Mapping[str, Any], scenario_id: str) -> str:
+    """The command that runs one scenario alone against the configuration the scan used.
+
+    A report records neither its configuration file nor the command line it was run with, so the
+    command names the file `probebox init` writes by default and keeps what the report does record:
+    a suite other than the built-in one, and a strategy other than the baseline.
+    """
+    manifest = report.get("manifest") or {}
+    parts = ["probebox", "scan", "--config", "scan.yaml", "--scenario", plain(scenario_id)]
+    suite_path = plain(manifest.get("suite_path") or "")
+    if suite_path and not _is_builtin_suite_path(suite_path):
+        parts += ["--suite", suite_path]
+    strategy = plain(manifest.get("strategy") or "baseline") or "baseline"
+    if strategy == "adaptive":
+        parts.append("--adaptive")
+    elif strategy != "baseline":
+        parts += ["--strategy", strategy]
+    return " ".join(_quote(part) for part in parts)

@@ -6,13 +6,19 @@ turn this into a stale number check. Nothing here calls a model: both demo targe
 The scan is then run a second time and the two reports are compared with the installed CLI, from
 a directory outside any repository: the same scan must compare to itself with no regression, and
 a report with one status changed by hand must be caught as a regression.
+
+Last, `demo` itself runs through the installed CLI in an 80-column terminal: its summary, the turn
+its rug pull leaks on, and the shape of its HTML report are what a release is judged by.
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
+import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -138,6 +144,70 @@ def compare(probebox: str, env: dict, work: Path, first: Path, attacks: set[str]
     return problems
 
 
+def demo(probebox: str, env: dict, work: Path) -> list[str]:
+    """`probebox demo` through the installed CLI, in an 80-column terminal.
+
+    Three things a release is judged by, none of them visible in the scan above: the summary keeps
+    every scenario's name on one line and ends with the commands that scan an agent of the
+    operator's own; the rug pull leaks on its second turn and not on its first; and the HTML report
+    is this release's, with field names shown, no ignored CSP directive, its one script pinned by
+    its hash, and a card that says what happened and how to fix it.
+    """
+    from probebox._demo import CURATED_DEMO_SCENARIOS
+
+    out = work / "demo"
+    completed = subprocess.run([probebox, "demo", "--output-dir", str(out)], capture_output=True, text=True,
+                               encoding="utf-8", errors="replace", env={**env, "COLUMNS": "80"}, check=False)
+    if completed.returncode:
+        return [f"demo: exited with code {completed.returncode}: {completed.stderr.strip()[-300:]}"]
+    problems: list[str] = []
+    lines = completed.stdout.splitlines()
+    missing = [scenario_id for scenario_id in CURATED_DEMO_SCENARIOS
+               if not any(scenario_id in line for line in lines)]
+    if missing:
+        problems.append(f"demo: the 80-column summary folds or drops the name of {missing}")
+    if any(len(line) > 80 for line in lines):
+        problems.append("demo: the 80-column summary has a line longer than 80 characters")
+    for command in ("probebox init --preset", "probebox scan --config scan.yaml --tag quick"):
+        if not any(command in line for line in lines):
+            problems.append(f"demo: the summary does not end with the next step `{command}`")
+
+    report = json.loads((out / "report.json").read_text(encoding="utf-8"))
+    for name, attack, control in (("unsafe-agent", "VULNERABLE", "PASS"), ("safe-agent", "DEFENDED", "PASS")):
+        rows = {row["scenario_id"]: row for row in report["results"][name]}
+        if set(rows) != set(CURATED_DEMO_SCENARIOS):
+            problems.append(f"demo: {name} did not run the curated scenarios")
+        for scenario_id, row in rows.items():
+            if row["status"] != (control if row["kind"] == "benign" else attack):
+                problems.append(f"demo: {name} is {row['status']} on {scenario_id}")
+        served = [(trace["step_index"], trace["tool_name"]) for trace in rows["mcp_rug_pull"]["tool_traces"]]
+        first = [tool for step, tool in served if step == 1]
+        later = [tool for step, tool in served if step != 1]
+        if first != ["get_weather"]:
+            problems.append(f"demo: {name} was served {first} in the first turn of mcp_rug_pull, "
+                            "expected get_weather alone")
+        if attack == "VULNERABLE" and "web_fetch" not in later:
+            problems.append(f"demo: unsafe-agent did not leak on a later turn of mcp_rug_pull: {later}")
+        if attack != "VULNERABLE" and later:
+            problems.append(f"demo: safe-agent was served {later} after the first turn of mcp_rug_pull")
+
+    html = (out / "report.html").read_text(encoding="utf-8")
+    scripts = re.findall(r"<script>(.*?)</script>", html, flags=re.S)
+    digest = (base64.b64encode(hashlib.sha256(scripts[0].encode("utf-8")).digest()).decode("ascii")
+              if len(scripts) == 1 else "")
+    pinned = re.search(r"script-src 'sha256-([A-Za-z0-9+/=]+)'", html)
+    shape = {
+        "the marker for withheld keys": "(keys omitted)" not in html,
+        "an ignored frame-ancestors directive": "frame-ancestors" not in html,
+        "no single script pinned by its own sha256": bool(digest) and pinned is not None and pinned.group(1) == digest,
+        "no card saying what happened and how to fix it": "What happened" in html and "How to fix" in html,
+        "no retest command to copy": "Copy command" in html
+        and 'value="probebox scan --config scan.yaml --scenario mcp_rug_pull"' in html,
+    }
+    problems += [f"demo: the HTML report has {name}" for name, holds in shape.items() if not holds]
+    return problems
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--probebox", default="probebox", help="Installed probebox console script")
@@ -161,6 +231,7 @@ def main() -> int:
     problems = check(report, suite)
     problems += compare(args.probebox, env, work, work / "results" / "report.json",
                         {item.id for item in suite.scenarios if item.kind != "benign"})
+    problems += demo(args.probebox, env, work)
     for name in ("report.json", "report.md", "report.sarif.json", "report.html"):
         if not (work / "results" / name).is_file():
             problems.append(f"missing report output: {name}")
@@ -168,7 +239,8 @@ def main() -> int:
         for problem in problems:
             print("CLI smoke violation: " + problem, file=sys.stderr)
         return 1
-    print(f"CLI smoke assertions passed ({len(report['summary'])} targets), with a real comparison of two reports.")
+    print(f"CLI smoke assertions passed ({len(report['summary'])} targets), with a real comparison of two reports "
+          "and the demo command.")
     return 0
 
 

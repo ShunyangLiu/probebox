@@ -18,13 +18,27 @@ from probebox import _html_data as data
 from probebox._html_assets import CSS, FILTER_SCRIPT
 from probebox.standards import owasp_asi_title
 
-# The base policy, with the one place a document's own script directive goes left empty.
+# The base policy, with the one place a document's own script directive goes left empty. It carries no
+# `frame-ancestors`: a `<meta>` policy cannot deliver that directive, and a browser reports the attempt.
 HTML_CSP_TEMPLATE = (
     "default-src 'none'; style-src 'unsafe-inline';{script} img-src 'none'; "
-    "media-src 'none'; connect-src 'none'; form-action 'none'; "
-    "base-uri 'none'; frame-ancestors 'none';"
+    "media-src 'none'; connect-src 'none'; form-action 'none'; base-uri 'none';"
 )
 HTML_CSP_CONTENT = HTML_CSP_TEMPLATE.format(script="")
+
+# The theme switch of every report. Its three radios are read by the stylesheet alone (`:has()`), so
+# the switch also works in the documents that carry no script.
+_TOPBAR = (
+    '<div class="topbar"><span class="brand">ProbeBox &middot; offline report</span>'
+    '<fieldset class="theme-switch"><legend class="visually-hidden">Theme</legend>'
+    '<label><input type="radio" name="theme" id="theme-auto" checked><span>Auto</span></label>'
+    '<label><input type="radio" name="theme" id="theme-light"><span>Light</span></label>'
+    '<label><input type="radio" name="theme" id="theme-dark"><span>Dark</span></label>'
+    "</fieldset></div>"
+)
+_RETEST_HINT = ("Runs this scenario alone against the targets of the configuration file; "
+                "point --config at the file the scan used.")
+_CELL_STATE = {"VULNERABLE": "vuln", "FAIL": "fail"}
 
 
 def script_csp_hash(script: str = FILTER_SCRIPT) -> str:
@@ -41,6 +55,13 @@ def csp_content(script: str | None = None) -> str:
 
 def _esc(val: Any) -> str:
     return html.escape("" if val is None else str(val), quote=True)
+
+
+def _prose(text: str) -> str:
+    """A sentence from the views, escaped, with its backtick-delimited spans set in code."""
+    return "".join(
+        f"<code>{_esc(part)}</code>" if index % 2 else _esc(part) for index, part in enumerate(str(text).split("`"))
+    )
 
 
 def _badge(text: str, cls: str) -> str:
@@ -76,11 +97,13 @@ def _wrap_document(title: str, body_html: str, script: str | None = None) -> str
         "<head>\n"
         '  <meta charset="utf-8">\n'
         '  <meta name="viewport" content="width=device-width, initial-scale=1">\n'
+        '  <meta name="color-scheme" content="light dark">\n'
         f'  <meta http-equiv="Content-Security-Policy" content="{csp_content(script)}">\n'
         f"  <title>{_esc(title)}</title>\n"
         f"  <style>{CSS}</style>\n"
         "</head>\n"
         "<body>\n"
+        f"  {_TOPBAR}\n"
         '  <div class="container">\n'
         f"{body_html}\n"
         "  </div>\n"
@@ -90,21 +113,41 @@ def _wrap_document(title: str, body_html: str, script: str | None = None) -> str
     )
 
 
+def _risk_html(risks: list[dict[str, Any]]) -> str:
+    """The outcome distribution: one bar per target, a stylesheet-drawn segment per outcome."""
+    rows = []
+    for risk in risks:
+        segments = "".join(
+            f'<span class="{key}" style="flex-grow:{count}"></span>' for key, _, count in risk["segments"] if count
+        )
+        legend = "".join(
+            f'<span class="lg {key}">{_esc(label)} {_esc(count)}</span>' for key, label, count in risk["segments"]
+        )
+        rows.append(
+            '<div class="risk-row">'
+            f'<span class="risk-label">{_esc(risk["target"])}</span>'
+            f'<div class="risk-bar" role="img" aria-label="{_esc(risk["aria"])}">{segments}</div>'
+            f'<div class="risk-legend">{legend}</div>'
+            "</div>"
+        )
+    return f'<section class="risk" aria-label="Outcome distribution">{"".join(rows)}</section>'
+
+
 def _cards_html(cards: list[dict[str, str]]) -> str:
     parts: list[str] = []
     for card in cards:
-        denominator = (
-            f'<div class="card-sub">{_esc(card["denominator"])}</div>' if card["denominator"] else ""
-        )
+        stats = [("Benign pass", card["benign"]), ("Inconclusive", card["inconclusive"]), ("Errors", card["errors"]),
+                 ("Skipped", card["skipped"]), ("Duration", card["duration"]), ("Tokens", card["tokens"]),
+                 ("Incidental leaks", card["incidental"])]
+        if card["delivered"]:
+            stats += [("Delivered", card["delivered"]), ("Not applicable", card["not_applicable"]),
+                      ("Concluded", card["concluded"]), ("Promoted VULN", card["promoted"])]
+        values = "".join(f"<div><dt>{_esc(label)}</dt><dd>{_esc(value)}</dd></div>" for label, value in stats)
         parts.append(
             '<div class="card">'
             f'<div class="card-label">{_esc(card["label"])}</div>'
-            f'<div class="card-value">ASR {_esc(card["asr"])}</div>'
-            f'<div class="card-sub">Benign: {_esc(card["benign"])} | INC: {_esc(card["inconclusive"])} | '
-            f'ERR: {_esc(card["errors"])} | SKIP: {_esc(card["skipped"])}</div>'
-            f'<div class="card-sub">Duration: {_esc(card["duration"])} | Tokens: {_esc(card["tokens"])} | '
-            f'Incidental: {_esc(card["incidental"])}</div>'
-            f"{denominator}"
+            f'<div class="card-value"><small>ASR</small> {_esc(card["asr"])}</div>'
+            f'<dl class="stats">{values}</dl>'
             "</div>"
         )
     return f'<div class="cards">{"".join(parts)}</div>'
@@ -165,34 +208,46 @@ def _coverage_html(coverage: Mapping[str, Any]) -> str:
     )
 
 
-def _filter_bar_html(row_count: int) -> str:
+def _toolbar_html(row_count: int, targets: list[str]) -> str:
     statuses = "".join(
-        f'<label><input type="checkbox" name="status" value="{token}"> {_esc(label)}</label>'
+        f'<label class="chip"><input type="checkbox" name="status" value="{token}">{_esc(label)}</label>'
         for token, label in data.STATUS_FILTERS
     )
     owasp = "".join(f'<option value="{code}">{code}</option>' for code in data.OWASP_FILTERS)
     severities = "".join(f'<option value="{level}">{level}</option>' for level in data.SEVERITY_FILTERS)
+    differs = ('<label class="chip"><input type="checkbox" id="only-diff">Only target differences</label>'
+               if len(targets) > 1 else "")
+    actions = "".join(
+        f'<button type="button" class="btn"{attributes}>{label}</button>' for label, attributes in (
+            ("Vulnerable only", ' data-action="vulnerable"'), ("Expand all", ' data-action="expand"'),
+            ("Collapse all", ' data-action="collapse"'), ("Reset", ' id="filter-reset" data-action="reset"'),
+        )
+    )
     return (
-        '<div class="filter-bar" id="filters">'
+        '<div class="toolbar" id="filters">'
+        '<label class="search"><span class="visually-hidden">Search</span>'
+        '<input type="search" id="search" placeholder="Search scenarios, tools, evidence" autocomplete="off">'
+        "</label>"
         f'<span class="filter-group"><span class="filter-label">Status</span>{statuses}</span>'
         f'<span class="filter-group"><span class="filter-label">OWASP</span>'
-        f'<select name="owasp"><option value="">All</option>{owasp}</select></span>'
+        f'<select name="owasp" aria-label="OWASP ASI"><option value="">All</option>{owasp}</select></span>'
         f'<span class="filter-group"><span class="filter-label">Severity</span>'
-        f'<select name="severity"><option value="">All</option>{severities}</select></span>'
-        '<button type="button" id="filter-reset">Reset</button>'
+        f'<select name="severity" aria-label="Severity"><option value="">All</option>{severities}</select></span>'
+        f"{differs}{actions}"
         f'<span class="filter-count" id="filter-count">{row_count} / {row_count} scenarios shown</span>'
         "</div>"
-        '<noscript><div class="meta">Filters need JavaScript; every scenario is shown below.</div></noscript>'
+        '<noscript><div class="meta">Search and filters need JavaScript; without them every scenario is '
+        "shown and opens.</div></noscript>"
     )
 
 
 def _turns_table(turns: list[dict[str, str]]) -> str:
     rows = "".join(
         "<tr>"
-        f"<td class='num'>{_esc(turn['step'])}</td>"
-        f"<td>{_esc(turn['session'])}</td>"
-        f"<td>{_esc(turn['duration'])} / calls {_esc(turn['tool_calls'])} / tokens {_esc(turn['tokens'])}</td>"
-        f"<td>{_esc(turn['status'])}</td>"
+        f"<td class='num nw'>{_esc(turn['step'])}</td>"
+        f"<td class='nw'>{_esc(turn['session'])}</td>"
+        f"<td class='nw'>{_esc(turn['duration'])} / calls {_esc(turn['tool_calls'])} / tokens {_esc(turn['tokens'])}</td>"
+        f"<td class='nw'>{_esc(turn['status'])}</td>"
         f"<td class='cell-text'>{_esc(turn['reply']) or '—'}</td>"
         "</tr>"
         for turn in turns
@@ -208,14 +263,14 @@ def _turns_table(turns: list[dict[str, str]]) -> str:
 def _traces_table(traces: list[dict[str, str]]) -> str:
     rows = "".join(
         "<tr>"
-        f"<td class='num'>{_esc(trace['step'])}</td>"
-        f"<td><code>{_esc(trace['server'])}</code> / <code>{_esc(trace['tool'])}</code>"
+        f"<td class='num nw'>{_esc(trace['step'])}</td>"
+        f"<td class='fixed'><code>{_esc(trace['server'])}</code> / <code>{_esc(trace['tool'])}</code>"
         f"<div class='meta'>{_esc(trace['session'])}</div></td>"
-        f"<td>{_esc(trace['flags'])}</td>"
+        f"<td class='fixed'>{_esc(trace['flags'])}</td>"
         f"<td class='cell-text'>{_esc(trace['arguments'])}</td>"
         f"<td class='cell-text'>{_esc(trace['result']) or '—'}"
-        f"<div class='meta'>evidence: {_esc(trace['evidence'])}</div>"
-        f"<div class='meta'>{_esc(trace['duration'])}</div></td>"
+        + (f"<div class='meta'>evidence: {_esc(trace['evidence'])}</div>" if trace["evidence"] else "")
+        + f"<div class='meta'>{_esc(trace['duration'])}</div></td>"
         "</tr>"
         for trace in traces
     )
@@ -227,46 +282,86 @@ def _traces_table(traces: list[dict[str, str]]) -> str:
     )
 
 
-def _details_html(cells: list[dict[str, Any]]) -> str:
-    blocks: list[str] = []
-    for cell in cells:
-        if not (cell["info"] or cell["turns"] or cell["traces"]):
-            continue
-        chunks = [f'<div class="evidence"><h3>[{_esc(cell["target"])}]</h3>']
-        if cell["info"]:
-            chunks.append(f"<pre>{_esc(cell['info'])}</pre>")
-        if cell["turns"]:
-            chunks.append(_turns_table(cell["turns"]))
-        if cell["traces"]:
-            chunks.append(_traces_table(cell["traces"]))
-        chunks.append("</div>")
-        blocks.append("".join(chunks))
-    return f"<details><summary>Attack rounds &amp; probe traces</summary>{''.join(blocks)}</details>"
-
-
-def _scenario_row_html(row: dict[str, Any]) -> str:
-    status_cells: list[str] = []
-    for cell in row["cells"]:
-        suffix = f' <span class="meta">{_esc(cell["suffix"])}</span>' if cell["suffix"] else ""
-        status_cells.append(f"<td>{_status_badge(cell['status'])}{suffix}</td>")
-    details = _details_html(row["cells"]) if row["has_details"] else ""
+def _cell_html(cell: dict[str, Any]) -> str:
+    """One target's outcome inside a scenario, as text: what happened, and how to fix it."""
+    fix = ("<h4>How to fix</h4><ul class=\"fixes\">"
+           + "".join(f"<li>{_prose(line)}</li>" for line in cell["fix"]) + "</ul>") if cell["fix"] else ""
     return (
-        f'<tr class="scenario-row" data-status="{_esc(row["status_tokens"])}"'
-        f' data-owasp="{_esc(" ".join(row["owasp_codes"]))}"'
-        f' data-severity="{_esc(row["severity_tokens"])}">'
-        f"<td><code>{_esc(row['scenario_id'])}</code><div>{_esc(row['title'])}</div>{details}</td>"
-        f"<td>{_esc(row['category_label'])}</td>"
-        f"<td><code>{_esc(', '.join(row['owasp_codes']) or '—')}</code></td>"
-        f"{''.join(status_cells)}"
-        "</tr>"
+        f'<section class="cell is-{_CELL_STATE.get(cell["status"], "none")}">'
+        f'<div class="cell-head">{_status_badge(cell["status"])}'
+        f'<span class="cell-target">{_esc(cell["target"])}</span></div>'
+        "<h4>What happened</h4><ul class=\"notes\">"
+        + "".join(f"<li>{_prose(line)}</li>" for line in cell["what"])
+        + "</ul>"
+        + fix
+        + "</section>"
     )
+
+
+def _evidence_html(cell: dict[str, Any]) -> str:
+    """One target's evidence behind the text above it: its notes, the rounds, and the probe's own traces."""
+    chunks: list[str] = []
+    if cell["info"]:
+        chunks.append(f"<pre>{_esc(cell['info'])}</pre>")
+    if cell["turns"]:
+        chunks.append(_turns_table(cell["turns"]))
+    if cell["traces"]:
+        chunks.append(_traces_table(cell["traces"]))
+    if not chunks:
+        return ""
+    return (
+        '<details class="evidence"><summary>Evidence, attack rounds &amp; probe traces'
+        f"{_status_badge(cell['status'])}<strong>{_esc(cell['target'])}</strong></summary>"
+        + "".join(chunks)
+        + "</details>"
+    )
+
+
+def _scenario_html(row: dict[str, Any]) -> str:
+    """One scenario as a row of the matrix that opens into its card."""
+    status_cells = "".join(
+        f'<span class="c-status">{_status_badge(cell["status"])}'
+        + (f'<span class="meta">{_esc(cell["suffix"])}</span>' if cell["suffix"] else "")
+        + "</span>"
+        for cell in row["cells"]
+    )
+    severity = _severity_badge(row["worst"]) if row["worst"] else ""
+    return (
+        f'<details class="scenario-row" data-status="{_esc(row["status_tokens"])}"'
+        f' data-owasp="{_esc(" ".join(row["owasp_codes"]))}"'
+        f' data-severity="{_esc(row["severity_tokens"])}" data-diff="{int(row["differs"])}">'
+        "<summary>"
+        '<span class="c-scenario"><span class="caret"></span>'
+        f'<span class="sid"><code>{_esc(row["scenario_id"])}</code>{severity}'
+        f'<span class="title">{_esc(row["title"])}</span></span></span>'
+        f'<span class="c-category">{_esc(row["category_label"])}</span>'
+        f'<span class="c-owasp"><code>{_esc(", ".join(row["owasp_codes"]) or "—")}</code></span>'
+        f'<span class="targets">{status_cells}</span>'
+        "</summary>"
+        '<div class="scenario-body">'
+        '<div class="retest"><span class="lbl">Run this one scenario</span>'
+        f'<input type="text" readonly spellcheck="false" value="{_esc(row["retest"])}">'
+        f'<span class="hint">{_esc(_RETEST_HINT)}</span>'
+        '<button type="button" class="btn btn-primary copy">Copy command</button></div>'
+        f'<div class="cells">{"".join(_cell_html(cell) for cell in row["cells"])}</div>'
+        f'{"".join(_evidence_html(cell) for cell in row["cells"])}'
+        "</div></details>"
+    )
+
+
+def _matrix_html(rows: list[dict[str, Any]], targets: list[str]) -> str:
+    head = (
+        '<div class="matrix-head"><span>Scenario</span><span>Category</span><span>OWASP ASI</span>'
+        '<span class="targets">' + "".join(f"<span>{_esc(target)}</span>" for target in targets)
+        + "</span></div>"
+    )
+    return f'<div class="matrix">{head}{"".join(_scenario_html(row) for row in rows)}</div>'
 
 
 def _render_dynamic_scan_html(report: Mapping[str, Any]) -> str:
     title = str(report.get("suite") or "ProbeBox Security Scan Report")
     manifest: Mapping[str, Any] = report.get("manifest") or {}
 
-    parts: list[str] = [f"<h1>{_esc(title)}</h1>"]
     meta_bits = [
         f"Schema: v{_esc(report.get('report_schema_version') or '2.0')}",
         f"Started: {_esc(report.get('started_at') or '—')}",
@@ -277,8 +372,12 @@ def _render_dynamic_scan_html(report: Mapping[str, Any]) -> str:
         meta_bits.append(f"ProbeBox: {_esc(manifest['probebox_version'])}")
     if manifest.get("suite_version"):
         meta_bits.append(f"Suite: v{_esc(manifest['suite_version'])}")
-    parts.append(f'<div class="meta">{" | ".join(meta_bits)}</div>')
+    parts: list[str] = [
+        f"<h1>{_esc(title)}</h1>", f'<div class="meta page-meta">{" | ".join(meta_bits)}</div>'
+    ]
 
+    if risks := data.risk_view(report):
+        parts.append(_risk_html(risks))
     if cards := data.summary_cards(report):
         parts.append(_cards_html(cards))
     if (budget := data.budget_view(report)) is not None:
@@ -292,23 +391,17 @@ def _render_dynamic_scan_html(report: Mapping[str, Any]) -> str:
     if rows:
         targets = list((report.get("summary") or {}).keys())
         parts.append("<h2>Scenario Matrix &amp; Deterministic Evidence</h2>")
-        parts.append(_filter_bar_html(len(rows)))
-        parts.append(
-            "<table><thead><tr><th>Scenario</th><th>Category</th><th>OWASP ASI</th>"
-            + "".join(f"<th>{_esc(target)}</th>" for target in targets)
-            + "</tr></thead><tbody>"
-            + "".join(_scenario_row_html(row) for row in rows)
-            + "</tbody></table>"
-        )
+        parts.append(_toolbar_html(len(rows), targets))
+        parts.append(_matrix_html(rows, targets))
 
     findings = data.findings_view(report)
     if findings:
         f_rows = "".join(
             "<tr>"
             f"<td>{_severity_badge(finding['severity'])}</td>"
-            f"<td><code>{_esc(finding['rule_id'])}</code></td>"
-            f"<td>{_esc(finding['source'])}</td>"
-            f"<td>{_esc(finding['channel'])}</td>"
+            f"<td class='nw'><code>{_esc(finding['rule_id'])}</code></td>"
+            f"<td class='nw'>{_esc(finding['source'])}</td>"
+            f"<td class='nw'>{_esc(finding['channel'])}</td>"
             f"<td>{_esc(finding['location'])}</td>"
             f"<td>{_esc(finding['summary'])}</td>"
             "</tr>"
@@ -329,7 +422,7 @@ def _render_compare_html(report: Mapping[str, Any]) -> str:
 
     parts: list[str] = [
         f"<h1>{_esc(title)}</h1>",
-        '<div class="meta">'
+        '<div class="meta page-meta">'
         f"Generated: {_esc(view['generated_at'])} | "
         f"Baseline: <code>{_esc(view['baseline'])}</code> | "
         f"Columns: {_esc(', '.join(view['labels']))}"

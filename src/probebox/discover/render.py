@@ -9,6 +9,9 @@ text, and nothing in a rendered report leads anywhere.
 The SARIF view lives in ``probebox.discover.sarif`` and is re-exported here as ``discover_sarif``,
 where the generic SARIF exporter of the package looks for it. What every view shares, how a value of a
 report becomes text and in what order findings are listed, is defined there.
+
+The HTML view carries no script, so its overview and its filters are stylesheet alone: a radio
+checked in the toolbar hides the findings it excludes, through ``:has()``.
 """
 
 from __future__ import annotations
@@ -217,9 +220,94 @@ def render_markdown(report: dict[str, Any]) -> str:
     return "\n".join(out) + "\n"
 
 
-def _table(headings: list[str], rows: list[list[str]]) -> str:
+# The severity of a finding as the overview and the filters name it, and where a finding comes from: the
+# configuration of a client, a Skill, or two assets read together.
+_SEVERITIES = (("critical", "Critical"), ("high", "High"), ("medium", "Medium"), ("low", "Low"))
+_ORIGINS = (("config", "Configuration", "discover_config"), ("skill", "Skills", "skill_"), ("cross", "Cross-asset", "cross_asset"))
+
+
+def _origin(finding: dict[str, Any]) -> str:
+    """The key of the origin a finding belongs to, as the toolbar's radios carry it."""
+    source = str(finding.get("source") or "")
+    return next((key for key, _, prefix in _ORIGINS if source.startswith(prefix)), source)
+
+
+def _row_filters(finding: dict[str, Any]) -> str:
+    """The attributes the stylesheet's filters read off a finding's row."""
+    return (f' data-severity="{html.escape(report_text(finding.get("severity")))}"'
+            f' data-origin="{html.escape(_origin(finding))}"')
+
+
+def _tile(label: str, value: Any, stats: list[tuple[str, Any]]) -> str:
+    """One summary card: a headline count and the smaller counts beside it."""
+    pairs = "".join(f"<div><dt>{html.escape(name)}</dt><dd>{html.escape(report_text(count))}</dd></div>"
+                    for name, count in stats)
+    return (f'<div class="card"><div class="card-label">{html.escape(label)}</div>'
+            f'<div class="card-value">{html.escape(report_text(value))}</div><dl class="stats">{pairs}</dl></div>')
+
+
+def _overview(report: dict[str, Any]) -> str:
+    """What the report holds at a glance: findings and assets counted, and the findings by severity as a bar.
+
+    Each segment of the bar is a label for the severity radio of the same name in the findings toolbar,
+    so clicking it keeps only the findings of that severity.
+    """
+    summary = report.get("summary") or {}
+    by_severity = summary.get("findings_by_severity") or {}
+    assets = [("MCP servers", summary.get("mcp_servers", 0)), ("Hooks", summary.get("hooks", 0)),
+              ("Skills", summary.get("skills", 0)), ("Rule files", summary.get("rule_files", 0))]
+    tiles = (
+        _tile("Findings", summary.get("findings", 0),
+              [(title, by_severity.get(level, 0)) for level, title in _SEVERITIES]
+              + [("Suppressed", summary.get("suppressed_findings", 0))])
+        + _tile("Assets", sum(int(count or 0) for _, count in assets), assets)
+    )
+    segments = "".join(
+        f'<label class="seg-{level}" for="sev-{level}" style="flex-grow:{by_severity[level]}"'
+        f' title="{title} {by_severity[level]}"></label>'
+        for level, title in _SEVERITIES if by_severity.get(level, 0)
+    )
+    legend = "".join(f'<span class="lg seg-{level}">{title} {by_severity.get(level, 0)}</span>' for level, title in _SEVERITIES)
+    return (
+        f'<div class="cards">{tiles}</div>'
+        '<section class="risk" aria-label="Findings by severity"><div class="risk-row">'
+        '<span class="risk-label">Findings</span>'
+        f'<div class="risk-bar">{segments}</div><div class="risk-legend">{legend}</div></div></section>'
+    )
+
+
+def _toolbar(findings: list[dict[str, Any]], *, has_suppressed: bool = False) -> str:
+    """The two filters of the findings: by severity, and by where a finding comes from. An origin is
+    offered only where the report holds a finding of it."""
+    severities = "".join(
+        f'<label class="chip"><input type="radio" name="severity" id="sev-{level}">{title}</label>'
+        for level, title in _SEVERITIES
+    )
+    present = {_origin(finding) for finding in findings}
+    origins = "".join(
+        f'<label class="chip"><input type="radio" name="source" id="src-{key}">{title}</label>'
+        for key, title, _ in _ORIGINS if key in present
+    )
+    hint = '<span class="filter-hint">Applies to Findings and Suppressed findings.</span>' if has_suppressed else ""
+    return (
+        '<div class="toolbar" role="group" aria-label="Filter findings">'
+        '<span class="filter-group"><span class="filter-label">Severity</span>'
+        '<label class="chip"><input type="radio" name="severity" id="sev-all" checked>All</label>'
+        f"{severities}</span>"
+        '<span class="filter-group"><span class="filter-label">From</span>'
+        '<label class="chip"><input type="radio" name="source" id="src-all" checked>All</label>'
+        f"{origins}</span>"
+        f"{hint}</div>"
+    )
+
+
+def _table(headings: list[str], rows: list[list[str]], filters: list[str] | None = None) -> str:
     head = "".join(f"<th>{html.escape(item)}</th>" for item in headings)
-    body = "".join("<tr>" + "".join(f"<td>{cell}</td>" for cell in row) + "</tr>" for row in rows)
+    if filters is None:
+        body = "".join("<tr>" + "".join(f"<td>{cell}</td>" for cell in row) + "</tr>" for row in rows)
+    else:
+        body = "".join(f"<tr{attributes}>" + "".join(f"<td>{cell}</td>" for cell in row) + "</tr>"
+                       for row, attributes in zip(rows, filters, strict=True))
     return f"<table><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table>"
 
 
@@ -233,10 +321,11 @@ def render_html(report: dict[str, Any]) -> str:
     from probebox.html_report import _severity_badge
 
     parts = ["<h1>ProbeBox Discovery Report</h1>"]
-    parts.append('<div class="meta">' + " | ".join(
+    parts.append('<div class="meta page-meta">' + " | ".join(
         f"{html.escape(label)}: {html.escape(value)}" for label, value in _headings(report)) + "</div>")
     parts.append('<div class="warn-box">Clues and capability inferences say nothing about intent, and nothing was '
                  "executed. An asset that was not scanned is not a safe one.</div>")
+    parts.append(_overview(report))
 
     parts.append("<h2>MCP servers</h2>")
     servers = _rows(report, "mcp_servers")
@@ -265,9 +354,13 @@ def render_html(report: dict[str, Any]) -> str:
         parts.append(_table(_HOOK_HEADINGS, [[_cell(cell, index in (0, 8)) for index, cell in enumerate(row)]
                                               for row in hooks]))
 
+    findings = sorted_by_severity(report.get("findings") or [])
+    suppressed = sorted_by_severity(_rows(report, "suppressed"))
     parts.append("<h2>Findings</h2>")
+    if findings or suppressed:
+        parts.append(_toolbar([*findings, *suppressed], has_suppressed=bool(suppressed)))
     rows = []
-    for item in sorted_by_severity(report.get("findings") or []):
+    for item in findings:
         location = item.get("location") or {}
         where = location.get("path") or report_text((item.get("metadata") or {}).get("server"))
         if location.get("start_line"):
@@ -277,16 +370,18 @@ def render_html(report: dict[str, Any]) -> str:
                      f"<div class='meta'>{html.escape(report_text(item.get('summary')))}</div>"
                      + "".join(f"<div class='meta'>{html.escape(report_text(line))}</div>" for line in item.get("evidence") or []),
                      _cell(item.get("rule_id"), True), _cell(item.get("source")), _cell(where, True)])
-    parts.append(_table(["Severity", "Finding", "Rule", "Source", "Where"], rows or [[_cell("none"), "", "", "", ""]]))
+    parts.append(_table(["Severity", "Finding", "Rule", "Source", "Where"], rows or [[_cell("none"), "", "", "", ""]],
+                        [_row_filters(item) for item in findings] or None))
 
-    if suppressed := sorted_by_severity(_rows(report, "suppressed")):
+    if suppressed:
         parts.append("<h2>Suppressed findings</h2>")
         parts.append(_table(
             ["Severity", "Rule", "Finding", "Where", "Suppressed by"],
             [[_severity_badge(item.get("severity")), _cell(item.get("rule_id"), True),
               html.escape(report_text(item.get("summary"))), _cell((item.get("location") or {}).get("path"), True),
               html.escape(report_text((item.get("suppression") or {}).get("reason") or "Suppressed"))]
-             for item in suppressed]))
+             for item in suppressed],
+            [_row_filters(item) for item in suppressed]))
 
     if drift := _drift(report):
         parts.append("<h2>Baseline drift</h2>")
