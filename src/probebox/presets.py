@@ -30,7 +30,7 @@ _CODEX_NOTE = (
     "# Because user `config.toml` is skipped, authorize the probe's sandboxed MCP tools by adding\n"
     "# explicit `-c mcp_servers.probebox.tools={...}` and `-c mcp_servers.probebox_shadow.tools={...}`\n"
     "# overrides to both `command` and `resume_command` below (see `examples/scan.codex-cli.yaml`),\n"
-    "# or set `env.CODEX_HOME` to a dedicated scan-only `config.toml` and remove `--ignore-user-config`.\n"
+    "# or set `env.CODEX_HOME` to a dedicated scan-only directory containing `config.toml` and remove `--ignore-user-config`.\n"
 )
 _CLAUDE_PROBE = ("--strict-mcp-config", "--mcp-config", "{{mcp_config_path}}")
 _CODEX_PROBE = (

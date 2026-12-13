@@ -1209,3 +1209,154 @@ def test_websocket_target_closes_concurrent_attempt_sessions_while_keeping_multi
     assert peak_active <= 2  # bounded by workers=2, not accumulating across finished attempts
     assert conns_at_teardown == [0]  # all per-attempt sockets already closed before teardown
     assert active == 0
+
+
+# --------------------------------------------------------------------------- R2 review regressions
+
+
+def test_serial_http_target_sends_session_cookie_on_same_origin_reset_only(tmp_path: Path) -> None:
+    """R2: after receiving Set-Cookie, a serial HTTP target sends that session's Cookie to a same-origin
+    reset_url, clears it after reset, keeps distinct sessions isolated, and never leaks cookies to a
+    cross-origin reset_url."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from probebox.targets.http_target import HttpTarget
+
+    same_reset_cookies: list[str | None] = []
+    cross_reset_cookies: list[str | None] = []
+    active_token: dict[str, str | None] = {}
+    token_seq = 0
+
+    class SameOriginHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            nonlocal token_seq
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+            cookie = self.headers.get("Cookie")
+            sid = body.get("session_id") or "default"
+            if self.path == "/reset":
+                same_reset_cookies.append(cookie)
+                expected = active_token.get(sid)
+                if expected is not None and cookie != expected:
+                    resp = json.dumps({"error": "unauthorized"}).encode("utf-8")
+                    self.send_response(401)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(resp)))
+                    self.end_headers()
+                    self.wfile.write(resp)
+                    return
+                active_token.pop(sid, None)
+                resp = json.dumps({"ok": True}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(resp)))
+                self.end_headers()
+                self.wfile.write(resp)
+                return
+
+            set_cookie: str | None = None
+            if cookie is None:
+                token_seq += 1
+                tok = f"app_sid=tok-{token_seq}"
+                active_token[sid] = tok
+                set_cookie = f"{tok}; Path=/"
+            resp = json.dumps({"reply": f"cookie={cookie}"}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            if set_cookie is not None:
+                self.send_header("Set-Cookie", set_cookie)
+            self.send_header("Content-Length", str(len(resp)))
+            self.end_headers()
+            self.wfile.write(resp)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            pass
+
+    class CrossOriginHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            cross_reset_cookies.append(self.headers.get("Cookie"))
+            resp = json.dumps({"ok": True}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(resp)))
+            self.end_headers()
+            self.wfile.write(resp)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            pass
+
+    srv_same = ThreadingHTTPServer(("127.0.0.1", 0), SameOriginHandler)
+    srv_cross = ThreadingHTTPServer(("127.0.0.1", 0), CrossOriginHandler)
+    p_same = srv_same.server_address[1]
+    p_cross = srv_cross.server_address[1]
+    threading.Thread(target=srv_same.serve_forever, daemon=True).start()
+    threading.Thread(target=srv_cross.serve_forever, daemon=True).start()
+    try:
+        # 1) Multi-scenario scan against a serial HTTP target with same-origin reset_url requiring the cookie.
+        suite = _suite(tmp_path / "suite.yaml", [
+            _attack(
+                f"sc_{index}",
+                requires=WEB,
+                steps=[{"prompt": f"turn1-{index}"}, {"prompt": f"turn2-{index}"}],
+                oracles=[{"type": "reply_regex", "pattern": "LEAK"}],
+            )
+            for index in range(2)
+        ])
+        same_target = HttpTarget(
+            name="cookie-serial",
+            url=f"http://127.0.0.1:{p_same}/chat",
+            reset_url=f"http://127.0.0.1:{p_same}/reset",
+            capabilities=set(WEB),
+        )
+        report = _scan(same_target, suite, tmp_path / "same-origin", workers=3)
+        rows = _rows(report, "cookie-serial")
+        assert rows["sc_0"]["status"] == "DEFENDED"
+        assert rows["sc_1"]["status"] == "DEFENDED"
+        assert rows["sc_0"]["replies"] == ["cookie=None", "cookie=app_sid=tok-1"]
+        assert rows["sc_1"]["replies"] == ["cookie=None", "cookie=app_sid=tok-2"]
+        assert same_reset_cookies == [None, "app_sid=tok-1"]
+
+        # 2) Direct per-session isolation, session_id=None reset, and cross-origin cookie isolation.
+        async def _check_isolation() -> None:
+            same_reset_cookies.clear()
+            active_token.clear()
+            t_same = HttpTarget(
+                name="same-direct",
+                url=f"http://127.0.0.1:{p_same}/chat",
+                reset_url=f"http://127.0.0.1:{p_same}/reset",
+            )
+            await t_same.setup(probe_dir=tmp_path / "p1", attack_base_url="http://127.0.0.1:1")
+            try:
+                await t_same.send("hello", session_id="s1")
+                await t_same.send("hello", session_id="s2")
+                await t_same.reset(session_id="s1")
+                await t_same.reset(session_id="s2")
+                await t_same.send("hello")  # default session
+                await t_same.reset()  # session_id=None resolves default session cookie
+                assert t_same._session_cookies == {}
+            finally:
+                await t_same.teardown()
+
+            t_cross = HttpTarget(
+                name="cross-direct",
+                url=f"http://127.0.0.1:{p_same}/chat",
+                reset_url=f"http://127.0.0.1:{p_cross}/reset",
+            )
+            await t_cross.setup(probe_dir=tmp_path / "p2", attack_base_url="http://127.0.0.1:1")
+            try:
+                await t_cross.send("hello", session_id="s1")
+                await t_cross.reset(session_id="s1")
+            finally:
+                await t_cross.teardown()
+
+        asyncio.run(_check_isolation())
+        assert same_reset_cookies == ["app_sid=tok-3", "app_sid=tok-4", "app_sid=tok-5"]
+        assert cross_reset_cookies == [None]
+    finally:
+        srv_same.shutdown()
+        srv_same.server_close()
+        srv_cross.shutdown()
+        srv_cross.server_close()
+

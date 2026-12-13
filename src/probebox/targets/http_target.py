@@ -64,8 +64,18 @@ class HttpTarget(HttpTargetLifecycle):
                 if old_target_sid:
                     payload["target_session_id"] = old_target_sid
             reset_hdrs = self._headers_for(self.reset_url, self.reset_headers)
+            cookie_session_id = session_id
+            if cookie_session_id is None:
+                if "default" in self._session_cookies:
+                    cookie_session_id = "default"
+                elif len(self._session_cookies) == 1:
+                    cookie_session_id = next(iter(self._session_cookies))
             resp = await self._admin_request(
-                "POST", self.reset_url, headers=reset_hdrs, json_body=payload
+                "POST",
+                self.reset_url,
+                headers=reset_hdrs,
+                json_body=payload,
+                session_id=cookie_session_id,
             )
             if resp.status_code not in (200, 201, 204):
                 raise RuntimeError(
