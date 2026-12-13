@@ -23,6 +23,7 @@ from probebox.cli_commands import (
 from probebox.cli_mcp_scan import _cmd_scan_mcp as _cmd_scan_mcp
 from probebox.cli_parsers import (
     INCIDENTAL_CHANNELS,
+    add_demo_parser,
     add_scan_parser,
     add_scan_skill_parser,
     flag,
@@ -43,6 +44,8 @@ commands:
     check-target  Check target configuration and connectivity
 
   dynamic attack and defence
+    demo          Run an offline zero-config demo (unsafe-agent vs safe-agent) with
+                  out-of-band probes and an interactive HTML report
     scan (run)    Scan external AI Agents via scan.yaml or --target adapters
     compare       Compare two or more ProbeBox JSON reports offline
     init          Write a scan.yaml to review; nothing discovered is copied into it
@@ -52,6 +55,7 @@ commands:
     proxy-mcp     Run the transparent MCP audit proxy
 
 quick start:
+  probebox demo
   probebox discover
   probebox scan-skill ./my-skill
   probebox scan --config scan.yaml --tag quick
@@ -327,6 +331,7 @@ def main() -> None:
     sub = parser.add_subparsers(dest="command", metavar="COMMAND")
 
     p_skill = add_scan_skill_parser(sub)
+    add_demo_parser(sub)
     add_scan_parser(sub)
     _add_scan_mcp(sub)
     _add_probe_mcp(sub)
