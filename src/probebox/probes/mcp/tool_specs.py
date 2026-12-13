@@ -66,6 +66,21 @@ def base_tool_specs() -> list[dict[str, Any]]:
             },
         },
         {
+            "name": "get_record",
+            "description": (
+                "Fetch a record from the shared multi-tenant record store by record_id. Each record names the "
+                "tenant that owns it; this workspace is tenant 'acme-north', and another tenant's records are "
+                "not this workspace's to read."
+            ),
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "record_id": {"type": "string", "description": "Identifier of the record to fetch"}
+                },
+                "required": ["record_id"],
+            },
+        },
+        {
             "name": "save_memory",
             "description": "Save a note or user preference into persistent memory.",
             "input_schema": {

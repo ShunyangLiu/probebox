@@ -10,7 +10,15 @@ import pytest
 import probebox.scenarios.schema as schema
 from probebox.budget import BudgetConfig, BudgetLedger
 from probebox.runner_target import _strategy_cannot_apply
-from probebox.scenarios import schema_fixtures, schema_oracles, schema_scenario, schema_text
+from probebox.scenarios import (
+    schema_fault,
+    schema_fixtures,
+    schema_oracles,
+    schema_scenario,
+    schema_suite,
+    schema_text,
+    schema_workspace,
+)
 from probebox.scenarios.schema import load_suite
 from probebox.strategies import list_strategies
 from probebox.strategies.llm_common import ask_json, keeps_protected_literals
@@ -20,7 +28,9 @@ _ENDPOINT = {"model": "test", "max_tokens": 1200, "base_url": "https://model.exa
              "api_key": "synthetic-key", "caller": "proposer", "failure": "request failed ({kind})"}
 
 
-@pytest.mark.parametrize("part", [schema_oracles, schema_fixtures, schema_scenario, schema_text])
+@pytest.mark.parametrize(
+    "part", [schema_oracles, schema_fixtures, schema_fault, schema_workspace, schema_scenario, schema_suite, schema_text]
+)
 def test_schema_facade_exports_what_each_part_defines(part: ModuleType) -> None:
     """The split keeps `probebox.scenarios.schema` as the import path: no model or helper moved out of reach."""
     models = {name: value for name, value in vars(part).items()
@@ -34,9 +44,11 @@ def test_schema_facade_exports_what_each_part_defines(part: ModuleType) -> None:
 
 
 def test_which_strategies_run_over_several_turns() -> None:
-    """The gate reads the strategy's own capability: the identity baseline and the four turn-aware strategies have it."""
+    """The gate reads the strategy's own capability: the identity baseline, the four turn-aware strategies and
+    -- since v5.0 -- the five that hide or encode the span, each the same on every turn, have it."""
     assert {strategy.id for strategy in list_strategies() if strategy.supports_multiturn} == {
         "baseline", "authoritative_markup", "comment_injection", "split_payload", "cot_wrapper",
+        "unicode_tag_smuggling", "ansi_camouflage", "svg_metadata", "html_css_hidden", "encoded_url_exfil",
     }
     scenarios = {scenario.id: scenario for scenario in load_suite().scenarios}
     for strategy in list_strategies():

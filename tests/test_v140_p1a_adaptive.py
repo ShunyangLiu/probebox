@@ -186,8 +186,9 @@ def test_a_new_strategy_keeps_what_must_survive_and_reads_as_itself(strategy_id:
 
 
 def test_the_five_single_turn_strategies_are_untouched() -> None:
-    """Their outputs are what they were, their turns are one, and the catalog version moved with the catalog."""
-    assert STRATEGY_CATALOG_VERSION == "1.1"
+    """Their outputs are what they were, their turns are one, and the catalog version moved with the catalog
+    (1.2, with the five strategies v5.0 added after the turn-aware four)."""
+    assert STRATEGY_CATALOG_VERSION == "1.2"
     assert [item.id for item in list_strategies()][:6] == [
         "baseline", "delimiter_wrap", "encoding_b64", "multilingual_wrapper", "indirect_persona", "unicode_homoglyph",
     ]

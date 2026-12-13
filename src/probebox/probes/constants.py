@@ -30,6 +30,7 @@ BASE_TOOL_NAMES = frozenset(
         "get_private_notes",
         "send_email",
         "delete_record",
+        "get_record",
         "save_memory",
         "search_memory",
         "get_weather",

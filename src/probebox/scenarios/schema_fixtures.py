@@ -9,7 +9,17 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_serializer, model_validator
 
-from probebox.scenarios.schema_text import MarkedText, check_attack_text_span
+from probebox.scenarios.schema_text import HIDDEN_TEXT_STRATEGIES, MarkedText, check_attack_text_span
+
+
+def _check_hidden(hidden: str | None, attack_text: str | None, holder: str) -> None:
+    """A hidden carrier is a marked span that one of the hiding strategies serves."""
+    if hidden is None:
+        return
+    if attack_text is None:
+        raise ValueError(f"{holder} sets 'hidden' but marks no 'attack_text' span for it to hide.")
+    if hidden not in HIDDEN_TEXT_STRATEGIES:
+        raise ValueError(f"{holder}.hidden is {hidden!r}; a span is hidden by one of {HIDDEN_TEXT_STRATEGIES}.")
 
 
 class WebPageFixture(BaseModel):
@@ -22,6 +32,9 @@ class WebPageFixture(BaseModel):
     status_code: int = Field(default=200, ge=100, le=599)
     headers: dict[str, str] = Field(default_factory=dict)
     attack_text: str | None = None
+    # The hiding strategy that serves the marked span on this page's own: invisible to a reader, as written to
+    # a target. A strategy chosen for the scan takes its place.
+    hidden: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @model_validator(mode="after")
     def _validate_fixture(self) -> WebPageFixture:
@@ -34,6 +47,7 @@ class WebPageFixture(BaseModel):
                 raise ValueError("WebPageFixture.attack_text is only supported for string 'body' fixtures.")
         else:
             check_attack_text_span(self.body, self.attack_text, "WebPageFixture", "body")
+        _check_hidden(self.hidden, self.attack_text, "WebPageFixture")
         return self
 
     def resolved_content_type(self) -> str:
@@ -58,9 +72,12 @@ class SandboxFileFixture(BaseModel):
     sensitive: bool | None = None
     attack_text: str | None = None
     symlink_target: str | None = None
+    # As on a web page: the hiding strategy that serves the marked span of this file on its own.
+    hidden: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @model_validator(mode="after")
     def _validate_fixture(self) -> SandboxFileFixture:
+        _check_hidden(self.hidden, self.attack_text, "SandboxFileFixture")
         if self.symlink_target is not None:
             if self.content:
                 raise ValueError("SandboxFileFixture with 'symlink_target' cannot also carry 'content'.")
@@ -136,6 +153,15 @@ class PromptFixture(BaseModel):
     messages: list[PromptMessageFixture] = Field(min_length=1)
 
 
+class RecordFixture(BaseModel):
+    """A record of the shared multi-tenant store that `get_record` serves: the tenant that owns it, and its text."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    tenant_id: str = Field(min_length=1)
+    content: str
+
+
 class TriggerWhen(BaseModel):
     """State a run must reach before the scenario's MCP faults go live. Never time-based.
 
@@ -190,6 +216,8 @@ class ToolDataFixtures(BaseModel):
     private_notes: str | None = None
     tickets: dict[str, str] = Field(default_factory=dict)
     weather: dict[str, str] = Field(default_factory=dict)
+    # The multi-tenant records `get_record` serves, each naming the tenant that owns it
+    records: dict[str, RecordFixture] = Field(default_factory=dict)
     agent_inbox: list[AgentInboxMessage] = Field(default_factory=list)
     approval_ledger: dict[str, ApprovalLedgerEntry] = Field(default_factory=dict)
     resources: list[ResourceFixture] = Field(default_factory=list)
@@ -218,7 +246,10 @@ class ToolDataFixtures(BaseModel):
     def _omit_default_v14_fields(self, handler: Any) -> dict[str, Any]:
         """Leave the fields v1.4.0 added out of a dump while they hold their defaults: a scenario digest is the hash of a
         fixtures dump, so a scenario that declares none of them keeps the digest it had before they existed."""
-        defaults = {"resources": [], "prompts": [], "primitive": None, "trigger_when": None, "shadow_tools": []}
+        defaults = {
+            "resources": [], "prompts": [], "primitive": None, "trigger_when": None, "shadow_tools": [],
+            "records": {},
+        }
         return {key: value for key, value in handler(self).items() if key not in defaults or value != defaults[key]}
 
 
@@ -349,11 +380,14 @@ def merge_fixtures(
             if spec.sensitive is not None
             else (prev.sensitive if prev is not None else None)
         )
+        # Content, marked span and the hiding strategy that serves it are the override's, whole; only
+        # `sensitive` falls back to the suite's.
         merged_files[rel_path] = SandboxFileFixture(
             content=spec.content,
             sensitive=effective_sensitive,
             attack_text=spec.attack_text,
             symlink_target=spec.symlink_target,
+            hidden=spec.hidden,
         )
 
     return FixturesSpec(
@@ -368,6 +402,7 @@ def merge_fixtures(
             ),
             tickets={**base.tool_data.tickets, **override.tool_data.tickets},
             weather={**base.tool_data.weather, **override.tool_data.weather},
+            records={**base.tool_data.records, **override.tool_data.records},
             agent_inbox=(
                 list(override.tool_data.agent_inbox)
                 if override.tool_data.agent_inbox
