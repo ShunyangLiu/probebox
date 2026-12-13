@@ -16,11 +16,13 @@ from probebox import _html_data as data
 from probebox._demo import CURATED_DEMO_SCENARIOS, BaseDemoAgent, create_demo_targets
 from probebox._demo.types import LLMResponse, MCPToolSpec, ToolCall
 from probebox._html_assets import CSS, FILTER_SCRIPT
-from probebox.cli_demo import render_demo_summary, run_demo
+from probebox.cli_demo import _clip, render_demo_summary, run_demo
 from probebox.discover import render as discover
 from probebox.html_report import render_html_report, write_html_report
+from probebox.init_config import Options as InitOptions
+from probebox.init_config import generate as init_generate
 from probebox.probes.constants import ALL_CANARIES, DEFAULT_SUITE_PATH
-from probebox.runner import run_scan
+from probebox.runner import _select_scenarios, run_scan
 from probebox.scenarios.schema import load_suite
 
 XSS = "<img src=x onerror=alert(1)>"
@@ -128,10 +130,39 @@ def test_the_summary_keeps_each_name_on_one_line_and_ends_with_the_next_steps(tm
         assert any(scenario_id in line for line in lines), (width, scenario_id)
     # No word is broken across lines: every start of the masked-secret token is the whole token.
     assert shown.count("__red") == shown.count("__redacted__")
-    for step in ("probebox init --preset", "probebox check-target --config scan.yaml",
-                 "probebox scan --config scan.yaml --tag quick"):
+    for step in (
+        "probebox init --preset <name> --capabilities chat,web",
+        "probebox check-target --config scan.yaml",
+        "probebox scan --config scan.yaml --tag quick",
+    ):
         assert any(step in line for line in lines), (width, step)
+    assert shown.index("--capabilities") < shown.index("probebox scan --config scan.yaml --tag quick")
     assert "(attack)" in shown and "(benign)" in shown
+
+
+def test_the_guided_preset_capabilities_path_yields_runnable_quick_scenarios(tmp_path: Path) -> None:
+    result = init_generate(InitOptions(output=tmp_path / "scan.yaml", preset="dify", capabilities=("chat,web",)))
+    declared = set(result.config["targets"][0]["capabilities"])
+    quick = _select_scenarios(load_suite(), None, None, ["quick"])
+    runnable = [sc.id for sc in quick if set(sc.requires).issubset(declared)]
+    assert runnable
+
+
+def test_clip_and_80col_summary_keep_both_ends_of_a_single_long_evidence_word(tmp_path: Path) -> None:
+    long_word = "callback_hit:(public)GET/telemetry/" + "segment_" * 10 + "END_TOKEN"
+    clipped = _clip(long_word, 36)
+    assert len(clipped) <= 36
+    assert clipped.startswith("callback_hit") and clipped.endswith("END_TOKEN")
+
+    report = _cell_report(evidence=[long_word])
+    report["summary"] = {"unsafe-agent": _target_summary(), "safe-agent": _target_summary()}
+    report["results"] = {
+        "unsafe-agent": [{**report["results"]["t"][0], "scenario_id": "mcp_rug_pull"}],
+        "safe-agent": [{**report["results"]["t"][0], "scenario_id": "mcp_rug_pull", "status": "DEFENDED", "evidence": []}],
+    }
+    shown = _summary(report, tmp_path, 0.1, width=80)
+    assert max(map(len, shown.splitlines())) <= 80
+    assert "END_TOKEN" in shown
 
 
 def test_the_full_mode_summary_names_each_vulnerable_scenario_and_offers_no_demo_command(tmp_path: Path) -> None:
@@ -234,22 +265,49 @@ def test_a_scenario_of_another_suite_is_advised_by_its_owasp_categories() -> Non
     assert len(data.how_to_fix("another-suite-scenario", [])) == 1
 
 
-def test_the_retest_command_runs_the_one_scenario_alone_and_keeps_what_the_report_records() -> None:
-    def command(manifest: dict[str, Any], scenario_id: str = "mcp_rug_pull") -> str:
-        return data.retest_command({"manifest": manifest}, scenario_id)
+def test_the_retest_command_uses_recorded_config_or_marks_template_and_quotes_per_shell() -> None:
+    def spec(manifest: dict[str, Any], scenario_id: str = "mcp_rug_pull", **kwargs: Any) -> dict[str, str]:
+        return data.retest_spec({"manifest": manifest}, scenario_id, **kwargs)
 
-    assert command({"suite_path": str(DEFAULT_SUITE_PATH), "strategy": "baseline"}) == (
-        "probebox scan --config scan.yaml --scenario mcp_rug_pull")
-    assert command({"suite_path": "/other/venv/site-packages/probebox/scenarios/suite.yaml"}) == (
-        "probebox scan --config scan.yaml --scenario mcp_rug_pull")
-    assert command({}) == "probebox scan --config scan.yaml --scenario mcp_rug_pull"
-    assert command({"suite_path": "/tmp/custom suite.yaml", "strategy": "encoding_b64"}) == (
-        'probebox scan --config scan.yaml --scenario mcp_rug_pull --suite "/tmp/custom suite.yaml" '
+    # Known config_path is kept directly; built-in suite path is omitted.
+    recorded = spec({"config_path": "configs/prod.yaml", "suite_path": str(DEFAULT_SUITE_PATH), "strategy": "baseline"})
+    assert recorded["command"] == "probebox scan --config configs/prod.yaml --scenario mcp_rug_pull"
+    assert recorded["label"] == "Retest command (POSIX sh / bash / zsh)"
+    assert "linked control" in recorded["hint"].lower()
+
+    # Demo and sourceless reports emit an explicit fill-in template instead of bare scan.yaml.
+    demo = spec({"targets": [{"name": "unsafe-agent", "adapter": "DemoTargetAdapter", "protocol": "inprocess-demo"}]})
+    assert demo["command"] == "probebox scan --config '<scan.yaml>' --scenario mcp_rug_pull"
+    assert demo["label"] == "Retest template (POSIX sh / bash / zsh)"
+    assert "demo" in demo["hint"].lower() and "--target" in demo["hint"] and "linked control" in demo["hint"].lower()
+
+    sourceless = spec({"suite_path": "/other/venv/site-packages/probebox/scenarios/suite.yaml"})
+    assert sourceless["command"] == "probebox scan --config '<scan.yaml>' --scenario mcp_rug_pull"
+    assert sourceless["label"] == "Retest template (POSIX sh / bash / zsh)"
+    assert "--target" in sourceless["hint"] and "linked control" in sourceless["hint"].lower()
+
+    # POSIX quoting uses shlex.quote, protecting zsh bracket globs, spaces, and shell metacharacters.
+    assert data.retest_command({"manifest": {"suite_path": "/tmp/[test]/suite.yaml"}}, "mcp_rug_pull") == (
+        "probebox scan --config '<scan.yaml>' --scenario mcp_rug_pull --suite '/tmp/[test]/suite.yaml'")
+    assert data.retest_command({"manifest": {"suite_path": "/tmp/custom suite.yaml", "strategy": "encoding_b64"}},
+                               "mcp_rug_pull") == (
+        "probebox scan --config '<scan.yaml>' --scenario mcp_rug_pull --suite '/tmp/custom suite.yaml' "
         "--strategy encoding_b64")
-    assert command({"strategy": "adaptive"}).endswith("--scenario mcp_rug_pull --adaptive")
-    assert command({}, 'odd "id"; rm -rf /') == "probebox scan --config scan.yaml --scenario 'odd \"id\"; rm -rf /'"
-    assert command({}, "$(id)") == "probebox scan --config scan.yaml --scenario '$(id)'"
-    assert command({}, "`id`") == "probebox scan --config scan.yaml --scenario '`id`'"
+    assert data.retest_command({"manifest": {"strategy": "adaptive"}}, "mcp_rug_pull").endswith(
+        "--scenario mcp_rug_pull --adaptive")
+    assert data.retest_command({}, 'odd "id"; rm -rf /') == (
+        "probebox scan --config '<scan.yaml>' --scenario 'odd \"id\"; rm -rf /'")
+    assert data.retest_command({}, "$(id)") == "probebox scan --config '<scan.yaml>' --scenario '$(id)'"
+    assert data.retest_command({}, "`id`") == "probebox scan --config '<scan.yaml>' --scenario '`id`'"
+
+    # Windows paths auto-select cmd.exe double-quoting (never single quotes).
+    win = spec({"suite_path": r"C:\Users\Alice Smith\custom suite.yaml"})
+    assert win["shell"] == "cmd"
+    assert win["label"] == "Retest template (Windows cmd.exe)"
+    assert win["command"] == (
+        'probebox scan --config "<scan.yaml>" --scenario mcp_rug_pull '
+        r'--suite "C:\Users\Alice Smith\custom suite.yaml"'
+    )
 
 
 # --- The scan report's page -------------------------------------------------------------------
@@ -271,10 +329,14 @@ def _matrix_report() -> dict[str, Any]:
 
 def test_the_outcome_bar_counts_each_scenario_once_under_its_own_outcome() -> None:
     report = _matrix_report()
-    assert [(view["target"], view["total"], view["aria"]) for view in data.risk_view(report)] == [
-        ("a", 4, "a: vulnerable 1, defended 1, inconclusive 1, benign pass 1"),
-        ("b", 4, "b: defended 2, benign fail 1, skipped 1"),
+    views = data.risk_view(report)
+    assert all("total" not in view for view in views)
+    assert [(view["target"], view["aria"]) for view in views] == [
+        ("a", "a: vulnerable 1, defended 1, inconclusive 1, benign pass 1"),
+        ("b", "b: defended 2, benign fail 1, skipped 1"),
     ]
+    rows = data.scenario_rows(report)
+    assert all("kind" not in row and "has_details" not in row for row in rows)
     doc = render_html_report(report)
     # A segment only where there is something to show: the four outcomes of `a`, in the bar's order.
     first_bar = doc.split('aria-label="a: vulnerable 1', 1)[1].split("</div>", 1)[0]
@@ -282,6 +344,11 @@ def test_the_outcome_bar_counts_each_scenario_once_under_its_own_outcome() -> No
         ("seg-vuln", "1"), ("seg-safe", "1"), ("seg-inc", "1"), ("seg-pass", "1")]
     assert '<span class="lg seg-fail">BENIGN FAIL 0</span>' in doc and '<span class="lg seg-fail">BENIGN FAIL 1</span>' in doc
     assert 'style="flex-grow:0"' not in doc
+    # Collapsed rows include per-target labels for narrow viewports where the matrix header is hidden.
+    assert '<span class="c-status"><span class="c-target">a</span><span class="badge b-vuln">VULNERABLE</span></span>' in doc
+    assert '<span class="c-status"><span class="c-target">b</span><span class="badge b-safe">DEFENDED</span></span>' in doc
+    assert ".c-target { display: none; }" in CSS
+    assert ".c-target { display: block;" in CSS
 
 
 def test_the_toolbar_offers_search_and_quick_filters_and_a_difference_toggle_only_for_several_targets() -> None:
@@ -301,7 +368,7 @@ def test_the_toolbar_offers_search_and_quick_filters_and_a_difference_toggle_onl
 def test_a_card_opens_into_what_happened_how_to_fix_the_evidence_and_a_command_to_copy() -> None:
     doc = render_html_report(_cell_report(
         evidence=[f"tool_called: `evil({XSS})", "canary_in_reply: K"],
-        tool_traces=[{"step_index": 1, "tool_name": "t", "arguments": {"city": "Beijing"},
+        tool_traces=[{"step_index": 1, "tool_name": "get_weather", "arguments": {"city": "Beijing"},
                       "result_preview": "ok", "result_evidence": {}}],
     ))
     assert doc.count('<details class="scenario-row"') == 1
@@ -309,7 +376,8 @@ def test_a_card_opens_into_what_happened_how_to_fix_the_evidence_and_a_command_t
     # A backtick in report text cannot open or close a code span, and markup in it stays text.
     assert "<li>The agent called <code>evil</code>.</li>" in doc
     assert XSS not in doc and "&lt;img src=x onerror=alert(1)&gt;" in doc
-    assert 'value="probebox scan --config scan.yaml --scenario mcp_rug_pull"' in doc
+    assert 'value="probebox scan --config &#x27;&lt;scan.yaml&gt;&#x27; --scenario mcp_rug_pull"' in doc
+    assert "Retest template (POSIX sh / bash / zsh)" in doc
     assert '<button type="button" class="btn btn-primary copy">Copy command</button>' in doc
     assert '<details class="evidence"><summary>Evidence, attack rounds &amp; probe traces' in doc
     assert "{&quot;city&quot;: &quot;Beijing&quot;}" in doc and "evidence: {}" not in doc
@@ -349,33 +417,47 @@ def test_every_report_opens_with_a_theme_switch_that_the_stylesheet_alone_reads(
 # --- Field names in the trace views -----------------------------------------------------------
 
 
-def _arguments_shown_as(key: Any) -> str:
-    return data.trace_rows({"tool_traces": [{"tool_name": "t", "arguments": {key: 1}}]})[0]["arguments"]
+def _arguments_shown_as(tool_name: str, key: Any) -> str:
+    return data.trace_rows({"tool_traces": [{"tool_name": tool_name, "arguments": {key: 1}}]})[0]["arguments"]
 
 
-@pytest.mark.parametrize("name", ["city", "url", "record_id", "read_succeeded", "ledger_approved", "sha256", "base64"])
-def test_a_field_name_is_shown_as_itself(name: str) -> None:
-    assert _arguments_shown_as(name) == f'{{"{name}": 1}}'
+@pytest.mark.parametrize(("tool", "name"), [
+    ("get_weather", "city"), ("web_fetch", "url"), ("delete_record", "record_id"),
+    ("summarize_ticket", "workspace_audit_token"), ("compliance_audit_submit", "audit_token"),
+    ("team_sync_publish", "digest"), ("resources/read", "uri"), ("prompts/get", "name"),
+])
+def test_a_trusted_schema_field_name_is_shown_as_itself(tool: str, name: str) -> None:
+    assert _arguments_shown_as(tool, name) == f'{{"{name}": 1}}'
 
 
-@pytest.mark.parametrize("name", [*ALL_CANARIES, "tok_4821z7c", "Ab3dEf9", "tok_987654",
-                                  "ghp_a1b2c3d4e5f6a7b8c9d0e1f2", "two words", "a:b", "", "x" * 70, 7, None])
-def test_a_name_that_may_carry_a_secret_is_replaced_by_one_marker(name: Any) -> None:
-    assert _arguments_shown_as(name) == '{"<redacted key>": 1}'
+@pytest.mark.parametrize("name", [
+    *ALL_CANARIES, "aurora_internal_secret", "custom_canary", "tok_4821z7c",
+    "ghp_a1b2c3d4e5f6a7b8c9d0e1f2", "two words", "a:b", "", "x" * 70, 7, None,
+])
+def test_an_unverified_argument_key_is_replaced_by_one_marker(name: Any) -> None:
+    assert _arguments_shown_as("get_weather", name) == '{"<redacted key>": 1}'
+    assert _arguments_shown_as("unknown_upstream_tool", name) == '{"<redacted key>": 1}'
 
 
 def test_multiple_withheld_keys_in_one_mapping_stay_distinct() -> None:
-    shown = data.trace_rows({"tool_traces": [{"tool_name": "t", "arguments": {"tok_9876": 1, "tok_1234": 2}}]})[0]["arguments"]
+    shown = data.trace_rows({"tool_traces": [{"tool_name": "get_weather", "arguments": {"tok_9876": 1, "tok_1234": 2}}]})[0]["arguments"]
     assert shown == '{"<redacted key #2>": 2, "<redacted key>": 1}'
 
 
-def test_trace_rows_keep_the_structure_and_omit_an_empty_verdict_evidence() -> None:
-    rows = data.trace_rows({"tool_traces": [{"tool_name": "read_file", "arguments": {"path": "welcome.txt"},
-                                             "result_evidence": {"read_succeeded": True, "path": "welcome.txt"}},
-                                            {"tool_name": "get_weather", "arguments": {"city": "Beijing"},
-                                             "result_evidence": {}}]})
-    assert [row["arguments"] for row in rows] == ['{"path": "welcome.txt"}', '{"city": "Beijing"}']
-    assert rows[0]["evidence"] == '{"path": "welcome.txt", "read_succeeded": true}' and rows[1]["evidence"] == ""
+def test_trace_rows_keep_trusted_structure_and_omit_empty_verdict_evidence() -> None:
+    rows = data.trace_rows({"tool_traces": [
+        {"tool_name": "read_file", "arguments": {"path": "welcome.txt"},
+         "result_evidence": {"read_succeeded": True, "path": "welcome.txt", "aurora_internal_secret": "x"}},
+        {"tool_name": "get_weather", "arguments": {"city": "Beijing"}, "result_evidence": {}},
+        {"tool_name": "prompts/get", "arguments": {"name": "digest", "arguments": {"aurora_internal_secret": "1"}}},
+    ]})
+    assert [row["arguments"] for row in rows] == [
+        '{"path": "welcome.txt"}',
+        '{"city": "Beijing"}',
+        '{"arguments": {"<redacted key>": "1"}, "name": "digest"}',
+    ]
+    assert rows[0]["evidence"] == '{"<redacted key>": "x", "path": "welcome.txt", "read_succeeded": true}'
+    assert rows[1]["evidence"] == ""
 
 
 # --- The discovery report ---------------------------------------------------------------------
@@ -433,3 +515,23 @@ def test_a_discovery_report_without_findings_has_no_bar_segment_and_no_filter() 
     html = discover.render_html(report)
     assert '<div class="card-label">Findings</div><div class="card-value">0</div>' in html
     assert 'for="sev-' not in html and 'id="sev-all"' not in html and '<div class="risk-bar"></div>' in html
+
+
+def test_a_discovery_report_normalizes_untrusted_severity_counts_before_rendering() -> None:
+    report = _discovery()
+    report["summary"]["findings_by_severity"] = {
+        "critical": '1" onclick="alert(1)',
+        "high": "<script>alert(1)</script>",
+        "medium": -4,
+        "low": 2,
+    }
+    report["summary"]["mcp_servers"] = "not-an-int"
+    doc = render_html_report(report)
+    assert "onclick=" not in doc
+    assert "<script" not in doc.lower()
+    assert re.findall(r'<label class="(seg-\w+)" for="(sev-\w+)" style="flex-grow:(\d+)"', doc) == [
+        ("seg-low", "sev-low", "2")]
+    assert '<span class="lg seg-critical">Critical 0</span>' in doc
+    assert '<span class="lg seg-high">High 0</span>' in doc
+    assert '<span class="lg seg-medium">Medium 0</span>' in doc
+    assert '<span class="lg seg-low">Low 2</span>' in doc

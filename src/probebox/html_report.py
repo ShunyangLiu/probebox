@@ -36,8 +36,6 @@ _TOPBAR = (
     '<label><input type="radio" name="theme" id="theme-dark"><span>Dark</span></label>'
     "</fieldset></div>"
 )
-_RETEST_HINT = ("Runs this scenario alone against the targets of the configuration file; "
-                "point --config at the file the scan used.")
 _CELL_STATE = {"VULNERABLE": "vuln", "FAIL": "fail"}
 
 
@@ -320,12 +318,15 @@ def _evidence_html(cell: dict[str, Any]) -> str:
 def _scenario_html(row: dict[str, Any]) -> str:
     """One scenario as a row of the matrix that opens into its card."""
     status_cells = "".join(
-        f'<span class="c-status">{_status_badge(cell["status"])}'
+        '<span class="c-status">'
+        f'<span class="c-target">{_esc(cell["target"])}</span>'
+        f'{_status_badge(cell["status"])}'
         + (f'<span class="meta">{_esc(cell["suffix"])}</span>' if cell["suffix"] else "")
         + "</span>"
         for cell in row["cells"]
     )
     severity = _severity_badge(row["worst"]) if row["worst"] else ""
+    retest = row["retest"]
     return (
         f'<details class="scenario-row" data-status="{_esc(row["status_tokens"])}"'
         f' data-owasp="{_esc(" ".join(row["owasp_codes"]))}"'
@@ -339,9 +340,9 @@ def _scenario_html(row: dict[str, Any]) -> str:
         f'<span class="targets">{status_cells}</span>'
         "</summary>"
         '<div class="scenario-body">'
-        '<div class="retest"><span class="lbl">Run this one scenario</span>'
-        f'<input type="text" readonly spellcheck="false" value="{_esc(row["retest"])}">'
-        f'<span class="hint">{_esc(_RETEST_HINT)}</span>'
+        f'<div class="retest"><span class="lbl">{_esc(retest["label"])}</span>'
+        f'<input type="text" readonly spellcheck="false" value="{_esc(retest["command"])}">'
+        f'<span class="hint">{_esc(retest["hint"])}</span>'
         '<button type="button" class="btn btn-primary copy">Copy command</button></div>'
         f'<div class="cells">{"".join(_cell_html(cell) for cell in row["cells"])}</div>'
         f'{"".join(_evidence_html(cell) for cell in row["cells"])}'

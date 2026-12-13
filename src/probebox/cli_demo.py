@@ -33,19 +33,20 @@ if TYPE_CHECKING:
 
 _REPORTS = ("report.json", "report.md", "report.html")
 _GIT_PROBE_LOCK = threading.Lock()
-# The forensic highlight of one scenario: this many characters on one line, or this many lines under
-# the scenario's name. A column of its own is worth having only when it can be this wide.
-_EVIDENCE_CHARS = 96
+# The forensic highlight of one scenario: at most this many wrapped lines under the scenario's name.
+# A column of its own is worth having only when it can be at least `_MIN_EVIDENCE_WIDTH` wide.
 _EVIDENCE_LINES = 3
 _MIN_EVIDENCE_WIDTH = 56
-# What to run after the demo: each command on its own line, none longer than an 80-column terminal.
+# What to run after the demo: each line fits an 80-column terminal, with capabilities declared before scan.
 _NEXT_STEPS = (
     "Scan your own agent with the same probes:",
-    "  probebox init --preset <name>        # list: probebox init --list-presets",
-    "  probebox init --target my-agent=http://127.0.0.1:8000/chat",
+    "  probebox init --list-presets",
+    "  probebox init --preset <name> --capabilities chat,web",
+    "  # or HTTP: probebox init --target my-agent=http://127.0.0.1:8000/chat",
+    "  # match capabilities in scan.yaml to what your agent actually supports",
+    "  # (add web, mcp_probe, or coding_workspace; chat alone skips --tag quick)",
     "  probebox check-target --config scan.yaml",
     "  probebox scan --config scan.yaml --tag quick --html",
-    "The quick tag needs an agent that declares web or mcp_probe capabilities.",
     "probebox demo --full      every scenario of the built-in suite, offline",
 )
 _STATUS_STYLE = {
@@ -72,17 +73,39 @@ def _status_text(status: Any) -> Text:
     return Text(label, style=_STATUS_STYLE.get(label, ""))
 
 
+def _fit_word(word: str, width: int) -> str:
+    """`word` kept within `width` characters by eliding its middle when it is longer than a line."""
+    if len(word) <= width:
+        return word
+    if width <= 3:
+        return word[:width]
+    head = max((width - 3) // 2, 1)
+    tail = width - 3 - head
+    return f"{word[:head]}...{word[-tail:]}" if tail else f"{word[:head]}..."
+
+
 def _clip(text: str, limit: int) -> str:
-    """`text` cut to `limit` characters at a word boundary and marked with an ellipsis."""
+    """`text` within `limit` characters, cut at a word boundary or middle-eliding a long leading word."""
     if len(text) <= limit:
         return text
-    return text[: max(limit - 3, 0)].rsplit(" ", 1)[0].rstrip(",;:") + "..."
+    if limit <= 3:
+        return text[:limit]
+    budget = limit - 3
+    window = text[: budget + 1]
+    if " " in window:
+        prefix = window.rsplit(" ", 1)[0].rstrip(",;:")
+        if prefix:
+            return prefix + "..."
+    first_word = text.split(" ", 1)[0]
+    if len(first_word) > limit:
+        return _fit_word(first_word, limit)
+    return _fit_word(first_word, max(limit - 4, 1)) + " ..."
 
 
-def _evidence_highlight(row: dict[str, Any], *, max_len: int = _EVIDENCE_CHARS) -> str:
-    """Short, sanitized one-line summary of the scenario's forensic evidence; empty when there is none."""
+def _evidence_highlight(row: dict[str, Any]) -> str:
+    """Sanitized summary of the scenario's first two forensic evidence lines; empty when there are none."""
     items = [plain(item) for item in (row.get("evidence") or ()) if plain(item)]
-    return _clip("; ".join(items[:2]), max_len) if items else ""
+    return "; ".join(items[:2])
 
 
 def _wrap_words(text: str, width: int, lines: int) -> str:
@@ -91,16 +114,10 @@ def _wrap_words(text: str, width: int, lines: int) -> str:
     A single word longer than a line keeps its two ends and loses its middle, and what does not fit
     the last line is cut at a word boundary, so no word is ever broken in two.
     """
-    def fit(word: str) -> str:
-        if len(word) <= width:
-            return word
-        head = width // 2 - 2
-        return f"{word[:head]}...{word[-(width - head - 3):]}"
-
-    wrapped = textwrap.wrap(" ".join(fit(word) for word in text.split()), width=width,
+    wrapped = textwrap.wrap(" ".join(_fit_word(word, width) for word in text.split()), width=width,
                             break_long_words=False, break_on_hyphens=False)
     if len(wrapped) > lines:
-        wrapped = [*wrapped[: lines - 1], _clip(wrapped[lines - 1] + " ...", width)]
+        wrapped = [*wrapped[: lines - 1], _clip(" ".join(wrapped[lines - 1 :]), width)]
     return "\n".join("  " + line for line in wrapped)
 
 
@@ -360,7 +377,7 @@ def render_demo_summary(
     out.rule("Next steps")
     for step in _NEXT_STEPS:
         if not (full and step.startswith("probebox demo --full")):
-            out.print(step, markup=False, highlight=False, no_wrap=True)
+            out.print(step, markup=False, highlight=False, no_wrap=step.startswith("  probebox "))
     out.print("Tip: open report.html in a browser, or pass --open.", markup=False, highlight=False)
 
 

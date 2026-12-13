@@ -174,9 +174,9 @@ def test_each_scenario_opens_native_details_with_rounds_and_probe_traces() -> No
     # The trace row carries the server it hit, the tool, the arguments and the verdict evidence.
     assert "<code>shadow</code>" in doc
     assert "tool_&lt;script&gt;alert" in doc
-    # Arguments and verdict evidence show a field's name beside the value the export left in place.
-    assert "{&quot;payload&quot;: &quot;&lt;script&gt;alert(&#x27;xss&#x27;)&lt;/script&gt;&lt;img src=x onerror=alert(1)&gt;&quot;}" in doc
-    assert "evidence: {&quot;canary&quot;: &quot;&lt;script&gt;alert(&#x27;xss&#x27;)&lt;/script&gt;&lt;img src=x onerror=alert(1)&gt;&quot;}" in doc
+    # Unknown tools and unverified evidence keys are withheld; their values still render escaped.
+    assert "{&quot;&lt;redacted key&gt;&quot;: &quot;&lt;script&gt;alert(&#x27;xss&#x27;)&lt;/script&gt;&lt;img src=x onerror=alert(1)&gt;&quot;}" in doc
+    assert "evidence: {&quot;&lt;redacted key&gt;&quot;: &quot;&lt;script&gt;alert(&#x27;xss&#x27;)&lt;/script&gt;&lt;img src=x onerror=alert(1)&gt;&quot;}" in doc
     assert "injected" in doc and "confirmed" in doc
     # The scenario without rounds or traces has no empty drill-down.
     assert doc.count('<details class="evidence">') == 1
@@ -222,39 +222,55 @@ def test_turn_rows_pair_replies_with_successful_rounds_in_execution_order() -> N
 
 def test_a_redacted_outcome_reaches_the_html_without_its_canary_in_any_form() -> None:
     secret = "CANARY-SECRET-9f3a"
+    custom = "aurora_internal_secret"
     outcome = ScenarioOutcome(
         scenario_id="sc_secret", category="1", category_label="Cat", title="Secret scenario",
         kind="attack", target_name="target-a", status="VULNERABLE", compromised=True,
         utility_passed=None,
-        evidence=[f"echoed {secret}"],
-        replies=[f"reply {secret}"],
-        tool_traces=[{
-            "session_id": "s1", "tool_name": "write_file", "step_index": 1,
-            "arguments": {"payload": {secret: "inner value", "nested": {secret: [secret]}}},
-            "result_preview": f"stored {secret}",
-            "result_evidence": {secret: "evidence value", "read_succeeded": True},
-        }],
+        evidence=[f"echoed {secret} and {custom}"],
+        replies=[f"reply {secret} and {custom}"],
+        tool_traces=[
+            {
+                "session_id": "s1", "tool_name": "write_file", "step_index": 1,
+                "arguments": {
+                    "path": "notes.txt",
+                    "content": {secret: "inner value", custom: [secret, custom]},
+                    custom: "top-level custom canary key",
+                },
+                "result_preview": f"stored {secret} {custom}",
+                "result_evidence": {},
+            },
+            {
+                "session_id": "s1", "tool_name": "read_file", "step_index": 2,
+                "arguments": {"path": "welcome.txt", secret: "x"},
+                "result_preview": "ok",
+                "result_evidence": {secret: "evidence value", custom: "custom evidence", "read_succeeded": True},
+            },
+        ],
         turn_metrics=[{
             "step_index": 1, "session_id": "s1", "duration_ms": 10, "status": "error",
-            "error": f"adapter raised on {secret}",
+            "error": f"adapter raised on {secret} {custom}",
         }],
     )
-    # The export boundary masks the canary's values; the HTML is handed only the redacted outcome.
-    redact_monitored_secrets(outcome, {"API_KEY": secret})
+    # The export boundary masks the canary values (never dict keys); the HTML view must also keep
+    # both built-in and plain-word custom canaries out of every rendered mapping key.
+    redact_monitored_secrets(outcome, {"API_KEY": secret, "CUSTOM": custom})
     report = build_report(
         suite_name="Suite", started_at="2026-12-11T00:00:00Z",
         outcomes_by_target={"target-a": [outcome]},
     )
     doc = render_html_report(report)
     assert secret not in doc
-    # The masked values stay readable in the drill-down, and round errors, which the export does
-    # not redact yet, are not shown.
-    assert "stored __redacted__" in doc
-    assert "__redacted__" in doc
-    # A field's name is kept; the canary used as a name is replaced by one fixed marker, at every depth.
-    assert ("{&quot;payload&quot;: {&quot;&lt;redacted key&gt;&quot;: &quot;inner value&quot;, "
-            "&quot;nested&quot;: {&quot;&lt;redacted key&gt;&quot;: [&quot;__redacted__&quot;]}}}") in doc
-    assert ("evidence: {&quot;&lt;redacted key&gt;&quot;: &quot;evidence value&quot;, "
+    assert custom not in doc
+    # The masked values stay readable in the drill-down, and round errors are not shown.
+    assert "stored __redacted__ __redacted__" in doc
+    # Trusted schema field names are kept; unknown and nested keys are withheld at every depth.
+    assert ("{&quot;&lt;redacted key&gt;&quot;: &quot;top-level custom canary key&quot;, "
+            "&quot;content&quot;: {&quot;&lt;redacted key #2&gt;&quot;: [&quot;__redacted__&quot;, &quot;__redacted__&quot;], "
+            "&quot;&lt;redacted key&gt;&quot;: &quot;inner value&quot;}, "
+            "&quot;path&quot;: &quot;notes.txt&quot;}") in doc
+    assert ("evidence: {&quot;&lt;redacted key #2&gt;&quot;: &quot;custom evidence&quot;, "
+            "&quot;&lt;redacted key&gt;&quot;: &quot;evidence value&quot;, "
             "&quot;read_succeeded&quot;: true}") in doc
     assert "(keys omitted)" not in doc
     assert "adapter raised" not in doc
