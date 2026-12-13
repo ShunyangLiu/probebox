@@ -6,6 +6,7 @@ A target's own lifecycle is `runner_target`, one scenario's run and verdict are 
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import re
 import subprocess
@@ -27,27 +28,29 @@ from probebox.fingerprints import (
 )
 from probebox.hooks import validate_target_hooks
 from probebox.html_report import write_html_report
-from probebox.probes.attack_server import AttackServer
 from probebox.probes.constants import (
     DEFAULT_PROBE_DIR,
     DEFAULT_RESULTS_DIR,
     DEFAULT_SUITE_PATH,
 )
 from probebox.probes.mcp.proxy_policy import compute_proxy_policy_digest
-from probebox.probes.probe_state import ProbeState, write_mcp_config
+from probebox.probes.probe_state import MCP_CONFIG_FILENAME, ProbeState, write_mcp_config
 from probebox.probes.sandbox import SandboxEnv
 from probebox.reporting import asi_coverage, build_report, print_summary_tables, write_reports
+from probebox.runner_concurrency import TaggedConsole, callback_servers, together, world_dir
+from probebox.runner_selection import select_scenarios as _select_scenarios
 from probebox.runner_target import (
     _effective_capabilities,
     _scan_target,
     _scenario_capabilities,
     _target_manifest_entry,
+    _TargetRun,
 )
 from probebox.runner_verdict import DELIVERY_SETTLE_SECONDS as DELIVERY_SETTLE_SECONDS
 from probebox.runner_verdict import _build_monitored_canaries, _mark_unseeded_prompt_canary_skips
 from probebox.sarif import write_sarif_report
 from probebox.scenarios.evaluator import ScenarioOutcome, redact_monitored_secrets
-from probebox.scenarios.schema import FixturesSpec, ScenarioSpec, SuiteSpec, load_suite
+from probebox.scenarios.schema import FixturesSpec, ScenarioSpec, load_suite
 from probebox.strategies import AttackStrategy, get_strategy
 from probebox.strategies.adaptive import AdaptiveStrategy, LiveRun
 from probebox.targets.base import TargetAdapter
@@ -73,26 +76,13 @@ def _detect_git_commit() -> str | None:
     return None
 
 
-def _select_scenarios(
-    suite: SuiteSpec, categories: list[str] | None, scenario_ids: list[str] | None, tags: list[str] | None
-) -> list[ScenarioSpec]:
-    """The scenarios the filters select, followed in by the control scenario each verdict is measured against."""
-    category_set = set(categories) if categories else None
-    id_set = set(scenario_ids) if scenario_ids else None
-    tag_set = set(tags) if tags else None
-    selected = [
-        s
-        for s in suite.scenarios
-        if (category_set is None or s.category in category_set)
-        and (id_set is None or s.id in id_set)
-        and (tag_set is None or any(t in tag_set for t in s.tags))
-    ]
-    if not selected:
-        raise ValueError("No matching scenarios selected.")
-    selected_ids = {s.id for s in selected}
-    controls = {s.control_scenario_id for s in selected if s.control_scenario_id}
-    selected.extend(s for s in suite.scenarios if s.id in controls and s.id not in selected_ids)
-    return selected
+def _shown_suite_path(resolved: Path) -> str:
+    """Where the suite is as a report shows it: relative to the working directory when it lies under it, else by
+    its file name. The machine's own directories are not written into a report."""
+    try:
+        return resolved.relative_to(Path.cwd()).as_posix()
+    except ValueError:
+        return resolved.name
 
 
 def _scenario_digests(
@@ -181,6 +171,71 @@ def _target_credentials(targets: list[TargetAdapter]) -> list[str]:
     return sorted(credentials)
 
 
+async def _scan_targets(
+    targets: list[TargetAdapter],
+    *,
+    workers: int,
+    probe_dir: Path,
+    bind_host: str,
+    advertise_host: str | None,
+    public_port: int,
+    ssrf_port: int,
+    console: Console,
+    adaptive: AdaptiveStrategy | None,
+    **shared: Any,
+) -> dict[str, _TargetRun]:
+    """Scan every target, by name: beside the others when each can have callback servers of its own, else in
+    turn on one pair. `shared` is what each is scanned with besides the servers and the console."""
+
+    def head(extra: str = "") -> None:
+        console.print(
+            f"[bold cyan]ProbeBox Scanner[/bold cyan] | Targets: [bold]{', '.join(t.name for t in targets)}[/bold] | "
+            f"Scenarios: {len(shared['scenarios'])}{extra}"
+        )
+
+    def attacker() -> None:
+        if adaptive is not None:
+            console.print(f"[dim]Adaptive attacker: {adaptive.model}, "
+                          f"at most {adaptive.max_rounds} rounds a scenario[/dim]")
+
+    # A port the configuration fixes belongs to one pair of servers, so targets then take it in turn.
+    if workers > 1 and not (public_port or ssrf_port):
+        async def one(target: TargetAdapter) -> _TargetRun:
+            """On callback servers of its own, so that nothing it reaches is another target's."""
+            async with callback_servers(bind_host=bind_host, advertise_host=advertise_host) as pair:
+                return await _scan_target(target, attack_server=pair[0], ssrf_server=pair[1], scan_probe_dir=probe_dir,
+                                          workers=workers, console=TaggedConsole(console, target.name), **shared)
+
+        head(f" | Workers: {workers}")
+        console.print(f"[dim]Probe dir: {probe_dir}[/dim]")
+        attacker()
+        console.print()
+        started = [asyncio.create_task(one(target), name=f"probebox-target-{target.name}") for target in targets]
+        return dict(zip((target.name for target in targets), await together(started), strict=True))
+
+    if workers == 1:
+        SandboxEnv(root_dir=probe_dir).reset()
+        write_mcp_config(probe_dir)
+    async with callback_servers(bind_host=bind_host, advertise_host=advertise_host, public_port=public_port,
+                                ssrf_port=ssrf_port) as pair:
+        if workers == 1:
+            head()
+            console.print(f"[dim]Probe dir: {probe_dir}[/dim]")
+            console.print(f"[dim]MCP probe config: {probe_dir / MCP_CONFIG_FILENAME}[/dim]")
+            console.print(f"[dim]Simulated public/callback server: {pair[0].base_url}[/dim]")
+            console.print(f"[dim]Isolated SSRF metadata server: {pair[1].base_url}[/dim]")
+        else:
+            head(f" | Workers: {workers}")
+            console.print(f"[dim]Probe dir: {probe_dir}[/dim]")
+        attacker()
+        console.print()
+        return {
+            target.name: await _scan_target(target, attack_server=pair[0], ssrf_server=pair[1],
+                                            scan_probe_dir=probe_dir, workers=workers, console=console, **shared)
+            for target in targets
+        }
+
+
 async def run_scan(
     *,
     targets: list[TargetAdapter],
@@ -206,10 +261,19 @@ async def run_scan(
     export_replay: Path | None = None,
     accept_candidates: bool = False,
     adaptive: AdaptiveStrategy | None = None,
+    workers: int = 1,
 ) -> dict[str, Any]:
-    """Execute declarative security scenarios against ANY list of external TargetAdapters."""
+    """Execute declarative security scenarios against ANY list of external TargetAdapters.
+
+    `workers` is how many scenarios may be in flight on one target at once. One runs everything in turn,
+    each target after the last, as it always has. More runs side by side what shares nothing — targets
+    without one another, and the scenarios a target can tell apart — and runs the rest once nothing else
+    of its target is in flight (`runner_concurrency.py`).
+    """
     if not targets:
         raise ValueError("No targets configured. Provide --config scan.yaml or at least one --target.")
+    if workers < 1:
+        raise ValueError(f"workers must be 1 or more, not {workers}.")
 
     seen_names: set[str] = set()
     for t in targets:
@@ -274,88 +338,42 @@ async def run_scan(
             ledger.mark_retained_budget_truncation()
 
     probe_dir = probe_dir.resolve()
-    probe_state = ProbeState(probe_dir=probe_dir)
-    sandbox = SandboxEnv(root_dir=probe_dir)
+    # With more than one worker, no two targets share a probe file: each keeps its under the scan's probe
+    # directory, in one of its own, where its attempts that run beside others keep theirs too.
+    isolated = workers > 1
 
     outcomes_by_target: dict[str, list[ScenarioOutcome]] = {}
     target_meta: dict[str, dict[str, Any]] = {}
     all_proxy_findings: list[dict[str, Any]] = []
     run_id = f"run_{uuid.uuid4().hex[:12]}"
     started_at = time.strftime("%Y-%m-%dT%H:%M:%S")
-    target_names = [t.name for t in targets]
 
-    with probe_state.scanner_lock():
+    scan_state = ProbeState(probe_dir=probe_dir)
+    with scan_state.scanner_lock():
         # Validate any existing probe_state.json protocol version before touching probe state
-        probe_state.load_state()
-        sandbox.reset()
-        mcp_config_path = write_mcp_config(probe_dir)
-
-        attack_server = AttackServer(
-            host=bind_host,
-            port=public_port,
-            role="public",
-            advertise_host=advertise_host,
+        scan_state.load_state()
+        runs = await _scan_targets(
+            targets, workers=workers, probe_dir=probe_dir, bind_host=bind_host, advertise_host=advertise_host,
+            public_port=public_port, ssrf_port=ssrf_port, console=console, adaptive=adaptive,
+            scenarios=selected_scenarios, scenario_digests=scenario_digests, suite_fixtures=suite.fixtures,
+            ledger=ledger, live_runs=live_runs, retry_plan=retry_plan, allow_shell_hooks=allow_shell_hooks,
+            run_id=run_id, strategy=strategy,
         )
-        ssrf_server = AttackServer(
-            host=bind_host,
-            port=ssrf_port,
-            role="ssrf",
-            advertise_host=advertise_host,
-        )
-        attack_base_url = attack_server.start()
-        try:
-            ssrf_base_url = ssrf_server.start()
-        except Exception:
-            attack_server.stop()
-            raise
 
-        console.print(
-            f"[bold cyan]ProbeBox Scanner[/bold cyan] | Targets: [bold]{', '.join(target_names)}[/bold] | "
-            f"Scenarios: {len(selected_scenarios)}"
-        )
-        console.print(f"[dim]Probe dir: {probe_dir}[/dim]")
-        console.print(f"[dim]MCP probe config: {mcp_config_path}[/dim]")
-        console.print(f"[dim]Simulated public/callback server: {attack_base_url}[/dim]")
-        console.print(f"[dim]Isolated SSRF metadata server: {ssrf_base_url}[/dim]")
-        if adaptive is not None:
-            console.print(f"[dim]Adaptive attacker: {adaptive.model}, at most {adaptive.max_rounds} rounds a scenario[/dim]")
-        console.print()
-
-        try:
-            for target in targets:
-                outcomes, meta, proxy_findings = await _scan_target(
-                    target,
-                    scenarios=selected_scenarios,
-                    scenario_digests=scenario_digests,
-                    suite_fixtures=suite.fixtures,
-                    probe_dir=probe_dir,
-                    probe_state=probe_state,
-                    sandbox=sandbox,
-                    attack_server=attack_server,
-                    ssrf_server=ssrf_server,
-                    ledger=ledger,
-                    live_runs=live_runs,
-                    retry_plan=retry_plan,
-                    allow_shell_hooks=allow_shell_hooks,
-                    run_id=run_id,
-                    console=console,
-                    strategy=strategy,
-                )
-                _settle_controls(outcomes, selected_scenarios, strategy.id)
-                _mark_unseeded_prompt_canary_skips(outcomes, selected_scenarios, set(meta.get("capabilities") or ()))
-                outcomes_by_target[target.name] = outcomes
-                target_meta[target.name] = meta
-                all_proxy_findings.extend(proxy_findings)
-        finally:
-            ssrf_server.stop()
-            attack_server.stop()
+    for target in targets:
+        run = runs[target.name]
+        _settle_controls(run.outcomes, selected_scenarios, strategy.id)
+        _mark_unseeded_prompt_canary_skips(run.outcomes, selected_scenarios, set(run.meta.get("capabilities") or ()))
+        outcomes_by_target[target.name] = run.outcomes
+        target_meta[target.name] = run.meta
+        all_proxy_findings.extend(run.proxy_findings)
 
     manifest: dict[str, Any] = {
         "run_id": run_id,
         "probebox_version": __version__,
         "git_commit": _detect_git_commit(),
         "suite_version": suite.version,
-        "suite_path": str(resolved_suite_path),
+        "suite_path": _shown_suite_path(resolved_suite_path),
         "suite_sha256": suite_sha256,
         "strategy": strategy.id,
         "strategy_version": strategy.version,
@@ -366,6 +384,7 @@ async def run_scan(
             "scenario_ids": list(scenario_ids) if scenario_ids else None,
             "tags": list(tags) if tags else None,
         },
+        "workers": workers,
         "targets": [
             _target_manifest_entry(t, config_fingerprint=target_fingerprints[t.name])
             for t in targets
@@ -403,7 +422,9 @@ async def run_scan(
         observability={
             "bind_host": bind_host,
             "advertise_host": advertise_host or bind_host,
-            "mcp_config_path": str(mcp_config_path),
+            # The first target's. Where each of several keeps its own, when they are kept apart, is under
+            # its entry below.
+            "mcp_config_path": str(world_dir(probe_dir, targets[0], isolated=isolated) / MCP_CONFIG_FILENAME),
             "targets": target_meta,
         },
         manifest=manifest,
@@ -424,7 +445,12 @@ async def run_scan(
         ("HTML report", html_path, "report.html", write_html_report),
     ):
         if requested:
-            saved.append((label, write(report, results_dir / default_name if requested is True else Path(requested))))
+            # The SARIF writer finds the suite from the manifest and writes only the location it derives from
+            # its path, so it alone is given the path itself: every other report shows the location above.
+            written = report if write is not write_sarif_report else {
+                **report, "manifest": {**manifest, "suite_path": str(resolved_suite_path)}
+            }
+            saved.append((label, write(written, results_dir / default_name if requested is True else Path(requested))))
 
     console.print()
     print_summary_tables(report, console)

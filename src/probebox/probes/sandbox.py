@@ -41,6 +41,24 @@ def _unlock(func: Callable[[str], object], path: str, _error: object) -> None:
 # `rmtree` takes this recovery as `onexc` from Python 3.12 on, and as `onerror` before that.
 _UNLOCK_RMTREE = {"onexc" if sys.version_info >= (3, 12) else "onerror": _unlock}
 
+# An attempt that runs beside others keeps its probe files in a directory of its own, so named.
+ATTEMPT_DIR_PREFIX = "att_"
+
+
+def remove_attempt_dirs(world_dir: Path) -> None:
+    """Remove what earlier scans left in the attempt directories under `world_dir`.
+
+    A scan keeps its own until the next one, for whatever was last written in them. A link is left
+    alone: what it points at is not ours to remove. So is a directory still held by a process of an
+    earlier scan: nothing is named as it was again, and it goes the next time nothing holds it.
+    """
+    if not world_dir.is_dir():
+        return
+    for entry in world_dir.iterdir():
+        if entry.name.startswith(ATTEMPT_DIR_PREFIX) and not is_link(entry) and entry.is_dir():
+            with suppress(OSError):
+                shutil.rmtree(entry, **_UNLOCK_RMTREE)
+
 
 class SandboxEnv:
     """Manages an isolated sandbox directory, email/delete sinks, and memory store."""
