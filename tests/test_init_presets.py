@@ -182,8 +182,11 @@ def test_cli_agent_presets_reach_the_probe_and_approve_nothing(name, init_cli, t
         # M1: `--` ends option parsing before positional prompt / session arguments so option-like prompts work.
         assert target["command"][-2:] == ["--", "{{prompt}}"]
         assert target["resume_command"][-3:] == ["--", "{{target_session_id}}", "{{prompt}}"]
-        # G8: generated comments accurately point to authorization entries Codex actually reads under --ignore-user-config.
+        # G8 & R2: generated comments accurately point to authorization entries Codex actually reads under --ignore-user-config,
+        # and describe env.CODEX_HOME as a dedicated directory containing config.toml (not config.toml itself).
         assert "--ignore-user-config" in text and "mcp_servers.probebox.tools" in text
+        assert "dedicated scan-only directory containing `config.toml`" in text
+        assert "dedicated scan-only `config.toml`" not in text
         assert "The agent keeps its own permission settings" not in text
 
 
