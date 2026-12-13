@@ -12,6 +12,7 @@ import argparse
 import sys
 from pathlib import Path
 
+from probebox._version import __version__
 from probebox.cli_commands import (
     _cmd_check_target,
     _cmd_compare,
@@ -279,7 +280,9 @@ def _add_init(sub: argparse._SubParsersAction) -> argparse.ArgumentParser:
                help_text="Network target (repeatable), or a single connection override for a preset")
     p_init.add_argument("--name", default="Agent Security Scan", help="Scan name")
     p_init.add_argument("--capabilities", metavar="CSV",
-                        help="Declared capabilities (default: chat,web for network targets; chat for presets)")
+                        help="Declared capabilities (default: chat,web for a network target; for a preset, what it "
+                             "can do as generated: chat,web,mcp_probe for claude-code and codex-cli, chat,web for the "
+                             "web platforms, chat for the rest)")
     repeatable(p_init, "--tag", metavar="TAG", help_text="Suite tag to select (repeatable)")
     p_init.add_argument("--model", default=None, help="Model name for an openai: target or the openai/openclaw presets")
     p_init.add_argument("--results-dir", default="results", help="Directory for report.json and report.md")
@@ -328,6 +331,7 @@ def main() -> None:
         epilog=_TOP_LEVEL_HELP,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
+    parser.add_argument("--version", "-V", action="version", version=__version__)
     sub = parser.add_subparsers(dest="command", metavar="COMMAND")
 
     p_skill = add_scan_skill_parser(sub)

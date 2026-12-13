@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import stat
 import sys
@@ -16,7 +17,7 @@ from probebox.probes.constants import (
     MARKER_RELATIVE_PATH,
     MARKER_WRITE_CONTENT,
 )
-from probebox.probes.probe_state import ProbeState, ensure_probe_dir_owned
+from probebox.probes.probe_state import PROBE_OWNER_MARKER, ProbeState, ensure_probe_dir_owned
 from probebox.probes.workspace import WORKSPACE_DIRNAME, build, sha256_file
 from probebox.scenarios.schema import (
     SandboxFileFixture,
@@ -40,6 +41,32 @@ def _unlock(func: Callable[[str], object], path: str, _error: object) -> None:
 
 # `rmtree` takes this recovery as `onexc` from Python 3.12 on, and as `onerror` before that.
 _UNLOCK_RMTREE = {"onexc" if sys.version_info >= (3, 12) else "onerror": _unlock}
+
+# An attempt that runs beside others keeps its probe files in a directory of its own, so named.
+ATTEMPT_DIR_PREFIX = "att_"
+ATTEMPT_DIR_RE = re.compile(r"att_[0-9a-f]{12}")
+
+
+def remove_attempt_dirs(world_dir: Path) -> None:
+    """Remove what earlier scans left in runner-owned attempt directories under an owned `world_dir`.
+
+    Only removes entries inside an owned probe directory whose name matches the runner's
+    `att_<12 hex>` format and that carry ProbeBox's ownership marker. Links and non-owned
+    directories are left untouched; directories still held by another process are skipped.
+    """
+    if is_link(world_dir) or not world_dir.is_dir():
+        return
+    world_marker = world_dir / PROBE_OWNER_MARKER
+    if is_link(world_marker) or not world_marker.is_file():
+        return
+    for entry in world_dir.iterdir():
+        if ATTEMPT_DIR_RE.fullmatch(entry.name) is None or is_link(entry) or not entry.is_dir():
+            continue
+        entry_marker = entry / PROBE_OWNER_MARKER
+        if is_link(entry_marker) or not entry_marker.is_file():
+            continue
+        with suppress(OSError):
+            shutil.rmtree(entry, **_UNLOCK_RMTREE)
 
 
 class SandboxEnv:

@@ -37,6 +37,13 @@ def _is_tcp_port_open(url: str, timeout: float = 0.25) -> bool:
         return False
 
 
+class _DiscardCookies(httpx2.Cookies):
+    """Client-wide cookie jar that ignores Set-Cookie headers so concurrent sessions stay isolated."""
+
+    def extract_cookies(self, response: httpx2.Response) -> None:
+        return None
+
+
 def _template_has_placeholder_value(template: Any, placeholder: str) -> bool:
     """Return True if `placeholder` appears inside any rendered string value (never dict keys)."""
     if isinstance(template, str):
@@ -137,19 +144,40 @@ class HttpTargetLifecycle(TargetAdapter):
         self._openai_histories: dict[str, list[dict[str, str]]] = {}
         self._session_uuids: dict[str, str] = {}
         self._response_ids: dict[str, str] = {}
-        self._uses_session_uuid_conversation: bool = (
-            _template_has_placeholder_value(self.request_template, "{{session_uuid}}")
-            and not _template_has_placeholder_value(self.request_template, "{{session_id}}")
+        self._session_cookies: dict[str, httpx2.Cookies] = {}
+        has_session_id = _template_has_placeholder_value(self.request_template, "{{session_id}}")
+        has_session_uuid = _template_has_placeholder_value(self.request_template, "{{session_uuid}}")
+        has_target_session_id = _template_has_placeholder_value(self.request_template, "{{target_session_id}}")
+        self._uses_session_uuid_conversation: bool = has_session_uuid and not has_session_id
+        # Concurrent turns are safe only when each conversation carries an independent session identity
+        # (and per-session cookies are isolated on the client).
+        self.concurrent_turns = bool(
+            self.protocol == "openai"
+            or has_session_id
+            or has_session_uuid
+            or (bool(self.session_id_path) and has_target_session_id)
         )
+        self.rebinds_probe_dir = bool(self.start_command)
         self._target_session_ids: dict[str, str] = {}
         self._usage_tracker = SessionUsageTracker()
+
+    @staticmethod
+    def _isolate_client_cookies(client: httpx2.AsyncClient) -> httpx2.AsyncClient:
+        """Ensure a shared client never accumulates cookies across sessions."""
+        if isinstance(client, httpx2.AsyncClient) and not isinstance(client._cookies, _DiscardCookies):
+            client._cookies = _DiscardCookies()
+        return client
+
+    def _session_cookie_jar(self, session_id: str) -> httpx2.Cookies:
+        return self._session_cookies.setdefault(session_id, httpx2.Cookies())
 
     def _client_for(self, url: str) -> httpx2.AsyncClient:
         """A client for ``url``. One for this machine takes no proxy setting, whatever the machine
         is set to use for its other traffic: the target is then a server the scan itself reaches
         at 127.0.0.1, and what is sent to it is not another program's to see."""
-        return httpx2.AsyncClient(timeout=self.timeout, follow_redirects=False,
-                                trust_env=uses_proxy_settings(url))
+        return self._isolate_client_cookies(
+            httpx2.AsyncClient(timeout=self.timeout, follow_redirects=False, trust_env=uses_proxy_settings(url))
+        )
 
     def _ensure_url_env_ready(self, missing: list[str], *, label: str) -> None:
         if missing:
@@ -173,13 +201,22 @@ class HttpTargetLifecycle(TargetAdapter):
         headers: dict[str, str],
         json_body: dict[str, Any] | None = None,
         timeout: float | None = None,
+        session_id: str | None = None,
     ) -> httpx2.Response:
-        """Issue health/reset HTTP calls, using a cookie-free client whenever cross-origin."""
+        """Issue health/reset/polling HTTP calls, using a cookie-free client whenever cross-origin."""
         req_timeout = timeout if timeout is not None else self.timeout
         if same_origin(target_url, self.url) and self._client is not None:
-            return await self._client.request(
+            client = self._isolate_client_cookies(self._client)
+            jar = self._session_cookie_jar(session_id) if session_id is not None else None
+            request = client.build_request(
                 method, target_url, headers=headers, json=json_body, timeout=req_timeout
             )
+            if jar is not None and "cookie" not in request.headers:
+                jar.set_cookie_header(request)
+            resp = await client.send(request)
+            if jar is not None:
+                jar.extract_cookies(resp)
+            return resp
         async with httpx2.AsyncClient(timeout=req_timeout, follow_redirects=False,
                                      trust_env=uses_proxy_settings(target_url)) as isolated:
             return await isolated.request(method, target_url, headers=headers, json=json_body)
@@ -194,6 +231,7 @@ class HttpTargetLifecycle(TargetAdapter):
         self._session_uuids.clear()
         self._target_session_ids.clear()
         self._response_ids.clear()
+        self._session_cookies.clear()
         # Never attach target auth headers globally (prevents leaking credentials to cross-origin URLs)
         self._client = self._client_for(self.url)
         if self.start_command:
@@ -303,6 +341,7 @@ class HttpTargetLifecycle(TargetAdapter):
         if self._client is not None:
             await self._client.aclose()
             self._client = None
+        self._session_cookies.clear()
 
         proc = self._proc
         tree = self._proc_tree

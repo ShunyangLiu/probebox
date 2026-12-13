@@ -21,6 +21,9 @@ _ESCAPE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]
 _CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
 _FORMAT = re.compile("[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]")
 _STYLE = {"critical": "bold red", "high": "red", "medium": "yellow", "low": "cyan"}
+# Said after a static Skill audit that found nothing: the rules read for known patterns alone.
+_SEMANTIC_HINT = ("Static rules only: for a deeper review of what the Skill's text tells an agent to do, run "
+                  "again with --semantic (it sends the Skill's text to the model endpoint).")
 
 
 def output_format(value: str | None) -> str:
@@ -118,6 +121,8 @@ def render_skill_table(report: dict[str, Any], label: str = "") -> None:
     findings = list(report.get("findings") or [])
     if not findings:
         console.print("No findings.")
+        if "semantic" not in report:  # the static rules alone made this report
+            console.print(f"[dim]{_SEMANTIC_HINT}[/dim]")
         return
     console.print(_table(["Severity", "Rule", "Where", "Finding"], [
         [_severity(item.get("severity")), cell(item.get("rule_id")), cell(_where(item)),
@@ -231,6 +236,8 @@ def skill_markdown(report: dict[str, Any], label: str = "") -> str:
         out.append(f"- **Partial**: {_md(name)}: {_md(reason)}")
     if not report.get("findings"):
         out += ["", "No findings."]
+        if "semantic" not in report:  # the static rules alone made this report
+            out += ["", _SEMANTIC_HINT]
         return "\n".join(out) + "\n"
     out += ["", "## Findings", "", "| Severity | Rule | Where | Finding |", "|---|---|---|---|"]
     for item in _sorted(report["findings"]):

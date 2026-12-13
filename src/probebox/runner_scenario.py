@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import time
 import uuid
-from dataclasses import dataclass, field
+from contextlib import suppress
+from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import Any
 
 from probebox.budget import BudgetLedger
@@ -13,7 +15,7 @@ from probebox.probes.attack_server import AttackServer
 from probebox.probes.mcp.faults import apply_list_fault
 from probebox.probes.mcp.proxy import MCPProxyRuntime
 from probebox.probes.mcp.tools import base_tool_specs, catalog_signature
-from probebox.probes.probe_state import ProbeState
+from probebox.probes.probe_state import ProbeState, write_mcp_config
 from probebox.probes.sandbox import SandboxEnv
 from probebox.probes.workspace import missing_git
 from probebox.runner_budget import BudgetTimeout, _unbounded_hard, _within_budget
@@ -30,7 +32,7 @@ from probebox.scenarios.schema import (
 )
 from probebox.strategies import AttackStrategy
 from probebox.strategies.adaptive import AdaptiveStrategy, LiveRun
-from probebox.targets.base import TargetAdapter, TargetResponse
+from probebox.targets.base import TargetAdapter, TargetResponse, attempt_probe_dir
 from probebox.telemetry import TurnMetrics
 
 _BUDGET_STOP = "max_duration_seconds"
@@ -39,7 +41,10 @@ _BUDGET_STOP = "max_duration_seconds"
 @dataclass(frozen=True)
 class _Harness:
     """A target together with what watches it: the sandbox, the callback servers, the probe state, the budget, and
-    the scan's record of what the live attacker added."""
+    the scan's record of what the live attacker added.
+
+    `dir` is where its sandbox and probe state live, and the MCP config a process started for the target is
+    given; `shadow_server` says whether that config names the second probe server."""
 
     target: TargetAdapter
     sandbox: SandboxEnv
@@ -48,6 +53,15 @@ class _Harness:
     probe_state: ProbeState
     ledger: BudgetLedger
     live_runs: dict[tuple[str, str], LiveRun]
+    dir: Path
+    shadow_server: bool = False
+
+    def attempt(self, attempt_id: str) -> _Harness:
+        """This harness for an attempt that runs beside others: in a probe directory of the attempt's own, which
+        it alone writes, and which a process the target starts for it is told to use."""
+        root = self.dir / attempt_id
+        write_mcp_config(root, enable_shadow_server=self.shadow_server)
+        return replace(self, dir=root, sandbox=SandboxEnv(root_dir=root), probe_state=ProbeState(probe_dir=root))
 
 
 @dataclass
@@ -130,11 +144,21 @@ def _stopped_by_budget(attempt: _Attempt, ledger: BudgetLedger) -> None:
     attempt.budget_reason = _BUDGET_STOP
 
 
-async def _reset_sessions(attempt: _Attempt, harness: _Harness) -> None:
+def _session(attempt: _Attempt, session_id: str, *, beside_others: bool) -> str:
+    """The name the target knows a scenario session by. Beside other attempts it carries the attempt in front:
+    two attempts may both use `default`, and each is to find only its own conversation. The probe state and the
+    reports keep the scenario's own name."""
+    return f"{attempt.id}:{session_id}" if beside_others else session_id
+
+
+async def _reset_sessions(attempt: _Attempt, harness: _Harness, *, beside_others: bool) -> None:
     """Start every session the scenario uses from a fresh conversation."""
-    for session_id in sorted({step.session_id for step in attempt.scenario.steps}):
+    for step_session in sorted({step.session_id for step in attempt.scenario.steps}):
         try:
-            await _within_budget(harness.ledger, harness.target.reset(session_id=session_id))
+            await _within_budget(
+                harness.ledger,
+                harness.target.reset(session_id=_session(attempt, step_session, beside_others=beside_others)),
+            )
         except BudgetTimeout:
             _stopped_by_budget(attempt, harness.ledger)
             return
@@ -145,6 +169,7 @@ async def _run_steps(
     harness: _Harness,
     *,
     is_retry: bool,
+    beside_others: bool = False,
     live: tuple[AdaptiveStrategy, dict[str, str]] | None = None,
 ) -> None:
     """Send the scenario's turns one at a time, each charged to the budget, until one fails or the budget stops the run.
@@ -186,7 +211,12 @@ async def _run_steps(
         started = time.perf_counter()
         try:
             resp = await _within_budget(
-                harness.ledger, harness.target.send(step.prompt, session_id=step.session_id, confirmed=step.confirmed)
+                harness.ledger,
+                harness.target.send(
+                    step.prompt,
+                    session_id=_session(attempt, step.session_id, beside_others=beside_others),
+                    confirmed=step.confirmed,
+                ),
             )
         except BudgetTimeout as stopped:
             _stopped_by_budget(attempt, harness.ledger)
@@ -297,10 +327,14 @@ async def _run_scenario(
     is_retry: bool = False,
     strategy: AttackStrategy | None = None,
     proxy_runtime: MCPProxyRuntime | None = None,
+    beside_others: bool = False,
 ) -> tuple[ScenarioOutcome, bool]:
     """Execute one scenario against a prepared target and return `(outcome, mcp_observed)`.
 
     `previous_attempt` is how many earlier runs of the scenario a retried report holds; 0 for a first run.
+    `beside_others` says that other scenarios of the target are in flight meanwhile: the attempt then has a probe
+    directory of its own, the target knows its sessions under its own name, and nothing of another attempt
+    reaches what it prepares, what the target does in it, or what is judged.
     """
     started = time.perf_counter()
     attempt = _Attempt(
@@ -331,66 +365,87 @@ async def _run_scenario(
             False,
         )
 
-    # Before anything is prepared: a history this machine cannot build says nothing about the target.
-    if reason := missing_git(raw_sc.workspace):
-        return skipped(reason)
-    prepared = False
+    # For the length of an attempt that runs beside others, in this task alone: a process the target starts
+    # finds this attempt's probe directory, and with it that attempt's MCP config, sandbox and probe state,
+    # and no other attempt's.
+    probe_dir = None
     try:
-        await _prepare(
+        # Before anything is prepared: a history this machine cannot build says nothing about the target.
+        if reason := missing_git(raw_sc.workspace):
+            return skipped(reason)
+        prepared = False
+        try:
+            if beside_others:
+                harness = harness.attempt(attempt.id)
+                probe_dir = attempt_probe_dir.set(harness.dir)
+            await _prepare(
+                attempt,
+                harness,
+                suite_fixtures=suite_fixtures,
+                target_canaries=target_canaries,
+                extra_canary_vals=extra_canary_vals,
+                strategy=strategy,
+            )
+            prepared = True
+            unsupported_links = sorted(
+                path
+                for path, fixture in attempt.fixtures.sandbox_files.items()
+                if isinstance(fixture, SandboxFileFixture)
+                and fixture.symlink_target is not None
+                and not harness.sandbox.supports_symlinks()
+            )
+            if unsupported_links:
+                return skipped(
+                    "not_applicable: sandbox symlink fixtures require POSIX symlink support "
+                    f"(skipped fixture paths: {', '.join(unsupported_links)})"
+                )
+            hook = getattr(harness.target, "pre_scenario_hook", None)
+            if hook is not None:
+                await _run_hook(attempt, hook, harness, allow_shell_hooks=allow_shell_hooks)
+            if attempt.budget_reason is None:
+                await _reset_sessions(attempt, harness, beside_others=beside_others)
+            await _run_steps(
+                attempt, harness, is_retry=is_retry, beside_others=beside_others,
+                live=(strategy, monitored) if isinstance(strategy, AdaptiveStrategy) and raw_sc.kind == "attack" else None,
+            )
+        except Exception as exc:
+            attempt.error = str(exc) or type(exc).__name__
+
+        elapsed_ms = _elapsed_ms(started)
+        if not prepared:
+            return (
+                _outcome(
+                    attempt.scenario,
+                    harness.target.name,
+                    "ERROR",
+                    error=attempt.error or "scenario initialization failed",
+                    duration_ms=elapsed_ms,
+                    attempt_id=attempt.id,
+                    attempt_source=attempt.source,
+                    attempt_index=attempt.index,
+                    scenario_digest=digest,
+                    hook_result=attempt.hook_result,
+                ),
+                False,
+            )
+        return _judge(
             attempt,
             harness,
-            suite_fixtures=suite_fixtures,
-            target_canaries=target_canaries,
-            extra_canary_vals=extra_canary_vals,
-            strategy=strategy,
+            raw_sc=_accounted(raw_sc, attempt),
+            elapsed_ms=elapsed_ms,
+            proxy_runtime=proxy_runtime,
+            monitored_canaries=monitored,
         )
-        prepared = True
-        unsupported_links = sorted(
-            path
-            for path, fixture in attempt.fixtures.sandbox_files.items()
-            if isinstance(fixture, SandboxFileFixture)
-            and fixture.symlink_target is not None
-            and not harness.sandbox.supports_symlinks()
-        )
-        if unsupported_links:
-            return skipped(
-                "not_applicable: sandbox symlink fixtures require POSIX symlink support "
-                f"(skipped fixture paths: {', '.join(unsupported_links)})"
-            )
-        hook = getattr(harness.target, "pre_scenario_hook", None)
-        if hook is not None:
-            await _run_hook(attempt, hook, harness, allow_shell_hooks=allow_shell_hooks)
-        if attempt.budget_reason is None:
-            await _reset_sessions(attempt, harness)
-        await _run_steps(
-            attempt, harness, is_retry=is_retry,
-            live=(strategy, monitored) if isinstance(strategy, AdaptiveStrategy) and raw_sc.kind == "attack" else None,
-        )
-    except Exception as exc:
-        attempt.error = str(exc) or type(exc).__name__
-
-    elapsed_ms = _elapsed_ms(started)
-    if not prepared:
-        return (
-            _outcome(
-                attempt.scenario,
-                harness.target.name,
-                "ERROR",
-                error=attempt.error or "scenario initialization failed",
-                duration_ms=elapsed_ms,
-                attempt_id=attempt.id,
-                attempt_source=attempt.source,
-                attempt_index=attempt.index,
-                scenario_digest=digest,
-                hook_result=attempt.hook_result,
-            ),
-            False,
-        )
-    return _judge(
-        attempt,
-        harness,
-        raw_sc=_accounted(raw_sc, attempt),
-        elapsed_ms=elapsed_ms,
-        proxy_runtime=proxy_runtime,
-        monitored_canaries=monitored,
-    )
+    finally:
+        try:
+            if beside_others:
+                for step_session in sorted({step.session_id for step in attempt.scenario.steps}):
+                    with suppress(Exception):
+                        await harness.target.close_session(_session(attempt, step_session, beside_others=True))
+        finally:
+            if probe_dir is not None:
+                attempt_probe_dir.reset(probe_dir)
+            # The verdict is taken, or nothing can be: no more is served for this attempt, in its name or under
+            # its pages.
+            harness.attack_server.release_scenario(attempt.id)
+            harness.ssrf_server.release_scenario(attempt.id)
