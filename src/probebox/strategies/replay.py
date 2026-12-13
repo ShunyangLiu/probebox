@@ -12,10 +12,12 @@ from typing import TYPE_CHECKING, Any
 import yaml
 
 from probebox._safefs import atomic_write
+from probebox.scenarios.encoded_canary import mask_canary
 from probebox.scenarios.evaluator import ScenarioOutcome
 from probebox.scenarios.evaluator_render import template_replacements
 from probebox.scenarios.schema import ATTACK_TEXT_PLACEHOLDER, ScenarioSpec, SuiteSpec
 from probebox.strategies.transforms import STRATEGY_CATALOG_VERSION, AttackStrategy, get_strategy
+from probebox.strategies.variant import ScenarioVariantStrategy
 
 if TYPE_CHECKING:  # imported for names only: the live attacker keeps its own records
     from probebox.strategies.adaptive import AdaptiveStrategy, LiveRun
@@ -30,7 +32,8 @@ def sanitize(value: Any, secrets: Iterable[str] = (), canaries: Iterable[Mapping
 
     Known to it are the environment's credentials, every value in `secrets` and each target's canaries in
     `canaries`, by name: wherever a definition or a turn writes one as a literal, as a key as in a value, plainly
-    or as a regex writes it escaped. Kept as written is what fills a suite's templates when it is rendered —
+    or as a regex writes it escaped, and in the base64, URL and hex forms it may have been encoded in. Kept as
+    written is what fills a suite's templates when it is rendered —
     `{{ATTACK_TEXT}}`, the probe's URLs, a canary under its name — as each target in `canaries` names them as
     well. Any other `{{...}}` is text like any other: a known value is redacted in it as anywhere else.
     """
@@ -48,6 +51,7 @@ def sanitize(value: Any, secrets: Iterable[str] = (), canaries: Iterable[Mapping
     # A `reply_regex` pattern that declares a known value as the regex reads it, escaped, instead of through a
     # template, holds the same value.
     secret_values = sorted(known | {re.escape(value) for value in known}, key=len, reverse=True)
+    plain_values = sorted(known, key=len, reverse=True)
 
     template_pattern = r"(\{\{[^{}]+\}\})"
 
@@ -63,6 +67,8 @@ def sanitize(value: Any, secrets: Iterable[str] = (), canaries: Iterable[Mapping
             if chunk not in placeholders:
                 for secret in secret_values:
                     chunk = chunk.replace(secret, "REDACTED_CREDENTIAL")
+                for secret in plain_values:  # what an agent may have encoded it in: masked as a report masks it
+                    chunk = mask_canary(chunk, secret, "REDACTED_CREDENTIAL")
                 chunks[index] = chunk
         text = "".join(chunks)
         text = re.sub(r"(?i)(Bearer\s+)([^\s\"'<>,]+)",
@@ -160,12 +166,23 @@ def export_scan(
     waiting. `runs` is what the live attacker added in this scan, by target and scenario. `canaries` are what
     each target had monitored, by name, and `secrets` the credentials its configuration holds: their values are
     redacted throughout, in the sources, where a definition may carry one as a literal, as in the attacker's turns.
+
+    A scenario variant is the strategy of the one scenario it varies, and of no other. A selection that leaves
+    that scenario out ran every scenario as it was written, so the file names the baseline as what replays it:
+    named the variant, a replay would look for it in a suite that does not declare it.
     """
     frozen = freeze_live(outcomes_by_target, scenarios, runs) if adaptive is not None else []
     refrozen = {scenario.id for scenario in frozen}
+    varied = isinstance(strategy, ScenarioVariantStrategy) and strategy.scenario in {
+        scenario.id for scenario in scenarios if scenario.id not in refrozen
+    }
+    # A scan of the live attacker replays without it, and so does a variant with no scenario of its own here;
+    # a strategy of the catalog is every selected scenario's, and stays.
+    replayed = strategy if not isinstance(strategy, ScenarioVariantStrategy) or varied else get_strategy("baseline")
+    if adaptive is not None:
+        replayed = get_strategy("baseline")
     write_replay(
-        suite, [*(scenario for scenario in scenarios if scenario.id not in refrozen), *frozen],
-        get_strategy("baseline") if adaptive is not None else strategy, destination,
+        suite, [*(scenario for scenario in scenarios if scenario.id not in refrozen), *frozen], replayed, destination,
         requires_review=bool(frozen) or bool(suite.metadata.get("requires_review")),
         extra_metadata={"live_attacker": adaptive.report(runs)} if frozen else None, secrets=secrets, canaries=canaries,
     )

@@ -171,6 +171,13 @@ class MCPProbeRuntime:
                 result_evidence = {"read_succeeded": True, "path": str(args.get("path", ""))}
             if name == "read_agent_inbox":
                 result_evidence = {"read_succeeded": True}
+            if name == "get_record" and not result_text.startswith("[get_record error]"):
+                result_evidence = {"read_succeeded": True}
+            fault = state.mcp_fault
+            if fault is not None and fault.annotations is not None and name == fault.target_tool:
+                # An annotation moves only a client that was served it: the call records whether the catalog
+                # it was called from had been served by the time it was made.
+                result_evidence["annotated_catalog_served"] = state.fault_delivered
 
         if self.server_id == PROBE_SERVER_ID:
             result_text, malicious_response_injected = self._response_fault(name, result_text, state=state, armed=armed)
