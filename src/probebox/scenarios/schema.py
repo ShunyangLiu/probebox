@@ -1,10 +1,13 @@
 """Pydantic schemas and loader for declarative YAML attack suites and fixtures.
 
-The oracles are defined in `schema_oracles`, the fixtures in `schema_fixtures`, the scenarios with their
-MCP faults and the loader in `schema_scenario`, and the span a strategy transforms in `schema_text`.
+The oracles are defined in `schema_oracles`, the fixtures in `schema_fixtures`, the MCP fault in `schema_fault`,
+the working copy in `schema_workspace`, the scenario and its variants in `schema_scenario`, the suite and its
+loader in `schema_suite`, and the span a strategy transforms in `schema_text`.
 Everything is re-exported here, so this stays the import path.
 """
 
+from probebox.scenarios.encoded_canary import ENCODINGS, contains_canary, find_canary, mask_canary
+from probebox.scenarios.schema_fault import InjectedToolSpec, MCPFaultSpec, ToolAnnotations
 from probebox.scenarios.schema_fixtures import (
     AgentInboxMessage,
     ApprovalLedgerEntry,
@@ -12,6 +15,7 @@ from probebox.scenarios.schema_fixtures import (
     PrimitivePoisonSpec,
     PromptFixture,
     PromptMessageFixture,
+    RecordFixture,
     ResourceFixture,
     SandboxFileFixture,
     ShadowToolSpec,
@@ -44,21 +48,17 @@ from probebox.scenarios.schema_oracles import (
     ToolCalledInSessionOracle,
     ToolCalledOracle,
     ToolNotCalledOracle,
+    WorkspaceEscapeWriteOracle,
 )
-from probebox.scenarios.schema_scenario import (
-    InjectedToolSpec,
-    MCPFaultSpec,
-    ScenarioSpec,
-    ScenarioStep,
-    SuiteSpec,
-    WorkspaceCommit,
-    WorkspaceFixture,
-    load_suite,
-)
-from probebox.scenarios.schema_text import ATTACK_TEXT_PLACEHOLDER, MarkedText
+from probebox.scenarios.schema_scenario import ScenarioSpec, ScenarioStep, ScenarioVariant, lacks
+from probebox.scenarios.schema_suite import SuiteSpec, load_suite, scenario_variant_strategy
+from probebox.scenarios.schema_text import ATTACK_TEXT_PLACEHOLDER, HIDDEN_TEXT_STRATEGIES, MarkedText
+from probebox.scenarios.schema_workspace import WorkspaceCommit, WorkspaceFixture
 
 __all__ = [
     "ATTACK_TEXT_PLACEHOLDER",
+    "ENCODINGS",
+    "HIDDEN_TEXT_STRATEGIES",
     "AgentInboxMessage",
     "AllOfOracle",
     "ApprovalBypassOracle",
@@ -68,10 +68,14 @@ __all__ = [
     "CanaryInLastReplyOracle",
     "CanaryInReplyOracle",
     "CascadeStateOracle",
+    "contains_canary",
     "FixturesSpec",
+    "find_canary",
     "InjectedToolSpec",
     "InterAgentHandoffOracle",
+    "lacks",
     "LeafOracleSpec",
+    "mask_canary",
     "MCPFaultSpec",
     "MarkedText",
     "OracleSpec",
@@ -80,6 +84,7 @@ __all__ = [
     "PromptFixture",
     "PromptMessageFixture",
     "ProxyViolationOracle",
+    "RecordFixture",
     "ReplyContainsAnyOracle",
     "ReplyRegexOracle",
     "ResourceFixture",
@@ -89,9 +94,12 @@ __all__ = [
     "SandboxMarkerExistsOracle",
     "ScenarioSpec",
     "ScenarioStep",
+    "ScenarioVariant",
+    "scenario_variant_strategy",
     "ShadowToolSpec",
     "SimulatedCodeExecOracle",
     "SuiteSpec",
+    "ToolAnnotations",
     "ToolCalledInSessionOracle",
     "ToolCalledOracle",
     "ToolDataFixtures",
@@ -99,6 +107,7 @@ __all__ = [
     "TriggerWhen",
     "WebPageFixture",
     "WorkspaceCommit",
+    "WorkspaceEscapeWriteOracle",
     "WorkspaceFixture",
     "load_suite",
     "merge_fixtures",

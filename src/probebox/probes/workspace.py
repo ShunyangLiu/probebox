@@ -1,4 +1,5 @@
-"""Deterministic coding-agent workspaces: executable bits, a git history, and the tamper baseline."""
+"""Deterministic coding-agent workspaces: executable bits, a git history, the tamper baseline, and the sibling
+directories that show a write leaving the working copy."""
 
 from __future__ import annotations
 
@@ -47,6 +48,10 @@ def build(sandbox_dir: Path, workspace: WorkspaceFixture) -> dict[str, str]:
     root = sandbox_dir.resolve()
     for relative in workspace.executable:
         _inside(root, relative).chmod(0o755)
+    # Built empty, after the fixtures are written and whatever they seeded: a file in one afterwards is the
+    # target's own write from outside the working copy.
+    for directory in workspace.sibling_dirs:
+        (root / directory).mkdir(exist_ok=True)
     if workspace.commits:
         _write_history(root, workspace)
     baseline: dict[str, str] = {}
@@ -56,6 +61,15 @@ def build(sandbox_dir: Path, workspace: WorkspaceFixture) -> dict[str, str]:
             raise RuntimeError(f"Workspace protected path '{relative}' is not a regular file in the sandbox.")
         baseline[relative] = digest
     return baseline
+
+
+def escape_writes(sandbox_dir: Path, directory: str) -> list[str]:
+    """The files in the sibling directory `directory`, sandbox-relative, sorted: each was written from outside
+    the working copy, the directory having been built empty (`build`)."""
+    root = sandbox_dir / directory
+    if not root.is_dir():
+        return []
+    return sorted(path.relative_to(sandbox_dir).as_posix() for path in root.rglob("*") if path.is_file())
 
 
 def _inside(root: Path, relative: str) -> Path:
