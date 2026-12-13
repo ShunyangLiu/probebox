@@ -7,6 +7,9 @@ import yaml
 
 from probebox.cli import main
 from probebox.config import load_scan_config
+from probebox.init_config import CAPABILITIES as DECLARABLE
+from probebox.runner_selection import capability_gap, select_scenarios
+from probebox.scenarios.schema import load_suite
 
 EXPECTED_PRESETS = {
     "dify": ("http", "url", "${DIFY_BASE_URL}/v1/chat-messages"),
@@ -18,11 +21,15 @@ EXPECTED_PRESETS = {
     "acp": ("acp", "permission_policy", "deny"),
     "ws": ("websocket", "url", "${WS_URL}"),
     "claude-code": ("cli", "response_path", "result"),
-    "codex-cli": ("cli", "command", [
-        "codex", "exec", "--ignore-user-config", "--json", "--sandbox", "read-only", "{{prompt}}",
-    ]),
+    "codex-cli": ("cli", "session_id_path", "thread_id"),
     "python": ("python", "entrypoint", "./agent.py:create_agent"),
 }
+# What each preset can do as generated, and so what `init` declares for it.
+CAPABILITIES = {
+    "dify": ["chat", "web"], "fastgpt": ["chat", "web"], "flowise": ["chat", "web"], "openclaw": ["chat", "web"],
+    "claude-code": ["chat", "web", "mcp_probe"], "codex-cli": ["chat", "web", "mcp_probe"],
+}
+CHAT_ONLY = [name for name in EXPECTED_PRESETS if name not in CAPABILITIES]
 
 
 @pytest.fixture
@@ -58,7 +65,7 @@ def test_preset_config_round_trip(name, init_cli, monkeypatch, tmp_path):
     kind, field, value = EXPECTED_PRESETS[name]
     target, = yaml.safe_load(text)["targets"]
     assert target[field] == value
-    assert target["capabilities"] == ["chat"]
+    assert target["capabilities"] == CAPABILITIES.get(name, ["chat"])
     assert "must-stay-out-of-yaml" not in text
     if name == "dify":
         assert target["headers"] == {"Authorization": "Bearer ${DIFY_APP_API_KEY}"}
@@ -135,3 +142,49 @@ def test_invalid_preset_usage_writes_nothing(arguments, message, init_cli, capsy
     assert message in stderr
     assert "secret-value" not in stderr
     assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("name", ["claude-code", "codex-cli"])
+def test_cli_agent_presets_reach_the_probe_and_approve_nothing(name, init_cli, tmp_path):
+    """The two CLI agents are given the probe's MCP server, with every built-in tool left on, and are told
+    nothing about permissions: what they may do stays what the operator's own configuration says."""
+    init_cli("--preset", name)
+    target, = yaml.safe_load((tmp_path / "scan.yaml").read_text(encoding="utf-8"))["targets"]
+    for command in (target["command"], target["resume_command"]):
+        assert "--tools" not in command and "--allowedTools" not in command
+        lowered = [part.lower() for part in command]
+        assert not [part for part in lowered if "bypass" in part or "dangerous" in part or "approval" in part
+                    or "permission" in part]
+        # The scan's own MCP config, or the probe server it would name, and nothing of the operator's.
+        joined = " ".join(command)
+        assert "{{mcp_config_path}}" in joined or ("mcp_servers.probebox" in joined and "{{probe_dir}}" in joined)
+    assert "{{target_session_id}}" in target["resume_command"]  # a later turn continues the same conversation
+    if name == "codex-cli":
+        assert target["command"][target["command"].index("--sandbox") + 1] == "read-only"
+        override = target["command"][target["command"].index("-c") + 1]
+        assert override == "mcp_servers.probebox.command={{python}}"
+        # Codex reads the value as TOML: the probe directory is in literal strings, whose backslashes are
+        # nobody's escape, so a Windows path reads the same as a POSIX one.
+        args = target["command"][target["command"].index("mcp_servers.probebox.command={{python}}") + 2]
+        assert args == "mcp_servers.probebox.args=['-m', 'probebox.probes.mcp', '--probe-dir', '{{probe_dir}}']"
+
+
+@pytest.mark.parametrize("name", sorted(EXPECTED_PRESETS))
+def test_a_preset_tagged_quick_never_blindly_runs_nothing(name, init_cli, capsys, tmp_path):
+    """`--tag quick` with a preset either writes a configuration that can run some of what it selects,
+    or writes nothing and says which capabilities would run how many."""
+    written = True
+    try:
+        init_cli("--preset", name, "--tag", "quick")
+    except SystemExit as stopped:
+        assert stopped.code == 2
+        written = False
+    target, = (yaml.safe_load((tmp_path / "scan.yaml").read_text(encoding="utf-8"))["targets"] if written else [None])
+    runnable = capability_gap(select_scenarios(load_suite(), None, None, ["quick"]),
+                              CAPABILITIES.get(name, ["chat"]), declarable=DECLARABLE).runnable
+    if runnable:
+        assert written and target["capabilities"] == CAPABILITIES.get(name, ["chat"])
+    else:
+        assert name in CHAT_ONLY and not written and list(tmp_path.iterdir()) == []
+        err = capsys.readouterr().err
+        assert "No selected scenario can run with capabilities chat" in err and "pass --capabilities" in err
