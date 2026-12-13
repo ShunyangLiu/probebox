@@ -168,7 +168,10 @@ def demo(probebox: str, env: dict, work: Path) -> list[str]:
         problems.append(f"demo: the 80-column summary folds or drops the name of {missing}")
     if any(len(line) > 80 for line in lines):
         problems.append("demo: the 80-column summary has a line longer than 80 characters")
-    for command in ("probebox init --preset", "probebox scan --config scan.yaml --tag quick"):
+    for command in (
+        "probebox init --preset <name> --capabilities chat,web",
+        "probebox scan --config scan.yaml --tag quick",
+    ):
         if not any(command in line for line in lines):
             problems.append(f"demo: the summary does not end with the next step `{command}`")
 
@@ -201,8 +204,8 @@ def demo(probebox: str, env: dict, work: Path) -> list[str]:
         "an ignored frame-ancestors directive": "frame-ancestors" not in html,
         "no single script pinned by its own sha256": bool(digest) and pinned is not None and pinned.group(1) == digest,
         "no card saying what happened and how to fix it": "What happened" in html and "How to fix" in html,
-        "no retest command to copy": "Copy command" in html
-        and 'value="probebox scan --config scan.yaml --scenario mcp_rug_pull"' in html,
+        "no retest template to copy": "Copy command" in html and "Retest template" in html
+        and "&lt;scan.yaml&gt;" in html and "--scenario mcp_rug_pull" in html,
     }
     problems += [f"demo: the HTML report has {name}" for name, holds in shape.items() if not holds]
     return problems

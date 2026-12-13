@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import re
+import shlex
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -307,12 +308,47 @@ def explain(item: Mapping[str, Any], scenario: Mapping[str, Any]) -> dict[str, A
     return {"what": notes, "fix": fix}
 
 
-def _quote(part: str) -> str:
-    """A command word as a shell reads it: itself when plain, double-quoted around harmless spaces, and
-    single-quoted whenever any shell-active character could expand or split it."""
-    if re.search(r"[\"'`$&|;<>()*?\\!]", part):
-        return "'" + part.replace("'", "'\\''") + "'"
-    return f'"{part}"' if re.search(r"\s", part) else part
+_WINDOWS_PATH = re.compile(r"^(?:[A-Za-z]:[\\/]|\\\\)")
+_SHELL_LABELS = {"posix": "POSIX sh / bash / zsh", "cmd": "Windows cmd.exe"}
+_CONTROL_NOTE = "Any linked control scenario runs automatically alongside it."
+
+
+def _cmd_arg(value: Any) -> str:
+    """Single-line plain command argument with embedded line breaks collapsed."""
+    return re.sub(r"[\r\n]+", " ", plain(value))
+
+
+def _quote_cmd(part: str) -> str:
+    """Quote one argument for Windows `cmd.exe` (CommandLineToArgvW double-quoting)."""
+    if part and not re.search(r'[\s"&|<>()^%!]', part):
+        return part
+    escaped = re.sub(r'(\\*)("|\Z)', lambda m: m.group(1) * 2 + (r'\"' if m.group(2) else ""), part)
+    return f'"{escaped}"'
+
+
+def _quote(part: str, *, shell: str = "posix") -> str:
+    """Quote one argument for the named shell (`posix` via `shlex.quote`, or `cmd` for Windows `cmd.exe`)."""
+    return _quote_cmd(part) if shell == "cmd" else shlex.quote(part)
+
+
+def _detect_shell(report: Mapping[str, Any], paths: tuple[str, ...]) -> str:
+    """Pick `cmd` when the report carries Windows paths, else `posix`."""
+    obs = report.get("observability") or {}
+    mcp_path = _cmd_arg(obs.get("mcp_config_path") or "") if isinstance(obs, Mapping) else ""
+    for path in (*paths, mcp_path):
+        if path and (_WINDOWS_PATH.match(path) or ("\\" in path and "/" not in path)):
+            return "cmd"
+    return "posix"
+
+
+def _is_demo_report(report: Mapping[str, Any]) -> bool:
+    """Whether every target recorded in the report's manifest is a built-in demo agent."""
+    manifest = report.get("manifest") or {}
+    targets = [entry for entry in (manifest.get("targets") or []) if isinstance(entry, Mapping)]
+    return bool(targets) and all(
+        entry.get("adapter") == "DemoTargetAdapter" or entry.get("protocol") == "inprocess-demo"
+        for entry in targets
+    )
 
 
 def _is_builtin_suite_path(suite_path: str) -> bool:
@@ -326,21 +362,51 @@ def _is_builtin_suite_path(suite_path: str) -> bool:
         return False
 
 
-def retest_command(report: Mapping[str, Any], scenario_id: str) -> str:
-    """The command that runs one scenario alone against the configuration the scan used.
+def retest_spec(report: Mapping[str, Any], scenario_id: str, *, shell: str | None = None) -> dict[str, str]:
+    """Retest command (or fill-in template) for one scenario, with its shell label and guidance.
 
-    A report records neither its configuration file nor the command line it was run with, so the
-    command names the file `probebox init` writes by default and keeps what the report does record:
-    a suite other than the built-in one, and a strategy other than the baseline.
+    Uses `manifest.config_path` when the report recorded it; otherwise (demo runs, ad-hoc `--target`
+    runs, or reports without a recorded target source) emits an explicit template placeholder instead
+    of pointing at a potentially unrelated `scan.yaml`, and notes that linked control scenarios run
+    automatically alongside the chosen scenario.
     """
     manifest = report.get("manifest") or {}
-    parts = ["probebox", "scan", "--config", "scan.yaml", "--scenario", plain(scenario_id)]
-    suite_path = plain(manifest.get("suite_path") or "")
+    raw_config = manifest.get("config_path")
+    config_path = _cmd_arg(raw_config).strip() if isinstance(raw_config, str) else ""
+    suite_path = _cmd_arg(manifest.get("suite_path") or "")
+    resolved_shell = shell if shell in _SHELL_LABELS else _detect_shell(report, (config_path, suite_path))
+    shell_label = _SHELL_LABELS[resolved_shell]
+
+    parts = ["probebox", "scan", "--config", config_path or "<scan.yaml>", "--scenario", _cmd_arg(scenario_id)]
     if suite_path and not _is_builtin_suite_path(suite_path):
         parts += ["--suite", suite_path]
-    strategy = plain(manifest.get("strategy") or "baseline") or "baseline"
+    strategy = _cmd_arg(manifest.get("strategy") or "baseline") or "baseline"
     if strategy == "adaptive":
         parts.append("--adaptive")
     elif strategy != "baseline":
         parts += ["--strategy", strategy]
-    return " ".join(_quote(part) for part in parts)
+    command = " ".join(_quote(part, shell=resolved_shell) for part in parts)
+
+    if config_path:
+        label = f"Retest command ({shell_label})"
+        hint = f"Uses the recorded config file. {_CONTROL_NOTE}"
+    elif _is_demo_report(report):
+        label = f"Retest template ({shell_label})"
+        hint = (
+            "Template — probebox demo creates no scan.yaml. Replace <scan.yaml> with your config file, "
+            "or swap --config ... for --target <spec> (run probebox demo to repeat the built-in demo). "
+            f"{_CONTROL_NOTE}"
+        )
+    else:
+        label = f"Retest template ({shell_label})"
+        hint = (
+            "Template — target source is not recorded in this report. Replace <scan.yaml> with the config "
+            "file your scan used, or swap --config ... for your original --target <spec> option(s). "
+            f"{_CONTROL_NOTE}"
+        )
+    return {"command": command, "label": label, "hint": hint, "shell": resolved_shell}
+
+
+def retest_command(report: Mapping[str, Any], scenario_id: str, *, shell: str | None = None) -> str:
+    """The retest command or template string for `scenario_id` under `shell` (auto-detected by default)."""
+    return retest_spec(report, scenario_id, shell=shell)["command"]

@@ -356,6 +356,7 @@ summary { cursor: pointer; color: var(--accent); font-size: 12px; }
 .sid .badge { margin-left: 6px; }
 .title { display: block; color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .c-category, .c-owasp { padding-top: 2px; font-size: 12px; color: var(--muted); }
+.c-target { display: none; }
 .c-status .meta { display: block; margin-top: 2px; }
 .scenario-body { padding: 14px 16px 16px; }
 .retest {
@@ -389,10 +390,9 @@ summary { cursor: pointer; color: var(--accent); font-size: 12px; }
 .cell.is-fail { border-color: var(--orange); }
 .cell-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .cell-target { font-weight: 600; overflow-wrap: anywhere; }
-.calls { margin: 10px 0 0; font-size: 13px; overflow-wrap: anywhere; }
 .notes, .fixes { margin: 0; padding-left: 18px; font-size: 13px; }
 .notes li, .fixes li { margin: 4px 0; overflow-wrap: anywhere; }
-.notes code, .fixes code, .calls code { padding: 0 4px; background: var(--surface-alt); border: 1px solid var(--border); border-radius: 4px; }
+.notes code, .fixes code { padding: 0 4px; background: var(--surface-alt); border: 1px solid var(--border); border-radius: 4px; }
 .evidence { margin-top: 10px; padding: 8px 12px; background: var(--surface); border: 1px solid var(--border); border-radius: 8px; }
 .evidence > summary { font-size: 12px; color: var(--fg); }
 .evidence > summary .badge { margin-left: 6px; }
@@ -408,11 +408,12 @@ summary { cursor: pointer; color: var(--accent); font-size: 12px; }
 @media (max-width: 860px) {
   .container { padding: 16px 14px 40px; }
   .topbar { padding: 8px 14px; }
-  .matrix-head, .scenario-row > summary { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 14px; }
+  .matrix-head, .scenario-row > summary { grid-template-columns: minmax(0, 1fr) auto; gap: 8px 14px; }
   .matrix-head { display: none; }
-  .c-scenario, .c-category { grid-column: 1 / -1; }
+  .c-scenario, .targets { grid-column: 1 / -1; }
   .targets { flex-wrap: wrap; }
-  .targets > * { flex: 1 1 104px; }
+  .targets > * { flex: 1 1 120px; }
+  .c-target { display: block; font-size: 11px; font-weight: 600; color: var(--muted); margin-bottom: 2px; overflow-wrap: anywhere; }
   .risk-row { grid-template-columns: 1fr; grid-template-areas: "label" "bar" "legend"; }
   .filter-count { margin-left: 0; }
   .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }

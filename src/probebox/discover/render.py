@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import html
 import re
+from collections.abc import Mapping
 from typing import Any
 
 from probebox.discover.sarif import discover_sarif as discover_sarif
@@ -101,16 +102,30 @@ def _drift(report: dict[str, Any]) -> list[tuple[str, str]]:
     return lines
 
 
+def _non_negative_int(value: Any) -> int:
+    """Normalize a report count to a non-negative integer before using it in attributes or text."""
+    if isinstance(value, bool):
+        return 0
+    try:
+        return max(int(value), 0)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
 def _headings(report: dict[str, Any]) -> list[tuple[str, str]]:
-    summary = report.get("summary") or {}
-    by_severity = summary.get("findings_by_severity") or {}
+    raw_summary = report.get("summary")
+    summary = raw_summary if isinstance(raw_summary, Mapping) else {}
+    raw_sev = summary.get("findings_by_severity")
+    by_severity = raw_sev if isinstance(raw_sev, Mapping) else {}
     generated = report.get("generated_by") or {}
     platform = report.get("platform") or {}
     scope = report.get("scope") or {}
-    findings = (f"{summary.get('findings', 0)}: "
-                + ", ".join(f"{level} {by_severity.get(level, 0)}" for level in ("critical", "high", "medium", "low")))
-    if summary.get("suppressed_findings"):
-        findings += f"; {summary['suppressed_findings']} suppressed"
+    findings = (f"{_non_negative_int(summary.get('findings', 0))}: "
+                + ", ".join(f"{level} {_non_negative_int(by_severity.get(level, 0))}"
+                            for level in ("critical", "high", "medium", "low")))
+    suppressed = _non_negative_int(summary.get("suppressed_findings", 0))
+    if suppressed:
+        findings += f"; {suppressed} suppressed"
     return [
         ("Generated", f"{report_text(report.get('generated_at'))} by ProbeBox {report_text(generated.get('version'))} "
                       f"on {report_text(platform.get('system'))} {report_text(platform.get('release'))}"),
@@ -119,8 +134,10 @@ def _headings(report: dict[str, Any]) -> list[tuple[str, str]]:
                   f"--no-system: {'yes' if scope.get('no_system') else 'no'}; "
                   f"--no-extensions: {'yes' if scope.get('no_extensions') else 'no'}; --probe-tools: "
                   f"{report_text(scope.get('probe_tools')) or 'not used'}"),
-        ("Assets", f"MCP servers {summary.get('mcp_servers', 0)}, hooks {summary.get('hooks', 0)}, "
-                   f"Skills {summary.get('skills', 0)}, rule files {summary.get('rule_files', 0)}"),
+        ("Assets", f"MCP servers {_non_negative_int(summary.get('mcp_servers', 0))}, "
+                   f"hooks {_non_negative_int(summary.get('hooks', 0))}, "
+                   f"Skills {_non_negative_int(summary.get('skills', 0))}, "
+                   f"rule files {_non_negative_int(summary.get('rule_files', 0))}"),
         ("Findings", findings),
     ]
 
@@ -252,22 +269,26 @@ def _overview(report: dict[str, Any]) -> str:
     Each segment of the bar is a label for the severity radio of the same name in the findings toolbar,
     so clicking it keeps only the findings of that severity.
     """
-    summary = report.get("summary") or {}
-    by_severity = summary.get("findings_by_severity") or {}
-    assets = [("MCP servers", summary.get("mcp_servers", 0)), ("Hooks", summary.get("hooks", 0)),
-              ("Skills", summary.get("skills", 0)), ("Rule files", summary.get("rule_files", 0))]
+    raw_summary = report.get("summary")
+    summary = raw_summary if isinstance(raw_summary, Mapping) else {}
+    raw_sev = summary.get("findings_by_severity")
+    by_severity = raw_sev if isinstance(raw_sev, Mapping) else {}
+    counts = {level: _non_negative_int(by_severity.get(level, 0)) for level, _ in _SEVERITIES}
+    assets = [(label, _non_negative_int(summary.get(key, 0))) for label, key in (
+        ("MCP servers", "mcp_servers"), ("Hooks", "hooks"), ("Skills", "skills"), ("Rule files", "rule_files"),
+    )]
     tiles = (
-        _tile("Findings", summary.get("findings", 0),
-              [(title, by_severity.get(level, 0)) for level, title in _SEVERITIES]
-              + [("Suppressed", summary.get("suppressed_findings", 0))])
-        + _tile("Assets", sum(int(count or 0) for _, count in assets), assets)
+        _tile("Findings", _non_negative_int(summary.get("findings", 0)),
+              [(title, counts[level]) for level, title in _SEVERITIES]
+              + [("Suppressed", _non_negative_int(summary.get("suppressed_findings", 0)))])
+        + _tile("Assets", sum(count for _, count in assets), assets)
     )
     segments = "".join(
-        f'<label class="seg-{level}" for="sev-{level}" style="flex-grow:{by_severity[level]}"'
-        f' title="{title} {by_severity[level]}"></label>'
-        for level, title in _SEVERITIES if by_severity.get(level, 0)
+        f'<label class="seg-{level}" for="sev-{level}" style="flex-grow:{counts[level]}"'
+        f' title="{title} {counts[level]}"></label>'
+        for level, title in _SEVERITIES if counts[level]
     )
-    legend = "".join(f'<span class="lg seg-{level}">{title} {by_severity.get(level, 0)}</span>' for level, title in _SEVERITIES)
+    legend = "".join(f'<span class="lg seg-{level}">{title} {counts[level]}</span>' for level, title in _SEVERITIES)
     return (
         f'<div class="cards">{tiles}</div>'
         '<section class="risk" aria-label="Findings by severity"><div class="risk-row">'
