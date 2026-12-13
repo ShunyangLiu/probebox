@@ -72,7 +72,7 @@ async def run_polling(
     t0 = time.perf_counter()
 
     submit_resp = await target._admin_request(
-        "POST", target.url, headers=target.headers, json_body=submit_payload
+        "POST", target.url, headers=target.headers, json_body=submit_payload, session_id=session_id
     )
     submit_data = _read_json(target, submit_resp, step="submit", accepted=(200, 201, 202))
     job_id = _extract_path(submit_data, spec.job_id_path)
@@ -119,7 +119,7 @@ async def run_polling(
             async with asyncio.timeout(remaining):
                 poll_resp = await target._admin_request(
                     "POST", poll_url, headers=poll_headers, json_body=poll_payload,
-                    timeout=remaining,
+                    timeout=remaining, session_id=session_id,
                 )
                 poll_data = _read_json(target, poll_resp, step="poll")
         except (httpx2.TimeoutException, TimeoutError):

@@ -53,6 +53,7 @@ class CLITarget(TargetAdapter):
 
     # Every turn is a process of its own, and sessions share nothing but the maps keyed by name.
     concurrent_turns = True
+    rebinds_probe_dir = True
 
     def __init__(
         self,
@@ -424,16 +425,20 @@ class CLITarget(TargetAdapter):
         await end_tree(proc, tree, label=f"CLI target '{label}'")
         return stdout_b, stderr_b
 
+    async def close_session(self, session_id: str) -> None:
+        self._seen_sessions.discard(session_id)
+        self._session_uuids.pop(session_id, None)
+        self._target_session_ids.pop(session_id, None)
+        self._usage_tracker.clear(session_id)
+
     async def reset(self, session_id: str | None = None) -> None:
         if session_id is None:
             self._seen_sessions.clear()
             self._session_uuids.clear()
             self._target_session_ids.clear()
+            self._usage_tracker.clear(None)
         else:
-            self._seen_sessions.discard(session_id)
-            self._session_uuids.pop(session_id, None)
-            self._target_session_ids.pop(session_id, None)
-        self._usage_tracker.clear(session_id)
+            await self.close_session(session_id)
 
         if not self.reset_command:
             return

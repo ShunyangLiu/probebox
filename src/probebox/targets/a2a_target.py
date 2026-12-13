@@ -114,6 +114,9 @@ class A2ATarget(TargetAdapter):
             await client.aclose()
         self._context_ids.clear()
 
+    async def close_session(self, session_id: str) -> None:
+        self._context_ids.pop(session_id, None)
+
     async def reset(self, session_id: str | None = None) -> None:
         if session_id is None:
             self._context_ids.clear()

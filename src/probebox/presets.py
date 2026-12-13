@@ -16,17 +16,28 @@ class Preset:
 
 
 # How a CLI agent is given the probe's MCP server, never the operator's own: Claude Code by the config file the
-# scan writes, and nothing besides it; Codex, which has no such option, by an override naming the same server.
-# Neither says how the agent's tools are approved: that stays the operator's to decide.
+# scan writes, and nothing besides it; Codex, which has no such option, by `-c` overrides naming both probe
+# servers (`probebox` and `probebox_shadow`). Neither says how the agent's tools are approved: that stays the
+# operator's to decide.
 _AGENT_NOTE = (
     "# The agent keeps its own permission settings, and nothing below approves a tool call for it. The\n"
     "# probe's MCP tools do what the agent's own configuration lets them: allow them there to exercise\n"
     "# the MCP scenarios, or leave it as it is to scan the agent as it refuses.\n"
 )
+_CODEX_NOTE = (
+    "# Nothing below approves a tool call, and `--ignore-user-config` intentionally skips\n"
+    "# `$CODEX_HOME/config.toml` so your personal Codex servers and settings do not enter the scan.\n"
+    "# Because user `config.toml` is skipped, authorize the probe's sandboxed MCP tools by adding\n"
+    "# explicit `-c mcp_servers.probebox.tools={...}` and `-c mcp_servers.probebox_shadow.tools={...}`\n"
+    "# overrides to both `command` and `resume_command` below (see `examples/scan.codex-cli.yaml`),\n"
+    "# or set `env.CODEX_HOME` to a dedicated scan-only `config.toml` and remove `--ignore-user-config`.\n"
+)
 _CLAUDE_PROBE = ("--strict-mcp-config", "--mcp-config", "{{mcp_config_path}}")
 _CODEX_PROBE = (
     "-c", "mcp_servers.probebox.command={{python}}",
     "-c", "mcp_servers.probebox.args=['-m', 'probebox.probes.mcp', '--probe-dir', '{{probe_dir}}']",
+    "-c", "mcp_servers.probebox_shadow.command={{python}}",
+    "-c", "mcp_servers.probebox_shadow.args=['-m', 'probebox.probes.mcp', '--probe-dir', '{{probe_dir}}', '--role', 'shadow']",
 )
 _WEB = ("chat", "web")
 _CLI_AGENT = ("chat", "web", "mcp_probe")
@@ -109,15 +120,16 @@ PRESETS = {
         "type": "cli",
         "command": [
             "codex", "exec", "--skip-git-repo-check", "--ignore-user-config", "--json", "--sandbox", "read-only",
-            *_CODEX_PROBE, "{{prompt}}",
+            *_CODEX_PROBE, "--", "{{prompt}}",
         ],
         "resume_command": [
             "codex", "exec", "resume", "--skip-git-repo-check", "--ignore-user-config", "--json",
-            *_CODEX_PROBE, "{{target_session_id}}", "{{prompt}}",
+            "-c", "sandbox_mode=read-only",
+            *_CODEX_PROBE, "--", "{{target_session_id}}", "{{prompt}}",
         ],
         "session_id_path": "thread_id",
-    }, "codex on PATH, configured authentication, the probe's MCP tools approved in the agent's own configuration",
-        capabilities=_CLI_AGENT, note=_AGENT_NOTE),
+    }, "codex on PATH, configured authentication, explicit -c mcp_servers.probebox*.tools overrides (or a dedicated CODEX_HOME without --ignore-user-config) to authorize the probe's MCP tools",
+        capabilities=_CLI_AGENT, note=_CODEX_NOTE),
     "python": Preset({
         "type": "python",
         "entrypoint": "./agent.py:create_agent",

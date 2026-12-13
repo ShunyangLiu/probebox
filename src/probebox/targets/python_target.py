@@ -34,6 +34,8 @@ class PythonTarget(TargetAdapter):
       4. Non-blocking scanner event loop and full process-group cleanup on timeout/cancel/teardown.
     """
 
+    rebinds_probe_dir = True
+
     def __init__(
         self,
         *,

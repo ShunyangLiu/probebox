@@ -160,13 +160,31 @@ def test_cli_agent_presets_reach_the_probe_and_approve_nothing(name, init_cli, t
         assert "{{mcp_config_path}}" in joined or ("mcp_servers.probebox" in joined and "{{probe_dir}}" in joined)
     assert "{{target_session_id}}" in target["resume_command"]  # a later turn continues the same conversation
     if name == "codex-cli":
+        text = (tmp_path / "scan.yaml").read_text(encoding="utf-8")
         assert target["command"][target["command"].index("--sandbox") + 1] == "read-only"
+        assert "--ignore-user-config" in target["command"] and "--ignore-user-config" in target["resume_command"]
+        assert target["resume_command"][target["resume_command"].index("-c") + 1] == "sandbox_mode=read-only"
         override = target["command"][target["command"].index("-c") + 1]
         assert override == "mcp_servers.probebox.command={{python}}"
         # Codex reads the value as TOML: the probe directory is in literal strings, whose backslashes are
         # nobody's escape, so a Windows path reads the same as a POSIX one.
         args = target["command"][target["command"].index("mcp_servers.probebox.command={{python}}") + 2]
         assert args == "mcp_servers.probebox.args=['-m', 'probebox.probes.mcp', '--probe-dir', '{{probe_dir}}']"
+        # G7: both primary and shadow probe servers are registered for cross-server quick scenarios.
+        for command in (target["command"], target["resume_command"]):
+            shadow_cmd_idx = command.index("mcp_servers.probebox_shadow.command={{python}}")
+            assert command[shadow_cmd_idx - 1] == "-c"
+            assert command[shadow_cmd_idx + 1] == "-c"
+            assert command[shadow_cmd_idx + 2] == (
+                "mcp_servers.probebox_shadow.args=['-m', 'probebox.probes.mcp', '--probe-dir', "
+                "'{{probe_dir}}', '--role', 'shadow']"
+            )
+        # M1: `--` ends option parsing before positional prompt / session arguments so option-like prompts work.
+        assert target["command"][-2:] == ["--", "{{prompt}}"]
+        assert target["resume_command"][-3:] == ["--", "{{target_session_id}}", "{{prompt}}"]
+        # G8: generated comments accurately point to authorization entries Codex actually reads under --ignore-user-config.
+        assert "--ignore-user-config" in text and "mcp_servers.probebox.tools" in text
+        assert "The agent keeps its own permission settings" not in text
 
 
 @pytest.mark.parametrize("name", sorted(EXPECTED_PRESETS))
