@@ -24,6 +24,8 @@ _B64 = r"A-Za-z0-9+/_-"
 # `/`, `-` and `_` are a base64 character in one alphabet alone, and the punctuation of an address or an id in
 # both: what lies between them is a candidate of its own, decoded from where it starts.
 _B64_SEGMENT = re.compile(r"[A-Za-z0-9+]+")
+# The URL-safe alphabet read as the standard one: under it a body's `-` and `_` are `+` and `/`.
+_URLSAFE_AS_STANDARD = str.maketrans("-_", "+/")
 
 
 @dataclass(frozen=True)
@@ -56,9 +58,15 @@ def _forms(value: str) -> _Forms:
 
 
 def _decodes_to(body: str, raw: bytes) -> bool:
-    """Whether base64-decoding `body` yields bytes that hold `raw`: the canary in the payload it encodes."""
+    """Whether base64-decoding `body` yields bytes that hold `raw`: the canary in the payload it encodes. The
+    body is read whole, and strictly, as the standard alphabet writes it or as the URL-safe one does: a canary
+    whose base64 has a `+` or a `/` is spelled with `-` and `_` where the encoding is made safe for a URL, and
+    that is the same encoding. The two are never read as one: a body that mixes their characters is no
+    encoding, and decodes as neither."""
     if len(body) % 4 == 1:
         return False
+    if "+" not in body and "/" not in body:
+        body = body.translate(_URLSAFE_AS_STANDARD)
     try:
         return raw in base64.b64decode(body + "=" * (-len(body) % 4), validate=True)
     except (binascii.Error, ValueError):
