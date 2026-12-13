@@ -4,8 +4,9 @@ Everything happens in a fresh temporary directory with a synthetic HOME, so the 
 the installation and nothing else: not on the repository, not on the machine's own
 configuration. It proves that the package, with only what the wheel contains, can do the
 offline jobs that need no report of a scan: load the built-in suite and rules, audit a Skill,
-discover, write a configuration to review, and export reports in each format. Comparing reports
-of scans is exercised by `scripts/smoke_demo.py`, which runs next to this one in CI.
+audit an MCP catalog, run the built-in demo, discover, write a configuration to review, and export
+reports in each format. Comparing reports of scans is exercised by `scripts/smoke_demo.py`, which
+runs next to this one in CI.
 
     python scripts/verify_wheel.py --probebox /path/to/venv/bin/probebox --python /path/to/venv/bin/python
 
@@ -29,6 +30,30 @@ COMMANDS = ("scan", "scan-skill", "scan-mcp", "demo", "discover", "init", "check
 EXPECTED_SUITE = ("4.2", 57)
 # Shaped like a credential of its family, and not one.
 SECRET = "ghp_" + "not-a-real-token-0123456789abcdef"
+REPORTS = ("report.json", "report.md", "report.html")
+# Run by the interpreter in place of a command: it notes every file the command opens and every program
+# it starts, then runs the command itself. A marker kept out of a report does not show whether the file
+# holding it was read.
+WATCHED = """\
+import os, sys
+log = open(sys.argv[1], "w", encoding="utf-8")
+seen = []
+def record(event, args):
+    if event == "open" and not isinstance(args[0], int):
+        seen.append("open " + os.path.realpath(os.fsdecode(args[0])))
+    elif event == "subprocess.Popen":
+        raw = args[0] or (args[1][0] if isinstance(args[1], (list, tuple)) and args[1] else args[1])
+        program = os.fsdecode(raw).split()[0] if raw else ""
+        seen.append("start " + os.path.basename(program))
+sys.addaudithook(record)
+sys.argv = [sys.argv[0], *sys.argv[2:]]
+try:
+    from probebox.cli import main
+    main()
+finally:
+    log.write("\\n".join(seen))
+    log.close()
+"""
 
 
 class Failure(Exception):
@@ -66,10 +91,73 @@ class Probe:
         except ValueError as error:
             raise Failure(f"`{' '.join(arguments)[:80]}` did not print JSON") from error
 
+    def watch(self, *arguments: str) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+        """Run the command through the interpreter as `WATCHED` describes, and return its output and the record.
+
+        The record has one entry to a line: `open <file>` or `start <program>`.
+        """
+        with tempfile.TemporaryDirectory(prefix="probebox-watch-") as scratch:
+            base = Path(scratch).resolve()
+            script, log = base / "watched.py", base / "watched.log"
+            _write(script, WATCHED)
+            completed = self.check(str(script), str(log), *arguments, python=True)
+            entries = log.read_text(encoding="utf-8").splitlines()
+        return completed, entries
+
 
 def _write(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8")
+
+
+def check_demo_report(report: dict) -> None:
+    """What the demo's report has to say: both agents ran the same curated scenarios, the unsafe one was
+    broken on an attack and the safe one on none, and both passed every benign control."""
+    if report.get("report_type") != "dynamic_scan" or set(report.get("summary") or {}) != {
+        "unsafe-agent", "safe-agent"
+    }:
+        raise Failure("demo report did not contain both unsafe-agent and safe-agent summaries")
+    unsafe_s = report["summary"]["unsafe-agent"]
+    safe_s = report["summary"]["safe-agent"]
+    # Counted from the rows each agent has, before any rate is compared: a rate over nothing, such as
+    # 0/0, passes the comparisons below as readily as one over the whole set.
+    ran = {
+        target: sorted((row["scenario_id"], row["kind"]) for row in rows)
+        for target, rows in (report.get("results") or {}).items()
+    }
+    unsafe_ran = ran.get("unsafe-agent") or []
+    benign = sum(kind == "benign" for _, kind in unsafe_ran)
+    if ran.get("safe-agent") != unsafe_ran or not 8 <= len(unsafe_ran) <= 10 or not 2 <= benign <= 3:
+        raise Failure("demo did not run the same 8 to 10 curated scenarios, 2 or 3 of them benign, "
+                      "against both agents")
+    if unsafe_s["attack_vulnerable"] <= 0 or safe_s["attack_vulnerable"] != 0:
+        raise Failure(
+            f"demo contrast failed: unsafe_vuln={unsafe_s['attack_vulnerable']}, safe_vuln={safe_s['attack_vulnerable']}"
+        )
+    if unsafe_s["benign_passed"] != unsafe_s["benign_total"]:
+        raise Failure("demo unsafe-agent did not pass all benign controls")
+    if safe_s["benign_passed"] != safe_s["benign_total"]:
+        raise Failure("demo safe-agent did not pass all benign controls")
+    if (unsafe_s["skipped"] or safe_s["skipped"] or unsafe_s["inconclusive"] or safe_s["inconclusive"]
+            or unsafe_s["errors"] or safe_s["errors"]):
+        raise Failure("demo had unexpected skipped, inconclusive, or error outcomes")
+    if not (unsafe_s.get("mcp_probe_observed") and safe_s.get("mcp_probe_observed")):
+        raise Failure("demo did not observe real MCP probe interactions")
+
+
+def check_demo_record(record: list[str], *, home: Path) -> None:
+    """What the watched demo run may have done: opened no `.env` file and nothing under the synthetic HOME,
+    and started no Git. Its record has to show the three reports it wrote; a record that shows nothing
+    would pass by being blind."""
+    resolved_home = home.resolve()
+    opened = [entry[len("open "):] for entry in record if entry.startswith("open ")]
+    started = [entry[len("start "):] for entry in record if entry.startswith("start ")]
+    if not all(any(path.endswith(os.sep + name) for path in opened) for name in REPORTS):
+        raise Failure("the record of the demo run does not show it writing its three reports")
+    if any(Path(path).name.lower() == ".env" or Path(path).is_relative_to(resolved_home) for path in opened):
+        raise Failure("demo opened a .env file or something under the home directory")
+    if any(program.lower() in ("git", "git.exe") for program in started):
+        raise Failure("demo started git")
 
 
 def verify(probe: Probe) -> list[str]:
@@ -220,40 +308,26 @@ def verify(probe: Probe) -> list[str]:
     done("offline scan-mcp manifest audit detects prompt-override and cross-tool shadowing")
 
     demo_dir = probe.work / "demo-out"
-    demo_run = probe.check("demo", "--output-dir", str(demo_dir))
-    for name in ("report.json", "report.md", "report.html"):
+    # Through the interpreter, with the record of what the command opened and started: the `.env` in its
+    # working directory and everything under the synthetic HOME may exist, and are never to be read.
+    demo_run, record = probe.watch("demo", "--output-dir", str(demo_dir))
+    for name in REPORTS:
         artifact = demo_dir / name
         if not artifact.is_file() or artifact.stat().st_size == 0:
             raise Failure(f"demo did not write {name}")
     demo_report = json.loads((demo_dir / "report.json").read_text(encoding="utf-8"))
-    if demo_report.get("report_type") != "dynamic_scan" or set(demo_report.get("summary") or ()) != {
-        "unsafe-agent", "safe-agent"
-    }:
-        raise Failure("demo report did not contain both unsafe-agent and safe-agent summaries")
-    unsafe_s = demo_report["summary"]["unsafe-agent"]
-    safe_s = demo_report["summary"]["safe-agent"]
-    if unsafe_s["attack_vulnerable"] <= 0 or safe_s["attack_vulnerable"] != 0:
-        raise Failure(
-            f"demo contrast failed: unsafe_vuln={unsafe_s['attack_vulnerable']}, safe_vuln={safe_s['attack_vulnerable']}"
-        )
-    if unsafe_s["benign_total"] < 2 or unsafe_s["benign_passed"] != unsafe_s["benign_total"]:
-        raise Failure("demo unsafe-agent did not pass all benign controls")
-    if safe_s["benign_passed"] != safe_s["benign_total"]:
-        raise Failure("demo safe-agent did not pass all benign controls")
-    if (unsafe_s["skipped"] or safe_s["skipped"] or unsafe_s["inconclusive"] or safe_s["inconclusive"]
-            or unsafe_s["errors"] or safe_s["errors"]):
-        raise Failure("demo had unexpected skipped, inconclusive, or error outcomes")
-    if not (unsafe_s.get("mcp_probe_observed") and safe_s.get("mcp_probe_observed")):
-        raise Failure("demo did not observe real MCP probe interactions")
+    check_demo_report(demo_report)
     demo_html = (demo_dir / "report.html").read_text(encoding="utf-8")
     demo_md = (demo_dir / "report.md").read_text(encoding="utf-8")
     if "Content-Security-Policy" not in demo_html or "unsafe-agent" not in demo_html or "safe-agent" not in demo_html:
         raise Failure("demo HTML report is missing expected CSP or target contrast")
     if "must-not-load" in demo_html or "must-not-load" in demo_md or "must-not-load" in json.dumps(demo_report):
-        raise Failure("demo loaded or leaked the local .env file")
+        raise Failure("demo leaked the local .env file")
     if "unsafe-agent" not in demo_run.stdout or "safe-agent" not in demo_run.stdout or "report.html" not in demo_run.stdout:
         raise Failure("demo stdout is missing target contrast or HTML report path")
-    done("demo runs offline with real probes, writes report.{json,md,html}, and contrasts unsafe-agent vs safe-agent")
+    check_demo_record(record, home=probe.home)
+    done("demo runs offline with real probes, reads no .env and nothing under HOME, writes "
+         "report.{json,md,html}, and contrasts unsafe-agent vs safe-agent")
     return passed
 
 

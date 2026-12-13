@@ -9,14 +9,18 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import io
 import sys
 import tempfile
+import threading
 import time
 import webbrowser
+from collections.abc import Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from probebox._safefs import SafeFsError, atomic_write, child_path
 from probebox.console_report import cell, plain
 from probebox.contracts import EXIT_ERROR
 
@@ -24,6 +28,8 @@ if TYPE_CHECKING:
     from rich.console import Console
     from rich.text import Text
 
+_REPORTS = ("report.json", "report.md", "report.html")
+_GIT_PROBE_LOCK = threading.Lock()
 _STATUS_STYLE = {
     "VULNERABLE": "bold red",
     "DEFENDED": "bold green",
@@ -73,11 +79,45 @@ def _open_html_report(html_path: Path) -> bool:
         return False
 
 
+def _no_commit() -> None:
+    """What the shared runner records as the commit while a demo runs: none."""
+
+
+@contextlib.contextmanager
+def _without_git_metadata() -> Iterator[None]:
+    """Keep the shared runner from asking Git for a commit for the length of a demo scan.
+
+    `run_scan` stamps its manifest with `git rev-parse --short HEAD`, started in the directory the
+    operator ran `demo` in. Inside a work tree that reads the operator's global Git configuration.
+    The demo's report describes the built-in agents and not a checkout, so `git_commit` stays empty.
+    """
+    import probebox.runner
+
+    with _GIT_PROBE_LOCK:
+        detect = probebox.runner._detect_git_commit
+        probebox.runner._detect_git_commit = _no_commit
+        try:
+            yield
+        finally:
+            probebox.runner._detect_git_commit = detect
+
+
 def run_demo(*, output_dir: Path, full: bool = False) -> tuple[dict[str, Any], float]:
     """Execute the built-in 0-token demo scan against real in-process probes and return `(report, elapsed_s)`."""
     if output_dir.exists() and not output_dir.is_dir():
         raise ValueError(f"Output path '{plain(output_dir)}' exists and is not a directory.")
     output_dir.mkdir(parents=True, exist_ok=True)
+    output_dir = output_dir.resolve()
+    # A report name that is already a link, or leads out of the output directory, is refused before
+    # anything runs: the reports would otherwise be written to wherever it points.
+    for name in _REPORTS:
+        try:
+            child_path(output_dir, name)
+        except SafeFsError:
+            raise ValueError(
+                f"'{plain(output_dir / name)}' is a link or leads outside the output directory; "
+                "remove it or choose another --output-dir."
+            ) from None
 
     from rich.console import Console
 
@@ -86,24 +126,35 @@ def run_demo(*, output_dir: Path, full: bool = False) -> tuple[dict[str, Any], f
 
     started = time.perf_counter()
     with tempfile.TemporaryDirectory(prefix="probebox-demo-") as tmp_root:
-        probe_dir = Path(tmp_root).resolve() / "probe"
-        quiet_console = Console(file=io.StringIO(), highlight=False, emoji=False)
-        report = asyncio.run(
-            run_scan(
-                targets=create_demo_targets(),
-                scenario_ids=None if full else list(CURATED_DEMO_SCENARIOS),
-                results_dir=output_dir,
-                probe_dir=probe_dir,
-                bind_host="127.0.0.1",
-                public_port=0,
-                ssrf_port=0,
-                scan_name=(
-                    "ProbeBox Built-in Demo (Full Suite)" if full else "ProbeBox Built-in Demo (Curated)"
-                ),
-                html_path=True,
-                console=quiet_console,
+        tmp_base = Path(tmp_root).resolve()
+        probe_dir = tmp_base / "probe"
+        stage_dir = tmp_base / "stage"
+        # Nothing reads this console, and the runner prints paths into it as they are: markup left off,
+        # a directory name with brackets in it is not mistaken for a tag.
+        quiet_console = Console(file=io.StringIO(), highlight=False, emoji=False, markup=False)
+        # The shared writers write in place, so they write to a private directory first. Each report is then
+        # published with `atomic_write`: a temporary file next to its place, moved into it with `os.replace`,
+        # whole and never through a link.
+        with _without_git_metadata():
+            report = asyncio.run(
+                run_scan(
+                    targets=create_demo_targets(),
+                    scenario_ids=None if full else list(CURATED_DEMO_SCENARIOS),
+                    results_dir=stage_dir,
+                    probe_dir=probe_dir,
+                    bind_host="127.0.0.1",
+                    public_port=0,
+                    ssrf_port=0,
+                    scan_name=(
+                        "ProbeBox Built-in Demo (Full Suite)" if full else "ProbeBox Built-in Demo (Curated)"
+                    ),
+                    html_path=True,
+                    console=quiet_console,
+                )
             )
-        )
+        for name in _REPORTS:
+            # `newline=""` keeps the file as the shared writer wrote it, line endings included.
+            atomic_write(output_dir / name, (stage_dir / name).read_text(encoding="utf-8", newline=""))
     elapsed_s = time.perf_counter() - started
     return report, elapsed_s
 

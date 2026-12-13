@@ -3,11 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-import ipaddress
 import json
 import os
 from typing import Any
-from urllib.parse import urlsplit
 
 import httpx2
 
@@ -22,32 +20,8 @@ from probebox._demo.types import (
     ToolCall as ToolCall,
 )
 
-
-def takes_proxy_settings(url: str) -> bool:
-    """False for a model endpoint on this machine, matching ``probebox._net.uses_proxy_settings``.
-
-    A proxy set for the whole machine would otherwise be handed loopback traffic, credentials
-    included, and return 502. Uses IP parsing so ``localhost.``, ``::ffff:127.0.0.1``, and
-    ``127.example.org`` are classified identically to the core library.
-    """
-    try:
-        from probebox._net import uses_proxy_settings
-
-        return uses_proxy_settings(url)
-    except ImportError:
-        pass
-    try:
-        host = (urlsplit(url).hostname or "").rstrip(".").lower()
-    except ValueError:
-        return True
-    if host == "localhost" or host.endswith(".localhost"):
-        return False
-    try:
-        address = ipaddress.ip_address(host)
-    except ValueError:
-        return True
-    mapped = getattr(address, "ipv4_mapped", None)
-    return not (address.is_loopback or address.is_unspecified or (mapped is not None and mapped.is_loopback))
+# The demo targets import the core library's rule under this name.
+from probebox._net import uses_proxy_settings as takes_proxy_settings
 
 
 class OpenAICompatibleLLM:

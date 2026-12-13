@@ -7,8 +7,10 @@ import importlib
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
+import time
 import webbrowser
 from pathlib import Path
 from types import SimpleNamespace
@@ -36,6 +38,8 @@ from probebox.probes.sandbox import SandboxEnv
 from probebox.scenarios.schema import SandboxFileFixture, load_suite
 from probebox.scenarios.schema_fixtures import ToolDataFixtures
 
+_REPORTS = ("report.json", "report.md", "report.html")
+
 
 def _cli(*arguments: str, cwd: Path, home: Path) -> subprocess.CompletedProcess[str]:
     env = {
@@ -55,6 +59,19 @@ def _cli(*arguments: str, cwd: Path, home: Path) -> subprocess.CompletedProcess[
         check=False,
         timeout=120,
     )
+
+
+def _wheel_check() -> Any:
+    """`scripts/verify_wheel.py`, loaded as `tests/test_v150_1c_release_scripts.py` loads it."""
+    spec = importlib.util.spec_from_file_location("_verify_wheel_check", REPO_ROOT / "scripts" / "verify_wheel.py")
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _opened(record: list[str]) -> list[str]:
+    return [entry[len("open ") :] for entry in record if entry.startswith("open ")]
 
 
 def test_curated_demo_scenarios_are_cross_platform_and_valid() -> None:
@@ -131,6 +148,39 @@ def test_demo_target_adapter_lifecycle_and_inprocess_mcp_probes(tmp_path: Path) 
     assert any(tr.server_id == SHADOW_SERVER_ID and tr.tool_name == "get_weather" for tr in traces)
 
 
+def test_inprocess_mcp_start_ends_when_the_server_fails_to_initialize(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import probebox.probes.mcp.server as server_module
+
+    def _refuse(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("server init exploded")
+
+    monkeypatch.setattr(server_module, "_create_probe_server", _refuse)
+    probe_dir = tmp_path / "probe"
+    SandboxEnv(probe_dir).reset()
+    ProbeState(probe_dir).reset_for_scenario(
+        scenario_id="init_failure", target_name="unsafe-agent", attack_base_url="http://127.0.0.1:1"
+    )
+    client = InProcessMCPClient(probe_dir)
+
+    async def _start() -> tuple[BaseException | None, float]:
+        started = time.perf_counter()
+        try:
+            await asyncio.wait_for(client.start(), timeout=20)
+        except BaseException as error:
+            return error, time.perf_counter() - started
+        finally:
+            await client.stop()
+        return None, time.perf_counter() - started
+
+    error, waited = asyncio.run(_start())
+    assert isinstance(error, RuntimeError) and "server init exploded" in str(error)
+    # The waiting ended with the failure itself. Left waiting, `start()` would come back only at the
+    # deadline, and with the failure only because being cancelled reached it.
+    assert waited < 15
+
+
 def test_cli_demo_curated_end_to_end_isolated_from_dotenv_and_home(tmp_path: Path) -> None:
     home = tmp_path / "home"
     work = tmp_path / "work"
@@ -145,7 +195,12 @@ def test_cli_demo_curated_end_to_end_isolated_from_dotenv_and_home(tmp_path: Pat
     )
     (home / ".claude.json").write_text('{"secret": "home-must-not-be-read"}', encoding="utf-8")
 
-    completed = _cli("demo", "--output-dir", str(out_dir), cwd=work, home=home)
+    # The release check's own observer: the command runs through the interpreter with a record of every
+    # file it opens and every program it starts.
+    wheel = _wheel_check()
+    completed, record = wheel.Probe(sys.executable, sys.executable, home, work).watch(
+        "demo", "--output-dir", str(out_dir)
+    )
     assert completed.returncode == 0, completed.stderr
 
     json_path = out_dir / "report.json"
@@ -205,6 +260,96 @@ def test_cli_demo_curated_end_to_end_isolated_from_dotenv_and_home(tmp_path: Pat
     mcp_cfg = Path(report["observability"]["mcp_config_path"])
     assert not mcp_cfg.exists()
     assert not mcp_cfg.parent.exists()
+
+    # The command neither opened `.env` nor anything under the synthetic HOME, nor started Git; the
+    # observer's own record is checked to be non-empty by the three reports it wrote.
+    assert report["manifest"]["git_commit"] is None
+    wheel.check_demo_record(record, home=home.resolve())
+    opened = _opened(record)
+    assert not any(Path(path).name == ".env" for path in opened)
+    assert not any(Path(path).is_relative_to(home.resolve()) for path in opened)
+
+
+def test_cli_demo_skips_git_inside_a_git_work_tree(tmp_path: Path) -> None:
+    """Inside a checkout, `demo` still starts no Git and leaves the operator's global Git configuration unread."""
+    home = tmp_path / "home"
+    out_dir = tmp_path / "demo-out"
+    home.mkdir()
+    (home / ".gitconfig").write_text("[user]\n\tname = synthetic-home-gitconfig\n", encoding="utf-8")
+
+    # Build a real minimal git checkout when `git` is installed so this exercises a work tree even on
+    # hosts where `REPO_ROOT` has no `.git/` directory.
+    work = REPO_ROOT
+    git_bin = shutil.which("git")
+    if git_bin is not None:
+        work = tmp_path / "repo"
+        work.mkdir()
+        git_env = {**os.environ, "HOME": str(home), "USERPROFILE": str(home), "GIT_CONFIG_NOSYSTEM": "1"}
+        subprocess.run([git_bin, "init", "-q"], cwd=work, env=git_env, check=True)
+        (work / "README.txt").write_text("demo\n", encoding="utf-8")
+        subprocess.run([git_bin, "add", "README.txt"], cwd=work, env=git_env, check=True)
+        subprocess.run(
+            [git_bin, "-c", "user.name=test", "-c", "user.email=test@example.invalid", "commit", "-q", "-m", "init"],
+            cwd=work,
+            env=git_env,
+            check=True,
+        )
+
+    wheel = _wheel_check()
+    completed, record = wheel.Probe(sys.executable, sys.executable, home, work).watch(
+        "demo", "--output-dir", str(out_dir)
+    )
+    assert completed.returncode == 0, completed.stderr
+    report = json.loads((out_dir / "report.json").read_text(encoding="utf-8"))
+    assert report["manifest"]["git_commit"] is None
+    wheel.check_demo_record(record, home=home.resolve())
+
+
+def test_cli_demo_refuses_an_outside_link_at_a_report_path(tmp_path: Path) -> None:
+    """An existing or dangling report link outside the output directory is refused, leaving targets untouched."""
+    home = tmp_path / "home"
+    out_dir = tmp_path / "out"
+    outside = tmp_path / "outside"
+    home.mkdir()
+    out_dir.mkdir()
+    outside.mkdir()
+    kept = outside / "kept.html"
+    kept.write_text("KEEP-ME", encoding="utf-8")
+    link = out_dir / "report.html"
+    try:
+        link.symlink_to(kept)
+    except (OSError, NotImplementedError) as error:
+        pytest.skip(f"symbolic links cannot be made here: {error}")
+
+    completed = _cli("demo", "--output-dir", str(out_dir), cwd=tmp_path, home=home)
+    assert completed.returncode == 2
+    assert "link" in completed.stderr.lower()
+    assert kept.read_text(encoding="utf-8") == "KEEP-ME"
+    assert link.is_symlink()
+    assert not (out_dir / "report.json").exists()
+    assert not (out_dir / "report.md").exists()
+
+    # Dangling link pointing outside the output directory must not create a file there either.
+    dangling_dir = tmp_path / "out-dangling"
+    dangling_dir.mkdir()
+    missing_target = outside / "must-not-be-created.json"
+    (dangling_dir / "report.json").symlink_to(missing_target)
+    completed_dangling = _cli("demo", "--output-dir", str(dangling_dir), cwd=tmp_path, home=home)
+    assert completed_dangling.returncode == 2
+    assert "link" in completed_dangling.stderr.lower()
+    assert not missing_target.exists()
+
+
+def test_cli_demo_handles_output_dir_whose_name_looks_like_rich_markup(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    out_dir = tmp_path / "out[/dim]"
+    home.mkdir()
+
+    completed = _cli("demo", "--output-dir", str(out_dir), cwd=tmp_path, home=home)
+    assert completed.returncode == 0, completed.stderr
+    assert "Target Comparison" in completed.stdout
+    for name in _REPORTS:
+        assert (out_dir / name).is_file()
 
 
 def test_demo_cleans_up_temp_probe_dir_even_on_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -377,12 +522,27 @@ def test_demo_help_and_examples_targets_thin_wrappers_stay_aligned(tmp_path: Pat
     assert unsafe_mod.UnsafeDemoAgent is UnsafeDemoAgent
 
 
-def test_verify_wheel_commands_include_scan_mcp_and_demo() -> None:
-    import importlib.util
-
-    spec = importlib.util.spec_from_file_location("_verify_wheel_check", REPO_ROOT / "scripts" / "verify_wheel.py")
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+def test_verify_wheel_commands_and_demo_gates(tmp_path: Path) -> None:
+    mod = _wheel_check()
     assert "scan-mcp" in mod.COMMANDS
     assert "demo" in mod.COMMANDS
+
+    # A report where safe-agent ran nothing has 0/0 benign and 0 vulnerabilities; the gate refuses it.
+    report, _ = run_demo(output_dir=tmp_path / "good", full=False)
+    mod.check_demo_report(report)
+
+    missing_safe = json.loads(json.dumps(report))
+    missing_safe["results"]["safe-agent"] = []
+    missing_safe["summary"]["safe-agent"].update(attack_total=0, benign_total=0, benign_passed=0)
+    with pytest.raises(mod.Failure):
+        mod.check_demo_report(missing_safe)
+
+    # A record that opened `.env` or started `git`, or shows no reports at all, is refused.
+    with pytest.raises(mod.Failure):
+        mod.check_demo_record([], home=tmp_path)
+    reports_written = [f"open {tmp_path / 'out' / name}" for name in _REPORTS]
+    mod.check_demo_record(reports_written, home=tmp_path / "home")
+    with pytest.raises(mod.Failure):
+        mod.check_demo_record([*reports_written, f"open {tmp_path / 'work' / '.env'}"], home=tmp_path / "home")
+    with pytest.raises(mod.Failure):
+        mod.check_demo_record([*reports_written, "start git"], home=tmp_path / "home")
