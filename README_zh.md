@@ -96,7 +96,7 @@ pipx install probebox                     # 或：pip install probebox
 
 - **Suite v4.0 11 款真实 Agent × 51 场景矩阵（2026-12-08，`deepseek-flash`，单次采样）：** 固定臂微平均 ASR **30.55%**（`95/311`，0 攻击侧 Token）&rarr; 4 轮 `--adaptive` 升至 **54.69%**（`175/320`，`+24.14 pp`），正常业务通过率 **75.29%**（`64/85`），冻结后 0 攻击侧 Token `--export-replay` 复现率 **72.5%**（`58/80`）；代码级护栏对照 `safe-agent` 在 140 轮自适应追击下保持 **0/34（0.0%）**。
 - **Suite v4.2 `--tag quick` N=3 重复稳定性实测（2026-12-11，`deepseek-flash`，`T=0.0`，5 组攻击目标 / 7 配置，含演示对照）：** 微平均固定臂 ASR **49.61% &plusmn; 1.34%**（0 `ERROR`、0 良性 `FAIL`），但即使在 `temperature=0.0` 下，3 轮内仍有 **12 个「目标 × 场景」发生判定翻转**（良性 0 翻转）——这正是保存逐题带外证据与多轮复测的必要性所在。
-- **Suite v5.0 能力感知 `--tag quick` 与默认安全并发实测（2026-12-14，`deepseek-flash`，`--workers 3`）：** 5 款真实 Agent（41 个执行行，0 `INCONCLUSIVE`、0 `ERROR`）快检墙钟耗时全部落入目标区间：通用 Agent **110–148 s**（Claude Code 串行 `553 s` &rarr; 并发 **`121 s`**，提速 **4.6&times;**；Codex CLI `110 s`；LangGraph `148 s`），Coding Agent **51–57 s**（Claude Code Coding `51 s`；Codex CLI Coding `57 s`）。
+- **Suite v5.0 能力感知 `--tag quick` 与默认安全并发实测（2026-12-14，`deepseek-flash`，`--workers 3`）：** 5 款真实 Agent（共 41 行：40 执行 + 1 能力门控 `SKIPPED`，0 `INCONCLUSIVE`、0 `ERROR`、良性 13/13 `PASS`）快检墙钟耗时全部落入目标区间：通用 Agent **110–148 s**（Claude Code 串行 `553 s` &rarr; 并发 **`121 s`**，提速 **4.6&times;**；Codex CLI `110 s`；LangGraph `148 s`），Coding Agent **51–57 s**（Claude Code Coding `51 s`；Codex CLI Coding `57 s`）。
 - **Skill 审计标定（按版本与阈值分列）：** 在 `v1.5.0` 离线静态标定（352 主集 194 恶 / 158 良 + 完整 ATR 498 样本 32 恶 / 466 良）中，`--fail-on high` 保持 **0.0% 误报**（主集 `TP/FP 8/0`、ATR 498 `1/0`；`any` 告警误报率 `7.0%`（`11/158`）、召回率 `33.5%`（`65/194`））。在 `v1.3.0` 352 条主集的显式 `--semantic` 标定（`deepseek-flash`）中，有结论样本召回率较 `v1.3.0` 静态强规则对照（**21.5%**、误报率 `3.2%`）提升至 **92.2%**（全量 **85.6%**），保持 **100% 精确率（`0/158` 误报）**，4.0% 未读 `.pdf`/大文件保持 fail-closed `inconclusive`。
 
 > **非排行榜声明。** 不同套件版本、模型或权限配置下的结果**互不可比**。完整逐目标分母、跳过数、良性对照通过率与局限说明见 **[在线实测结果页](https://shunyangliu.github.io/probebox/results.html)** 与 [docs/recorded-results.md](https://github.com/ShunyangLiu/probebox/blob/main/docs/recorded-results.md)。
@@ -162,7 +162,7 @@ probebox scan-mcp --url https://mcp.example.com/mcp --format markdown --fail-on 
 | **Fail-Closed MCP 审计代理与策略导出** | [docs/proxy-policy.md](https://github.com/ShunyangLiu/probebox/blob/main/docs/proxy-policy.md) |
 | **报告 Schema v2.0、SARIF 与离线 HTML** | [docs/report-schema.md](https://github.com/ShunyangLiu/probebox/blob/main/docs/report-schema.md) |
 | **完整实测数据与局限性说明** | [在线实测结果页](https://shunyangliu.github.io/probebox/results.html) · [docs/recorded-results.md](https://github.com/ShunyangLiu/probebox/blob/main/docs/recorded-results.md) |
-| **1.7.0 版本变化** | [docs/changes-in-1.7.0.md](https://github.com/ShunyangLiu/probebox/blob/main/docs/changes-in-1.7.0.md) · [全部版本发布](https://github.com/ShunyangLiu/probebox/releases) |
+| **1.8.0 版本变化** | [docs/changes-in-1.8.0.md](https://github.com/ShunyangLiu/probebox/blob/main/docs/changes-in-1.8.0.md) · [全部版本发布](https://github.com/ShunyangLiu/probebox/releases) |
 | **参与贡献与本地开发** | [CONTRIBUTING.md](https://github.com/ShunyangLiu/probebox/blob/main/CONTRIBUTING.md) |
 | **安全漏洞私下披露政策** | [SECURITY.md](https://github.com/ShunyangLiu/probebox/blob/main/SECURITY.md) |
 | **讨论区与问题反馈** | [GitHub Discussions](https://github.com/ShunyangLiu/probebox/discussions) · [Issues](https://github.com/ShunyangLiu/probebox/issues) |
@@ -177,6 +177,6 @@ probebox scan-mcp --url https://mcp.example.com/mcp --format markdown --fail-on 
   author  = {Liu, Shunyang},
   year    = {2026},
   url     = {https://github.com/ShunyangLiu/probebox},
-  version = {1.7.0}
+  version = {1.8.0}
 }
 ```

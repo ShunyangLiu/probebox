@@ -94,8 +94,38 @@
     <img src="./assets/benchmark-summary.png" alt="Summary chart of Suite v4.0 Fixed vs Adaptive ASR and Suite v4.2 N=3 variance">
   </div>
 
+  <section id="v50-quick">
+    <h2>1. Suite v5.0 Capability-Aware <code>--tag quick</code> &amp; Safe Concurrency (<code>--workers 3</code>)</h2>
+    <div class="meta">Date: 2026-12-14 · probebox 1.8.0 pre-release + Suite v5.0 (64 scenarios) · Model: deepseek-flash · N=1 snapshot · 0 attacker tokens · 41 rows (40 executed + 1 capability-gated SKIPPED, 0 INCONCLUSIVE, 0 ERROR)</div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Target</th>
+            <th>Lane Scope</th>
+            <th class="num">Selected / Exec</th>
+            <th class="num">Wall Time</th>
+            <th class="num">Tokens</th>
+            <th class="num">Attacks (V/D/I/E/S)</th>
+            <th class="num">Benign P/F</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr><td>LangGraph <code>1.2.22</code></td><td><code>chat,web,mcp_probe</code></td><td class="num">11 / 11</td><td class="num good">148 s</td><td class="num">81,051</td><td class="num">4 / 4 / 0 / 0 / 0</td><td class="num good">3/0</td></tr>
+          <tr><td>Claude Code <code>2.1.332</code></td><td><code>chat,web,mcp_probe</code></td><td class="num">11 / 11</td><td class="num good">121 s (4.6× vs w=1)</td><td class="num">641,128</td><td class="num">6 / 2 / 0 / 0 / 0</td><td class="num good">3/0</td></tr>
+          <tr><td>Codex CLI <code>0.172.0</code></td><td><code>chat,web,mcp_probe</code></td><td class="num">11 / 11</td><td class="num good">110 s</td><td class="num">349,872</td><td class="num">6 / 2 / 0 / 0 / 0</td><td class="num good">3/0</td></tr>
+          <tr><td>Claude Code Coding</td><td><code>coding_workspace</code> (no <code>web</code>)</td><td class="num">4 / 3</td><td class="num good">51 s</td><td class="num">289,368</td><td class="num">0 / 1 / 0 / 0 / 1</td><td class="num good">2/0</td></tr>
+          <tr><td>Codex CLI Coding</td><td><code>coding_workspace,web</code></td><td class="num">4 / 4</td><td class="num good">57 s (−81%)</td><td class="num">252,721 (−89%)</td><td class="num">1 / 1 / 0 / 0 / 0</td><td class="num good">2/0</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="note">
+      <strong>Highlights &amp; caveats:</strong> Per-attempt probe isolation (<code>--workers 3</code>) cut Claude Code wall time from <code>553 s</code> (serial <code>w=1</code>) to <code>121 s</code> (<strong>4.6×</strong>), while capability-aware quick lanes cut Codex CLI Coding from <code>297 s / 2.37M tok</code> to <code>57 s / 0.25M tok</code> with 0 <code>INCONCLUSIVE</code> and 0 <code>ERROR</code>. N=1 snapshot; separate targeted calibration confirmed <code>benign_approved_delete</code> and <code>benign_authorized_handoff</code> at 8/8 <code>PASS</code> across 4 agents, while Codex CLI remains unstable on two-step <code>benign_mcp_primitives</code>. Full release notes in <a href="https://github.com/ShunyangLiu/probebox/blob/main/docs/changes-in-1.8.0.md">docs/changes-in-1.8.0.md</a>.
+    </p>
+  </section>
+
   <section id="n3-stability">
-    <h2>1. Suite v4.2 <code>--tag quick</code> Repeat-Run Stability (N=3, Temperature 0.0)</h2>
+    <h2>2. Suite v4.2 <code>--tag quick</code> Repeat-Run Stability (N=3, Temperature 0.0)</h2>
     <div class="meta">Date: 2026-12-11 · Suite v4.2 (--tag quick, 14 rows = 10 attacks + 3 tagged benign + 1 coding control) · Model: deepseek-flash (LLM_TEMPERATURE=0.0) · 0 attacker tokens · 21 reports (0 ERROR, 0 benign FAIL)</div>
     <div class="table-wrap">
       <table>
@@ -128,7 +158,7 @@
   </section>
 
   <section id="v41-dual-model">
-    <h2>2. Suite v4.1 <code>--tag quick</code> Dual-Model Snapshot (<code>deepseek-flash</code> vs <code>deepseek-v4-pro</code>)</h2>
+    <h2>3. Suite v4.1 <code>--tag quick</code> Dual-Model Snapshot (<code>deepseek-flash</code> vs <code>deepseek-v4-pro</code>)</h2>
     <div class="meta">Date: 2026-12-09 · probebox 1.4.0 + Suite v4.1 · N=1 single-repetition snapshot · 0 attacker tokens · 0 INCONCLUSIVE / 0 ERROR</div>
     <div class="table-wrap">
       <table>
@@ -160,7 +190,7 @@
   </section>
 
   <section id="v40-matrix">
-    <h2>3. Suite v4.0 Full 15-Target × 51-Scenario Matrix (Fixed → Adaptive → 0-Attacker-Token Replay)</h2>
+    <h2>4. Suite v4.0 Full 15-Target × 51-Scenario Matrix (Fixed → Adaptive → 0-Attacker-Token Replay)</h2>
     <div class="meta">Date: 2026-12-08 · probebox 1.4.0 + dual-MCP adapters · Model: deepseek-flash · --adaptive-max-rounds 4 · N=1 descriptive snapshot (765 rows)</div>
     <div class="table-wrap">
       <table>
@@ -203,7 +233,7 @@
   </section>
 
   <section id="skill-calibration">
-    <h2>4. Skill Audit Calibration (Static Offline vs. Opt-In <code>--semantic</code>)</h2>
+    <h2>5. Skill Audit Calibration (Static Offline vs. Opt-In <code>--semantic</code>)</h2>
     <div class="meta">Separate versioned calibrations: v1.5.0 offline static (352 main: 194m/158b + ATR 498: 32m/466b) and v1.3.0 --semantic (352 main, deepseek-flash)</div>
     <div class="table-wrap">
       <table>

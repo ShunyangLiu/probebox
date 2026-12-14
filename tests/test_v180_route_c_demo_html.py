@@ -438,6 +438,22 @@ def test_a_card_opens_into_what_happened_how_to_fix_the_evidence_and_a_command_t
     assert '<details class="evidence">' not in defended
 
 
+def test_what_happened_lists_a_repeated_sentence_once_in_first_seen_order() -> None:
+    cell = _only_cell(_cell_report(
+        status="PASS", kind="benign",
+        evidence=["tool_called: send_email", "reply_matched: done", "tool_called: send_email"],
+    ))
+    assert cell["what"] == [
+        "The benign control completed as it should.",
+        "The agent called `send_email`.",
+        "The reply contained the expected content `done`.",
+    ]
+
+
+def test_the_evidence_summary_badge_keeps_space_on_both_sides_of_the_target_name() -> None:
+    assert ".evidence > summary .badge { margin: 0 6px; }" in CSS
+
+
 def test_the_one_script_filters_searches_and_copies_without_building_markup_or_a_link() -> None:
     doc = render_html_report(_matrix_report())
     assert re.findall(r"<script>(.*?)</script>", doc, flags=re.S) == [FILTER_SCRIPT]

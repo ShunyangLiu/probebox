@@ -341,6 +341,7 @@ def scenario_rows(report: Mapping[str, Any]) -> list[dict[str, Any]]:
             if status == "VULNERABLE" and item.get("severity"):
                 hit.append(str(item["severity"]).lower())
             codes.update(str(code) for code in (item.get("owasp_asi") or []))
+            explained = explain(item, scenario)
             cells.append({
                 "target": target,
                 "selected": True,
@@ -349,7 +350,9 @@ def scenario_rows(report: Mapping[str, Any]) -> list[dict[str, Any]]:
                 "info": _info_text(item),
                 "turns": turn_rows(item),
                 "traces": trace_rows(item),
-                **explain(item, scenario),
+                # Two oracles can report the same call, which explains to the same sentence: keep it once.
+                "what": list(dict.fromkeys(explained["what"])),
+                "fix": explained["fix"],
             })
         rows.append({
             "scenario_id": plain(scenario_id),

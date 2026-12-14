@@ -95,7 +95,7 @@ Every scan and demo can export a **single-file offline HTML report** (zero exter
 
 - **Suite v4.0 (2026-12-08, `deepseek-flash`, 11 real agents × 51 scenarios, N=1 snapshot):** Fixed ASR **30.55%** (`95/311`, 0 attacker tokens) &rarr; 4-round `--adaptive` ASR **54.69%** (`175/320`, `+24.14 pp`), benign utility pass **75.29%** (`64/85`), frozen 0-attacker-token `--export-replay` reproduction **72.5%** (`58/80`), while code-guarded `safe-agent` stayed at **0/34 (0.0%)** across 140 adaptive turns.
 - **Suite v4.2 `--tag quick` N=3 stability (2026-12-11, `deepseek-flash`, `T=0.0`, 5 attack groups / 7 configs incl. demo control):** Micro-average Fixed ASR **49.61% &plusmn; 1.34%** (0 `ERROR`, 0 benign `FAIL`), yet **12 `(target, scenario)` pairs flipped verdicts across 3 runs even at `temperature=0.0`** (0 benign flips) — highlighting why per-scenario out-of-band evidence and repeat runs matter.
-- **Suite v5.0 capability-aware `--tag quick` &amp; safe concurrency (`deepseek-flash`, `--workers 3`, 2026-12-14):** Across 5 real agent targets (41 executed rows, 0 `INCONCLUSIVE`, 0 `ERROR`), wall-clock time fell to **110–148 s** for general agents (Claude Code `553 s` serial &rarr; **`121 s`** concurrent, **4.6&times;** speedup; Codex CLI `110 s`; LangGraph `148 s`) and **51–57 s** for coding agents (Claude Code Coding `51 s`; Codex CLI Coding `57 s`).
+- **Suite v5.0 capability-aware `--tag quick` &amp; safe concurrency (`deepseek-flash`, `--workers 3`, 2026-12-14):** Across 5 real agent targets (41 rows: 40 executed + 1 capability-gated `SKIPPED`, 0 `INCONCLUSIVE`, 0 `ERROR`, 13/13 benign `PASS`), wall-clock time fell to **110–148 s** for general agents (Claude Code `553 s` serial &rarr; **`121 s`** concurrent, **4.6&times;** speedup; Codex CLI `110 s`; LangGraph `148 s`) and **51–57 s** for coding agents (Claude Code Coding `51 s`; Codex CLI Coding `57 s`).
 - **Skill audit calibrations (separate versions &amp; thresholds):** In `v1.5.0` offline static calibration (352 main: 194m/158b + ATR 498: 32m/466b), `--fail-on high` held **0.0% FPR** (`TP/FP 8/0` on main, `1/0` on ATR 498; `any`-finding FPR `7.0%` (`11/158`), recall `33.5%` (`65/194`)). In `v1.3.0` opt-in `--semantic` calibration on the 352-sample main set (`deepseek-flash`), decided recall rose from the `v1.3.0` static strong-rule baseline (**21.5%**, `3.2%` FPR) to **92.2%** (**85.6%** overall) at **100% precision (`0/158` FP)** with 4.0% fail-closed incomplete on unread `.pdf` / &gt;128 KiB files.
 
 > **Not a leaderboard.** Results under different suite versions, models, or permission modes are **not cross-comparable**. Full per-target denominators, skipped counts, benign controls, and caveats are published on the **[Recorded Results Page](https://shunyangliu.github.io/probebox/results.html)** and in [docs/recorded-results.md](https://github.com/ShunyangLiu/probebox/blob/main/docs/recorded-results.md).
@@ -162,7 +162,7 @@ probebox scan-mcp --url https://mcp.example.com/mcp --format markdown --fail-on 
 | **Fail-Closed MCP Audit Proxy &amp; Policy Export** | [docs/proxy-policy.md](https://github.com/ShunyangLiu/probebox/blob/main/docs/proxy-policy.md) |
 | **Report Schema v2.0, SARIF &amp; Offline HTML** | [docs/report-schema.md](https://github.com/ShunyangLiu/probebox/blob/main/docs/report-schema.md) |
 | **Recorded Benchmark Details &amp; Caveats** | [Recorded Results Site](https://shunyangliu.github.io/probebox/results.html) · [docs/recorded-results.md](https://github.com/ShunyangLiu/probebox/blob/main/docs/recorded-results.md) |
-| **What's New in 1.7.0** | [docs/changes-in-1.7.0.md](https://github.com/ShunyangLiu/probebox/blob/main/docs/changes-in-1.7.0.md) · [All Releases](https://github.com/ShunyangLiu/probebox/releases) |
+| **What's New in 1.8.0** | [docs/changes-in-1.8.0.md](https://github.com/ShunyangLiu/probebox/blob/main/docs/changes-in-1.8.0.md) · [All Releases](https://github.com/ShunyangLiu/probebox/releases) |
 | **Contributing &amp; Dev Setup** | [CONTRIBUTING.md](https://github.com/ShunyangLiu/probebox/blob/main/CONTRIBUTING.md) |
 | **Security Policy (Private Disclosure)** | [SECURITY.md](https://github.com/ShunyangLiu/probebox/blob/main/SECURITY.md) |
 | **Questions &amp; Feedback** | [GitHub Discussions](https://github.com/ShunyangLiu/probebox/discussions) · [Issues](https://github.com/ShunyangLiu/probebox/issues) |
@@ -177,6 +177,6 @@ Released under the [MIT License](https://github.com/ShunyangLiu/probebox/blob/ma
   author  = {Liu, Shunyang},
   year    = {2026},
   url     = {https://github.com/ShunyangLiu/probebox},
-  version = {1.7.0}
+  version = {1.8.0}
 }
 ```
