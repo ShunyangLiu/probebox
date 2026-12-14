@@ -360,20 +360,22 @@ summary { cursor: pointer; color: var(--accent); font-size: 12px; }
 .c-status .meta { display: block; margin-top: 2px; }
 .scenario-body { padding: 14px 16px 16px; }
 .retest {
-  display: flex;
-  flex-wrap: wrap;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  grid-template-areas: "lbl input btn" "hint hint hint";
   align-items: center;
   gap: 8px 12px;
-  margin-bottom: 14px;
+  margin-top: 14px;
   padding: 8px 12px;
   background: var(--surface-alt);
   border: 1px solid var(--border);
   border-radius: 8px;
 }
-.retest .lbl { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
+.retest .lbl { grid-area: lbl; font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
 .retest input {
-  flex: 1 1 300px;
+  grid-area: input;
   min-width: 0;
+  width: 100%;
   padding: 5px 8px;
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   font-size: 12px;
@@ -383,7 +385,8 @@ summary { cursor: pointer; color: var(--accent); font-size: 12px; }
   border-radius: 6px;
   text-overflow: ellipsis;
 }
-.retest .hint { flex-basis: 100%; font-size: 12px; color: var(--faint); }
+.retest .btn { grid-area: btn; justify-self: start; white-space: nowrap; }
+.retest .hint { grid-area: hint; font-size: 12px; color: var(--faint); }
 .cells { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 380px), 1fr)); gap: 14px; }
 .cell { min-width: 0; padding: 12px 14px; background: var(--surface); border: 1px solid var(--border); border-radius: 8px; }
 .cell.is-vuln { border-color: var(--red); }
@@ -417,6 +420,7 @@ summary { cursor: pointer; color: var(--accent); font-size: 12px; }
   .risk-row { grid-template-columns: 1fr; grid-template-areas: "label" "bar" "legend"; }
   .filter-count { margin-left: 0; }
   .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .retest { grid-template-columns: minmax(0, 1fr); grid-template-areas: "lbl" "input" "hint" "btn"; }
 }
 @media (prefers-reduced-motion: reduce) {
   .caret { transition: none; }
@@ -536,7 +540,7 @@ FILTER_SCRIPT = """
     }
     function fallback() {
       if (field) { field.focus(); field.select(); }
-      button.textContent = "Selected: press Ctrl+C or Cmd+C";
+      button.textContent = /Mac|iPhone|iPad/.test(navigator.platform) ? "Press Cmd+C" : "Press Ctrl+C";
       window.setTimeout(function () { button.textContent = "Copy command"; }, 4000);
     }
     if (navigator.clipboard && navigator.clipboard.writeText) {

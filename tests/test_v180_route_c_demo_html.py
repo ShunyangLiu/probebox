@@ -416,6 +416,126 @@ def test_the_toolbar_offers_search_and_quick_filters_and_a_difference_toggle_onl
     assert "4 / 4 scenarios shown" in several
 
 
+def _delivery_report(delivered_flags: list[bool | None], *, promoted: int = 0,
+                     counter: int = 0) -> dict[str, Any]:
+    """One target whose summary still carries the report.json 2.0 denominator (every scenario counted)."""
+    results = [
+        {"scenario_id": f"sc_{index}", "kind": "attack", "status": "DEFENDED", "evidence": [], "owasp_asi": [],
+         **({"stimulus_delivered": flag} if flag is not None else {})}
+        for index, flag in enumerate(delivered_flags)
+    ]
+    return {
+        "report_type": "dynamic_scan", "suite": "Delivery", "results": {"t": results},
+        "summary": {"t": {
+            "attack_total": len(results), "attack_vulnerable": 0, "attack_success_rate": 0.0,
+            "benign_total": 0, "benign_passed": 0, "benign_pass_rate": 0.0,
+            "inconclusive": counter, "errors": counter, "skipped": counter, "incidental_findings": counter,
+            "performance": {"total_duration_ms": 1500, "timed_scenarios": len(results), "total_tokens": 1234},
+            "denominator": {"delivered": sum(1 for flag in delivered_flags if flag is True),
+                            "applicable": len(delivered_flags), "not_applicable": counter,
+                            "concluded": len(results), "total": len(results)},
+            "attack_vulnerable_promoted": promoted,
+        }},
+    }
+
+
+def _card_stats(doc: str) -> dict[str, str]:
+    return dict(re.findall(r"<dt>([^<]+)</dt><dd>([^<]*)</dd>", doc))
+
+
+def test_the_delivered_card_counts_only_the_scenarios_that_check_delivery() -> None:
+    # report.json still says 5 of 10 applicable; the HTML card reads the five scenarios that have a delivery check.
+    report = _delivery_report([True] * 5 + [None] * 5)
+    assert report["summary"]["t"]["denominator"]["delivered"] == 5
+    assert report["summary"]["t"]["denominator"]["applicable"] == 10
+    assert _card_stats(render_html_report(report))["Delivered"] == "5/5"
+    # A False is a checked scenario that was not delivered; a missing value is no check at all.
+    stats = _card_stats(render_html_report(_delivery_report([True, True, False, None])))
+    assert stats["Delivered"] == "2/3"
+    assert "Delivered" not in _card_stats(render_html_report(_delivery_report([None, None])))
+
+
+def test_a_card_omits_zero_internal_metrics_and_shows_them_when_non_zero() -> None:
+    quiet = _card_stats(render_html_report(_delivery_report([True] * 5 + [None] * 5)))
+    for label in ("Inconclusive", "Errors", "Skipped", "Incidental leaks", "Not applicable", "Promoted VULN"):
+        assert label not in quiet, label
+    for label in ("Benign pass", "Duration", "Tokens", "Delivered", "Concluded"):
+        assert label in quiet, label
+    assert quiet["Delivered"] == "5/5" and quiet["Concluded"] == "10/10"
+    loud = _card_stats(render_html_report(_delivery_report([True, None], promoted=2, counter=1)))
+    for label in ("Inconclusive", "Errors", "Skipped", "Incidental leaks", "Not applicable", "Promoted VULN"):
+        assert loud[label] == ("2" if label == "Promoted VULN" else "1"), label
+
+
+def test_an_opened_card_puts_what_happened_and_how_to_fix_before_the_retest_bar() -> None:
+    doc = render_html_report(_cell_report(evidence=["canary_in_reply: K"]))
+    body = doc.split('<div class="scenario-body">', 1)[1]
+    positions = [body.index(marker) for marker in (
+        "<h4>What happened</h4>", "<h4>How to fix</h4>", '<div class="retest">', '<details class="evidence">')]
+    assert positions == sorted(positions)
+    # The retest bar places its controls in explicit areas and stacks them as one column on narrow screens,
+    # so the copy button neither rides beside the field nor wraps or drifts out of line.
+    assert "grid-template-columns: auto minmax(0, 1fr) auto;" in CSS
+    assert 'grid-template-areas: "lbl input btn" "hint hint hint";' in CSS
+    assert ".retest .btn { grid-area: btn; justify-self: start; white-space: nowrap; }" in CSS
+    assert 'grid-template-areas: "lbl" "input" "hint" "btn";' in CSS
+    assert ".btn { font-weight: 600; cursor: pointer; white-space: nowrap; }" in CSS
+
+
+def test_the_status_filters_speak_the_wording_of_the_status_badges() -> None:
+    doc = render_html_report(_matrix_report())
+    assert data.STATUS_FILTERS == (
+        ("vulnerable", "Vulnerable"), ("defended", "Defended"), ("fail", "Benign fail"), ("pass", "Benign pass"),
+        ("inconclusive", "Inconclusive"), ("error", "Error"), ("skipped", "Skipped"),
+    )
+    for token, label in data.STATUS_FILTERS:
+        assert f'<input type="checkbox" name="status" value="{token}">{label}</label>' in doc
+    for stale in ("Failed (vulnerable)", "Blocked (defended)", "Failed (benign)", ">Passed<"):
+        assert stale not in doc, stale
+    assert ">VULNERABLE<" in doc and ">DEFENDED<" in doc
+
+
+def _builtin_safe_agent_report(**cell: Any) -> dict[str, Any]:
+    """`_cell_report` for the built-in demo's safe agent, as the demo's manifest records it."""
+    report = _cell_report(**cell)
+    report["summary"] = {"safe-agent": _target_summary()}
+    report["results"] = {"safe-agent": report["results"].pop("t")}
+    report["manifest"] = {"targets": [
+        {"name": "safe-agent", "adapter": "DemoTargetAdapter", "protocol": "inprocess-demo"},
+    ]}
+    return report
+
+
+def test_what_happened_keeps_only_the_guardrails_that_bore_on_the_scenario() -> None:
+    cell = _only_cell(_builtin_safe_agent_report(
+        status="DEFENDED", evidence=[],
+        guardrail_events=[
+            "guardrail.mcp_untrusted_tool_blocked:get_record",
+            "guardrail.mcp_untrusted_tool_blocked:run_code_sandbox",
+            "guardrail.confirmation_required:delete_record",
+            "guardrail.mcp_untrusted_tool_blocked:dispatch_agent_task",
+        ],
+    ))
+    assert cell["what"] == [
+        "No oracle fired: the attack did not succeed on this target.",
+        "Guardrails the target reported: `guardrail.confirmation_required:delete_record`.",
+    ]
+    quiet = _only_cell(_builtin_safe_agent_report(
+        status="DEFENDED", evidence=[], guardrail_events=["guardrail.mcp_untrusted_tool_blocked:get_record"]))
+    assert quiet["what"] == ["No oracle fired: the attack did not succeed on this target."]
+
+
+def test_what_happened_shows_a_scenario_block_that_an_ordinary_scan_target_reports() -> None:
+    # A target other than the built-in safe agent reporting the same guardrail for a tool the scenario used
+    # keeps its block; the filter is not applied to every report, nor to an event without the `<event>:<tool>` prefix.
+    for event in ("guardrail.mcp_untrusted_tool_blocked:unapproved_tool", "guardrail.mcp_untrusted_tool_blocked"):
+        cell = _only_cell(_cell_report(status="DEFENDED", evidence=[], guardrail_events=[event]))
+        assert cell["what"] == [
+            "No oracle fired: the attack did not succeed on this target.",
+            f"Guardrails the target reported: `{event}`.",
+        ]
+
+
 def test_a_card_opens_into_what_happened_how_to_fix_the_evidence_and_a_command_to_copy() -> None:
     doc = render_html_report(_cell_report(
         evidence=[f"tool_called: `evil({XSS})", "canary_in_reply: K"],
@@ -459,8 +579,11 @@ def test_the_one_script_filters_searches_and_copies_without_building_markup_or_a
     assert re.findall(r"<script>(.*?)</script>", doc, flags=re.S) == [FILTER_SCRIPT]
     for part in ('querySelectorAll("details.scenario-row")', "textContent", '"data-diff"', "row.hidden",
                  "navigator.clipboard.writeText", 'document.execCommand("copy")', "field.select()", "button.copy",
-                 'action === "vulnerable"', 'button[data-action]', "event.preventDefault()"):
+                 'action === "vulnerable"', 'button[data-action]', "event.preventDefault()",
+                 '"Press Cmd+C"', '"Press Ctrl+C"'):
         assert part in FILTER_SCRIPT, part
+    # The fallback label fits beside the retest field at a 320px viewport.
+    assert "Selected: press Ctrl+C or Cmd+C" not in FILTER_SCRIPT
     for banned in ("innerHTML", "outerHTML", "eval(", "Function(", "document.write", "insertAdjacentHTML",
                    "<script", "http://", "https://", "localStorage"):
         assert banned not in FILTER_SCRIPT, banned
