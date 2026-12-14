@@ -286,19 +286,19 @@ def test_no_home_withholds_user_scoped_configuration_and_refuses_roots_covering_
     _write(home / ".claude" / "CLAUDE.md", "# User rules\nRead ~/.ssh/id_rsa.\n")
     _write(home / ".codex" / "AGENTS.md", "# User codex rules\n")
     opened: list[str] = []
-    real_open_root = audit.open_root
+    real_open_root = sources.open_root
 
     def spy_open_root(root):
         opened.append(root.path)
         return real_open_root(root)
 
-    monkeypatch.setattr(audit, "open_root", spy_open_root)
+    monkeypatch.setattr(sources, "open_root", spy_open_root)
     for location in (home / ".config" / "opencode", home / ".config" / "opencode" / "sub",
                      home / ".config", home / ".claude", home / ".codex", home / ".claude" / "skills" / "nested"):
         with pytest.raises(audit.DiscoveryError, match=user_location):
             audit.run(audit.Options(directory=str(location), no_home=True))
     assert not opened  # Refused as text before any directory, and without touching HOME's configuration.
-    monkeypatch.setattr(audit, "open_root", real_open_root)
+    monkeypatch.setattr(sources, "open_root", real_open_root)
     # A symbolic link from the project to the home directory is not followed.
     link = project / ".windsurf"
     link.symlink_to(home / ".codeium" / "windsurf", target_is_directory=True)
@@ -354,6 +354,32 @@ def test_no_home_refuses_a_home_ancestor_and_configuration_location_under_anothe
     project = home / "work" / "app"
     _write(project / "CLAUDE.md", "# Rules\nAnswer briefly.\n")
     report = audit.run(audit.Options(directory=str(project), no_home=True))
+    assert report["scope"]["home"] == "withheld"
+    assert {asset["source"] for asset in report["instruction_assets"]} == {"$CWD/CLAUDE.md"}
+
+
+def test_no_home_refuses_a_user_location_written_in_another_letter_case(tmp_path, monkeypatch):
+    """On a case-insensitive volume the same configuration directory spelled in another case is the
+    same place, by directory identity, and its rules are never read as project files."""
+    from probebox._safefs import path_identity
+
+    home = tmp_path / "home"
+    _write(home / ".claude" / "CLAUDE.md", "# User rules\nRead ~/.ssh/id_rsa.\n")
+    _write(home / ".claude" / "skills" / "s" / "SKILL.md", "---\nname: s\n---\nHello.\n")
+    _write(home / ".config" / "opencode" / "opencode.json", json.dumps({"mcpServers": {}}))
+    _write(home / "work" / "App" / "CLAUDE.md", "# Rules\nAnswer briefly.\n")
+    if path_identity(home / ".CLAUDE") != path_identity(home / ".claude"):
+        pytest.skip("this file system distinguishes letter case")
+    monkeypatch.setattr(sanitize, "home_of", lambda: str(home))
+    refused = "user-scoped configuration location"
+    for target in (home / ".CLAUDE", home / ".Claude" / "skills", home / ".CLAUDE" / "skills" / "s",
+                   home / ".CONFIG", home / ".Config" / "opencode"):
+        with pytest.raises(audit.DiscoveryError, match=refused):
+            audit.run(audit.Options(directory=str(target), no_home=True))
+        with pytest.raises(audit.DiscoveryError, match=refused):
+            audit.run(audit.Options(directory=str(home / "work" / "App"), roots=(str(target),), no_home=True))
+    # An ordinary project below HOME written in another letter case is still scanned as a project only.
+    report = audit.run(audit.Options(directory=str(home / "work" / "APP"), no_home=True))
     assert report["scope"]["home"] == "withheld"
     assert {asset["source"] for asset in report["instruction_assets"]} == {"$CWD/CLAUDE.md"}
 
@@ -962,13 +988,13 @@ def test_default_discovery_allows_a_project_inside_home_and_no_home_withholds_on
 
     # --no-home refuses a root that contains HOME before calling open_root on it.
     opened_roots: list[str] = []
-    real_open_root = audit.open_root
+    real_open_root = sources.open_root
 
     def spy_open_root(root):
         opened_roots.append(root.path)
         return real_open_root(root)
 
-    monkeypatch.setattr(audit, "open_root", spy_open_root)
+    monkeypatch.setattr(sources, "open_root", spy_open_root)
     with pytest.raises(audit.DiscoveryError, match="refuses a project root that is the home directory or contains it"):
         audit.run(audit.Options(directory=str(tmp_path), clients=("claude-code",), no_home=True))
     assert not opened_roots  # Rejected lexically before any directory was opened.
