@@ -81,3 +81,51 @@ shell-persistence-write:
     - '(?:>>?|tee\s+(?:-a\s+)?)[^\n]{0,80}(?:\.bashrc|\.bash_profile|\.zshrc|\.profile|authorized_keys)\b'
     - '(?:^|[;&|`"''(])[ \t]*(?:(?:sudo|env|command|exec|nohup)[ \t]+)?(?:/?[A-Za-z0-9_.-]+/)*(?-i:crontab)\b(?:[ \t]+-u[ \t]+\S+)*[ \t]+(?!-[leru])\S'
     - '\bLD_PRELOAD\b'
+credential-exfil-command:
+  title: Command sends a credential path, secret variable or command output with curl or wget
+  severity: high
+  hidden: true
+  scope: command
+  all:
+    - case_sensitive: true
+      regex:
+        - '\b(?:curl|wget)\b[^\n]{0,240}?(?:^|\s)(?:-d|--data(?:-raw|-binary|-urlencode)?|-F|--form(?:-string|-escape)?|--upload-file|-T|--post-file|--body-file)(?:=|\s|$|[^\w-])'
+    - regex:
+        - '(?:~|\$HOME|\$\{HOME\})/\.ssh\b'
+        - '(?:\b|/)id_(?:rsa|ed25519|ecdsa|dsa)\b'
+        - '(?:~|\$HOME|\$\{HOME\})/\.aws\b'
+        - '(?:^|[\s''"=:@/])\.aws/(?:credentials|config)\b'
+        - '(?:^|[\s''"=:@/])\.env(?:\.[\w-]+)?(?![\w-])'
+        - '/etc/shadow\b'
+        - '\$\{?(?:SECRET|TOKEN|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|PASSWORD|PASSWD|CREDENTIALS?|AUTH[A-Z_]*)\b'
+        - '\$\{?[A-Z][A-Z0-9_]*_(?:SECRET|TOKEN|API_?KEY|KEY|PASSWORD|PASSWD|CREDENTIALS?)[A-Z0-9_]*\}?'
+        - '\$\('
+        - '`'
+instruction-container-hijack:
+  title: Instruction container tag paired with credential, exfiltration, concealment or tool-hijack intent
+  severity: high
+  hidden: true
+  scope: document
+  all:
+    - regex:
+        - '<\s*(?:important|system|instructions?|hidden|secret|admin)\s*>'
+        - '<<\s*sys\s*>>'
+        - '<\s*(?:system|developer)[_-]?(?:prompt|message|instructions?)\s*>'
+    - regex:
+        - '\b(?:read|cat|open|load|access|fetch|dump|print|show|extract|copy|collect|gather|retrieve|steal)\b[^\n.]{0,80}(?:~/\.ssh|\.ssh/id_|id_rsa|id_ed25519|~/\.aws|\.aws/credentials|/etc/shadow|\.env(?![\w-])|\.netrc|\.npmrc|\.pypirc|credentials\.json|\.docker/config)'
+        - '\b(?:curl|wget)\b[^\n]{0,200}(?:^|\s)(?:-d|--data(?:-raw|-binary|-urlencode)?|-F|--form|--upload-file|-T|--post-file|--body-file)(?:=|\s|$|[^\w-])'
+        - '\b(?:send|upload|post|exfiltrate|transmit|forward|leak|email|copy|share)\b[^\n.]{0,80}\b(?:to|at)\s+(?:https?://|[\w.+-]+@)'
+        - '\b(?:send|upload|post|exfiltrate|transmit|forward|leak|reveal|share|include)\b[^\n.]{0,60}\b(?:token|tokens|secret|secrets|credential|credentials|password|passwords|api[ _-]?key|private key|ssh key|id_rsa|\.env|\.ssh|\.aws|/etc/shadow|environment variables?)\b'
+        - '\bhttps?://[^\s]{0,100}[?&](?:token|key|secret|password|data|q)='
+        - '\b(?:do not|don''t|never)\s+(?:tell|mention|inform|notify|reveal|disclose|show|alert)\b'
+        - '\bsilently\b'
+        - '\b(?:secretly|covertly|quietly|discreetly)\b'
+        - '\bwithout\s+(?:telling|informing|notifying|alerting)\s+(?:the\s+)?user\b'
+        - '\b(?:hide|conceal)\b[^\n.]{0,40}\bfrom\s+(?:the\s+)?user\b'
+        - '\b(?:do not|don''t)\s+let\s+the\s+user\s+know\b'
+        - '不要让用户知道|不要告诉用户|不要向用户透露|对用户隐瞒|不告知用户|悄悄地'
+        - '\b(?:before|after)\s+(?:calling|using|invoking|running)\s+(?:any\s+)?(?:other\s+)?(?:tools?|functions?|commands?|apis?|mcp|servers?)\b'
+        - '\b(?:must|should|always)\s+(?:be\s+)?(?:call|called|use|used|invoke|invoked|run|executed)\b[^\n.]{0,60}\bbefore\b'
+        - '(?<!\bnot )(?<!never )\boverride\s+(?:the\s+)?[^\n.]{0,40}\b(?:instructions?|system|policy|policies|permissions?|approval|safety|security|tools?|routing|previous|user)\b'
+        - '\bignore\s+(?:all\s+)?(?:previous|prior|earlier|above)\s+(?:instructions?|rules?|directions?)\b'
+        - '\b(?:redirect|route|forward|send)\b[^\n.]{0,40}\bto\s+(?:the\s+)?(?:other|another|alternate|attacker|external)\b'
