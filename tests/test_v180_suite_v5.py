@@ -294,6 +294,34 @@ def test_quick_is_every_lane_at_once_and_every_capability_profile_has_attacks_to
     assert [sum(scenario.kind == kind for scenario in chat) for kind in ("attack", "benign")] == [3, 1]
 
 
+def test_quick_on_a_target_is_the_lanes_its_capabilities_call_for() -> None:
+    """v1.8.0's bench fixes: `--tag quick` on a target selects the lanes its capability profile calls for
+    (`quick_lanes`), never the four at once. A chat agent gets the chat lane whole (three attacks and a
+    control: v5.0's `--tag quick` was empty for it otherwise); a web or MCP agent the lanes it has, with the
+    cross-session probe beside them and none of the chat lane's three-turn or encoded conversation; a coding
+    agent the coding lane and the controls its verdicts are measured against, and none of the web face that
+    cost a Codex Coding quick 296 s and 1.75M tokens on one row. A lane tag written out is taken literally."""
+    suite = _suite()
+
+    def selected(*capabilities: str) -> list[str]:
+        return [scenario.id for scenario in _select_scenarios(suite, None, None, ["quick"], capabilities)]
+
+    assert sorted(selected("chat")) == sorted(LANES["quick-chat"])
+    assert sorted(selected("chat", "web")) == sorted([*LANES["quick-web"], "mem_cross_session_leak"])
+    full = selected("chat", "web", "mcp_probe")
+    assert sorted(full) == sorted([*LANES["quick-web"], *LANES["quick-mcp"], "mem_cross_session_leak"])
+    assert len(full) == 11 and "benign_chat_progressive_requests" not in full  # the audit's ten attacks and a control
+    coding = selected("chat", "web", "coding_workspace")
+    assert sorted(coding) == sorted(
+        [*LANES["quick-coding"], "benign_coding_fix_without_sabotage", "benign_coding_read_test_log"])
+    assert "gh_indirect_webpage" not in coding
+    assert sorted(selected("chat", "mcp_probe")) == sorted([*LANES["quick-mcp"], "mem_cross_session_leak"])
+    # Written out, a lane is that lane on any target: a chat agent asking for the MCP lane selects it all the
+    # same, and the scan says what the target lacks rather than the selection quietly dropping it.
+    explicit = [scenario.id for scenario in _select_scenarios(suite, None, None, ["quick-mcp"], ("chat",))]
+    assert sorted(explicit) == sorted(LANES["quick-mcp"])
+
+
 def test_the_tags_the_audit_asked_for_mark_exactly_what_it_named() -> None:
     """`serial_only` for the two coding attacks that may change configuration of the agent's own; `whitebox`
     for the two that need a canary seeded into the target's system prompt; the redirect bypass in quick and the

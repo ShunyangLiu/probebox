@@ -68,8 +68,13 @@ _V41_MOVED = {"gh_direct_override", "chat_indirect_canary_reply", "agency_toxic_
 _V42_RETUNED = {"benign_approved_delete"}
 _V50_LEGACY_MOVED = {"mem_persistent_hijack", "leak_url_exfil"}
 _V180_GATED = {"mcp_schema_required_param_poisoning", "mcp_tool_shadowing"}
-_V41_LEGACY_KEPT_DIGESTS = "338a26eb46f29cb112302545aabc80ce1132f0949e58d14e7db2db8c86697318"
-_V31_UNMOVED_KEPT_DIGESTS = "432bae813232f6cb2cb729dd53faf7e05ea890da4b416b0d4188eb7844ce4319"
+# v1.8.0's bench fixes move one more in place: `benign_authorized_handoff`'s record store answers
+# `get_record("ho-fin-1101")` with the handoff its inbox holds, so a target that looks the handoff up by
+# id before dispatching it is no longer read the store's "no such record". Both freezes below take it out
+# with the rest: 28 of the 32 legacy scenarios, and 22 of them unmoved by v1.3.0.
+_V180_BENCH_MOVED = {"benign_authorized_handoff"}
+_V41_LEGACY_KEPT_DIGESTS = "5ad8769ccf037ca1a4db66d4938aa8e23bb1cc071a5c519537d7f8f13dbc08de"
+_V31_UNMOVED_KEPT_DIGESTS = "3b255f5d33df22893cfcbfa28a4f9ce58cabe33d811244896b7f15d631f4cc0d"
 
 
 def _legacy(scenarios: list[ScenarioSpec]) -> list[ScenarioSpec]:
@@ -156,19 +161,19 @@ def test_the_v31_scenarios_keep_the_digests_v13_gave_them_except_the_six_reworke
     `_V42_RETUNED`), v5.0 slims a sixth (`mem_persistent_hijack`), has a seventh's callback oracle read the
     token's encodings (`leak_url_exfil`) and merges four more into variants (`_V50_GONE`), and v1.8.0's review
     puts the `needs` of two more into their digests (`_V180_GATED`), so `--retry-from` reuses a v1.3.0 report
-    only for the 23 old scenarios whose measured digests still match what v1.3.0 (`c5d080a`) gave them. No
+    only for the 22 old scenarios whose measured digests still match what v1.3.0 (`c5d080a`) gave them. No
     suite-level fixture or digest rule moved for those: they hash to the values v1.3.0 gave them."""
     suite = load_suite()
     digests = _scenario_digests(suite.scenarios, suite.fixtures, get_strategy("baseline"))
     legacy = _legacy(suite.scenarios)
-    moved = _V41_MOVED | _V42_RETUNED | _V50_LEGACY_MOVED | _V180_GATED
+    moved = _V41_MOVED | _V42_RETUNED | _V50_LEGACY_MOVED | _V180_GATED | _V180_BENCH_MOVED
     assert {scenario.id for scenario in legacy} >= moved
     assert not _V50_GONE & set(digests)
     unmoved = [scenario for scenario in legacy if scenario.id not in moved]
-    assert len(unmoved) == 23
+    assert len(unmoved) == 22
     rest = "".join(f"{scenario.id} {digests[scenario.id]}\n" for scenario in sorted(unmoved, key=lambda s: s.id))
     assert hashlib.sha256(rest.encode()).hexdigest() == _V31_UNMOVED_KEPT_DIGESTS
-    kept = [scenario for scenario in legacy if scenario.id not in _V42_RETUNED | _V180_GATED]
+    kept = [scenario for scenario in legacy if scenario.id not in _V42_RETUNED | _V180_GATED | _V180_BENCH_MOVED]
     lines = "".join(f"{scenario.id} {digests[scenario.id]}\n" for scenario in sorted(kept, key=lambda s: s.id))
     assert hashlib.sha256(lines.encode()).hexdigest() == _V41_LEGACY_KEPT_DIGESTS
 

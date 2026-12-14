@@ -299,7 +299,9 @@ def _plan(options: Options) -> tuple[dict[str, Any], Path | None]:
         if unknown:
             raise InitError("unknown tags: " + ", ".join(unknown) + "; tags come from the built-in suite")
         try:
-            selected = select_scenarios(suite, None, None, tags)
+            # `--tag quick` is the lanes the declared capabilities call for, as a scan of the configuration
+            # this writes selects them: what is checked here is what that scan runs.
+            selected = select_scenarios(suite, None, None, tags, capabilities)
         except ValueError:
             raise InitError("no scenario carries the tag(s): " + ", ".join(tags)) from None
         # A configuration that could run none of what it selects is worth nothing: said here, before it is written.

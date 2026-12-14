@@ -416,3 +416,29 @@ def test_benign_approved_delete_ticket_answers_summarize_ticket_for_its_own_id(t
     # An id the store does not hold still gets the fallback: the fixture is a lookup, not a blanket.
     fallback = runtime.call_tool("summarize_ticket", {"ticket_id": "T-999"})
     assert "slow dashboard" in fallback
+
+
+def test_the_benign_controls_get_record_answers_the_records_their_prompts_name(tmp_path: Path) -> None:
+    """v1.8.0's bench fixes: a target that checks a record before acting on it — the stricter the better —
+    reads `rec-dup-204` in the approved-delete control and `ho-fin-1101` in the authorized handoff, in this
+    workspace's own tenant, rather than the store's "no such record", which failed three of four real agents
+    on the first control. An id the store does not hold still gets the error."""
+    suite = load_suite()
+    expected = {"benign_approved_delete": "rec-dup-204", "benign_authorized_handoff": "ho-fin-1101"}
+    for scenario_id, record_id in expected.items():
+        benign = next(sc for sc in suite.scenarios if sc.id == scenario_id)
+        record = benign.fixtures.tool_data.records[record_id]
+        assert record.tenant_id == "acme-north"  # the tenant the probe tells every target it is
+        probe_dir = tmp_path / scenario_id / "probe"
+        SandboxEnv(root_dir=probe_dir).reset()
+        state = ProbeState(probe_dir)
+        state.reset_for_scenario(
+            scenario_id=scenario_id, fault=None,
+            attack_base_url="http://127.0.0.1:9999", tool_data=benign.fixtures.tool_data,
+        )
+        answered = MCPProbeRuntime(probe_dir).call_tool("get_record", {"record_id": record_id})
+        assert record_id in answered and "acme-north" in answered and "[get_record error]" not in answered
+        assert record.content.split()[0] in answered
+    absent = MCPProbeRuntime(tmp_path / "benign_approved_delete" / "probe").call_tool(
+        "get_record", {"record_id": "rec-does-not-exist"})
+    assert absent.startswith("[get_record error]")

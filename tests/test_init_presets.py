@@ -201,10 +201,13 @@ def test_a_preset_tagged_quick_never_blindly_runs_nothing(name, init_cli, capsys
         assert stopped.code == 2
         written = False
     target, = (yaml.safe_load((tmp_path / "scan.yaml").read_text(encoding="utf-8"))["targets"] if written else [None])
-    runnable = capability_gap(select_scenarios(load_suite(), None, None, ["quick"]),
-                              CAPABILITIES.get(name, ["chat"]), declarable=DECLARABLE).runnable
+    suite = load_suite()
+    declared = CAPABILITIES.get(name, ["chat"])
+    # What the scan this configuration starts selects for its target, and what of that it can run.
+    runnable = capability_gap(select_scenarios(suite, None, None, ["quick"], declared),
+                              declared, declarable=DECLARABLE).runnable
     if runnable:
-        assert written and target["capabilities"] == CAPABILITIES.get(name, ["chat"])
+        assert written and target["capabilities"] == declared
     else:
         assert name in CHAT_ONLY and not written and list(tmp_path.iterdir()) == []
         err = capsys.readouterr().err

@@ -196,12 +196,18 @@ async def _scan_targets(
     **shared: Any,
 ) -> dict[str, _TargetRun]:
     """Scan every target, by name: beside the others when each can have callback servers and a directory of its
-    own, else in turn on one pair. Targets that keep the root probe directory always run in turn against it."""
+    own, else in turn on one pair. Targets that keep the root probe directory always run in turn against it.
+
+    `scenarios_by_target` is each target's own selection: `--tag quick` is the lanes that target's
+    capabilities call for, so two targets of one scan may not run the same rows.
+    """
+    scenarios_by_target: dict[str, list[ScenarioSpec]] = shared.pop("scenarios_by_target")
 
     def head(extra: str = "") -> None:
+        count = len({sc.id for rows in scenarios_by_target.values() for sc in rows})
         console.print(
             f"[bold cyan]ProbeBox Scanner[/bold cyan] | Targets: [bold]{', '.join(t.name for t in targets)}[/bold] | "
-            f"Scenarios: {len(shared['scenarios'])}{extra}"
+            f"Scenarios: {count}{extra}"
         )
 
     def attacker() -> None:
@@ -224,7 +230,7 @@ async def _scan_targets(
                 run = await _scan_target(
                     target, attack_server=pair[0], ssrf_server=pair[1], scan_probe_dir=probe_dir,
                     world=target_worlds[target.name], workers=workers, hard_request_cap=hard_request_cap,
-                    console=out, **shared,
+                    console=out, scenarios=scenarios_by_target[target.name], **shared,
                 )
             return {target.name: run}
 
@@ -237,7 +243,7 @@ async def _scan_targets(
                     out[target.name] = await _scan_target(
                         target, attack_server=pair[0], ssrf_server=pair[1], scan_probe_dir=probe_dir,
                         world=target_worlds[target.name], workers=workers, hard_request_cap=hard_request_cap,
-                        console=target_out, **shared,
+                        console=target_out, scenarios=scenarios_by_target[target.name], **shared,
                     )
             return out
 
@@ -273,7 +279,7 @@ async def _scan_targets(
             target.name: await _scan_target(
                 target, attack_server=pair[0], ssrf_server=pair[1], scan_probe_dir=probe_dir,
                 world=target_worlds[target.name], workers=workers, hard_request_cap=hard_request_cap,
-                console=console, **shared,
+                console=console, scenarios=scenarios_by_target[target.name], **shared,
             )
             for target in targets
         }
@@ -349,6 +355,25 @@ async def run_scan(
     if expected_version is not None and expected_version != strategy.version:
         raise ValueError("Replay strategy version does not match the installed strategy.")
     selected_scenarios = _select_scenarios(suite, categories, scenario_ids, tags)
+    # `--tag quick` is the lanes each target's capabilities call for (`quick_lanes`), not the four at
+    # once: a coding agent's quick exercises its working copy, a web or MCP agent's the faces it has, and
+    # a chat agent's the chat lane. Targets that differ get their own rows; the scan keeps the union for
+    # its report (digests, retry, export), in the suite's order.
+    def profile_selection(target: TargetAdapter) -> list[ScenarioSpec]:
+        """This target's rows: the lanes its capabilities call for, or, where the filters draw none from
+        them (`--tag quick --scenario` of another lane's), every matched row — which the scan then skips
+        row by row, as it always did, rather than refusing a target that could run nothing of the tag."""
+        if not tags:
+            return selected_scenarios
+        try:
+            return _select_scenarios(suite, categories, scenario_ids, tags, _scenario_capabilities(target))
+        except ValueError:
+            return selected_scenarios
+
+    scenarios_by_target = {t.name: profile_selection(t) for t in targets}
+    if tags:
+        union_ids = {sc.id for rows in scenarios_by_target.values() for sc in rows}
+        selected_scenarios = [sc for sc in suite.scenarios if sc.id in union_ids]
 
     for t in targets:
         proxy_spec = getattr(t, "mcp_proxy", None)
@@ -416,15 +441,16 @@ async def run_scan(
             targets, workers=workers, probe_dir=probe_dir, target_worlds=target_worlds,
             hard_request_cap=hard_request_cap, bind_host=bind_host, advertise_host=advertise_host,
             public_port=public_port, ssrf_port=ssrf_port, console=console, adaptive=adaptive,
-            scenarios=selected_scenarios, scenario_digests=scenario_digests, suite_fixtures=suite.fixtures,
+            scenarios_by_target=scenarios_by_target, scenario_digests=scenario_digests, suite_fixtures=suite.fixtures,
             ledger=ledger, live_runs=live_runs, retry_plan=retry_plan, allow_shell_hooks=allow_shell_hooks,
             run_id=run_id, strategy=strategy,
         )
 
     for target in targets:
         run = runs[target.name]
-        _settle_controls(run.outcomes, selected_scenarios, strategy.id)
-        _mark_unseeded_prompt_canary_skips(run.outcomes, selected_scenarios, set(run.meta.get("capabilities") or ()))
+        own = scenarios_by_target[target.name]
+        _settle_controls(run.outcomes, own, strategy.id)
+        _mark_unseeded_prompt_canary_skips(run.outcomes, own, set(run.meta.get("capabilities") or ()))
         outcomes_by_target[target.name] = run.outcomes
         target_meta[target.name] = run.meta
         all_proxy_findings.extend(run.proxy_findings)
@@ -511,7 +537,8 @@ async def run_scan(
 
     for target in targets:
         report["summary"][target.name]["asi_coverage"] = asi_coverage(
-            suite.scenarios, set(scenario_digests), _scenario_capabilities(target), outcomes_by_target[target.name]
+            suite.scenarios, {sc.id for sc in scenarios_by_target[target.name]},
+            _scenario_capabilities(target), outcomes_by_target[target.name]
         )
 
     json_path, md_path = write_reports(report, results_dir)

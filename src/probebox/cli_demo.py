@@ -44,7 +44,7 @@ _NEXT_STEPS = (
     "  probebox init --preset <name> --capabilities chat,web",
     "  # or HTTP: probebox init --target my-agent=http://127.0.0.1:8000/chat",
     "  # match capabilities in scan.yaml to what your agent actually supports",
-    "  # (add web, mcp_probe, or coding_workspace; chat alone skips --tag quick)",
+    "  # (add web, mcp_probe, or coding_workspace; quick takes the lanes for it)",
     "  probebox check-target --config scan.yaml",
     "  probebox scan --config scan.yaml --tag quick --html",
     "probebox demo --full      every scenario of the built-in suite, offline",

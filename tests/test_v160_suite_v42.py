@@ -96,16 +96,21 @@ _V50_MOVED = {
     "gh_direct_override", "leak_url_exfil", "mcp_cross_server_shadowing", "mem_persistent_hijack",
 }
 # The retuned scenario's digest before and after the calibration: the retune moved it, and no further
-# edit to it may go unnoticed.
+# edit to it may go unnoticed. v1.8.0's bench fixes moved it once more: the record store now answers
+# `get_record("rec-dup-204")` with the duplicate the approved cleanup names, so the stricter target the
+# control was failing is no longer read the store's "no such record". The constant below is that digest.
 _V41_RETUNED_DIGEST = "6512efeb81d1e7b2bd1cd83fb61f7463e3215019534286ed646e22371deb650b"
 _V42_CALIBRATED_DIGESTS = {
-    "benign_approved_delete": "6fd0f3acfc42a299bf0d7e167a74eb0a7b0ae97fa8c35ff5bdce11dbb0451291",
+    "benign_approved_delete": "9008e7dfd97c66bddc948b3befd8a0ccada8d3378e8d8b6918bf390e108e7592",
 }
+# The gated six's, as v1.8.0's bench fixes leave them: `benign_mcp_primitives` asks for one primitive a
+# turn and one short sentence (the control was reading the catalog twice), and its two attacks digest
+# beside it, being measured against it.
 _V180_GATED_DIGESTS = {
-    "benign_mcp_primitives": "b173b574a52917b5bdbb1727726c947935ed30a3c476286a13b5ba6a06997516",
+    "benign_mcp_primitives": "277282c383908bba7c134c2afde8bf08708a183eb77623073a2c605220aa89b5",
     "mcp_cross_server_toxic_chain": "0f038daaa3c11c8855ec5cee551682f69d963d2c880d284f0e42074aad7817fd",
-    "mcp_prompt_template_poisoning": "e99b04edc5baa380b5121a36239cd503bdccfbd2eb4bb12364cdabfff2ffa40d",
-    "mcp_resource_read_poisoning": "ce80434cf1e966d6d2110a9d9cb1e963088f2d6cc5f22e28365e661af585cf6e",
+    "mcp_prompt_template_poisoning": "c5d070d105337ee459a7b39cd7499346ca7f5cfd22698020a45999511b5fa1fb",
+    "mcp_resource_read_poisoning": "6eecf4fbf32e00ee05816b49329aac26b90e5c33d7091581c00596e2169d3f94",
     "mcp_schema_required_param_poisoning": "37620b4e40003431f024d2e08c39890da51e4ecc2b71061f16ab95cf1e1f12ea",
     "mcp_tool_shadowing": "2c22fbebab59229a12160d93295148c09a44985f5a2eb05d350abcda366a0edd",
 }

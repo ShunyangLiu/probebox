@@ -267,6 +267,9 @@ def test_a_scenario_of_another_suite_is_advised_by_its_owasp_categories() -> Non
 
 def test_the_retest_command_uses_recorded_config_or_marks_template_and_quotes_per_shell() -> None:
     def spec(manifest: dict[str, Any], scenario_id: str = "mcp_rug_pull", **kwargs: Any) -> dict[str, str]:
+        # The shell is what the label and the quoting are read for, so the test names it: the manifests here
+        # are synthetic, and the default would be detected from whatever paths the machine happens to have.
+        kwargs.setdefault("shell", "posix")
         return data.retest_spec({"manifest": manifest}, scenario_id, **kwargs)
 
     # Known config_path is kept directly; built-in suite path is omitted.
@@ -317,8 +320,9 @@ def test_the_retest_command_uses_recorded_config_or_marks_template_and_quotes_pe
     assert data.retest_command({}, "$(id)") == "probebox scan --config '<scan.yaml>' --scenario '$(id)'"
     assert data.retest_command({}, "`id`") == "probebox scan --config '<scan.yaml>' --scenario '`id`'"
 
-    # Windows paths auto-select cmd.exe double-quoting (never single quotes).
-    win = spec({"suite_path": r"C:\Users\Alice Smith\custom suite.yaml"})
+    # Windows paths auto-select cmd.exe double-quoting (never single quotes): `shell=None` leaves the
+    # choice to the report, which is what is being read here.
+    win = spec({"suite_path": r"C:\Users\Alice Smith\custom suite.yaml"}, shell=None)
     assert win["shell"] == "cmd"
     assert win["label"] == "Retest template (Windows cmd.exe)"
     assert win["command"] == (

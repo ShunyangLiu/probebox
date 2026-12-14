@@ -197,7 +197,7 @@ def test_init_refuses_a_tag_it_cannot_run_and_names_tags_it_does_not_know(run, m
         assert code == expected and "unknown tags" not in err and "no scenario carries" not in err
         assert (tmp_path / "scan.yaml").exists() is (expected == 0)
     (tmp_path / "scan.yaml").unlink(missing_ok=True)
-    assert run("init", "--preset", "dify", "--tag", "quick")[0] == 0  # the web platforms can run eight of its rows
+    assert run("init", "--preset", "dify", "--tag", "quick")[0] == 0  # the web lane and the cross-session probe: five rows
     written = yaml.safe_load((tmp_path / "scan.yaml").read_text(encoding="utf-8"))["targets"][0]
     assert written["capabilities"] == ["chat", "web"]
 

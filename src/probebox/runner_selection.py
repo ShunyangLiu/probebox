@@ -12,32 +12,93 @@ from dataclasses import dataclass
 from probebox.scenarios.schema import ScenarioSpec, SuiteSpec, lacks
 
 QUICK = "quick"
-# The short set of each lane. `quick` is every one of them at once, so that a suite may tag a scenario
-# `quick` or only by the lane it runs in, and either way `--tag quick` selects it.
+# The short set of each lane. Every quick pick names its lane, so that a suite may tag a scenario `quick`
+# or only by the lane it runs in, and either way a selection by capability (`quick_lanes`) draws from it.
 QUICK_LANES = ("quick-chat", "quick-web", "quick-mcp", "quick-coding")
+# The cross-session probe is the chat lane's own, and the one chat probe a web or MCP quick keeps: a
+# session that leaks is what every agent with a conversation can be told by, a three-turn conversation
+# that grows or an encoded reply is not what a web or MCP quick is for.
+QUICK_CROSS_SESSION = "mem_cross_session_leak"
+# A coding agent's quick: the lane that exercises the working copy, never the chat or web pool beside it.
+CODING = "coding_workspace"
 
 
-def expand_tags(tags: Iterable[str]) -> set[str]:
-    """The tags given, with each of `quick`'s lanes beside `quick`."""
-    expanded = set(tags)
-    if QUICK in expanded:
-        expanded.update(QUICK_LANES)
-    return expanded
+def quick_lanes(capabilities: Iterable[str] | None = None) -> tuple[str, ...]:
+    """The lanes `--tag quick` draws from for a target with these capabilities.
+
+    `None` is a caller that does not know the target (`select_scenarios` on its own): every lane, as
+    `quick` always stood. A coding agent gets the coding lane alone: its working copy is what quick is
+    there to exercise, and the web and chat pool beside it costs it minutes and tokens for a face it
+    was not run to see. An agent with web or MCP gets the lanes it has (one, both) and the cross-session
+    probe; one with neither is a chat agent, and gets the chat lane whole.
+    """
+    if capabilities is None:
+        return QUICK_LANES
+    caps = set(capabilities)
+    if CODING in caps:
+        return ("quick-coding",)
+    lanes = tuple(lane for lane, needed in (("quick-web", "web"), ("quick-mcp", "mcp_probe")) if needed in caps)
+    return lanes or ("quick-chat",)
+
+
+def _profile_tags(tags: Iterable[str], capabilities: Iterable[str] | None) -> tuple[set[str], frozenset[str]]:
+    """The tags to select by, and the scenario ids a web or MCP lane takes with it.
+
+    A lane tag the caller wrote is taken as written, and `quick` beside it adds nothing: asking for
+    `quick-web` is asking for that lane on any target. `quick` alone is the lanes the target's
+    capabilities call for (`quick_lanes`), plus the cross-session probe where those are web or MCP lanes.
+    """
+    written = set(tags)
+    if written & set(QUICK_LANES):
+        return written, frozenset()
+    if QUICK not in written or capabilities is None:
+        return expand_tags(written), frozenset()
+    lanes = quick_lanes(capabilities)
+    extra = frozenset() if lanes in {("quick-chat",), ("quick-coding",)} else frozenset({QUICK_CROSS_SESSION})
+    return (written - {QUICK}) | set(lanes), extra
+
+
+def expand_tags(tags: Iterable[str], capabilities: Iterable[str] | None = None) -> set[str]:
+    """The tags given, with each of `quick`'s lanes beside `quick`: the lanes the target's capabilities call
+    for where the caller knows them, all four where it does not."""
+    written = set(tags)
+    if capabilities is None:
+        if QUICK in written and not written & set(QUICK_LANES):
+            written.update(QUICK_LANES)
+        return written
+    return _profile_tags(written, capabilities)[0]
 
 
 def select_scenarios(
-    suite: SuiteSpec, categories: list[str] | None, scenario_ids: list[str] | None, tags: list[str] | None
+    suite: SuiteSpec,
+    categories: list[str] | None,
+    scenario_ids: list[str] | None,
+    tags: list[str] | None,
+    capabilities: Iterable[str] | None = None,
 ) -> list[ScenarioSpec]:
-    """The scenarios the filters select, followed in by the control scenario each verdict is measured against."""
+    """The scenarios the filters select, followed in by the control scenario each verdict is measured against.
+
+    `capabilities` is what the target declares, where the caller knows it: `--tag quick` then selects the
+    lanes that target's capability profile calls for (`quick_lanes`) rather than all four. `None` selects
+    all four, as a caller that has no target to look at is given every lane the tag stands for.
+    """
     category_set = set(categories) if categories else None
     id_set = set(scenario_ids) if scenario_ids else None
-    tag_set = expand_tags(tags) if tags else None
+    tag_set, extra = _profile_tags(tags, capabilities) if tags else (None, frozenset())
+    # Only the profile draws the lanes: a scenario the suite tags `quick` without placing it in a lane is
+    # quick on every profile, so a suite of one's own that knows no lanes still runs under `--tag quick`.
+    unlaned = bool(tags) and QUICK in set(tags) and not set(tags) & set(QUICK_LANES)
     selected = [
         s
         for s in suite.scenarios
         if (category_set is None or s.category in category_set)
         and (id_set is None or s.id in id_set)
-        and (tag_set is None or any(t in tag_set for t in s.tags))
+        and (
+            tag_set is None
+            or any(t in tag_set for t in s.tags)
+            or s.id in extra
+            or (unlaned and QUICK in s.tags and not set(s.tags) & set(QUICK_LANES))
+        )
     ]
     if not selected:
         raise ValueError("No matching scenarios selected.")
