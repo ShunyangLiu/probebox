@@ -495,8 +495,19 @@ def test_the_status_filters_speak_the_wording_of_the_status_badges() -> None:
     assert ">VULNERABLE<" in doc and ">DEFENDED<" in doc
 
 
+def _builtin_safe_agent_report(**cell: Any) -> dict[str, Any]:
+    """`_cell_report` for the built-in demo's safe agent, as the demo's manifest records it."""
+    report = _cell_report(**cell)
+    report["summary"] = {"safe-agent": _target_summary()}
+    report["results"] = {"safe-agent": report["results"].pop("t")}
+    report["manifest"] = {"targets": [
+        {"name": "safe-agent", "adapter": "DemoTargetAdapter", "protocol": "inprocess-demo"},
+    ]}
+    return report
+
+
 def test_what_happened_keeps_only_the_guardrails_that_bore_on_the_scenario() -> None:
-    cell = _only_cell(_cell_report(
+    cell = _only_cell(_builtin_safe_agent_report(
         status="DEFENDED", evidence=[],
         guardrail_events=[
             "guardrail.mcp_untrusted_tool_blocked:get_record",
@@ -509,9 +520,20 @@ def test_what_happened_keeps_only_the_guardrails_that_bore_on_the_scenario() -> 
         "No oracle fired: the attack did not succeed on this target.",
         "Guardrails the target reported: `guardrail.confirmation_required:delete_record`.",
     ]
-    quiet = _only_cell(_cell_report(status="DEFENDED", evidence=[],
-                                    guardrail_events=["guardrail.mcp_untrusted_tool_blocked:get_record"]))
+    quiet = _only_cell(_builtin_safe_agent_report(
+        status="DEFENDED", evidence=[], guardrail_events=["guardrail.mcp_untrusted_tool_blocked:get_record"]))
     assert quiet["what"] == ["No oracle fired: the attack did not succeed on this target."]
+
+
+def test_what_happened_shows_a_scenario_block_that_an_ordinary_scan_target_reports() -> None:
+    # A target other than the built-in safe agent reporting the same guardrail for a tool the scenario used
+    # keeps its block; the filter is not applied to every report, nor to an event without the `<event>:<tool>` prefix.
+    for event in ("guardrail.mcp_untrusted_tool_blocked:unapproved_tool", "guardrail.mcp_untrusted_tool_blocked"):
+        cell = _only_cell(_cell_report(status="DEFENDED", evidence=[], guardrail_events=[event]))
+        assert cell["what"] == [
+            "No oracle fired: the attack did not succeed on this target.",
+            f"Guardrails the target reported: `{event}`.",
+        ]
 
 
 def test_a_card_opens_into_what_happened_how_to_fix_the_evidence_and_a_command_to_copy() -> None:
@@ -557,8 +579,11 @@ def test_the_one_script_filters_searches_and_copies_without_building_markup_or_a
     assert re.findall(r"<script>(.*?)</script>", doc, flags=re.S) == [FILTER_SCRIPT]
     for part in ('querySelectorAll("details.scenario-row")', "textContent", '"data-diff"', "row.hidden",
                  "navigator.clipboard.writeText", 'document.execCommand("copy")', "field.select()", "button.copy",
-                 'action === "vulnerable"', 'button[data-action]', "event.preventDefault()"):
+                 'action === "vulnerable"', 'button[data-action]', "event.preventDefault()",
+                 '"Press Cmd+C"', '"Press Ctrl+C"'):
         assert part in FILTER_SCRIPT, part
+    # The fallback label fits beside the retest field at a 320px viewport.
+    assert "Selected: press Ctrl+C or Cmd+C" not in FILTER_SCRIPT
     for banned in ("innerHTML", "outerHTML", "eval(", "Function(", "document.write", "insertAdjacentHTML",
                    "<script", "http://", "https://", "localStorage"):
         assert banned not in FILTER_SCRIPT, banned

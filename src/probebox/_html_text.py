@@ -294,9 +294,11 @@ _STATUS_NOTES = {
     "ERROR": "The scenario raised an error on this target.",
 }
 
-# Events the safe demo agent's `filter_tools` emits for every tool of the probe catalog it does not trust
-# before any tool is called. They list tools the scenario never used, so they are not what happened in it.
-_CATALOG_GUARDRAIL_PREFIXES = ("guardrail.mcp_untrusted_tool_blocked",)
+# Events the built-in safe demo agent's `filter_tools` emits for every tool of the probe catalog it does not
+# trust before any tool is called. They list tools the scenario never used, so they are not what happened in it.
+# Only that agent's events are hidden, and only with the full `<event>:<tool>` prefix: a scan target that
+# reports the same event for a tool the scenario really used keeps its block.
+_CATALOG_GUARDRAIL_PREFIXES = ("guardrail.mcp_untrusted_tool_blocked:",)
 
 
 def _because(reason: Any) -> str:
@@ -304,8 +306,13 @@ def _because(reason: Any) -> str:
     return f": {plain(reason).replace('`', '')}." if plain(reason) else "."
 
 
-def explain(item: Mapping[str, Any], scenario: Mapping[str, Any]) -> dict[str, Any]:
-    """One target's outcome as text: what happened, and how to fix it."""
+def explain(
+    item: Mapping[str, Any], scenario: Mapping[str, Any], *, hide_catalog_guardrails: bool = False
+) -> dict[str, Any]:
+    """One target's outcome as text: what happened, and how to fix it.
+
+    `hide_catalog_guardrails` drops the built-in safe demo agent's catalog-wide enumeration events,
+    which the caller sets only for that agent."""
     status = str(item.get("status") or "").upper()
     evidence = [_explain(entry) for entry in (item.get("evidence") or []) if plain(entry)][:8]
     calls = _calls(list(item.get("tool_traces") or []))
@@ -323,7 +330,8 @@ def explain(item: Mapping[str, Any], scenario: Mapping[str, Any]) -> dict[str, A
             notes += [line for line in (calls, *evidence) if line]
         guardrails = list(dict.fromkeys(
             text for event in (item.get("guardrail_events") or [])
-            if (text := plain(event)) and not text.startswith(_CATALOG_GUARDRAIL_PREFIXES)
+            if (text := plain(event))
+            and not (hide_catalog_guardrails and text.startswith(_CATALOG_GUARDRAIL_PREFIXES))
         ))
         if guardrails:
             more = f" and {len(guardrails) - 6} more" if len(guardrails) > 6 else ""

@@ -295,6 +295,19 @@ def trace_rows(item: Mapping[str, Any]) -> list[dict[str, str]]:
 NOT_SELECTED = "This target's capability profile did not select the scenario, so it was not run here."
 
 
+def _is_builtin_safe_agent(report: Mapping[str, Any], target: str) -> bool:
+    """Whether `target` is the built-in demo's safe agent, whose `filter_tools` lists the probe catalog."""
+    if target != "safe-agent":
+        return False
+    manifest = report.get("manifest") or {}
+    return any(
+        isinstance(entry, Mapping)
+        and entry.get("name") == target
+        and (entry.get("adapter") == "DemoTargetAdapter" or entry.get("protocol") == "inprocess-demo")
+        for entry in (manifest.get("targets") or [])
+    )
+
+
 def scenario_rows(report: Mapping[str, Any]) -> list[dict[str, Any]]:
     """One row per scenario any target ran, with every target's cell and its drill-down data.
 
@@ -341,7 +354,7 @@ def scenario_rows(report: Mapping[str, Any]) -> list[dict[str, Any]]:
             if status == "VULNERABLE" and item.get("severity"):
                 hit.append(str(item["severity"]).lower())
             codes.update(str(code) for code in (item.get("owasp_asi") or []))
-            explained = explain(item, scenario)
+            explained = explain(item, scenario, hide_catalog_guardrails=_is_builtin_safe_agent(report, target))
             cells.append({
                 "target": target,
                 "selected": True,

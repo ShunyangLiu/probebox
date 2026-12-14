@@ -540,7 +540,7 @@ FILTER_SCRIPT = """
     }
     function fallback() {
       if (field) { field.focus(); field.select(); }
-      button.textContent = "Selected: press Ctrl+C or Cmd+C";
+      button.textContent = /Mac|iPhone|iPad/.test(navigator.platform) ? "Press Cmd+C" : "Press Ctrl+C";
       window.setTimeout(function () { button.textContent = "Copy command"; }, 4000);
     }
     if (navigator.clipboard && navigator.clipboard.writeText) {
