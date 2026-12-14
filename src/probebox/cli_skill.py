@@ -179,6 +179,10 @@ def _batch(args: argparse.Namespace, directories: list[Path], ignore: frozenset[
 def _cmd_scan_skill(args: argparse.Namespace) -> None:
     from probebox.skills.batch import directories_of, parse_rules
 
+    path = Path(args.path).expanduser()
+    if not path.exists():
+        print(f"Error: path not found: {plain(shown_path(str(path)))}", file=sys.stderr)
+        raise SystemExit(EXIT_ERROR)
     ignore = parse_rules(getattr(args, "ignore_rule", []))
     if args.dynamic:
         _dynamic(args)
@@ -214,7 +218,7 @@ def _semantic(args: argparse.Namespace) -> dict[str, Any]:
 
     load_dotenv()
     # Data disclosure before anything leaves the host: the audit is not offline.
-    print("Semantic mode sends the text of the Skill's files to the model endpoint in LLM_BASE_URL; "
+    print("Semantic mode sends the text of the Skill's files to the configured model endpoint; "
           "do not audit Skills that contain sensitive content.", file=sys.stderr)
     try:
         return semantic_skill_audit(Path(args.path), model=args.model)
@@ -231,7 +235,7 @@ def _dynamic(args: argparse.Namespace) -> None:
     load_dotenv()
     # Data disclosure before anything leaves the host: the audit is not offline.
     print("Dynamic mode sends the Skill text, the synthetic task and the tool results to the "
-          "model endpoint in LLM_BASE_URL; do not audit Skills that contain sensitive content.",
+          "configured model endpoint; do not audit Skills that contain sensitive content.",
           file=sys.stderr)
     try:
         result = dynamic_skill_audit(Path(args.path), model=args.model)

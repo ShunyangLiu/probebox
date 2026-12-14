@@ -192,7 +192,9 @@ def test_action_yml_declares_the_contract_and_never_interpolates_inputs() -> Non
 def test_action_runner_whitelists_the_command_and_assembles_argv() -> None:
     runner = _action_runner()
     line = next(item for item in runner.splitlines() if "ALLOWED_COMMANDS =" in item)
-    assert ast.literal_eval(line.split("=", 1)[1].strip()) == ("discover", "scan-skill", "scan", "check-target")
+    assert ast.literal_eval(line.split("=", 1)[1].strip()) == (
+        "discover", "scan-skill", "scan-mcp", "scan", "compare", "check-target"
+    )
     # The CLI is the installed module run by this interpreter, never a bare name resolved from PATH.
     assert '"probebox.cli"' in runner and "sys.executable" in runner
     assert "shlex.split(" in runner

@@ -150,6 +150,9 @@ def add_scan_parser(sub: argparse._SubParsersAction) -> argparse.ArgumentParser:
         help="Export offline single-file HTML report (default: <results-dir>/report.html when passed without PATH)")
 
     running = p_scan.add_argument_group("how it runs")
+    flag(running, "--dry-run",
+         "Show the scenarios each target selects and why the others are skipped or trimmed, then exit; "
+         "starts no target and sends no request")
     running.add_argument(
         "--workers", type=count, default=3, metavar="N",
         help="Scenarios in flight at once on one target (default: 3). Those that share nothing run side by side, "

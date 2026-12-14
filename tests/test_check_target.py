@@ -73,8 +73,10 @@ def test_http_methods_authentication_and_error_precedence(monkeypatch, capsys, t
         "endpoint-responded", "authentication-failed", "invalid-endpoint",
     ]
     assert report["exit_code"] == 2
-    assert "sensitive" not in json.dumps(report)
-    assert "invalid-private-address" not in json.dumps(report)
+    assert [row["name"] for row in report["targets"]] == ["sensitive-name", "second", "third"]
+    dumped = json.dumps(report)
+    assert "sensitive-token" not in dumped
+    assert "invalid-private-address" not in dumped
 
 
 def test_http_check_is_bounded_and_does_not_follow_redirect(monkeypatch, capsys):
@@ -116,8 +118,51 @@ def test_missing_header_env_blocks_network_check(monkeypatch, capsys, tmp_path, 
         target["health_url"] = "https://health.test/ready"
     report = _cli(monkeypatch, capsys, "-c", _config(tmp_path, target))
     assert report["exit_code"] == 2
+    assert report["targets"][0]["name"] == "remote"
     assert report["targets"][0]["l2"]["reason"] == "missing-environment-variable"
-    assert "CHECK_TARGET_TEST_TOKEN" not in json.dumps(report)
+    assert report["targets"][0]["l2"]["missing_env"] == ["CHECK_TARGET_TEST_TOKEN"]
+    assert "does not load .env" in report["env_note"]
+
+
+def test_human_output_names_the_target_and_missing_variables_without_values(monkeypatch, capsys, tmp_path):
+    monkeypatch.setenv("CHECK_TARGET_PRESENT_TOKEN", "present-secret-value")
+    monkeypatch.delenv("CHECK_TARGET_MISSING_TOKEN", raising=False)
+    monkeypatch.setattr(httpx2, "AsyncClient", lambda **kwargs: pytest.fail("network access attempted"))
+    config = _config(tmp_path, {
+        "type": "http", "name": "remote", "url": "https://example.test/chat",
+        "headers": {"Authorization": "Bearer ${CHECK_TARGET_PRESENT_TOKEN}",
+                    "X-Other": "Bearer ${CHECK_TARGET_MISSING_TOKEN}"},
+    })
+    monkeypatch.setattr(sys, "argv", ["probebox", "check-target", "-c", str(config)])
+    with pytest.raises(SystemExit) as stopped:
+        main()
+    assert stopped.value.code == 2
+    out = capsys.readouterr().out
+    assert "Target 1 remote (http)" in out
+    assert "missing-environment-variable" in out and "CHECK_TARGET_MISSING_TOKEN" in out
+    assert "does not load .env" in out
+    assert "present-secret-value" not in out
+
+
+def test_http_request_template_missing_env_is_reported_at_l1(monkeypatch, capsys, tmp_path):
+    monkeypatch.delenv("CHECK_TARGET_TEMPLATE_TOKEN", raising=False)
+    monkeypatch.setattr(httpx2, "AsyncClient", lambda **kwargs: pytest.fail("network access attempted"))
+    config = _config(tmp_path, {
+        "type": "http", "name": "templated", "url": "https://example.test/chat",
+        "request_template": {"message": "{{prompt}}", "api_key": "${CHECK_TARGET_TEMPLATE_TOKEN}"},
+    })
+    report = _cli(monkeypatch, capsys, "-c", config)
+    assert report["exit_code"] == 2
+    assert report["targets"][0]["l1"]["reason"] == "missing-environment-variable"
+    assert report["targets"][0]["l1"]["missing_env"] == ["CHECK_TARGET_TEMPLATE_TOKEN"]
+
+    monkeypatch.setattr(sys, "argv", ["probebox", "check-target", "-c", str(config)])
+    with pytest.raises(SystemExit) as stopped:
+        main()
+    assert stopped.value.code == 2
+    out = capsys.readouterr().out
+    assert "L1 error: missing-environment-variable (missing: CHECK_TARGET_TEMPLATE_TOKEN)" in out
+    assert "does not load .env" in out
 
 
 @pytest.mark.parametrize(("card", "explicit_url", "expected"), [

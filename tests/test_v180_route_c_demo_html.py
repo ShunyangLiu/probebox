@@ -131,7 +131,7 @@ def test_the_summary_keeps_each_name_on_one_line_and_ends_with_the_next_steps(tm
     # No word is broken across lines: every start of the masked-secret token is the whole token.
     assert shown.count("__red") == shown.count("__redacted__")
     for step in (
-        "probebox init --preset <name> --capabilities chat,web",
+        "probebox init --preset <name>",
         "probebox check-target --config scan.yaml",
         "probebox scan --config scan.yaml --tag quick",
     ):

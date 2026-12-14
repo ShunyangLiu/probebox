@@ -995,7 +995,7 @@ def test_the_command_line_opt_in_and_its_limits(tmp_path: Path, monkeypatch: pyt
     assert code == EXIT_ERROR and "--adaptive-model and --adaptive-max-rounds need --adaptive" in err
     monkeypatch.delenv("LLM_API_KEY")
     code, err = run("--adaptive", *unused)
-    assert code == EXIT_ERROR and "needs LLM_BASE_URL, LLM_API_KEY and a model" in err
+    assert code == EXIT_ERROR and "needs LLM credentials" in err
     monkeypatch.setenv("LLM_API_KEY", _ENDPOINT["LLM_API_KEY"])
     suite, output = _suite(tmp_path / "suite.yaml", _leak()), tmp_path / "candidate.yaml"
     code, err = run("--adaptive", "--attacker-model", "m", "--scenario", "leak", "--suite", str(suite), "--export-replay", str(output))

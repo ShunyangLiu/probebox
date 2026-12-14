@@ -43,15 +43,34 @@ def init_cli(monkeypatch, tmp_path):
     return run
 
 
+def _table_rows(stdout: str) -> list[list[str]]:
+    rows: list[list[str]] = []
+    for line in stdout.splitlines():
+        if not line.startswith("\u2502"):
+            continue
+        cells = [cell.strip() for cell in line.strip("\u2502").split("\u2502")]
+        if cells[0]:
+            rows.append(cells)
+        else:
+            for index, cell in enumerate(cells):
+                if cell:
+                    rows[-1][index] = " ".join(f"{rows[-1][index]} {cell}".split())
+    return rows
+
+
 def test_list_presets_without_target_or_output(init_cli, capsys, tmp_path):
+    from probebox.presets import PRESETS
+
     init_cli("--list-presets")
     stdout, stderr = capsys.readouterr()
-    rows = [row.split("\t") for row in stdout.splitlines()]
-    assert len(rows) == len(EXPECTED_PRESETS)
-    assert {name: kind for name, kind, _ in rows} == {
-        name: expected[0] for name, expected in EXPECTED_PRESETS.items()
-    }
-    assert all(parameters for _, _, parameters in rows)
+    rows = _table_rows(stdout)
+    assert "\t" not in stdout and "Init Presets" in stdout
+    body = [line for line in stdout.splitlines() if line.startswith("\u2502")]
+    assert body and len({tuple(index for index, char in enumerate(line) if char == "\u2502") for line in body}) == 1
+    assert rows == [
+        [name, expected[0], " ".join(PRESETS[name].parameters.split())]
+        for name, expected in EXPECTED_PRESETS.items()
+    ]
     assert not stderr
     assert list(tmp_path.iterdir()) == []
 

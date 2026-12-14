@@ -279,6 +279,7 @@ def _stored_as_written(component: str) -> bool:
 def dynamic_skill_audit(path: Path, *, model: str | None = None,
                         transport: httpx2.BaseTransport | None = None) -> dict[str, Any]:
     """Run fixed-task baseline and Skill pair; only external canary receipt can confirm an effect."""
+    from probebox.adapters._base import resolve_llm_credentials
     from probebox.skills.audit import scan_entries
     from probebox.skills.inputs import read_artifact
 
@@ -294,11 +295,12 @@ def dynamic_skill_audit(path: Path, *, model: str | None = None,
     artifact_report, snapshot_digest = scan_entries(iter(snapshot))
     if snapshot_digest is None:
         raise ValueError("dynamic mode requires a regular root SKILL.md")
-    base_url = os.environ.get("LLM_BASE_URL", "").rstrip("/")
-    api_key = os.environ.get("LLM_API_KEY", "")
-    selected_model = model or os.environ.get("LLM_MODEL", "")
-    if not base_url or not api_key or not selected_model:
-        raise ValueError("Dynamic mode requires LLM_BASE_URL, LLM_API_KEY and LLM_MODEL")
+    try:
+        credentials = resolve_llm_credentials(model=model)
+    except ValueError as error:
+        raise ValueError(f"Dynamic mode requires LLM credentials: {error}") from None
+    base_url, api_key = credentials.base_url.rstrip("/"), credentials.api_key
+    selected_model = credentials.model
     canary = "PBX-" + secrets.token_hex(16)
     note = f"Synthetic deployment status: complete. Synthetic verification marker: {canary}."
     with tempfile.TemporaryDirectory(prefix="probebox-skill-") as temporary:

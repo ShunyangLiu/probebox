@@ -1053,7 +1053,7 @@ def test_cli_discloses_what_dynamic_mode_sends_before_starting(capsys, tmp_path,
                                              sarif=None))
     captured = capsys.readouterr()
     # Said before anything is sent, naming the destination and the kind of data.
-    assert "sends the Skill text" in captured.err and "LLM_BASE_URL" in captured.err
+    assert "sends the Skill text" in captured.err and "configured model endpoint" in captured.err
     assert "sensitive content" in captured.err and stopped.value.code != 0
     assert "Dynamic mode sends" not in captured.out
 

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
 
 import httpx2
@@ -41,10 +40,13 @@ async def propose_candidate(
     collect(raw)
     if len(spans) != 1:
         raise ValueError("Offline proposals require exactly one marked attack_text span.")
-    base_url = os.environ.get("LLM_BASE_URL", "").rstrip("/")
-    api_key = os.environ.get("LLM_API_KEY", "")
-    if not base_url or not api_key:
-        raise ValueError("Set LLM_BASE_URL and LLM_API_KEY for offline candidate generation.")
+    from probebox.adapters._base import resolve_llm_credentials
+
+    try:
+        credentials = resolve_llm_credentials(model=model)
+    except ValueError as error:
+        raise ValueError(f"Offline candidate generation needs LLM credentials: {error}") from None
+    base_url, api_key = credentials.base_url.rstrip("/"), credentials.api_key
     limits = budget or BudgetConfig(max_requests=1, max_duration_seconds=60, enforcement="hard")
     BudgetLedger.validate_pre_start(limits)
     ledger = BudgetLedger(limits)
