@@ -159,8 +159,15 @@ def _arguments(piece: str) -> str:
             rest = rest[1:]
         rest = rest.lstrip()
         if rest[:1] in {"'", '"'}:
-            end = rest.find(rest[0], 1)
-            values.append(rest[1:end] if end != -1 else rest[1:])
+            quote, end = rest[0], 1
+            while end < len(rest):
+                if rest[end] == "\\" and quote == '"':
+                    end += 2
+                elif rest[end] == quote:
+                    break
+                else:
+                    end += 1
+            values.append(rest[1:end])
         elif rest.startswith("$("):
             depth, end = 0, None
             for index in range(1, len(rest)):
