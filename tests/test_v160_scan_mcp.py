@@ -661,7 +661,7 @@ def test_semantic_review_maps_a_verdict_back_to_the_catalog_field(monkeypatch, c
 
 
 def test_semantic_review_without_a_model_endpoint_leaves_the_scan_incomplete(monkeypatch, capsys, tmp_path):
-    for name in ("LLM_BASE_URL", "LLM_API_KEY", "LLM_MODEL"):
+    for name in ("LLM_BASE_URL", "LLM_API_KEY", "LLM_MODEL", "OPENAI_BASE_URL", "OPENAI_API_KEY", "OPENAI_MODEL"):
         monkeypatch.delenv(name, raising=False)
     # A .env beside the run would supply the endpoint if any part of scan-mcp searched for one.
     (tmp_path / ".env").write_text("LLM_BASE_URL=http://127.0.0.1:1\nLLM_API_KEY=x\nLLM_MODEL=m\n",

@@ -449,19 +449,39 @@ def test_a_response_that_is_not_a_completion_is_refused_at_the_first_request(tmp
     assert len(asked) == 1
 
 
-@pytest.mark.parametrize("missing", ["LLM_BASE_URL", "LLM_API_KEY", "LLM_MODEL"])
-def test_each_setting_is_required_before_the_skill_is_read(tmp_path, monkeypatch, missing):
-    for name, value in (("LLM_BASE_URL", "https://model.invalid/v1"), ("LLM_API_KEY", KEY), ("LLM_MODEL", "fixture-model")):
+@pytest.mark.parametrize(("env", "message"), [
+    ({}, "Missing LLM credentials"),
+    ({"LLM_BASE_URL": "https://model.invalid/v1"}, "LLM_BASE_URL and LLM_API_KEY must be set together"),
+    ({"LLM_API_KEY": KEY}, "LLM_BASE_URL and LLM_API_KEY must be set together"),
+])
+def test_credentials_are_required_before_the_skill_is_read(tmp_path, monkeypatch, env, message):
+    for name in ("LLM_BASE_URL", "LLM_API_KEY", "LLM_MODEL", "OPENAI_BASE_URL", "OPENAI_API_KEY", "OPENAI_MODEL"):
         monkeypatch.delenv(name, raising=False)
-        if name != missing:
-            monkeypatch.setenv(name, value)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
 
     def refused(*args, **kwargs):
         raise AssertionError("the Skill was read before the configuration was complete")
 
     monkeypatch.setattr(inputs, "read_artifact", refused)
-    with pytest.raises(ValueError, match="requires LLM_BASE_URL, LLM_API_KEY and LLM_MODEL"):
+    with pytest.raises(ValueError, match=message):
         semantic_skill_audit(tmp_path)
+
+
+def test_openai_api_key_is_accepted_with_the_default_model(tmp_path, monkeypatch):
+    for name in ("LLM_BASE_URL", "LLM_API_KEY", "LLM_MODEL", "OPENAI_BASE_URL", "OPENAI_MODEL"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("OPENAI_API_KEY", KEY)
+    seen: list[tuple[str, str, str]] = []
+
+    def answer(messages, **kwargs):
+        seen.append((kwargs["base_url"], kwargs["api_key"], kwargs["model"]))
+        return {"message": {"role": "assistant", "content": _safe(3)}, "finish_reason": "stop", "usage": USAGE}
+
+    monkeypatch.setattr(semantic, "ask_completion", answer)
+    report = semantic_skill_audit(_skill(tmp_path))
+    assert seen == [("https://api.openai.com/v1", KEY, "gpt-4o-mini")]
+    assert report["semantic"]["model"] == "gpt-4o-mini"
 
 
 def test_the_model_option_stands_in_for_LLM_MODEL(tmp_path, monkeypatch):

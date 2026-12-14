@@ -179,6 +179,10 @@ def _batch(args: argparse.Namespace, directories: list[Path], ignore: frozenset[
 def _cmd_scan_skill(args: argparse.Namespace) -> None:
     from probebox.skills.batch import directories_of, parse_rules
 
+    path = Path(args.path)
+    if not path.exists():
+        print(f"Error: path not found: {plain(shown_path(str(path)))}", file=sys.stderr)
+        raise SystemExit(EXIT_ERROR)
     ignore = parse_rules(getattr(args, "ignore_rule", []))
     if args.dynamic:
         _dynamic(args)
