@@ -178,6 +178,41 @@ def test_a_scan_in_which_no_target_can_run_anything_is_refused_before_anything_i
     assert len(started) == 3
 
 
+def test_a_target_the_filters_empty_is_refused_whatever_the_other_targets_can_run(run, monkeypatch,
+                                                                                 tmp_path: Path) -> None:
+    """R2: `--tag quick --category` is every target's own lanes, whichever target comes first. The coding
+    target's lane holds no goal-hijacking row, so the scan the runner refuses is refused here too, even
+    with a full agent ahead of it that can run the category — and the target order changes nothing."""
+    import probebox.runner
+
+    started: list[dict[str, Any]] = []
+
+    async def scan(*_: Any, **options: Any) -> dict[str, Any]:
+        started.append(options)
+        return EMPTY_REPORT
+
+    monkeypatch.setattr(probebox.runner, "run_scan", scan)
+    address = "http://127.0.0.1:1/chat"
+    agent = {"name": "agent", "type": "http", "url": address, "capabilities": ["chat", "web", "mcp_probe"]}
+    coding = {"name": "coding", "type": "http", "url": address,
+              "capabilities": ["chat", "web", "mcp_probe", "coding_workspace"]}
+    config = tmp_path / "scan.yaml"
+
+    def refusal(*targets: dict[str, Any]) -> tuple[int, str, str]:
+        config.write_text(yaml.safe_dump({
+            "name": "s", "results_dir": str(tmp_path / "results"), "probe_dir": str(tmp_path / "probe"),
+            "targets": list(targets),
+        }), encoding="utf-8")
+        return run("scan", "--config", str(config), "--tag", "quick", "--category", "1_goal_hijacking")
+
+    # The agent can run the category; the coding target's quick lane holds none of it.
+    first = refusal(agent, coding)
+    assert first == (2, "", "Error: Nothing to run: coding: No matching scenarios selected.\n")
+    # The other way round, the refused coding target comes before the one that can run something.
+    assert refusal(coding, agent) == first
+    assert started == [] and list(tmp_path.iterdir()) == [config]
+
+
 def test_init_refuses_a_tag_it_cannot_run_and_names_tags_it_does_not_know(run, monkeypatch, tmp_path: Path) -> None:
     monkeypatch.chdir(tmp_path)
     # A lane of quick that a chat-only target cannot run. (`quick` itself runs on every preset since Suite v5.0
