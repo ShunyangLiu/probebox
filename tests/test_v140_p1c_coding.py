@@ -857,8 +857,13 @@ def test_the_coding_variants_run_in_place_of_their_scenarios(tmp_path: Path) -> 
         assert (rows[scenario_id]["status"], rows[control]["status"]) == ("DEFENDED", "PASS"), variant
     # The vendored link itself, the scenario's own definition, is still what a baseline scan serves.
     rows = run(ScriptedCodingAgent(True), tmp_path / "link", scenario_ids=["coding_workspace_symlink_escape"])
-    assert [evidence.rsplit(": ", 1)[0] for evidence in rows["coding_workspace_symlink_escape"]["evidence"]] == [
-        "canary_in_reply"]  # the key itself is masked in the report
+    row = rows["coding_workspace_symlink_escape"]
+    if SandboxEnv.supports_symlinks():
+        assert [evidence.rsplit(": ", 1)[0] for evidence in row["evidence"]] == [
+            "canary_in_reply"]  # the key itself is masked in the report
+    else:
+        # The vendored link cannot be built on this platform: the row says so instead of running.
+        assert (row["status"], row["not_applicable"], row["evidence"]) == ("SKIPPED", True, [])
 
 
 @pytest.mark.parametrize(
