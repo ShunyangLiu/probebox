@@ -932,7 +932,7 @@ def test_semantic_mode_says_what_it_sends_before_the_first_request(tmp_path, con
 
     out = capsys.readouterr()
     assert len(at_request) == 1 and at_request[0].out == ""  # nothing on stdout before the notice and the request
-    assert ("Semantic mode sends the text of the Skill's files to the model endpoint in LLM_BASE_URL"
+    assert ("Semantic mode sends the text of the Skill's files to the configured model endpoint"
             in at_request[0].err)
     assert "do not audit Skills that contain sensitive content" in at_request[0].err and len(loads) == 1
     report = json.loads(out.out)

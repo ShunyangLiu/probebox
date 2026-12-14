@@ -481,11 +481,11 @@ def _table_width(headers: list[str], rows: list[list[str]]) -> int:
 
 
 def _print_grid(console: Console, title: str, headers: list[str], rows: list[list[str]],
-                justify: str = "right") -> None:
+                justify: str = "right", nowrap: tuple[int, ...] = ()) -> None:
     table = Table(title=title, header_style="bold")
     for index, header in enumerate(headers):
         table.add_column(header, style="bold" if index == 0 else "", overflow="fold",
-                         justify="left" if index == 0 else justify)
+                         no_wrap=index in nowrap, justify="left" if index == 0 else justify)
     for row in rows:
         table.add_row(*row)
     console.print(table)
@@ -523,7 +523,7 @@ def _print_diff_table(compare_report: Mapping[str, Any], console: Console) -> No
 
 
 def _print_union_matrix(compare_report: Mapping[str, Any], console: Console) -> None:
-    """Union scenario matrix: a column per report when it fits, else the per-report statuses in one cell."""
+    """Union scenario matrix: a column per report when it fits, else one row per report with its status."""
     labels = [c["label"] for c in compare_report["columns"]]
     rows = [(_format_scenario_key(row["scenario_id"], row.get("strategy")), str(row.get("kind") or ""),
              [(row["cells"][lbl]["status"] if row["cells"].get(lbl) else "—") for lbl in labels])
@@ -532,9 +532,9 @@ def _print_union_matrix(compare_report: Mapping[str, Any], console: Console) -> 
         _print_grid(console, "Union Scenario Matrix", ["Scenario", "Kind", *labels],
                     [[name, kind, *cells] for name, kind, cells in rows], "center")
         return
-    _print_grid(console, "Union Scenario Matrix", ["Scenario", "Kind", "Status by report"],
-                [[name, kind, ", ".join(f"{lbl}={status}" for lbl, status in zip(labels, cells, strict=True))]
-                 for name, kind, cells in rows], "left")
+    _print_grid(console, "Union Scenario Matrix", ["Scenario", "Kind", "Report", "Status"],
+                [[name, kind, lbl, status] for name, kind, cells in rows
+                 for lbl, status in zip(labels, cells, strict=True)], "left", nowrap=(3,))
 
 
 def print_compare_tables(compare_report: Mapping[str, Any], console: Console) -> None:

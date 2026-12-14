@@ -19,6 +19,7 @@ import yaml
 
 from probebox._net import uses_proxy_settings
 from probebox.config import (
+    HttpTargetSpec,
     PluginTargetSpec,
     PythonTargetSpec,
     TargetSpec,
@@ -34,6 +35,7 @@ from probebox.targets.acp_target import ACPTarget
 from probebox.targets.base import TargetAdapter, expand_command_env, expand_env, replace_placeholders_once
 from probebox.targets.cli_target import CLITarget
 from probebox.targets.http_target import HttpTarget
+from probebox.targets.http_target_extract import missing_env_vars
 from probebox.targets.plugin_target import ENTRY_POINT_GROUP
 from probebox.targets.python_target import PythonTarget
 from probebox.targets.ws_target import WebSocketTarget, _socket_url, _web_socket_api
@@ -317,10 +319,14 @@ async def run(
                     target = None
                     row["l1"] = _step("ok", "plugin-registered")
                 else:
+                    if isinstance(spec, HttpTargetSpec):
+                        _require_env(missing_env_vars(spec.request_template))
                     target = instantiate_target(spec)
             except Exception as error:
-                reason = str(error) if isinstance(error, InvalidCheck) else "invalid-target-or-construction-failed"
-                row["l1"] = _step("error", reason)
+                if isinstance(error, InvalidCheck):
+                    row["l1"] = _step("error", str(error), **error.details)
+                else:
+                    row["l1"] = _step("error", "invalid-target-or-construction-failed")
                 exit_code = 2
                 continue
             row["l2"] = await _bounded(_check_endpoint(target, spec), timeout)

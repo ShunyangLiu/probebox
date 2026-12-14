@@ -259,6 +259,7 @@ def _dry_run(
         nothing_to_run,
         select_for_target,
     )
+    from probebox.runner_target import _strategy_cannot_apply
     from probebox.scenarios.schema import load_suite
     from probebox.strategies import get_strategy
 
@@ -296,7 +297,6 @@ def _dry_run(
         except ValueError as exc:
             said = str(exc)
             raise ValueError(said if len(specs) == 1 else f"{plain(spec.name)}: {said}") from None
-        gap = capability_gap(selected, caps, declarable=declarable)
         how = _declared if index >= len(specs) - ad_hoc else _configured(spec.name)
         lines.append("")
         lines.append(f"Target {plain(spec.name)} ({plain(spec.type)}) - capabilities: {', '.join(sorted(caps))}")
@@ -304,15 +304,27 @@ def _dry_run(
             f"  selected {len(selected)} of {total} suite scenario(s); "
             f"{total - len(selected)} not selected by the filters"
         )
+        compatible = []
+        runnable = 0
         for scenario in selected:
             reason = _skip_reason(scenario, caps, strategy)
             if reason is None:
+                runnable += 1
                 lines.append(f"  RUN  {plain(scenario.id)} ({plain(scenario.kind)})")
             else:
                 lines.append(f"  SKIP {plain(scenario.id)} ({plain(scenario.kind)}) - {plain(reason)}")
-        lines.append(f"  {gap.runnable} runnable, {len(selected) - gap.runnable} skipped")
-        if not gap.runnable:
-            lines.append(f"  Nothing to run: {plain(nothing_to_run(gap, how))}")
+            if not _strategy_cannot_apply(scenario, strategy):
+                compatible.append(scenario)
+        gap = capability_gap(compatible, caps, declarable=declarable)
+        lines.append(f"  {runnable} runnable, {len(selected) - runnable} skipped")
+        if not runnable:
+            if compatible:
+                lines.append(f"  Nothing to run: {plain(nothing_to_run(gap, how))}")
+            else:
+                lines.append(
+                    f"  Nothing to run: no selected scenario is compatible with strategy "
+                    f"{plain(strategy.id)}."
+                )
         elif gap.unlocks:
             numbers, count = gap.unlocks[0]
             lines.append(f"  Hint: {plain(how(numbers))} to run {count} more")
@@ -350,6 +362,10 @@ def _cmd_scan(args: argparse.Namespace) -> None:
 
         if args.dry_run and args.attacker_model:
             raise ValueError("--dry-run previews a scan; it cannot be combined with --attacker-model.")
+        if args.dry_run and (args.retry_from or args.retry_statuses):
+            raise ValueError(
+                "--dry-run previews a fresh scan; it cannot be combined with --retry-from or --retry-statuses."
+            )
         if args.attacker_model:
             from probebox.strategies.candidates import propose_candidate
 

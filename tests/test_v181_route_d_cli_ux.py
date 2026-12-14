@@ -106,6 +106,39 @@ def test_dry_run_refuses_the_offline_proposer(monkeypatch, capsys) -> None:
     assert "--dry-run previews a scan; it cannot be combined with --attacker-model." in err
 
 
+def test_dry_run_counts_strategy_skips_and_hints_only_for_compatible_scenarios(monkeypatch, capsys) -> None:
+    monkeypatch.setattr("probebox.config.instantiate_target",
+                        lambda spec: pytest.fail("dry-run must not construct a target"))
+    monkeypatch.setattr(httpx2, "AsyncClient", lambda **kwargs: pytest.fail("dry-run must not send a request"))
+
+    code, out, err = _run(monkeypatch, capsys, "probebox", "scan", "--dry-run", "--no-dotenv",
+                          "--target", "http://127.0.0.1:9/chat", "--tag", "quick",
+                          "--strategy", "delimiter_wrap")
+    assert code == 0 and err == ""
+    assert out.count("\n  RUN  ") == 3 and out.count("\n  SKIP ") == 2
+    assert "3 runnable, 2 skipped" in out
+    assert "Hint:" not in out
+
+    code, out, err = _run(monkeypatch, capsys, "probebox", "scan", "--dry-run", "--no-dotenv",
+                          "--target", "http://127.0.0.1:9/chat", "--capabilities", "web",
+                          "--tag", "quick", "--strategy", "delimiter_wrap")
+    assert code == 0 and err == ""
+    assert "0 runnable, 5 skipped" in out
+    assert "Pass --capabilities chat,web to run all 3." in out
+
+
+@pytest.mark.parametrize("flags", [
+    ("--retry-from", "missing-report.json"),
+    ("--retry-from", "missing-report.json", "--retry-statuses", "ERROR"),
+    ("--retry-statuses", "ERROR"),
+])
+def test_dry_run_refuses_retry_flags(monkeypatch, capsys, flags) -> None:
+    code, out, err = _run(monkeypatch, capsys, "probebox", "scan", "--dry-run", "--no-dotenv",
+                          "--target", "http://127.0.0.1:9/chat", *flags)
+    assert code == 2 and out == ""
+    assert "--retry-from or --retry-statuses" in err
+
+
 # --- scan-skill ------------------------------------------------------------------------------
 
 
@@ -115,6 +148,23 @@ def test_scan_skill_reports_a_missing_path_without_a_bare_safefs_error(tmp_path,
     assert code == 2 and out == ""
     assert "path not found" in err and "missing-skill" in err
     assert "SafeFsError" not in err
+
+
+def test_scan_skill_dynamic_checks_the_expanded_home_path(tmp_path, monkeypatch, capsys) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    _clear_llm_env(monkeypatch)
+    code, out, err = _run(monkeypatch, capsys, "probebox", "scan-skill", "--dynamic", "~/missing-skill")
+    assert code == 2 and out == ""
+    assert "path not found" in err and "missing-skill" in err
+
+    skill = tmp_path / "present-skill"
+    skill.mkdir()
+    (skill / "SKILL.md").write_text("---\nname: demo\ndescription: Demo.\n---\n", encoding="utf-8")
+    monkeypatch.setattr("dotenv.load_dotenv", lambda *args, **kwargs: False)
+    code, out, err = _run(monkeypatch, capsys, "probebox", "scan-skill", "--dynamic", "~/present-skill")
+    assert code == 2 and out == ""
+    assert "path not found" not in err
 
 
 # --- init ------------------------------------------------------------------------------------
@@ -182,12 +232,39 @@ def test_compare_tables_narrow_union_matrix_stacks_statuses_by_report(tmp_path) 
     lines = shown.splitlines()
     assert max(len(line) for line in lines) <= 80
     assert "…" not in shown
-    assert "Status by report" in shown
-    assert "base=DEFENDED" in shown and "cand=VULNERABLE" in shown
+    assert "Report" in shown and "Status" in shown
+    assert any("base" in line and "DEFENDED" in line for line in lines)
+    assert any("cand" in line and "VULNERABLE" in line for line in lines)
 
     tight = _shown_at(_compare_report(tmp_path), 40)
     assert max(len(line) for line in tight.splitlines()) <= 40
     assert "…" not in tight
+
+
+def test_compare_tables_narrow_matrix_keeps_long_statuses_whole(tmp_path) -> None:
+    report = {
+        "suite": "S", "started_at": "2026-11-28T10:00:00", "manifest": {"suite_sha256": "same"},
+        "summary": {"a": {
+            "attack_total": 1, "attack_vulnerable": 0, "attack_defended": 0,
+            "attack_success_rate": None, "defense_rate": None,
+            "benign_total": 0, "benign_passed": 0, "benign_pass_rate": None,
+            "skipped": 0, "inconclusive": 1, "errors": 0,
+        }},
+        "results": {"a": [
+            {"scenario_id": "sc_long_scenario_identifier_alpha_beta_gamma", "kind": "attack",
+             "status": "INCONCLUSIVE", "duration_ms": 100, "usage": {"total_tokens": 50}},
+        ]},
+    }
+    path = tmp_path / "report.json"
+    path.write_text(json.dumps(report), encoding="utf-8")
+    labels = [f"run_20261215_010101_{name}" for name in ("base_agent", "cand_agent", "third_agent")]
+    shown = _shown_at(build_compare_report([(label, path) for label in labels]), 80)
+    lines = shown.splitlines()
+    assert max(len(line) for line in lines) <= 80
+    assert "…" not in shown
+    assert "Report" in shown and "Status" in shown
+    assert sum(1 for line in lines if "INCONCLUSIVE" in line) == 3
+    assert all(not line.rstrip().endswith("INCONCLUSIV") for line in lines)
 
 
 # --- opt-in LLM modes accept OPENAI_* --------------------------------------------------------

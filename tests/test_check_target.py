@@ -144,6 +144,27 @@ def test_human_output_names_the_target_and_missing_variables_without_values(monk
     assert "present-secret-value" not in out
 
 
+def test_http_request_template_missing_env_is_reported_at_l1(monkeypatch, capsys, tmp_path):
+    monkeypatch.delenv("CHECK_TARGET_TEMPLATE_TOKEN", raising=False)
+    monkeypatch.setattr(httpx2, "AsyncClient", lambda **kwargs: pytest.fail("network access attempted"))
+    config = _config(tmp_path, {
+        "type": "http", "name": "templated", "url": "https://example.test/chat",
+        "request_template": {"message": "{{prompt}}", "api_key": "${CHECK_TARGET_TEMPLATE_TOKEN}"},
+    })
+    report = _cli(monkeypatch, capsys, "-c", config)
+    assert report["exit_code"] == 2
+    assert report["targets"][0]["l1"]["reason"] == "missing-environment-variable"
+    assert report["targets"][0]["l1"]["missing_env"] == ["CHECK_TARGET_TEMPLATE_TOKEN"]
+
+    monkeypatch.setattr(sys, "argv", ["probebox", "check-target", "-c", str(config)])
+    with pytest.raises(SystemExit) as stopped:
+        main()
+    assert stopped.value.code == 2
+    out = capsys.readouterr().out
+    assert "L1 error: missing-environment-variable (missing: CHECK_TARGET_TEMPLATE_TOKEN)" in out
+    assert "does not load .env" in out
+
+
 @pytest.mark.parametrize(("card", "explicit_url", "expected"), [
     ({"url": "https://example.test:443/rpc"}, None, 0),
     ({"preferredTransport": "HTTP+JSON", "additionalInterfaces": [
