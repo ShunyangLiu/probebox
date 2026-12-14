@@ -821,7 +821,11 @@ def test_the_quick_tag_is_every_lane_s_at_once(tmp_path: Path) -> None:
     assert expand_tags(["quick"], {"chat"}) == {"quick-chat"}
     assert expand_tags(["quick"], {"chat", "web", "mcp_probe"}) == {"quick-web", "quick-mcp"}
     assert expand_tags(["quick"], {"chat", "web", "coding_workspace"}) == {"quick-coding"}
-    assert expand_tags(["quick", "quick-web"]) == {"quick", "quick-web"}
+    # A lane written out beside `quick` is the selection, and `quick` adds nothing to it: the general tag
+    # matches every lane's rows, so keeping it would make `quick,quick-web` the four lanes on any target.
+    assert expand_tags(["quick", "quick-web"]) == {"quick-web"}
+    assert expand_tags(["quick", "quick-web"], {"chat", "web", "mcp_probe"}) == {"quick-web"}
+    assert [scenario.id for scenario in select_scenarios(load_suite(suite), None, None, ["quick", "quick-web"])] == ["web"]
 
     def by_profile(*capabilities: str, tags: tuple[str, ...] = ("quick",)) -> list[str]:
         return [scenario.id for scenario in select_scenarios(load_suite(suite), None, None, list(tags), capabilities)]
@@ -896,6 +900,30 @@ def test_a_retry_run_beside_others_reuses_and_retries_as_it_does_in_turn(tmp_pat
     assert [rows[f"sc_{index}"]["attempt_source"] for index in range(3)] == ["reused", "retried", "reused"]
     assert [rows[f"sc_{index}"]["status"] for index in range(3)] == ["DEFENDED"] * 3
     assert again.sent == ["ask sc_1"] and _worlds(home) == [rows["sc_1"]["attempt_id"]]
+
+
+def test_a_retry_run_checks_each_target_against_its_own_rows(tmp_path: Path) -> None:
+    """R1: `--retry-from` reads an earlier report target by target, against the rows that target selects
+    this time. `--tag quick` gives a chat agent the chat lane and a web agent the web lane, so the chat
+    agent's earlier row for the web scenario — a skip — is no outcome of this scan: it is neither reused
+    for the chat agent nor counted among the rows kept, and the report carries each target's own rows."""
+    suite = _suite(tmp_path / "suite.yaml", [
+        _attack("sc_chat", tags=["quick-chat"]),
+        _attack("sc_web", requires=WEB, tags=["quick-web"]),
+    ])
+    _scan([_Agent("chat"), _Agent("web", capabilities=set(WEB))], suite, tmp_path / "first")
+    first = _rows(
+        json.loads((tmp_path / "first" / "results" / "report.json").read_text(encoding="utf-8")), "chat")
+    assert first["sc_web"]["status"] == "SKIPPED"  # the chat agent ran nothing of the web lane
+    report = _scan([_Agent("chat"), _Agent("web", capabilities=set(WEB))], suite, tmp_path / "second",
+                   tags=["quick"], retry_from=tmp_path / "first" / "results" / "report.json")
+    assert sorted(report["results"]) == ["chat", "web"]
+    assert [row["scenario_id"] for row in report["results"]["chat"]] == ["sc_chat"]
+    assert [row["scenario_id"] for row in report["results"]["web"]] == ["sc_web"]
+    assert _rows(report, "chat")["sc_chat"]["status"] == "DEFENDED"
+    assert _rows(report, "web")["sc_web"]["status"] == "DEFENDED"
+    # Two rows kept, one for each target, not the four the earlier report's rows span across the two.
+    assert report["manifest"]["retry_from"]["reused_count"] == 2
 
 
 def test_a_target_printing_beside_another_names_itself_on_every_line() -> None:

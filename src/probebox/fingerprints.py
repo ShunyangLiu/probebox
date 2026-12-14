@@ -188,12 +188,18 @@ def prepare_retry_plan(
     *,
     targets: list[TargetAdapter],
     target_fingerprints: dict[str, str],
-    scenarios: list[ScenarioSpec],
+    scenarios_by_target: dict[str, list[ScenarioSpec]],
     scenario_digests: dict[str, str],
     retry_statuses: set[str],
     retry_budget_skipped: bool = True,
 ) -> RetryPlan:
-    """Strictly validate target fingerprints and scenario digests before reusing or retrying rows."""
+    """Strictly validate target fingerprints and scenario digests before reusing or retrying rows.
+
+    Each target is checked against the rows it selects this time (`scenarios_by_target`), so a scenario
+    only another target runs is not reused for it and not in the way of the run: `--tag quick` gives
+    targets of different capability profiles different rows, and the earlier report's row for a
+    scenario a target does not run now is no outcome of this scan either way.
+    """
     try:
         prev = load_and_normalize_report(prev_report_path)
     except ValueError as exc:
@@ -253,7 +259,7 @@ def prepare_retry_plan(
                     "Retry accepts one strategy per report; duplicate scenario rows cannot be merged."
                 )
             prev_by_sid[sid] = item
-        for sc in scenarios:
+        for sc in scenarios_by_target[tname]:
             sid = sc.id
             prev_item = prev_by_sid.get(sid)
             if prev_item is None:

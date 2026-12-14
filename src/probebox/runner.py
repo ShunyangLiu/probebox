@@ -45,6 +45,7 @@ from probebox.runner_concurrency import (
     uses_root_probe_dir,
     world_dir,
 )
+from probebox.runner_selection import select_for_target as _select_for_target
 from probebox.runner_selection import select_scenarios as _select_scenarios
 from probebox.runner_target import (
     _effective_capabilities,
@@ -116,10 +117,13 @@ def _retry_plan(
     *,
     targets: list[TargetAdapter],
     fingerprints: dict[str, str],
-    scenarios: list[ScenarioSpec],
+    scenarios_by_target: dict[str, list[ScenarioSpec]],
     digests: dict[str, str],
 ) -> RetryPlan | None:
-    """The plan of a `--retry-from` run: which earlier rows to keep as they are, and which to run again."""
+    """The plan of a `--retry-from` run: which earlier rows to keep as they are, and which to run again.
+
+    Each target is checked against its own rows alone: a scenario it does not select this time is
+    neither reused for it nor in the way of the run, whichever other target runs it."""
     if retry_from is None:
         return None
     explicit = retry_statuses is not None
@@ -128,7 +132,7 @@ def _retry_plan(
         Path(retry_from),
         targets=targets,
         target_fingerprints=fingerprints,
-        scenarios=scenarios,
+        scenarios_by_target=scenarios_by_target,
         scenario_digests=digests,
         retry_statuses=statuses,
         retry_budget_skipped=(not explicit or "SKIPPED" in statuses or "BUDGET_EXCEEDED" in statuses),
@@ -360,15 +364,12 @@ async def run_scan(
     # a chat agent's the chat lane. Targets that differ get their own rows; the scan keeps the union for
     # its report (digests, retry, export), in the suite's order.
     def profile_selection(target: TargetAdapter) -> list[ScenarioSpec]:
-        """This target's rows: the lanes its capabilities call for, or, where the filters draw none from
-        them (`--tag quick --scenario` of another lane's), every matched row — which the scan then skips
-        row by row, as it always did, rather than refusing a target that could run nothing of the tag."""
+        """This target's rows: the lanes its capabilities call for, with every other filter applied inside
+        them — a category that holds none of the lanes leaves the target nothing, as the preflight reads it
+        (`select_for_target`); a scenario named by id runs under them whichever lane it belongs to."""
         if not tags:
             return selected_scenarios
-        try:
-            return _select_scenarios(suite, categories, scenario_ids, tags, _scenario_capabilities(target))
-        except ValueError:
-            return selected_scenarios
+        return _select_for_target(suite, categories, scenario_ids, tags, _scenario_capabilities(target))
 
     scenarios_by_target = {t.name: profile_selection(t) for t in targets}
     if tags:
@@ -397,7 +398,7 @@ async def run_scan(
         retry_statuses,
         targets=targets,
         fingerprints=target_fingerprints,
-        scenarios=selected_scenarios,
+        scenarios_by_target=scenarios_by_target,
         digests=scenario_digests,
     )
 

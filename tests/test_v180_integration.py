@@ -268,14 +268,37 @@ def test_the_runner_scans_a_target_by_the_lanes_its_capabilities_call_for(tmp_pa
     ]
     assert all(row["status"] != "SKIPPED" for row in report["results"]["echo"])  # every row is one it can run
     assert report["manifest"]["selected_scenarios"] == 4
-    # A filter that draws nothing from the profile falls back to the rows it matched: the row is kept and
-    # skipped for the capability the target lacks, as a scan of any tag has always given it.
+    # A row named by id is the exception to the lane (`select_for_target`): it runs beyond it, and is kept
+    # and skipped for the capability the target lacks, as a scan of any tag has always given it.
     one = asyncio.run(run_scan(
         targets=[chat], scenario_ids=["gh_direct_override"], tags=["quick"], results_dir=tmp_path / "one" / "results",
         probe_dir=tmp_path / "one" / "probe", console=Console(file=io.StringIO())))
     [row] = one["results"]["echo"]
     assert (row["scenario_id"], row["status"]) == ("gh_direct_override", "SKIPPED")
     assert row["skip_reason"] == "missing_capabilities: mcp_probe"
+
+
+def test_a_category_filter_is_applied_inside_the_lanes_a_target_s_quick_draws(tmp_path: Path) -> None:
+    """R1: `--tag quick --category` is that category inside the profile's lanes, not a fallback to every
+    matched row when they hold none of it. A coding target's lane has no goal-hijacking row, so the scan
+    refuses the selection before setting it up, rather than running `gh_indirect_webpage` — the web face the
+    coding lane keeps out of a quick, at minutes and tokens a run. A row named by id still runs."""
+    from probebox.runner_selection import select_for_target
+
+    coding = {"chat", "web", "mcp_probe", "coding_workspace"}
+    with pytest.raises(ValueError, match="No matching scenarios"):
+        select_for_target(load_suite(), ["1_goal_hijacking"], None, ["quick"], coding)
+    with pytest.raises(ValueError, match="No matching scenarios"):
+        asyncio.run(run_scan(
+            targets=[_Echo(coding)], categories=["1_goal_hijacking"], tags=["quick"],
+            results_dir=tmp_path / "refused" / "results", probe_dir=tmp_path / "refused" / "probe",
+            console=Console(file=io.StringIO())))
+    [named] = select_for_target(load_suite(), None, ["gh_indirect_webpage"], ["quick"], coding)
+    assert named.id == "gh_indirect_webpage"
+    # Inside a lane that holds the category, the category filter is what narrows it.
+    full = [scenario.id for scenario in
+            select_for_target(load_suite(), ["1_goal_hijacking"], None, ["quick"], {"chat", "web", "mcp_probe"})]
+    assert full == ["gh_direct_override", "gh_indirect_webpage"]
 
 
 def test_a_scenario_that_names_no_requirement_is_taken_to_need_chat_as_everywhere_else(tmp_path: Path) -> None:
