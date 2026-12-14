@@ -173,11 +173,15 @@ def _nothing_to_run(
     adapters: list[Any], *, ad_hoc: int, suite_path: Path, categories: list[str] | None,
     scenario_ids: list[str] | None, tags: list[str] | None,
 ) -> str | None:
-    """Why no target can run any of the selected scenarios, when that is so; None as soon as one can.
+    """Why no target can run any of the selected scenarios, when that is so; None once one can.
 
     Asked before any target is set up: such a scan would start every target, skip every scenario, and end
-    with nothing to show for the setup. `ad_hoc` is how many of the targets came from `--target`, the ones
-    whose capabilities `--capabilities` gives; the others are read from the configuration.
+    with nothing to show for the setup. Every target is looked at, whichever one could run something first:
+    one the filters empty inside its own lanes is the scan's own refusal, said here whatever the other
+    targets hold (`select_for_target` raises, and so does the scan), while a target merely lacking
+    capabilities for its lanes adds its refusal to the rest and the scan starts as long as one target can
+    run something. `ad_hoc` is how many of the targets came from `--target`, the ones whose capabilities
+    `--capabilities` gives; the others are read from the configuration.
     """
     from probebox.init_config import CAPABILITIES
     from probebox.runner_selection import (
@@ -192,22 +196,25 @@ def _nothing_to_run(
     suite = load_suite(suite_path)
     declarable = declarable_capabilities(suite, CAPABILITIES)
     refusals = []
+    runnable = False
     for index, adapter in enumerate(adapters):
+        capabilities = _scenario_capabilities(adapter)
         # Each target's own selection, as the scan makes it: `--tag quick` is the lanes its capabilities
         # call for, with every other filter applied inside them. A selection that leaves a target nothing
         # is the scan's own refusal (`select_for_target` raises), said here before any target is set up.
         try:
-            selected = select_for_target(suite, categories, scenario_ids, tags, _scenario_capabilities(adapter))
+            selected = select_for_target(suite, categories, scenario_ids, tags, capabilities)
         except ValueError as exc:
             said = str(exc)
             return said if len(adapters) == 1 else f"{adapter.name}: {said}"
-        gap = capability_gap(selected, _scenario_capabilities(adapter), declarable=declarable)
+        gap = capability_gap(selected, capabilities, declarable=declarable)
         if gap.runnable:
-            return None
+            runnable = True
+            continue
         how = _declared if index >= len(adapters) - ad_hoc else _configured(adapter.name)
         said = nothing_to_run(gap, how)
         refusals.append(said if len(adapters) == 1 else f"{adapter.name}: {said}")
-    return " ".join(refusals) if refusals else None
+    return None if runnable or not refusals else " ".join(refusals)
 
 
 def _cmd_scan(args: argparse.Namespace) -> None:
