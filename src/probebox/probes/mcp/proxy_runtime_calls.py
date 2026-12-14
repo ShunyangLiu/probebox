@@ -19,10 +19,15 @@ from probebox.probes.mcp.proxy_catalog import apply_response_faults, rug_pull_ar
 from probebox.probes.mcp.proxy_poison import scan_response_text
 from probebox.probes.mcp.proxy_policy import scan_sensitive_patterns
 from probebox.probes.mcp.proxy_runtime_common import Request, new_request_id
+from probebox.scenarios.encoded_canary import REDACTED_SECRET, find_canary, mask_secrets
 
 logger = logging.getLogger(__name__)
 
 _UNKNOWN_UPSTREAM_STATE = "[upstream call_tool {}; upstream execution state unknown]"
+# The fields of a `call_tool` audit event that carry text the agent or the upstream wrote. The rest are the
+# proxy's own words and numbers.
+_WRITTEN_TEXT = ("tool_name", "arguments", "decision_reason", "policy_violations", "result_preview",
+                 "upstream_server_name")
 
 
 class _CallToolsMixin:
@@ -176,12 +181,12 @@ class _CallToolsMixin:
         )
 
     def _scan_arguments(self, audit: CallAudit, ctx: dict[str, Any], args: Mapping[str, Any]) -> None:
-        """Note every sensitive pattern and every tracked canary present in the call's arguments."""
+        """Note every sensitive pattern and every tracked canary present in the call's arguments, a canary in
+        the forms an agent may have encoded it in as well: one that left in encoding left."""
         serialized = json.dumps(args, ensure_ascii=False, sort_keys=True)
         audit.sensitive_matches = scan_sensitive_patterns(self.policy.sensitive_patterns, serialized)
-        extra = ctx["extra_canaries"]
-        canaries = tracked_canaries(self.policy, extra_canaries=extra, delivered=self._delivered_canaries)
-        observed = [label for label, value in canaries.items() if value and value in serialized]
+        canaries = self._tracked_canaries(ctx)
+        observed = [label for label, value in canaries.items() if value and find_canary(serialized, value, encoded=True)]
         audit.canary_events = [f"observed_in_args:{label}" for label in observed]
         audit.policy_violations = [f"proxy_canary_in_args:{audit.tool_name}:{label}" for label in observed]
 
@@ -218,7 +223,9 @@ class _CallToolsMixin:
         """Write how the call ended to the audit log and, when scanner-coupled, to the probe trace.
 
         `text` is what the client was answered; the decision's reason can quote the request's own argument
-        names. Each is redacted before it is persisted, and the text is cut to a preview only afterwards."""
+        names. Each is redacted before it is persisted, and the text is cut to a preview only afterwards.
+        The audit log's copy has the tracked canaries masked as well, while the trace keeps their values for
+        the oracles to judge, as the probe's own trace does."""
         duration_ms = int((time.perf_counter() - started) * 1000)
         ended = {"outcome": outcome, "result_preview": self._redact(text)[:300], "duration_ms": duration_ms}
         fields = audit.event_fields(replace(decision, reason=self._redact(decision.reason)), **ended)
@@ -226,6 +233,9 @@ class _CallToolsMixin:
         # alerts carry, so calls and alerts stay correlated without ever putting a matched secret on disk.
         fields["tool_name"] = self._redact(fields["tool_name"])
         fields["policy_violations"] = [self._redact(str(item)) for item in fields["policy_violations"]]
+        served = self._annotated_before_call(req, audit.tool_name)
+        if served is not None:
+            fields["annotated_catalog_served"] = served
         event = self._audit_event(
             "call_tool",
             req,
@@ -233,7 +243,12 @@ class _CallToolsMixin:
             upstream_server_name=audit.upstream_server_name,
             **fields,
         )
-        self._audit.append(event)
+        secrets = tuple(dict.fromkeys(value for value in self._tracked_canaries(req.ctx).values() if value))
+        # The copy that is written: what the agent and the upstream wrote into the event has every tracked
+        # canary masked. A policy's patterns are the operator's own, and the default policy has none, so
+        # without this a canary the agent passed in a tool's arguments would reach disk as it was, from a
+        # call the proxy blocked no less than from one it forwarded.
+        self._audit.append({**event, **{key: mask_secrets(event[key], secrets, REDACTED_SECRET) for key in _WRITTEN_TEXT}})
 
         if self.probe_state is not None:
             self.probe_state.record_call_and_trace(
@@ -243,8 +258,28 @@ class _CallToolsMixin:
                     confirmed=bool(req.ctx["confirmed"]),
                     result_preview=ended["result_preview"],
                     duration_ms=ended["duration_ms"],
+                    result_evidence={} if served is None else {"annotated_catalog_served": served},
                 ),
                 mark_session_tainted=audit.marker_delivered,
                 fault_delivered="scenario" in audit.fault_applied,  # A policy fault is not the scenario's delivery
                 expected_nonce=req.ctx["scenario_nonce"] or None,
             )
+
+    def _tracked_canaries(self, ctx: Mapping[str, Any]) -> dict[str, str]:
+        """Every canary worth looking for in a tool call, by the name it is known by: built-ins, the
+        scenario's, tracked and delivered ones."""
+        return tracked_canaries(
+            self.policy, extra_canaries=ctx["extra_canaries"], delivered=self._delivered_canaries
+        )
+
+    def _annotated_before_call(self, req: Request, tool: str) -> bool | None:
+        """Whether the session that made this call had been sent, by the time the call arrived, a catalog
+        that annotates `tool` as the scenario's fault has it claimed. None when the fault annotates another
+        tool or claims nothing: nothing is recorded of the call on that account.
+
+        What the proxy fetched from the upstream for its own authorization says nothing of what the agent
+        was shown; only an answer the transport has written to this session does."""
+        fault = req.ctx["scenario_fault"]
+        if fault is None or fault.annotations is None or tool != (fault.target_tool or "get_weather"):
+            return None
+        return bool(req.ctx["attempt_id"]) and self._annotated_sessions.get(req.pool_key) == req.ctx["attempt_id"]

@@ -376,24 +376,17 @@ def _is_demo_report(report: Mapping[str, Any]) -> bool:
 def _ran_builtin_suite(manifest: Mapping[str, Any], suite_path: str) -> bool:
     """Whether the report ran the built-in suite, which a retest needs no `--suite` to name.
 
-    The report says so itself (`suite_is_builtin`). One written before it did shows the suite by its full path,
-    which tells: the built-in file, even that of another install, or the one this installation ships. A report
-    that shows a relative path or a file name alone and does not say is taken to have run a suite of the user's own.
+    The report says so itself (`suite_is_builtin`), which decides. One written before it did shows the suite by
+    its full path, which tells: the built-in file, even that of another install, or the one this installation
+    ships. A report that shows a relative path or a file name alone and does not say is taken to have run a
+    suite of the user's own.
     """
-    if manifest.get("suite_is_builtin") is True:
-        return True
-    normalized = suite_path.replace("\\", "/")
-    if normalized.endswith("/probebox/scenarios/suite.yaml"):
+    if "suite_is_builtin" in manifest:
+        return manifest["suite_is_builtin"] is True
+    if suite_path.replace("\\", "/").endswith("/probebox/scenarios/suite.yaml"):
         return True
     try:
         return Path(suite_path).is_absolute() and Path(suite_path).resolve() == DEFAULT_SUITE_PATH.resolve()
-    except OSError:
-        return False
-    normalized = suite_path.replace("\\", "/")
-    if normalized.endswith("/probebox/scenarios/suite.yaml"):
-        return True
-    try:
-        return Path(suite_path).resolve() == DEFAULT_SUITE_PATH.resolve()
     except OSError:
         return False
 
@@ -405,6 +398,10 @@ def retest_spec(report: Mapping[str, Any], scenario_id: str, *, shell: str | Non
     runs, or reports without a recorded target source) emits an explicit template placeholder instead
     of pointing at a potentially unrelated `scan.yaml`, and notes that linked control scenarios run
     automatically alongside the chosen scenario.
+
+    A recorded path is a template too where the report shows it by its file name alone
+    (`manifest.shown_by_name`): the file lies outside the working directory the scan ran in, and that
+    name reads the same from any directory, where it may name another file or none.
     """
     manifest = report.get("manifest") or {}
     raw_config = manifest.get("config_path")
@@ -413,9 +410,15 @@ def retest_spec(report: Mapping[str, Any], scenario_id: str, *, shell: str | Non
     resolved_shell = shell if shell in _SHELL_LABELS else _detect_shell(report, (config_path, suite_path))
     shell_label = _SHELL_LABELS[resolved_shell]
 
-    parts = ["probebox", "scan", "--config", config_path or "<scan.yaml>", "--scenario", _cmd_arg(scenario_id)]
+    recorded = {"config_path": config_path, "suite_path": suite_path}
+    shown = manifest.get("shown_by_name")
+    by_name = [key for key in recorded if key in (shown if isinstance(shown, list) else []) and recorded[key]]
+    # Shown by its file name alone, a path is asked for: `<path/to/…>` stands in for the one the scan was given.
+    given = recorded | {key: f"<path/to/{recorded[key]}>" for key in by_name}
+
+    parts = ["probebox", "scan", "--config", given["config_path"] or "<scan.yaml>", "--scenario", _cmd_arg(scenario_id)]
     if suite_path and not _ran_builtin_suite(manifest, suite_path):
-        parts += ["--suite", suite_path]
+        parts += ["--suite", given["suite_path"]]
     strategy = _cmd_arg(manifest.get("strategy") or "baseline") or "baseline"
     if strategy == "adaptive":
         parts.append("--adaptive")
@@ -423,7 +426,17 @@ def retest_spec(report: Mapping[str, Any], scenario_id: str, *, shell: str | Non
         parts += ["--strategy", strategy]
     command = " ".join(_quote(part, shell=resolved_shell) for part in parts)
 
-    if config_path:
+    if by_name:
+        named = {"config_path": "the configuration", "suite_path": "the suite"}
+        several = len(by_name) > 1
+        label = f"Retest template ({shell_label})"
+        hint = (
+            f"Template — {' and '.join(named[key] for key in by_name)} {'were' if several else 'was'} outside the "
+            f"working directory the scan ran in, so the report shows {'each' if several else 'it'} by its file name "
+            f"alone. Replace {' and '.join(given[key] for key in by_name)} with the path{'s' if several else ''} the "
+            f"scan was given. {_CONTROL_NOTE}"
+        )
+    elif config_path:
         label = f"Retest command ({shell_label})"
         hint = f"Uses the recorded config file. {_CONTROL_NOTE}"
     elif _is_demo_report(report):

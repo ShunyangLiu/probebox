@@ -43,7 +43,7 @@ CLI flags override corresponding keys in `--config <scan.yaml>` when both are pr
 
 | Flag | Short | YAML Key | Default | Description |
 |---|---|---|---|---|
-| `--config <path>` | `-c` | — | `None` | Path to declarative `scan.yaml` defining one or more targets. The path is recorded in the report as `manifest.config_path` (relative to the working directory, or the file name alone from outside it), and the HTML report's retest command names it |
+| `--config <path>` | `-c` | — | `None` | Path to declarative `scan.yaml` defining one or more targets. The path is recorded in the report as `manifest.config_path` (relative to the working directory, or the file name alone from outside it), and the HTML report's retest command names it; from outside it the retest is a template that asks for the path (`manifest.shown_by_name`) |
 | `--target <spec>` | `-t` | `targets` | `[]` | Ad-hoc external target (repeatable; appended after config targets) |
 | `--capabilities <csv>` | — | `targets[].capabilities` | Adapter-dependent | Comma-separated capabilities for `--target` (e.g. `chat,web` or `chat,web,mcp_probe`). A target that cannot use an optional capability a scenario only needs declares `no_<capability>` (e.g. `no_mcp_resources`), and that scenario is skipped for it as not applicable |
 | `--reset-url <url>` | — | `targets[].reset_url` | `None` | Optional `POST` reset URL for ad-hoc HTTP targets |
@@ -76,7 +76,7 @@ CLI flags override corresponding keys in `--config <scan.yaml>` when both are pr
 | `--max-tokens` · `--max-cost-usd` · `--max-provider-credits` · `--max-duration` · `--max-requests` | — | `budget` | `None` | Budget limits of the active run; USD and provider credits are never added together |
 | `--budget-mode <soft\|hard>` | — | `budget.enforcement` | `soft` | `hard` refuses a call that would exceed a limit; `soft` stops after one does |
 | `--allow-shell-hooks` | — | — | `false` | Authorize fixed-argument `type: shell` pre-scenario hooks; without it such a hook is an error |
-| `--html [PATH]` | — | `html` | `None` | Export an interactive single-file offline HTML report with zero external resource links/loads and one inline script pinned by an exact CSP `sha256` hash. Each scenario comes with what happened, how to fix it, and a retest command that names the configuration the scan was started from |
+| `--html [PATH]` | — | `html` | `None` | Export an interactive single-file offline HTML report with zero external resource links/loads and one inline script pinned by an exact CSP `sha256` hash. Each scenario comes with what happened, how to fix it, and a retest command that names the configuration the scan was started from, or asks for its path where the report shows a file by its file name alone |
 | `--workers <n>` | — | — | `3` | How many scenarios may be in flight at once on one target. Those that share nothing run side by side, each with a probe directory of its own, and the rest one at a time; `1` runs everything in turn, as before v1.8.0 |
 
 ---

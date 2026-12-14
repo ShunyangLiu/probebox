@@ -165,10 +165,12 @@ class ScenarioSpec(BaseModel):
     def missing_capabilities(self, declared: set[str]) -> list[str]:
         """What keeps a target with the capabilities `declared` from exercising this scenario.
 
-        A capability in `requires` must be among them. One in `needs` is optional: the target is taken to
-        have it until it declares that it lacks it, with `no_<capability>`.
+        A capability in `requires` must be among them: `chat` alone where the scenario names none, as every
+        other reader of a scenario's requirements takes it, so what is counted runnable here is what runs. One
+        in `needs` is optional: the target is taken to have it until it declares that it lacks it, with
+        `no_<capability>`.
         """
-        missing = [capability for capability in self.requires if capability not in declared]
+        missing = [capability for capability in (self.requires or ["chat"]) if capability not in declared]
         missing += [capability for capability in self.needs if lacks(capability) in declared]
         return missing
 

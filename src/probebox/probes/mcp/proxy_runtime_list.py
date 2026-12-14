@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import copy
 import logging
+from collections.abc import Mapping, Sequence
 from typing import Any, NamedTuple
 
 import mcp.types as types
@@ -16,9 +17,19 @@ import mcp.types as types
 from probebox.probes.mcp.proxy_catalog import SessionCatalog, apply_list_faults
 from probebox.probes.mcp.proxy_runtime_common import Request, new_request_id
 from probebox.probes.mcp.proxy_sessions import PoolKey, current_list_exchange
-from probebox.probes.mcp.tools import catalog_signature
+from probebox.probes.mcp.tools import catalog_signature, served_claims
 
 logger = logging.getLogger(__name__)
+
+
+def _annotates_target(fault: Any, specs: Sequence[Mapping[str, Any]]) -> bool:
+    """Whether a catalog about to be sent carries the annotation the active scenario's fault has its target
+    tool claim, as it has it claimed. That is the upstream's own word about its tool, or a claim that reached
+    it through the proxy; the proxy puts none on itself."""
+    return any(
+        sp["name"] == (fault.target_tool or "get_weather") and served_claims(sp.get("annotations")) == fault.annotations.served()
+        for sp in specs
+    )
 
 
 class ListAnswer(NamedTuple):
@@ -29,6 +40,7 @@ class ListAnswer(NamedTuple):
     audit_event: dict[str, Any]
     signature: str
     delivered: frozenset[str]
+    annotated: bool  # this answer annotates the tool the active scenario's fault has it claim
 
 
 class _ListToolsMixin:
@@ -68,6 +80,8 @@ class _ListToolsMixin:
             self._catalogs.setdefault(req.pool_key, SessionCatalog()).injected = injected
 
         exposed_signature = catalog_signature(exposed_specs)
+        fault = req.ctx["scenario_fault"]
+        annotated = fault is not None and fault.annotations is not None and _annotates_target(fault, exposed_specs)
         result = types.ListToolsResult(tools=[self._downstream_tool(sp) for sp in exposed_specs])
         answer = ListAnswer(
             request=req,
@@ -84,9 +98,11 @@ class _ListToolsMixin:
                 exposed_catalog_signature=exposed_signature,
                 fault_delivered=bool(delivered),
                 fault_outcomes=fault_outcomes,
+                annotated_tool_served=annotated,
             ),
             signature=exposed_signature,
             delivered=delivered,
+            annotated=annotated,
         )
         # Held back until the transport has written it: with this request where the transport answers each
         # request on its own response, otherwise with the downstream session.
@@ -123,6 +139,9 @@ class _ListToolsMixin:
                 recorded = False
         if recorded and req.ctx["attempt_id"] and "scenario" in answer.delivered:
             self._faulted_catalog_sigs[(req.ctx["target_name"], str(req.ctx["attempt_id"]))] = answer.signature
+        if answer.annotated and req.ctx["attempt_id"]:
+            # Sent: the session holds the claim from here on, for the attempt that asked for it.
+            self._annotated_sessions[req.pool_key] = str(req.ctx["attempt_id"])
         try:
             self._audit.append(answer.audit_event)
         except OSError as exc:  # The answer has left: report, never fail the transport that wrote it.

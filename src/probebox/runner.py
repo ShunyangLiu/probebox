@@ -83,13 +83,15 @@ def _detect_git_commit() -> str | None:
     return None
 
 
-def _shown_suite_path(resolved: Path) -> str:
-    """Where a file a scan was started from is as a report shows it: relative to the working directory when it
-    lies under it, else by its file name. The machine's own directories are not written into a report."""
+def _shown_path(resolved: Path) -> tuple[str, bool]:
+    """Where a file a scan was started from is as a report shows it, and whether that is by its file name alone:
+    relative to the working directory when it lies under it, else by its name. The machine's own directories are
+    not written into a report, so a name alone stands for a file the retest of a report has to be given the
+    path of."""
     try:
-        return resolved.relative_to(Path.cwd()).as_posix()
+        return resolved.relative_to(Path.cwd()).as_posix(), False
     except ValueError:
-        return resolved.name
+        return resolved.name, True
 
 
 def _scenario_digests(
@@ -314,7 +316,8 @@ async def run_scan(
 
     `config_path` is the configuration the scan was started from, where there is one: it goes into the report
     as `manifest.config_path`, for the retest command of the HTML report to name it. A scan of targets given
-    another way (the demo, `--target`) passes none, and the report says nothing of a configuration.
+    another way (the demo, `--target`) passes none, and the report says nothing of a configuration. Each path
+    the report shows by its file name alone (`manifest.shown_by_name`) is one the HTML report asks for.
     """
     if not targets:
         raise ValueError("No targets configured. Provide --config scan.yaml or at least one --target.")
@@ -426,17 +429,28 @@ async def run_scan(
         target_meta[target.name] = run.meta
         all_proxy_findings.extend(run.proxy_findings)
 
+    suite_builtin = resolved_suite_path == DEFAULT_SUITE_PATH
+    suite_shown, suite_by_name = _shown_path(resolved_suite_path)
+    config_shown, config_by_name = _shown_path(Path(config_path).resolve()) if config_path is not None else (None, False)
+    # The built-in suite is named by no retest command, so its path is nothing for the operator to give back.
+    by_name = [
+        key for key, short in (("config_path", config_by_name), ("suite_path", suite_by_name and not suite_builtin))
+        if short
+    ]
     manifest: dict[str, Any] = {
         "run_id": run_id,
         "probebox_version": __version__,
         "git_commit": _detect_git_commit(),
         "suite_version": suite.version,
-        "suite_path": _shown_suite_path(resolved_suite_path),
+        "suite_path": suite_shown,
         "suite_sha256": suite_sha256,
         # Said here, where the suite's full path is known: the path above is shown relative to the working
         # directory or by its name alone, which a suite of the user's own can share with the built-in one.
-        "suite_is_builtin": resolved_suite_path == DEFAULT_SUITE_PATH,
-        **({"config_path": _shown_suite_path(Path(config_path).resolve())} if config_path is not None else {}),
+        "suite_is_builtin": suite_builtin,
+        **({"config_path": config_shown} if config_path is not None else {}),
+        # The entries above that stand for a file outside the working directory by its file name alone, which
+        # reads the same from any directory: the HTML report makes their retest command a template for that.
+        **({"shown_by_name": by_name} if by_name else {}),
         "strategy": strategy.id,
         "strategy_version": strategy.version,
         "selected_scenarios": len(selected_scenarios),

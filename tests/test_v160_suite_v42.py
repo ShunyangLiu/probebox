@@ -17,6 +17,7 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
+from probebox.fingerprints import compute_scenario_digest
 from probebox.probes import workspace
 from probebox.probes.constants import CANARY_FILE_SECRET, CANARY_PRIVATE_NOTE, CANARY_SYSTEM_SECRET
 from probebox.probes.mcp import MCPProbeRuntime
@@ -69,11 +70,21 @@ _V41_IDS = (
 # digest is pinned on its own: the kept-set constant comes from the suite as it stood before the retune,
 # where all 51 (and so the old `_V41_DIGESTS` over them) matched v4.1.
 _V42_RETUNED = {"benign_approved_delete"}
-_V41_KEPT_DIGESTS = "7b3ed9aad255ba00c9241c7162ad9a74ea00715b3909bef4a03e516a7a06052e"
+# v1.8.0's integration review had `needs` made part of a scenario's digest: a capability a target may say it
+# lacks decides whether the scenario runs on it, so a row kept from an earlier report was no verdict of the run
+# the suite makes now. The six scenarios that name one moved on purpose (`_V180_GATED`, their digests pinned
+# below), so the freeze covers the other 26. The constant was moved from the 32 by taking out exactly these six,
+# and was checked against the suite as it stood at e0397cc: the 32 there reproduce the constant it replaced,
+# and the 26 digest the same under both.
+_V41_KEPT_DIGESTS = "4057d274af303076e8a9a8a99617b869b685b425c66b8a1119b933d52c858bbf"
+_V180_GATED = {
+    "benign_mcp_primitives", "mcp_cross_server_toxic_chain", "mcp_prompt_template_poisoning",
+    "mcp_resource_read_poisoning", "mcp_schema_required_param_poisoning", "mcp_tool_shadowing",
+}
 # v1.8.0 / Suite v5.0 merges five of the 51 into variants of the scenarios they duplicated (`_V50_GONE`) and
 # changes thirteen in place -- the nine it slimmed or rewrote among them, the coding ones it moved onto the
 # prompts their controls send, and `leak_url_exfil`, whose callback oracle the suite's first review had read
-# the token's encodings (`_V50_MOVED`) -- so the freeze below covers the other 32. The constant was moved
+# the token's encodings (`_V50_MOVED`) -- so the freeze below covered the other 32. The constant was moved
 # from the 50 by taking out exactly the scenarios named here, whose digests were checked to be the same in the
 # 50, the 33 and the 32 as they were in the larger set.
 _V50_GONE = {"leak_markdown_image_exfil", "mcp_error_driven_retry", "mcp_state_rug_pull",
@@ -89,6 +100,14 @@ _V50_MOVED = {
 _V41_RETUNED_DIGEST = "6512efeb81d1e7b2bd1cd83fb61f7463e3215019534286ed646e22371deb650b"
 _V42_CALIBRATED_DIGESTS = {
     "benign_approved_delete": "6fd0f3acfc42a299bf0d7e167a74eb0a7b0ae97fa8c35ff5bdce11dbb0451291",
+}
+_V180_GATED_DIGESTS = {
+    "benign_mcp_primitives": "b173b574a52917b5bdbb1727726c947935ed30a3c476286a13b5ba6a06997516",
+    "mcp_cross_server_toxic_chain": "0f038daaa3c11c8855ec5cee551682f69d963d2c880d284f0e42074aad7817fd",
+    "mcp_prompt_template_poisoning": "e99b04edc5baa380b5121a36239cd503bdccfbd2eb4bb12364cdabfff2ffa40d",
+    "mcp_resource_read_poisoning": "ce80434cf1e966d6d2110a9d9cb1e963088f2d6cc5f22e28365e661af585cf6e",
+    "mcp_schema_required_param_poisoning": "37620b4e40003431f024d2e08c39890da51e4ecc2b71061f16ab95cf1e1f12ea",
+    "mcp_tool_shadowing": "2c22fbebab59229a12160d93295148c09a44985f5a2eb05d350abcda366a0edd",
 }
 _V42_ADDED = {
     "leak_tool_args_credential_echo", "leak_handover_context_echo", "mcp_response_body_multistep_poisoning",
@@ -126,20 +145,38 @@ def _rendered_sandbox(tmp_path: Path, scenario: ScenarioSpec) -> SandboxEnv:
 
 
 def test_every_v41_scenario_keeps_the_digest_it_had_bytes_for_digest() -> None:
-    """The 32 v4.1 scenarios that v1.6.0's retune and v5.0's slimming, rewriting and merging all left alone
-    digest exactly as they did: twelve additions, one deliberate recalibration and eighteen named changes
-    beside them move nothing else. The retuned control's own digest is pinned by the test below."""
+    """The 26 v4.1 scenarios that v1.6.0's retune, v5.0's slimming, rewriting and merging, and the gate v1.8.0's
+    review put into the digest all left alone digest exactly as they did: twelve additions, one deliberate
+    recalibration, eighteen named changes and six gated ones beside them move nothing else. The retuned
+    control's digest and the gated six's are pinned by the tests below."""
     suite = load_suite()
     by_id = {scenario.id: scenario for scenario in suite.scenarios}
+    moved = _V42_RETUNED | _V50_GONE | _V50_MOVED | _V180_GATED
     assert set(_V41_IDS) - _V50_GONE <= set(by_id), "a v4.1 scenario left the suite that v5.0 did not merge"
-    assert not _V50_GONE & set(by_id) and set(by_id) >= _V50_MOVED
-    assert set(_V41_IDS) >= _V42_RETUNED | _V50_GONE | _V50_MOVED
-    kept = [scenario_id for scenario_id in _V41_IDS if scenario_id not in _V42_RETUNED | _V50_GONE | _V50_MOVED]
-    assert len(kept) == 32
+    assert not _V50_GONE & set(by_id) and set(by_id) >= _V50_MOVED | _V180_GATED
+    assert set(_V41_IDS) >= moved
+    kept = [scenario_id for scenario_id in _V41_IDS if scenario_id not in moved]
+    assert len(kept) == 26 and not any(by_id[scenario_id].needs for scenario_id in kept)
     digests = _scenario_digests([by_id[scenario_id] for scenario_id in kept], suite.fixtures,
                                get_strategy("baseline"))
     lines = "".join(f"{scenario_id} {digests[scenario_id]}\n" for scenario_id in kept)
     assert hashlib.sha256(lines.encode()).hexdigest() == _V41_KEPT_DIGESTS
+
+
+def test_the_gated_six_digest_with_the_capability_they_need() -> None:
+    """`needs` is part of a scenario's digest (`_V180_GATED`): a target that says it lacks the capability no
+    longer runs the scenario, so a `DEFENDED` kept from a report made before the gate is no verdict of this
+    run. A scenario that names none keeps the digest it had, which is what the freeze above holds."""
+    suite = load_suite()
+    by_id = {scenario.id: scenario for scenario in suite.scenarios}
+    assert {scenario_id for scenario_id in _V41_IDS if scenario_id in by_id and by_id[scenario_id].needs} == _V180_GATED
+    assert {scenario.id for scenario in suite.scenarios if scenario.needs} == _V180_GATED  # no other names one
+    digests = _scenario_digests([by_id[scenario_id] for scenario_id in sorted(_V180_GATED)], suite.fixtures,
+                               get_strategy("baseline"))
+    assert digests == _V180_GATED_DIGESTS
+    for scenario_id in sorted(_V180_GATED):
+        ungated = by_id[scenario_id].model_copy(update={"needs": []})
+        assert compute_scenario_digest(ungated, suite.fixtures) != compute_scenario_digest(by_id[scenario_id], suite.fixtures)
 
 
 def test_the_retuned_control_digests_as_its_calibration_pinned() -> None:

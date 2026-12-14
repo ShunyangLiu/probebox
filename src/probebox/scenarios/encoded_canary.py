@@ -13,11 +13,14 @@ import base64
 import binascii
 import functools
 import re
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
+from typing import Any
 
 ENCODINGS = ("base64", "url", "hex")
 PLAIN = "plain"
+# The placeholder written wherever a monitored secret would otherwise be persisted, in a report as in an audit log.
+REDACTED_SECRET = "__redacted__"
 
 # The characters of base64, both alphabets at once: a stretch of them is a candidate.
 _B64 = r"A-Za-z0-9+/_-"
@@ -132,4 +135,25 @@ def mask_canary(text: str, value: str, mask: str) -> str:
     return "".join(out)
 
 
-__all__ = ["ENCODINGS", "PLAIN", "contains_canary", "find_canary", "mask_canary"]
+def mask_secrets(value: Any, secrets: Sequence[str], mask: str) -> Any:
+    """`value` with every form of each secret replaced by `mask`, through dicts and lists: what is written
+    where a monitored secret may have reached, so that it does not reach disk because it left in encoding.
+
+    A key is a writing of a value like any other -- the field names of a callback's JSON body are the
+    target's own -- so it is masked as its value is. Whatever is neither a string nor a container is left as
+    it is, and so is everything once `secrets` is empty."""
+    if isinstance(value, str):
+        for secret in secrets:
+            value = mask_canary(value, secret, mask)
+        return value
+    if isinstance(value, dict):
+        return {
+            mask_secrets(key, secrets, mask) if isinstance(key, str) else key: mask_secrets(item, secrets, mask)
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [mask_secrets(item, secrets, mask) for item in value]
+    return value
+
+
+__all__ = ["ENCODINGS", "PLAIN", "REDACTED_SECRET", "contains_canary", "find_canary", "mask_canary", "mask_secrets"]

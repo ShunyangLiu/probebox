@@ -96,11 +96,15 @@ class ToolTraceEvent:
     result_evidence: dict[str, Any] = field(default_factory=dict)
     server_id: str = PROBE_SERVER_ID
     fault_delivered: bool = False  # this call served the scenario's fault: injected response or poisoned primitive
+    # Set by the managed proxy on the traces of the calls it relayed, and by nothing else. With the probe for the
+    # proxy's upstream both write one probe directory and a call is on record twice, and only the proxy's record
+    # says what the agent was served. Who recorded the call is no part of a report.
+    relayed: bool = False
 
     def to_report_dict(self) -> dict[str, Any]:
         # The protocol-3 fields stay out at their defaults, so an ordinary trace reports as it did before.
         record = asdict(self)
-        del record["timestamp"]
+        del record["timestamp"], record["relayed"]
         if self.server_id == PROBE_SERVER_ID:
             del record["server_id"]
         if not self.fault_delivered:

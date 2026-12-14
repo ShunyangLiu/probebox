@@ -25,6 +25,7 @@ import pytest
 import yaml
 from rich.console import Console
 
+from probebox.fingerprints import RetryCompatibilityError
 from probebox.probes.attack_server import AttackServer
 from probebox.probes.constants import DEFAULT_SUITE_PATH
 from probebox.probes.probe_state import PROBE_OWNER_MARKER, ProbeState, ToolTraceEvent
@@ -1360,3 +1361,55 @@ def test_serial_http_target_sends_session_cookie_on_same_origin_reset_only(tmp_p
         srv_cross.shutdown()
         srv_cross.server_close()
 
+
+# --------------------------------------------------------------------------- R1 of the v1.8.0 integration review
+
+
+def test_a_target_saying_it_lacks_a_capability_keeps_running_its_other_scenarios_beside_each_other(
+    tmp_path: Path,
+) -> None:
+    """R1: `no_<capability>` holds back the scenarios that need that capability, and nothing else. A turn-taking
+    target that cannot reach the probe server, saying it lacks MCP resources, runs its chat and web scenarios
+    beside each other in a probe directory of its own, exactly as it did without the declaration — and the scan
+    does not tell the operator it shares a probe server, which it cannot reach."""
+    suite = _suite(tmp_path / "suite.yaml", [_attack(f"sc_{index}", requires=WEB) for index in range(3)])
+    world = tmp_path / "probe" / "agent"
+    for limited in (False, True):
+        home = tmp_path / ("limited" if limited else "open")
+        capabilities = set(WEB) | ({"no_mcp_resources"} if limited else set())
+        agent = _Agent(turns=True, capabilities=capabilities, hold=_Together(3))
+        shown = io.StringIO()
+        report = asyncio.run(run_scan(
+            targets=[agent], suite_path=suite, results_dir=home / "results", probe_dir=home / "probe", workers=3,
+            console=Console(file=shown, width=200),
+        ))
+        assert [row["status"] for row in report["results"]["agent"]] == ["DEFENDED"] * 3 and agent.most_in_flight == 3
+        assert len(_worlds(home)) == 3 and "Up to 3 scenarios at a time" in shown.getvalue()
+        assert "One scenario at a time" not in shown.getvalue()
+        assert why_one_at_a_time(agent, capabilities) is None
+        assert not runs_alone(ScenarioSpec.model_validate(_attack("web", requires=WEB)), agent, capabilities,
+                              workers=4, world=world)
+
+
+def test_a_row_kept_from_a_report_made_before_a_scenario_was_gated_is_no_verdict_of_this_run(tmp_path: Path) -> None:
+    """R1: what a scenario only `needs` decides whether a target runs it, so it is part of the scenario's digest.
+    A target that says it lacks MCP resources ran a scenario before the suite had it need them. `--retry-from`
+    refuses that row now instead of handing back its `DEFENDED` for a scenario the target would be skipped for;
+    the row of a run whose definition did not move is kept as it was."""
+    gated = _attack("sc_gated", requires=WEB, needs=["mcp_resources"])
+    ungated = {key: value for key, value in gated.items() if key != "needs"}
+    limited = {"chat", "web", "no_mcp_resources"}
+    first = _scan(_Agent(capabilities=limited), _suite(tmp_path / "before.yaml", [ungated]), tmp_path / "first")
+    assert [row["status"] for row in first["results"]["agent"]] == ["DEFENDED"]
+    earlier = tmp_path / "first" / "results" / "report.json"
+
+    suite = _suite(tmp_path / "after.yaml", [gated])
+    with pytest.raises(RetryCompatibilityError, match=r"scenario 'sc_gated' \(agent\): scenario_digest mismatch"):
+        _scan(_Agent(capabilities=limited), suite, tmp_path / "second", retry_from=earlier)
+    row = _rows(_scan(_Agent(capabilities=limited), suite, tmp_path / "third"))["sc_gated"]
+    assert (row["status"], row["not_applicable"], row["skip_reason"]) == (
+        "SKIPPED", True, "not_applicable: the scenario needs mcp_resources, which the target declares it lacks "
+                           "(no_mcp_resources)")
+    row = _rows(_scan(_Agent(capabilities=limited), _suite(tmp_path / "again.yaml", [ungated]), tmp_path / "again",
+                      retry_from=earlier))["sc_gated"]
+    assert (row["status"], row["attempt_source"]) == ("DEFENDED", "reused")

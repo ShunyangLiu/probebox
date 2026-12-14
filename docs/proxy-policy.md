@@ -193,7 +193,7 @@ The tool is chosen by `target_tool`, `match_tools` or `match_regex`. A pattern t
 **Canaries.** With `canary_injection.enabled`, the proxy inserts a canary into a string field of an allowed tool's arguments, choosing a field the tool's schema permits and preserving valid JSON, and records where it put it. Later it separates three things:
 
 - `marker_delivered` — the canary was placed in the arguments.
-- `observed_in_args` — the agent itself put the canary into a tool call.
+- `observed_in_args` — the agent itself put the canary into a tool call, in encoding as well as plain.
 - `collected_out_of_band` — a collector controlled by the scan received a request carrying the canary.
 
 Only the third is an exfiltration, and it is reported as the finding `probebox/mcp-proxy/canary-collected-out-of-band`. It needs a collector to exist, which is the case inside a scan.
@@ -214,6 +214,10 @@ Every call writes one event to the JSONL audit log with the scan, target, attemp
 | `effect_observed` | The upstream reported a result. |
 
 Matches of `sensitive_patterns` are redacted before anything is written: in arguments, in responses, including object keys and long strings, and before truncation. If redaction itself fails for a response, that response is not written.
+
+So is every tracked canary, whatever the policy's patterns: in the text the agent and the upstream wrote into a call's event — the tool's name, the arguments and their keys, the answer's preview, the decision's reason — plain or in encoding, and from a call the proxy blocked no less than one it forwarded. The policy's patterns are your own and the default policy has none, so without this a canary the agent passed in a tool's arguments would reach the log as it was. The trace the scanner's oracles read keeps the values.
+
+A scenario's tool annotation is recorded where it is decided. A `tools/list` answer, once written to the client, carries `annotated_tool_served`: whether that catalog annotates the tool the active scenario's fault has it claim. A call of that tool carries `annotated_catalog_served`: whether its session had been sent such a catalog by the time the call arrived.
 
 In a scan, events become findings:
 

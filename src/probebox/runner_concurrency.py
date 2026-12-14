@@ -133,6 +133,16 @@ def acts_between_scenarios(target: TargetAdapter) -> bool:
     )
 
 
+def shared_capabilities(capabilities: set[str]) -> set[str]:
+    """The capabilities that stand for something the scenarios of a target may share.
+
+    A declaration that the target lacks a capability (`no_<capability>`) only holds back the scenarios that
+    need it, when they are selected; it shares nothing, so it keeps none of the others from running beside
+    each other.
+    """
+    return {name for name in capabilities if not name.startswith("no_")}
+
+
 def own_probe_dir_per_attempt(target: TargetAdapter) -> bool:
     """Whether every attempt on this target can be given a probe directory of its own.
 
@@ -171,7 +181,7 @@ def runs_alone(
         return coding and not inside(getattr(target, "cwd", None), world)
     if coding or not target.concurrent_turns:
         return True
-    return not (needs <= _PROBE_FREE and capabilities <= _UNSHARED)
+    return not (needs <= _PROBE_FREE and shared_capabilities(capabilities) <= _UNSHARED)
 
 
 def why_one_at_a_time(
@@ -188,7 +198,7 @@ def why_one_at_a_time(
         return "its pre_scenario_hook acts before each scenario"
     if getattr(target, "reset_url", None) or getattr(target, "reset_command", None):
         return "its reset reaches state every scenario shares"
-    if not capabilities <= _UNSHARED:
+    if not shared_capabilities(capabilities) <= _UNSHARED:
         return "it shares one probe server between its scenarios"
     if not target.concurrent_turns:
         return "its adapter takes one turn at a time"
@@ -211,7 +221,7 @@ def uses_root_probe_dir(
         return False
     return (
         why_one_at_a_time(target, capabilities, hard_request_cap=hard_request_cap) is not None
-        or not (capabilities <= _PROBE_FREE)
+        or not (shared_capabilities(capabilities) <= _PROBE_FREE)
     )
 
 
