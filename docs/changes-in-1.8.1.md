@@ -55,7 +55,7 @@ Shared across `scan-skill`, `scan-mcp`, `proxy-mcp`, and `discover`:
 
 - **`probebox demo` Next steps**: removed the overly narrow `--capabilities chat,web` suggestion that previously disabled `mcp_probe` scenarios for Claude Code / Codex CLI targets.
 - **`probebox scan --dry-run`**: previews the exact selected scenarios and capability-based skips/reasons using real selection logic without starting target processes or sending any network requests.
-- **`probebox check-target`**: prints target `name`, exact missing environment variable **names** (never values), and an explicit reminder that offline preflight never loads `.env`.
+- **`probebox check-target`**: prints target `name`, exact missing environment variable **names** (never values), and an explicit reminder that it never loads `.env`. This applies whether a variable is missing at L1 (`request_template`) or at L2 (URL or headers, before any network request); the L2/L3 connectivity and handshake probes themselves contact the configured endpoints as documented.
 - **`probebox scan-skill`**: missing paths now emit a clear human-readable error instead of exposing raw `SafeFsError`.
 - **`probebox init` & `probebox compare`**: `init --list-presets` renders an aligned Rich table; `init --target http` includes default `request_template` / `response_path` comments; `compare` tables stay readable on 80-column terminals.
 - **Small cleanups**: opt-in LLM modes (`--semantic`, `--adaptive`, `--dynamic`) reuse `adapters._base.resolve_llm_credentials` (supporting `OPENAI_API_KEY`); `action.yml` adds `scan-mcp` and `compare` to `ALLOWED_COMMANDS` and updates the example version; `.env.example` removes internal gateway wording.

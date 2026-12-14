@@ -345,7 +345,7 @@ def test_action_whitelists_scan_mcp_and_compare_and_shows_a_current_version() ->
     assert "scan-mcp" in action["inputs"]["command"]["description"]
     assert "compare" in action["inputs"]["command"]["description"]
     version = action["inputs"]["probebox-version"]["description"]
-    assert "1.8.0" in version and "1.4.0" not in version
+    assert "1.8.1" in version and "1.8.0" not in version and "1.4.0" not in version
 
 
 def test_env_example_has_no_internal_gateway_wording() -> None:

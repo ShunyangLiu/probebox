@@ -288,7 +288,8 @@ allowed_tools: []          # forwards nothing until a tool is listed
 `probebox check-target` checks the targets of a configuration before a scan (the layers and exit codes are in the `check-target` section of [cli-and-ci.md](cli-and-ci.md#probebox-check-target)).
 
 - Each target row carries the target's `name` (from the configuration, or an ad-hoc `name=` prefix; `null` when it has none), its `type` and its configuration order in `index`.
-- When a required environment variable is missing (for example a `${DIFY_APP_API_KEY}` placeholder in a URL or header), L1 fails with the fixed reason `missing-environment-variable` and lists the missing variables' **names** in `missing_env`; text output shows them as `L1 error: missing-environment-variable (missing: DIFY_APP_API_KEY)`. A value is never read into the report or printed.
+- When a required environment variable is missing in an HTTP `request_template`, L1 fails with the fixed reason `missing-environment-variable` and lists the missing variables' **names** in `missing_env`; text output shows them as `L1 error: missing-environment-variable (missing: DIFY_APP_API_KEY)`. A value is never read into the report or printed.
+- When a required environment variable is missing in an HTTP target's URL or headers (for example `${DIFY_APP_API_KEY}`), L2 fails with the same fixed reason and `missing_env` names; text output shows them as `L2 error: missing-environment-variable (missing: DIFY_APP_API_KEY)`. The check stops before any network request is made, and a value is never read into the report or printed.
 - `check-target` does not load `.env`. Every JSON report carries an `env_note` saying so, and text output prints `Note: check-target does not load .env; export required variables in your shell before running it.` when a variable is missing.
 
 ---

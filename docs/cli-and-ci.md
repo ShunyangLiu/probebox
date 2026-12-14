@@ -258,7 +258,7 @@ Use `ShunyangLiu/probebox@main` (or pin a release tag / commit SHA) to run `disc
 | `command` | yes | — | Whitelisted subcommand: `discover`, `scan-skill`, `scan-mcp`, `scan`, `compare`, or `check-target` (anything else is refused before a process starts) |
 | `args` | no | `""` | Arguments split with Python `shlex.split` and forwarded as `argv` |
 | `python-version` | no | `"3.12"` | Python version set up via `actions/setup-python@v5` |
-| `probebox-version` | no | `""` | PyPI version to install (e.g. `1.8.0`); left empty, installs the action checkout itself |
+| `probebox-version` | no | `""` | PyPI version to install (e.g. `1.8.1`); left empty, installs the action checkout itself |
 
 ```yaml
 name: ProbeBox Offline Audit
