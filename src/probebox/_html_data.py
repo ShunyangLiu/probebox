@@ -290,25 +290,51 @@ def trace_rows(item: Mapping[str, Any]) -> list[dict[str, str]]:
     return rows
 
 
+# What a cell says for a target that did not select the scenario: `--tag quick` gives targets of different
+# capability profiles different lanes, so one target's matrix row need not be another's.
+NOT_SELECTED = "This target's capability profile did not select the scenario, so it was not run here."
+
+
 def scenario_rows(report: Mapping[str, Any]) -> list[dict[str, Any]]:
-    """One row per scenario of the first target, with every target's cell and its drill-down data."""
+    """One row per scenario any target ran, with every target's cell and its drill-down data.
+
+    A scan of `--tag quick` runs the lanes each target's capabilities call for, so two targets of one
+    report can carry different rows: the matrix is their union, each target's rows in its own order, and
+    a target that did not select a scenario shows a cell that says so rather than a blank status."""
     results: Mapping[str, list[dict[str, Any]]] = report.get("results") or {}
     targets = list((report.get("summary") or {}).keys())
     if not targets:
         return []
-    first = results.get(targets[0]) or []
     by_target = {target: {item["scenario_id"]: item for item in (results.get(target) or [])}
                  for target in targets}
+    ran: dict[Any, dict[str, Any]] = {}
+    for target in targets:
+        for item in results.get(target) or []:
+            ran.setdefault(item["scenario_id"], item)
     rows: list[dict[str, Any]] = []
-    for scenario in first:
-        scenario_id = scenario["scenario_id"]
+    for scenario_id, scenario in ran.items():
         statuses: list[str] = []
         severities: list[str] = []
         hit: list[str] = []
         codes = {str(code) for code in (scenario.get("owasp_asi") or [])}
         cells: list[dict[str, Any]] = []
         for target in targets:
-            item = by_target[target].get(scenario_id) or {}
+            item = by_target[target].get(scenario_id)
+            if item is None:
+                statuses.append("")
+                severities.append("")
+                cells.append({
+                    "target": target,
+                    "selected": False,
+                    "status": "",
+                    "suffix": "",
+                    "info": "",
+                    "turns": [],
+                    "traces": [],
+                    "what": [NOT_SELECTED],
+                    "fix": [],
+                })
+                continue
             status = str(item.get("status") or "")
             statuses.append(status.lower())
             severities.append(str(item.get("severity") or "").lower())
@@ -317,6 +343,7 @@ def scenario_rows(report: Mapping[str, Any]) -> list[dict[str, Any]]:
             codes.update(str(code) for code in (item.get("owasp_asi") or []))
             cells.append({
                 "target": target,
+                "selected": True,
                 "status": status,
                 "suffix": _suffix(item),
                 "info": _info_text(item),
@@ -332,7 +359,7 @@ def scenario_rows(report: Mapping[str, Any]) -> list[dict[str, Any]]:
             "status_tokens": _tokens(statuses),
             "severity_tokens": _tokens(severities, (DEFAULT_SEVERITY,)),
             "worst": min(hit, key=lambda level: _SEVERITY_RANK.get(level, len(_SEVERITY_RANK))) if hit else "",
-            "differs": len({cell["status"] for cell in cells}) > 1,
+            "differs": len({cell["status"] for cell in cells if cell["selected"]}) > 1,
             "retest": retest_spec(report, scenario_id),
             "cells": cells,
         })

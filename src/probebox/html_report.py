@@ -80,6 +80,15 @@ def _status_badge(status: str | None) -> str:
     return _badge(text, mapping.get(text, "b-skip"))
 
 
+def _cell_badge(cell: Mapping[str, Any]) -> str:
+    """One target's badge in a scenario's row: its status, or that the target's profile did not select it —
+    `--tag quick` gives targets of different capability profiles different lanes, so a row can be one
+    target's and not another's."""
+    if cell.get("selected") is False:
+        return _badge("NOT SELECTED", "b-skip")
+    return _status_badge(cell["status"])
+
+
 def _severity_badge(sev: str | None) -> str:
     text = str(sev or data.DEFAULT_SEVERITY).lower()
     mapping = {"critical": "b-critical", "high": "b-high", "medium": "b-medium", "low": "b-low",
@@ -286,7 +295,7 @@ def _cell_html(cell: dict[str, Any]) -> str:
            + "".join(f"<li>{_prose(line)}</li>" for line in cell["fix"]) + "</ul>") if cell["fix"] else ""
     return (
         f'<section class="cell is-{_CELL_STATE.get(cell["status"], "none")}">'
-        f'<div class="cell-head">{_status_badge(cell["status"])}'
+        f'<div class="cell-head">{_cell_badge(cell)}'
         f'<span class="cell-target">{_esc(cell["target"])}</span></div>'
         "<h4>What happened</h4><ul class=\"notes\">"
         + "".join(f"<li>{_prose(line)}</li>" for line in cell["what"])
@@ -309,7 +318,7 @@ def _evidence_html(cell: dict[str, Any]) -> str:
         return ""
     return (
         '<details class="evidence"><summary>Evidence, attack rounds &amp; probe traces'
-        f"{_status_badge(cell['status'])}<strong>{_esc(cell['target'])}</strong></summary>"
+        f"{_cell_badge(cell)}<strong>{_esc(cell['target'])}</strong></summary>"
         + "".join(chunks)
         + "</details>"
     )
@@ -320,7 +329,7 @@ def _scenario_html(row: dict[str, Any]) -> str:
     status_cells = "".join(
         '<span class="c-status">'
         f'<span class="c-target">{_esc(cell["target"])}</span>'
-        f'{_status_badge(cell["status"])}'
+        f'{_cell_badge(cell)}'
         + (f'<span class="meta">{_esc(cell["suffix"])}</span>' if cell["suffix"] else "")
         + "</span>"
         for cell in row["cells"]

@@ -348,6 +348,36 @@ def _matrix_report() -> dict[str, Any]:
             "summary": {name: _target_summary() for name in ("a", "b")}, "results": results}
 
 
+def test_the_matrix_is_every_target_s_rows_and_says_which_target_did_not_select_one() -> None:
+    """R1: `--tag quick` runs the lanes each target's capability profile calls for, so a mixed-profile scan
+    carries different rows per target. The matrix is their union, each target's own rows in its order, and
+    a target that did not select a scenario says so in its cell instead of the row going missing, or an
+    empty status passing for an outcome."""
+    scenario = {"title": "T", "kind": "attack", "category_label": "Goal Hijacking", "owasp_asi": ["ASI01"],
+                "evidence": []}
+    report = {
+        "report_type": "dynamic_scan", "suite": "Mixed",
+        "summary": {name: _target_summary() for name in ("chat", "web")},
+        "results": {
+            "chat": [{"scenario_id": "sc_chat", "status": "DEFENDED", **scenario}],
+            "web": [{"scenario_id": "sc_web", "status": "VULNERABLE", **scenario}],
+        },
+    }
+    rows = data.scenario_rows(report)
+    assert [row["scenario_id"] for row in rows] == ["sc_chat", "sc_web"]
+    chat, web = (row["cells"] for row in rows)
+    assert [(cell["target"], cell["selected"], cell["status"]) for cell in chat] == [
+        ("chat", True, "DEFENDED"), ("web", False, "")]
+    assert web[0]["selected"] is False and web[0]["what"] == [data.NOT_SELECTED]
+    # One cell per row carried a verdict, so there is no difference between targets to report.
+    assert [row["differs"] for row in rows] == [False, False]
+    doc = render_html_report(report)
+    # The row's summary and its opened card each name the cell's state: two unselected cells, twice.
+    assert doc.count('<span class="badge b-skip">NOT SELECTED</span>') == 4
+    assert re.findall(r'data-diff="(\d)"', doc) == ["0", "0"]
+    assert "2 / 2 scenarios shown" in doc
+
+
 def test_the_outcome_bar_counts_each_scenario_once_under_its_own_outcome() -> None:
     report = _matrix_report()
     views = data.risk_view(report)

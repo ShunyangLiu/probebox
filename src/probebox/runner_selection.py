@@ -41,6 +41,13 @@ def quick_lanes(capabilities: Iterable[str] | None = None) -> tuple[str, ...]:
     return lanes or ("quick-chat",)
 
 
+def _lanes_written(tags: set[str]) -> bool:
+    """Whether the caller named a lane itself, which is what the selection then is: a lane written out is
+    taken literally on any target, and the general `quick` beside it adds nothing to it — asking for
+    `quick,quick-web` is asking for the web lane, not every lane plus the web one."""
+    return bool(tags & set(QUICK_LANES))
+
+
 def _profile_tags(tags: Iterable[str], capabilities: Iterable[str] | None) -> tuple[set[str], frozenset[str]]:
     """The tags to select by, and the scenario ids a web or MCP lane takes with it.
 
@@ -49,8 +56,8 @@ def _profile_tags(tags: Iterable[str], capabilities: Iterable[str] | None) -> tu
     capabilities call for (`quick_lanes`), plus the cross-session probe where those are web or MCP lanes.
     """
     written = set(tags)
-    if written & set(QUICK_LANES):
-        return written, frozenset()
+    if _lanes_written(written):
+        return written - {QUICK}, frozenset()
     if QUICK not in written or capabilities is None:
         return expand_tags(written), frozenset()
     lanes = quick_lanes(capabilities)
@@ -62,8 +69,10 @@ def expand_tags(tags: Iterable[str], capabilities: Iterable[str] | None = None) 
     """The tags given, with each of `quick`'s lanes beside `quick`: the lanes the target's capabilities call
     for where the caller knows them, all four where it does not."""
     written = set(tags)
+    if _lanes_written(written):
+        return written - {QUICK}
     if capabilities is None:
-        if QUICK in written and not written & set(QUICK_LANES):
+        if QUICK in written:
             written.update(QUICK_LANES)
         return written
     return _profile_tags(written, capabilities)[0]
@@ -106,6 +115,29 @@ def select_scenarios(
     controls = {s.control_scenario_id for s in selected if s.control_scenario_id}
     selected.extend(s for s in suite.scenarios if s.id in controls and s.id not in selected_ids)
     return selected
+
+
+def select_for_target(
+    suite: SuiteSpec,
+    categories: list[str] | None,
+    scenario_ids: list[str] | None,
+    tags: list[str] | None,
+    capabilities: Iterable[str] | None,
+) -> list[ScenarioSpec]:
+    """The rows one target runs under the filters: `select_scenarios` with the capabilities it declares.
+
+    Every filter is applied inside the lanes `--tag quick` draws for the target, the category filter
+    too: a category that holds none of them leaves the target nothing to run, and `ValueError` says so
+    alike to the preflight and to the scan itself, before either sets a target up. The scenarios a
+    retest names by id are the one exception: a row asked for outright runs under the tag's other lanes
+    as well, the lane no reason to hold back a row the operator named.
+    """
+    try:
+        return select_scenarios(suite, categories, scenario_ids, tags, capabilities)
+    except ValueError:
+        if not scenario_ids:
+            raise
+        return select_scenarios(suite, categories, scenario_ids, tags)
 
 
 def requires(scenario: ScenarioSpec) -> set[str]:
