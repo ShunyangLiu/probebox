@@ -147,6 +147,15 @@ def test_discover_no_home_scans_a_project_below_home_without_reading_home(tmp_pa
     assert refused.returncode == 2 and refused.stdout == ""
     assert "--no-home refuses a project root that is the home directory or contains it" in refused.stderr
 
+    # A user-scoped configuration location of HOME is refused by the command line as a project root,
+    # even though its opencode.json also matches a project location, and is never reported.
+    _write(home / ".config" / "opencode" / "opencode.json", json.dumps({"mcpServers": {
+        "opencode-user": {"command": "npx", "args": ["-y", "opencode-mcp"]}}}))
+    config_root = _cli("discover", "--no-home", cwd=home / ".config" / "opencode", home=home)
+    assert config_root.returncode == 2 and config_root.stdout == ""
+    assert "--no-home refuses a project root that is a user-scoped configuration location" in config_root.stderr
+    assert "opencode-user" not in config_root.stderr
+
 
 def test_discover_table_shows_capabilities_as_a_comma_list_or_dash(monkeypatch):
     from rich.console import Console

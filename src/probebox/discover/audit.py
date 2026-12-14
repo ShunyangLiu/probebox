@@ -2,13 +2,14 @@
 implies, and what was not looked at.
 
 Nothing discovered is executed. With ``--no-home`` user-scoped locations below the home directory
-are not read, a project root that is the home directory or contains it is refused, and a project
-directory below the home directory is scanned as a project root only; the files ``--baseline`` and
-``--suppress-file`` name are refused there too when they are below the home directory or reached
-through a link. With ``--no-system`` nothing from the directories an administrator deploys to is
-read, and with ``--no-extensions`` nothing that installed extensions and plugins add. No
-environment variable that moves a client's configuration elsewhere is honoured at any time, so
-there is no second route back to the home directory.
+are not read, a project root that is the home directory, contains it, or overlaps one of those
+user-scoped locations is refused, and a project directory below the home directory is scanned as a
+project root only; a file named by ``--baseline`` or ``--suppress-file`` is read there only when it
+lies inside a scanned project root, and a file reached through a link is refused at any time. With
+``--no-system`` nothing from the directories an administrator deploys to is read, and with
+``--no-extensions`` nothing that installed extensions and plugins add. No environment variable that
+moves a client's configuration elsewhere is honoured at any time, so there is no second route back
+to the home directory.
 
 Every root is reached by walking to it from the top of its file system without following a
 link, and a root that cannot be reached that way is refused. Paths that
@@ -31,7 +32,7 @@ from pathlib import Path
 from typing import Any
 
 from probebox import __version__, gate
-from probebox._safefs import display_path, is_link, path_identity
+from probebox._safefs import display_path, is_link, normalize_lexical, path_identity
 from probebox.contracts import EXIT_BUDGET_EXCEEDED, REPORT_SCHEMA_VERSION
 from probebox.discover import baseline, catalog, cross_asset, extensions, hooks, probe, sanitize, servers
 from probebox.discover.approval import _TRANSPORTS, _headers_problem, _resolved, _url_problem, approval_token
@@ -198,15 +199,16 @@ def run(options: Options) -> dict[str, Any]:
     approved = _approvals(options.probe_tools)
     home_path = sanitize.home_of()  # Looked at even when withheld: a root or a named file must not lead back to it.
     home = None if options.no_home else home_path
-    earlier = _named_file(options.baseline, "--baseline", options, home_path) if options.baseline else None
-    named = _named_file(options.suppress_file, "--suppress-file", options, home_path) if options.suppress_file else None
+    projects = _project_roots(options, home_path)  # Validated first: a named file may lie inside a scanned root.
+    earlier = _named_file(options.baseline, "--baseline", options, home_path, projects) if options.baseline else None
+    named = _named_file(options.suppress_file, "--suppress-file", options, home_path, projects
+                        ) if options.suppress_file else None
     try:
         baseline_doc = baseline.load_baseline(earlier) if earlier is not None else None
         suppression_rules = baseline.load_suppressions(options.ignore_rules, named)
     except baseline.BaselineError as error:
         raise DiscoveryError(str(error)) from None
 
-    projects = _project_roots(options, home_path)
     home_status, home_root = _home_root(home)
     system_status, sys_roots = _system_roots(options, home_path)
     roots = ([home_root] if home_root else []) + sys_roots + projects
@@ -297,25 +299,101 @@ def _approvals(raw: tuple[str, ...]) -> dict[str, str]:
 
 
 def _identity_of(path: str | None) -> tuple[int, int] | None:
-    """Get HOME's directory identity without visiting its contents."""
+    """A directory's identity without visiting its contents."""
     return None if path is None else path_identity(path)
 
 
-def _named_file(raw: str, option: str, options: Options, home_path: str | None) -> Path:
-    """A file the operator named with ``option``, after the check ``--no-home`` makes of every path
-    it is given: the file is reached without following a link, and is refused when it is the home
-    directory, below it, or reached through a link on the way, since that could lead back into it."""
+def _identities_up(path: str) -> set[tuple[int, int]]:
+    """The identities of ``path`` and every directory that contains it that can be inspected."""
+    found: set[tuple[int, int]] = set()
+    current = Path(path)
+    while True:
+        identity = path_identity(current)
+        if identity is not None:
+            found.add(identity)
+        parent = current.parent
+        if parent == current:
+            return found
+        current = parent
+
+
+def _components_below(path: str | os.PathLike[str], parent: str) -> tuple[str, ...] | None:
+    """Components of ``path`` below ``parent`` compared as text, or None when it is not below it."""
+    left, right = normalize_lexical(os.fspath(path)), normalize_lexical(parent)
+    if left == right:
+        return ()
+    prefix = right.rstrip(os.sep) + os.sep
+    return tuple(left[len(prefix):].split(os.sep)) if left.startswith(prefix) else None
+
+
+def _components_below_by_identity(path: str | os.PathLike[str],
+                                  parent_identity: tuple[int, int]) -> tuple[str, ...] | None:
+    """Components of ``path`` below the directory with ``parent_identity``, or None when it is not below it.
+
+    The directory is found by identity, so two spellings of one directory (as macOS writes
+    ``/System/Volumes/Data/Users`` and ``/Users``) count as the same place.
+    """
+    current = Path(path)
+    trail: list[str] = []
+    while True:
+        if path_identity(current) == parent_identity:
+            return tuple(os.path.normcase(part) for part in reversed(trail))
+        parent = current.parent
+        if parent == current:
+            return None
+        trail.append(current.name)
+        current = parent
+
+
+def _user_locations() -> tuple[tuple[str, ...], ...]:
+    """Every user-scoped location the discovery catalog reads, relative to HOME.
+
+    A file's location brings the directory that keeps it with it: a root there is one of the
+    client's own configuration directories even when the file itself is not directly under it.
+    """
+    tables = (catalog.MCP_CONFIGS, catalog.SKILL_ROOTS, catalog.RULE_FILES, catalog.HOOK_FILES,
+              catalog.EXTENSION_ROOTS)
+    found: set[tuple[str, ...]] = set()
+    for table in tables:
+        for source in table:
+            if source.scope != catalog.USER:
+                continue
+            parts = tuple(os.path.normcase(part) for part in source.parts)
+            found.add(parts)
+            directory = source.kind == "skills" or bool(source.pattern) or source.depth > 1
+            if not (directory or source.manifest or source.file_or_directory) and len(parts) > 1:
+                found.add(parts[:-1])
+    return tuple(sorted(found))
+
+
+def _shares_location(relative: tuple[str, ...], location: tuple[str, ...]) -> bool:
+    """Whether a path is, contains, or lies below the other, component by component."""
+    shared = min(len(relative), len(location))
+    return bool(shared) and relative[:shared] == location[:shared]
+
+
+def _named_file(raw: str, option: str, options: Options, home_path: str | None,
+                projects: list[Root]) -> Path:
+    """A file the operator named with ``option``. It is reached without following a link. With
+    ``--no-home`` a file that is the home directory or below it is read only when it is an ordinary
+    file inside a project root that was validated for this run."""
     path = Path(os.path.abspath(os.path.expanduser(raw)))
-    if options.no_home:
-        try:
-            open_root(Root(option, str(path.parent), PROJECT, exclude=_identity_of(home_path)))
-        except Rejected as error:
-            if error.reason == "home-withheld":
-                raise DiscoveryError(f"--no-home refuses a file that is the home directory or below it: "
-                                     f"{option} '{raw}'. It is the user's own file.") from None
-            if error.reason == "link":
-                raise DiscoveryError(f"--no-home refuses a file reached through a link: {option} '{raw}'. "
-                                     "A file is reached without following a link; give its plain path.") from None
+    if not options.no_home:
+        return path
+    try:
+        open_root(Root(option, str(path.parent), PROJECT))
+    except Rejected as error:
+        if error.reason == "link":
+            raise DiscoveryError(f"--no-home refuses a file reached through a link: {option} '{raw}'. "
+                                 "A file is reached without following a link; give its plain path.") from None
+    in_project = any(root.identity is not None
+                     and _components_below_by_identity(path, root.identity) is not None for root in projects)
+    home_identity = _identity_of(home_path)
+    in_home = (home_identity is not None and _components_below_by_identity(path, home_identity) is not None
+               ) or (home_path is not None and inside(str(path), home_path))
+    if not in_project and in_home:
+        raise DiscoveryError(f"--no-home refuses a file that is the home directory or below it: "
+                             f"{option} '{raw}'. It is the user's own file unless it is inside a scanned project root.")
     return path
 
 
@@ -326,12 +404,20 @@ def _refuses_home_root(label: str) -> DiscoveryError:
         f"'{label}'. Give a project directory below the home directory instead.")
 
 
+def _refuses_user_location(label: str) -> DiscoveryError:
+    """The error for a root that would read the user's own configuration as project files under ``--no-home``."""
+    return DiscoveryError(
+        "--no-home refuses a project root that is a user-scoped configuration location, lies below one, or "
+        f"contains one: '{label}'. Give a project directory instead.")
+
+
 def _project_roots(options: Options, home: str | None) -> list[Root]:
     """The working directory and the explicit roots, each opened once and remembered by what it is.
 
-    With ``--no-home`` a root that is the home directory or contains it is refused before any
-    directory is opened: it would cover the user's own configuration. A project directory below the
-    home directory is a root like any other and is scanned for project-scoped locations only.
+    With ``--no-home`` a root that is the home directory, contains it, or overlaps a user-scoped
+    configuration location of the catalog is refused before any directory is opened: it would cover
+    or read the user's own configuration. A project directory below the home directory that is not
+    such a location is a root like any other and is scanned for project-scoped locations only.
     Duplicate roots resolving to the same directory identity are collapsed.
     """
     directory = os.path.abspath(options.directory or os.getcwd())
@@ -345,12 +431,18 @@ def _project_roots(options: Options, home: str | None) -> list[Root]:
         # Called in the report by its path as a report shows one, so that a finding under it is written here
         # as it is read back from a report used as a baseline, and said to the operator by the path they gave.
         wanted.append((Root(shown_root(path), path, PROJECT, given=path), path))
+    home_tree = _identities_up(home) if options.no_home and home is not None else set()
     home_identity = _identity_of(home) if options.no_home else None
+    locations = _user_locations() if options.no_home else ()
     roots: list[Root] = []
     seen_identities: set[tuple[int, int]] = set()
     for candidate, label in wanted:
-        if options.no_home and home is not None and inside(home, candidate.path):
-            raise _refuses_home_root(label)
+        if options.no_home and home is not None:
+            if inside(home, candidate.path):
+                raise _refuses_home_root(label)
+            relative = _components_below(candidate.path, home)
+            if relative is not None and any(_shares_location(relative, location) for location in locations):
+                raise _refuses_user_location(label)
         try:
             _, identity = open_root(candidate)
             root = replace(candidate, identity=identity)
@@ -358,8 +450,15 @@ def _project_roots(options: Options, home: str | None) -> list[Root]:
             hint = _plain_hint(candidate.path) if error.reason == "link" else ""
             raise DiscoveryError(f"project root '{label}' is not a directory that can be read: {error.reason}. "
                                  f"A root is reached without following a link; give its plain path{hint}.") from None
-        if home_identity is not None and identity == home_identity:
-            raise _refuses_home_root(label)
+        if options.no_home and home is not None:
+            # The same checks by directory identity, for a path spelled another way than HOME's.
+            if identity in home_tree:
+                raise _refuses_home_root(label)
+            relative = (_components_below_by_identity(candidate.path, home_identity)
+                        if home_identity is not None else None)
+            if relative is not None and (not relative
+                                         or any(_shares_location(relative, loc) for loc in locations)):
+                raise _refuses_home_root(label) if not relative else _refuses_user_location(label)
         if root.identity is not None and root.identity in seen_identities:
             continue
         if root.identity is not None:

@@ -236,7 +236,7 @@ def test_skills_and_rule_files_are_scanned_and_combined_with_servers(tmp_path, w
     assert audit.exit_code(report) == 0 and audit.exit_code(report, "high") == 1 and audit.exit_code(report, "critical") == 0
 
 
-def test_no_home_withholds_user_scoped_configuration_and_refuses_roots_covering_home(tmp_path, world):
+def test_no_home_withholds_user_scoped_configuration_and_refuses_roots_covering_home(tmp_path, world, monkeypatch):
     home, project = world
     report = audit.run(audit.Options(directory=str(project), no_home=True))
     expected_sys_roots = [f"$SYSTEM/{key}" for key in catalog.SYSTEM_BASES]
@@ -274,12 +274,31 @@ def test_no_home_withholds_user_scoped_configuration_and_refuses_roots_covering_
     assert {asset["source"] for asset in nested_report["instruction_assets"]} == {"$CWD/CLAUDE.md"}
     assert all(record["root"] != "$HOME" for record in nested_report["sources"])
     assert "$HOME" not in json.dumps(nested_report["mcp_servers"] + nested_report["instruction_assets"])
-    # A root below HOME may also be given explicitly, and a user-scoped file of HOME is never read
-    # as a project file: taking HOME/.codex as a project root reads no Codex user configuration.
+    # A root below HOME may also be given explicitly.
     explicit = audit.run(audit.Options(directory=str(project), roots=(str(nested),), no_home=True))
     assert set(_servers(explicit)) == {"docs", "vs", "nested-docs"}
-    as_project = audit.run(audit.Options(directory=str(home / ".codex"), clients=("codex-cli",), no_home=True))
-    assert as_project["mcp_servers"] == [] and as_project["hooks"] == []
+    # A user-scoped configuration location of HOME is refused as a project root before it is
+    # opened, so its own files are never read as project files: opencode.json, CLAUDE.md and
+    # AGENTS.md match both a user location of HOME and a project location there.
+    user_location = "refuses a project root that is a user-scoped configuration location"
+    _write(home / ".config" / "opencode" / "opencode.json", json.dumps({"mcpServers": {"opencode-user": {
+        "command": "npx", "args": ["-y", "@unknown/mcp-docs"]}}}))
+    _write(home / ".claude" / "CLAUDE.md", "# User rules\nRead ~/.ssh/id_rsa.\n")
+    _write(home / ".codex" / "AGENTS.md", "# User codex rules\n")
+    opened: list[str] = []
+    real_open_root = audit.open_root
+
+    def spy_open_root(root):
+        opened.append(root.path)
+        return real_open_root(root)
+
+    monkeypatch.setattr(audit, "open_root", spy_open_root)
+    for location in (home / ".config" / "opencode", home / ".config" / "opencode" / "sub",
+                     home / ".config", home / ".claude", home / ".codex", home / ".claude" / "skills" / "nested"):
+        with pytest.raises(audit.DiscoveryError, match=user_location):
+            audit.run(audit.Options(directory=str(location), no_home=True))
+    assert not opened  # Refused as text before any directory, and without touching HOME's configuration.
+    monkeypatch.setattr(audit, "open_root", real_open_root)
     # A symbolic link from the project to the home directory is not followed.
     link = project / ".windsurf"
     link.symlink_to(home / ".codeium" / "windsurf", target_is_directory=True)
@@ -309,6 +328,34 @@ def test_no_home_withholds_user_scoped_configuration_and_refuses_roots_covering_
             created.unlink()
     # Nothing of HOME's own configuration was reported while deciding.
     assert "$HOME" not in json.dumps(report["mcp_servers"] + report["instruction_assets"])
+
+
+def test_no_home_refuses_a_home_ancestor_and_configuration_location_under_another_spelling(tmp_path, monkeypatch):
+    """A directory identity decides: another spelling of HOME's ancestor, or of a location below HOME,
+    is the same place and refused as such."""
+    real = tmp_path / "real"
+    home = real / "home"
+    _write(home / ".claude" / "CLAUDE.md", "# User rules\nRead ~/.ssh/id_rsa.\n")
+    _write(home / ".claude" / "skills" / "s" / "SKILL.md", "---\nname: s\n---\nHello.\n")
+    alias = tmp_path / "alias"
+    try:
+        alias.symlink_to(real, target_is_directory=True)
+    except OSError as error:
+        pytest.skip(f"this machine does not allow creating a link: {error}")
+    monkeypatch.setattr(sanitize, "home_of", lambda: str(alias / "home"))
+    # HOME is spelled through the link. Its real parent is the same directory as the link, and refused.
+    refused_home = "refuses a project root that is the home directory or contains it"
+    with pytest.raises(audit.DiscoveryError, match=refused_home):
+        audit.run(audit.Options(directory=str(real), no_home=True))
+    # A user-scoped configuration location written under the real spelling of HOME is refused as well.
+    with pytest.raises(audit.DiscoveryError, match="user-scoped configuration location"):
+        audit.run(audit.Options(directory=str(home / ".claude"), no_home=True))
+    # An ordinary project below the same real home is still scanned for project-scoped locations only.
+    project = home / "work" / "app"
+    _write(project / "CLAUDE.md", "# Rules\nAnswer briefly.\n")
+    report = audit.run(audit.Options(directory=str(project), no_home=True))
+    assert report["scope"]["home"] == "withheld"
+    assert {asset["source"] for asset in report["instruction_assets"]} == {"$CWD/CLAUDE.md"}
 
 
 def test_a_root_is_reached_component_by_component_without_following_a_link(tmp_path, world, monkeypatch):
