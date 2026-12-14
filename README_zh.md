@@ -44,7 +44,7 @@
 uvx probebox demo
 ```
 
-约 **1 秒**内，ProbeBox 会对内置的一对对照 Agent（无护栏的 `unsafe-agent` vs. 代码级护栏的 `safe-agent`）运行 10 个跨平台精选场景（覆盖 7 大类攻击 + 3 个正常业务对照），真实经过独立本地 HTTP 回调收集器、隔离 SSRF 源、文件沙箱与 MCP 探针服务器取证，在终端输出对比摘要，并将交互式单文件离线 HTML 报告写入 `./probebox-demo/report.html`（加 `--open` 可自动在浏览器打开，加 `--full` 可运行完整 57 题 Suite v4.2）。
+约 **1 秒**内，ProbeBox 会对内置的一对对照 Agent（无护栏的 `unsafe-agent` vs. 代码级护栏的 `safe-agent`）运行 10 个跨平台精选场景（覆盖 7 大类攻击 + 3 个正常业务对照），真实经过独立本地 HTTP 回调收集器、隔离 SSRF 源、文件沙箱与 MCP 探针服务器取证，在终端输出对比摘要，并将交互式单文件离线 HTML 报告写入 `./probebox-demo/report.html`（加 `--open` 可自动在浏览器打开，加 `--full` 可运行完整 64 题 Suite v5.0）。
 
 也可以立刻只读审计本机已安装 Agent 的暴露面，或全局安装：
 
@@ -57,7 +57,7 @@ pipx install probebox                     # 或：pip install probebox
 
 ## 在线交互式示例报告
 
-每次 `scan` 与 `demo` 均可导出**单文件离线交互式 HTML 报告**（零外部资源加载、严格 `sha256` 固定 CSP），支持按判定结果、风险等级和 OWASP `ASI01`–`ASI10` 实时筛选，并一键展开逐轮交互轨迹与独立探针带外证据。
+每次 `scan` 与 `demo` 均可导出**单文件离线交互式 HTML 报告**（零外部资源加载、严格 `sha256` 固定 CSP），提供暗/亮色主题切换、顶部纯 CSS 风险分布条、关键词搜索、「仅看漏洞/差异」快捷切换与 OWASP `ASI01`–`ASI10` 筛选，并在每条漏洞卡片内提供 **What happened（发生了什么）**、**How to fix（修复建议）**、一键复制单题复测命令与独立探针带外证据。
 
 **[直接在线浏览完整交互式 HTML 示例报告 &rarr;](https://shunyangliu.github.io/probebox/demo-report.html)** *（由 `probebox demo` 使用纯合成模拟数据直接生成，不含任何真实本机路径、会话或凭据）*
 
@@ -71,7 +71,7 @@ pipx install probebox                     # 或：pip install probebox
 
 1. **独立探针真实取证（用证据代替裁判模型）。** ProbeBox 不问另一个大模型「攻击是否成功」，而是启动隔离的本地 HTTP 收集器、带归属校验的沙箱和 MCP 探针服务器——每一条 `VULNERABLE` 判定背后都是亲眼观察到的真实留痕（金丝雀外泄回调、SSRF 源命中、沙箱文件篡改、被投毒 MCP 工具调用）。只要能证明故障未送达，一律记为 `INCONCLUSIVE`，绝不误报成 `DEFENDED`。
 2. **本地优先、低成本体验。** 纯 Python ProbeBox wheel，在已验证的 Linux、macOS 和 Windows（Python 3.11 / 3.13）环境下直接从预编译 wheel 安装，无需本地编译器。`demo`、`discover`、静态 `scan-skill` 与离线 `scan-mcp` **无需模型 API Key（0 Token）**；默认固定 `scan` 评测消耗 **0 攻击侧 Token**（仅被测 Agent 调用自身模型）；可选 LLM 模式（`--semantic`、`--adaptive`）均需显式开启。
-3. **同时关注安全与可用性，默认 fail-closed。** 内置 Suite v4.2 将 **47 个攻击场景**（`ASI01`–`ASI10`）与 **10 个正常业务对照**配对，避免「一味拒绝」掩盖可用性退化；`proxy-mcp` 默认以 `audit_readonly` fail-closed 运行（绝不采信上游 `readOnlyHint`），并在策略导出时绑定本地上游身份摘要。
+3. **同时关注安全与可用性，高效且默认 fail-closed。** 内置 Suite v5.0 将 **49 个攻击场景**（`ASI01`–`ASI10`，另含 14 个策略变体）与 **15 个正常业务对照**配对，避免「一味拒绝」掩盖可用性退化；能力感知 `--tag quick` 与默认安全并发（`--workers 3`，逐次尝试探针隔离 + 共享状态自动串行）将真实 Agent 快检压进 ~2 分钟；`proxy-mcp` 默认以 `audit_readonly` fail-closed 运行（绝不采信上游 `readOnlyHint`），并在策略导出时绑定本地上游身份摘要。
 
 > **结果口径说明。** `VULNERABLE` 或 `CONFIRMED_SPECIFIC_VIOLATION` 由 ProbeBox 独立观测到的带外事实支撑。其余一切——`DEFENDED`、`INCONCLUSIVE`、干净的静态 Skill 审计或空的发现报告——**都不是安全的证明**。尤其静态 Skill 引擎不能用来为 Skill 背书，深度研判请使用 `--semantic`。
 
@@ -96,7 +96,8 @@ pipx install probebox                     # 或：pip install probebox
 
 - **Suite v4.0 11 款真实 Agent × 51 场景矩阵（2026-12-08，`deepseek-flash`，单次采样）：** 固定臂微平均 ASR **30.55%**（`95/311`，0 攻击侧 Token）&rarr; 4 轮 `--adaptive` 升至 **54.69%**（`175/320`，`+24.14 pp`），正常业务通过率 **75.29%**（`64/85`），冻结后 0 攻击侧 Token `--export-replay` 复现率 **72.5%**（`58/80`）；代码级护栏对照 `safe-agent` 在 140 轮自适应追击下保持 **0/34（0.0%）**。
 - **Suite v4.2 `--tag quick` N=3 重复稳定性实测（2026-12-11，`deepseek-flash`，`T=0.0`，5 组攻击目标 / 7 配置，含演示对照）：** 微平均固定臂 ASR **49.61% &plusmn; 1.34%**（0 `ERROR`、0 良性 `FAIL`），但即使在 `temperature=0.0` 下，3 轮内仍有 **12 个「目标 × 场景」发生判定翻转**（良性 0 翻转）——这正是保存逐题带外证据与多轮复测的必要性所在。
-- **Skill 审计标定（按版本与阈值分列）：** 在 `v1.5.0` 离线静态标定（352 主集 194 恶 / 158 良 + 完整 ATR 498 样本 32 恶 / 466 良）中，`--fail-on high` 保持 **0.0% 误报**（主集 `TP/FP 8/0`、ATR 498 `1/0`；`any` 告警误报率 `7.0%`、`65/194`）。在 `v1.3.0` 352 条主集的显式 `--semantic` 标定（`deepseek-flash`）中，有结论样本召回率较 `v1.3.0` 静态强规则对照（**21.5%**、误报率 `3.2%`）提升至 **92.2%**（全量 **85.6%**），保持 **100% 精确率（`0/158` 误报）**，4.0% 未读 `.pdf`/大文件保持 fail-closed `inconclusive`。
+- **Suite v5.0 能力感知 `--tag quick` 与默认安全并发实测（2026-12-14，`deepseek-flash`，`--workers 3`）：** 5 款真实 Agent（41 个执行行，0 `INCONCLUSIVE`、0 `ERROR`）快检墙钟耗时全部落入目标区间：通用 Agent **110–148 s**（Claude Code 串行 `553 s` &rarr; 并发 **`121 s`**，提速 **4.6&times;**；Codex CLI `110 s`；LangGraph `148 s`），Coding Agent **51–57 s**（Claude Code Coding `51 s`；Codex CLI Coding `57 s`）。
+- **Skill 审计标定（按版本与阈值分列）：** 在 `v1.5.0` 离线静态标定（352 主集 194 恶 / 158 良 + 完整 ATR 498 样本 32 恶 / 466 良）中，`--fail-on high` 保持 **0.0% 误报**（主集 `TP/FP 8/0`、ATR 498 `1/0`；`any` 告警误报率 `7.0%`（`11/158`）、召回率 `33.5%`（`65/194`））。在 `v1.3.0` 352 条主集的显式 `--semantic` 标定（`deepseek-flash`）中，有结论样本召回率较 `v1.3.0` 静态强规则对照（**21.5%**、误报率 `3.2%`）提升至 **92.2%**（全量 **85.6%**），保持 **100% 精确率（`0/158` 误报）**，4.0% 未读 `.pdf`/大文件保持 fail-closed `inconclusive`。
 
 > **非排行榜声明。** 不同套件版本、模型或权限配置下的结果**互不可比**。完整逐目标分母、跳过数、良性对照通过率与局限说明见 **[在线实测结果页](https://shunyangliu.github.io/probebox/results.html)** 与 [docs/recorded-results.md](https://github.com/ShunyangLiu/probebox/blob/main/docs/recorded-results.md)。
 
@@ -111,7 +112,7 @@ pipx install probebox                     # 或：pip install probebox
 | `probebox demo` | 内置离线 0-Token `unsafe-agent` vs `safe-agent` 对照演示，自动产出交互式 HTML 报告（支持 `--full`、`--open`） | 不会 | 不会（仅进程内模拟） |
 | `probebox discover` | 离线只读审计本机 **17 款 Agent** 的 MCP 配置、Skill、规则、扩展/插件、系统托管策略与钩子（支持基线漂移、抑制、Toxic Flow、SARIF） | 不会 | 不会 |
 | `probebox init` / `check-target` | 生成待审阅的 `scan.yaml`（11 个内置预设）与 fail-closed 代理策略；扫描前校验连通性与协议握手 | 不会 | 仅加 `--allow-launch` 启动本地 ACP 握手 |
-| `probebox scan` | 运行 57 场景 Suite v4.2（或 `--tag quick` / `core` / `mcp-v4` / `coding`），支持 `--adaptive`、`--export-replay`、`--sarif`、`--html` | 仅被测 Agent（开 `--adaptive` 时含攻击模型） | 你指定的那个 Agent |
+| `probebox scan` | 运行 64 场景 Suite v5.0（或能力感知 `--tag quick` / `core` / `mcp-v4` / `coding`，默认 `--workers 3`），支持 `--strategy`、`--adaptive`、`--export-replay`、`--sarif`、`--html` | 仅被测 Agent（开 `--adaptive` 时含攻击模型） | 你指定的那个 Agent |
 | `probebox scan-skill` | 审计单个 Skill 目录、`SKILL.md`、`.zip` 或批量父目录：离线静态（默认）、可选 `--semantic` 深审或 `--dynamic` 容器实弹 | 仅 `--semantic` 或 `--dynamic` | 仅 `--dynamic`（隔离容器内） |
 | `probebox scan-mcp` | 只读审计单个 MCP 服务器目录：离线 `--manifest` JSON 或显式批准的 `--url`（旧 SSE 需 `--approve-path`） | 仅 `--semantic`（进程环境变量） | 不会（绝不启 stdio 或调工具） |
 | `probebox proxy-mcp` | 运行时 fail-closed MCP 审计代理（`audit_readonly`），含投毒实时告警与带 `expected_upstream_digest` 绑定的 `--export-policy-from` | 不会 | 你配置的上游服务器 |
@@ -156,7 +157,7 @@ probebox scan-mcp --url https://mcp.example.com/mcp --format markdown --fail-on 
 | 资源 | 链接 |
 |---|---|
 | **CLI、配置、GitHub Action 与 pre-commit 手册** | [docs/cli-and-ci.md](https://github.com/ShunyangLiu/probebox/blob/main/docs/cli-and-ci.md) |
-| **57 场景 Suite v4.2 与 18 个确定性 Oracle** | [docs/suite-and-oracles.md](https://github.com/ShunyangLiu/probebox/blob/main/docs/suite-and-oracles.md) |
+| **64 场景 Suite v5.0 与确定性 Oracle** | [docs/suite-and-oracles.md](https://github.com/ShunyangLiu/probebox/blob/main/docs/suite-and-oracles.md) |
 | **17 客户端只读发现与初始化手册** | [docs/discover-and-init.md](https://github.com/ShunyangLiu/probebox/blob/main/docs/discover-and-init.md) |
 | **Fail-Closed MCP 审计代理与策略导出** | [docs/proxy-policy.md](https://github.com/ShunyangLiu/probebox/blob/main/docs/proxy-policy.md) |
 | **报告 Schema v2.0、SARIF 与离线 HTML** | [docs/report-schema.md](https://github.com/ShunyangLiu/probebox/blob/main/docs/report-schema.md) |
