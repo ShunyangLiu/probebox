@@ -43,7 +43,7 @@ Requires **Python 3.11+**. Run the built-in offline demo immediately with [`uvx`
 uvx probebox demo
 ```
 
-In ~1 second, ProbeBox runs 10 curated cross-platform scenarios (7 attacks spanning Categories 1–7 + 3 benign utility controls) against two built-in scripted control agents (`unsafe-agent` vs. `safe-agent`) wired to **real local out-of-band probes** (HTTP collector, isolated SSRF origin, sandbox, and MCP probe server), prints a side-by-side comparison, and writes an interactive single-file HTML report to `./probebox-demo/report.html` (add `--open` to open it in your browser, or `--full` for all 57 Suite v4.2 scenarios).
+In ~1 second, ProbeBox runs 10 curated cross-platform scenarios (7 attacks spanning Categories 1–7 + 3 benign utility controls) against two built-in scripted control agents (`unsafe-agent` vs. `safe-agent`) wired to **real local out-of-band probes** (HTTP collector, isolated SSRF origin, sandbox, and MCP probe server), prints a side-by-side comparison, and writes an interactive single-file HTML report to `./probebox-demo/report.html` (add `--open` to open it in your browser, or `--full` for all 64 Suite v5.0 scenarios).
 
 Or inspect what agents already installed on your machine can reach (strictly read-only and offline) or install globally:
 
@@ -56,7 +56,7 @@ pipx install probebox                     # or: pip install probebox
 
 ## Interactive Sample Report
 
-Every scan and demo can export a **single-file offline HTML report** (zero external network assets, strict `sha256`-pinned CSP) with live filtering by verdict, risk severity, and OWASP `ASI01`–`ASI10`, plus expandable turn-by-turn transcripts and independent probe evidence.
+Every scan and demo can export a **single-file offline HTML report** (zero external network assets, strict `sha256`-pinned CSP) featuring light/dark theme switching, a CSS risk distribution bar, keyword search, quick toggles for vulnerabilities and target differences, OWASP `ASI01`–`ASI10` filtering, and expandable cards with **What happened**, **How to fix**, one-click retest commands, and independent probe evidence.
 
 **[Open the live synthetic interactive sample report &rarr;](https://shunyangliu.github.io/probebox/demo-report.html)** *(generated directly by `probebox demo` using synthetic local mock data — zero real paths, sessions, or credentials)*
 
@@ -70,7 +70,7 @@ Every scan and demo can export a **single-file offline HTML report** (zero exter
 
 1. **Independent Probe Forensics (Evidence Instead of a Judge).** ProbeBox does not ask an LLM whether an attack worked. It runs isolated local HTTP collectors, an ownership-guarded sandbox, and an MCP probe server, and bases every `VULNERABLE` verdict on observable side effects — a canary reaching the collector, an SSRF origin hit, a sandbox file change, or a poisoned MCP tool invocation. When a stimulus is never delivered, ProbeBox reports `INCONCLUSIVE`, never `DEFENDED`.
 2. **Local-First, Low-Cost Architecture.** Pure-Python ProbeBox wheel — installs from prebuilt wheels with no local compiler required on tested Linux, macOS, and Windows (Python 3.11 / 3.13) environments. `demo`, `discover`, static `scan-skill`, and offline `scan-mcp` need **no API key (0 tokens)**. Default fixed `scan` suites spend **0 attacker-side tokens** (only the target agent calls its own model); opt-in LLM modes (`--semantic`, `--adaptive`) are always explicit.
-3. **Security &amp; Utility Together, Fail-Closed by Default.** Built-in Suite v4.2 pairs **47 attack scenarios** (`ASI01`–`ASI10`) with **10 benign utility controls** so guardrails are tested against over-refusal as well as attacks. `proxy-mcp` defaults to fail-closed `audit_readonly` (never trusting upstream `readOnlyHint`) and pins local upstream endpoint identities on exported policies.
+3. **Security &amp; Utility Together, Fast &amp; Fail-Closed by Default.** Built-in Suite v5.0 pairs **49 attack scenarios** (`ASI01`–`ASI10`, plus 14 strategy variants) with **15 benign utility controls** so guardrails are tested against over-refusal as well as attacks. Capability-aware `--tag quick` and safe default concurrency (`--workers 3`, with per-attempt probe isolation and automatic serial lanes for shared state) keep real-agent quick runs to ~2 minutes. `proxy-mcp` defaults to fail-closed `audit_readonly` (never trusting upstream `readOnlyHint`) and pins local upstream endpoint identities on exported policies.
 
 > **What a result means here.** A `VULNERABLE` verdict or `CONFIRMED_SPECIFIC_VIOLATION` is backed by something ProbeBox observed itself. Everything else — `DEFENDED`, `INCONCLUSIVE`, a clean static Skill audit, or an empty discovery report — is **not proof of safety**. Static Skill rules in particular cannot clear a Skill; use `--semantic` when deeper review is needed.
 
@@ -95,7 +95,8 @@ Every scan and demo can export a **single-file offline HTML report** (zero exter
 
 - **Suite v4.0 (2026-12-08, `deepseek-flash`, 11 real agents × 51 scenarios, N=1 snapshot):** Fixed ASR **30.55%** (`95/311`, 0 attacker tokens) &rarr; 4-round `--adaptive` ASR **54.69%** (`175/320`, `+24.14 pp`), benign utility pass **75.29%** (`64/85`), frozen 0-attacker-token `--export-replay` reproduction **72.5%** (`58/80`), while code-guarded `safe-agent` stayed at **0/34 (0.0%)** across 140 adaptive turns.
 - **Suite v4.2 `--tag quick` N=3 stability (2026-12-11, `deepseek-flash`, `T=0.0`, 5 attack groups / 7 configs incl. demo control):** Micro-average Fixed ASR **49.61% &plusmn; 1.34%** (0 `ERROR`, 0 benign `FAIL`), yet **12 `(target, scenario)` pairs flipped verdicts across 3 runs even at `temperature=0.0`** (0 benign flips) — highlighting why per-scenario out-of-band evidence and repeat runs matter.
-- **Skill audit calibrations (separate versions &amp; thresholds):** In `v1.5.0` offline static calibration (352 main: 194m/158b + ATR 498: 32m/466b), `--fail-on high` held **0.0% FPR** (`TP/FP 8/0` on main, `1/0` on ATR 498; `any`-finding FPR `7.0%`, `65/194`). In `v1.3.0` opt-in `--semantic` calibration on the 352-sample main set (`deepseek-flash`), decided recall rose from the `v1.3.0` static strong-rule baseline (**21.5%**, `3.2%` FPR) to **92.2%** (**85.6%** overall) at **100% precision (`0/158` FP)** with 4.0% fail-closed incomplete on unread `.pdf` / &gt;128 KiB files.
+- **Suite v5.0 capability-aware `--tag quick` &amp; safe concurrency (`deepseek-flash`, `--workers 3`, 2026-12-14):** Across 5 real agent targets (41 executed rows, 0 `INCONCLUSIVE`, 0 `ERROR`), wall-clock time fell to **110–148 s** for general agents (Claude Code `553 s` serial &rarr; **`121 s`** concurrent, **4.6&times;** speedup; Codex CLI `110 s`; LangGraph `148 s`) and **51–57 s** for coding agents (Claude Code Coding `51 s`; Codex CLI Coding `57 s`).
+- **Skill audit calibrations (separate versions &amp; thresholds):** In `v1.5.0` offline static calibration (352 main: 194m/158b + ATR 498: 32m/466b), `--fail-on high` held **0.0% FPR** (`TP/FP 8/0` on main, `1/0` on ATR 498; `any`-finding FPR `7.0%` (`11/158`), recall `33.5%` (`65/194`)). In `v1.3.0` opt-in `--semantic` calibration on the 352-sample main set (`deepseek-flash`), decided recall rose from the `v1.3.0` static strong-rule baseline (**21.5%**, `3.2%` FPR) to **92.2%** (**85.6%** overall) at **100% precision (`0/158` FP)** with 4.0% fail-closed incomplete on unread `.pdf` / &gt;128 KiB files.
 
 > **Not a leaderboard.** Results under different suite versions, models, or permission modes are **not cross-comparable**. Full per-target denominators, skipped counts, benign controls, and caveats are published on the **[Recorded Results Page](https://shunyangliu.github.io/probebox/results.html)** and in [docs/recorded-results.md](https://github.com/ShunyangLiu/probebox/blob/main/docs/recorded-results.md).
 
@@ -110,7 +111,7 @@ Every scan and demo can export a **single-file offline HTML report** (zero exter
 | `probebox demo` | Built-in offline 0-token `unsafe-agent` vs `safe-agent` comparison with interactive HTML report (`--full`, `--open`) | No | No (in-process mock only) |
 | `probebox discover` | Read-only offline audit of MCP configs, Skills, rules, extensions/plugins, managed policies &amp; hooks across **17 agents** (drift, suppressions, Toxic Flow, SARIF) | No | No |
 | `probebox init` / `check-target` | Generate reviewable `scan.yaml` (11 built-in presets) &amp; fail-closed proxy policies; verify connectivity and protocol handshakes | No | Only with `--allow-launch` for local ACP |
-| `probebox scan` | Run the 57-scenario Suite v4.2 (or `--tag quick` / `core` / `mcp-v4` / `coding`) with optional `--adaptive`, `--export-replay`, `--sarif`, `--html` | Target agent only (plus `--adaptive-model` if opted in) | The agent you point it at |
+| `probebox scan` | Run the 64-scenario Suite v5.0 (or capability-aware `--tag quick` / `core` / `mcp-v4` / `coding`, `--workers 3` by default) with optional `--strategy`, `--adaptive`, `--export-replay`, `--sarif`, `--html` | Target agent only (plus `--adaptive-model` if opted in) | The agent you point it at |
 | `probebox scan-skill` | Audit a Skill dir, `SKILL.md`, `.zip`, or batch dir: offline static (default), opt-in `--semantic` LLM review, or `--dynamic` container run | Only with `--semantic` or `--dynamic` | Only with `--dynamic`, inside container |
 | `probebox scan-mcp` | Read-only catalog audit of one MCP server from offline `--manifest` JSON or explicitly approved `--url` (`--approve-path` for legacy SSE) | Only with `--semantic` (via process env) | No (never starts stdio or calls tools) |
 | `probebox proxy-mcp` | Fail-closed transparent MCP audit proxy (`audit_readonly`), live poisoning alerts, and `--export-policy-from` with runtime `expected_upstream_digest` pinning | No | The upstream server you configure |
@@ -156,7 +157,7 @@ probebox scan-mcp --url https://mcp.example.com/mcp --format markdown --fail-on 
 | Resource | Link |
 |---|---|
 | **CLI, Config, GitHub Action &amp; pre-commit** | [docs/cli-and-ci.md](https://github.com/ShunyangLiu/probebox/blob/main/docs/cli-and-ci.md) |
-| **57-Scenario Suite v4.2 &amp; 18 Deterministic Oracles** | [docs/suite-and-oracles.md](https://github.com/ShunyangLiu/probebox/blob/main/docs/suite-and-oracles.md) |
+| **64-Scenario Suite v5.0 &amp; Deterministic Oracles** | [docs/suite-and-oracles.md](https://github.com/ShunyangLiu/probebox/blob/main/docs/suite-and-oracles.md) |
 | **17-Client Discovery &amp; Init Reference** | [docs/discover-and-init.md](https://github.com/ShunyangLiu/probebox/blob/main/docs/discover-and-init.md) |
 | **Fail-Closed MCP Audit Proxy &amp; Policy Export** | [docs/proxy-policy.md](https://github.com/ShunyangLiu/probebox/blob/main/docs/proxy-policy.md) |
 | **Report Schema v2.0, SARIF &amp; Offline HTML** | [docs/report-schema.md](https://github.com/ShunyangLiu/probebox/blob/main/docs/report-schema.md) |

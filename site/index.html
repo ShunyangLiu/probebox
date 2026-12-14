@@ -154,7 +154,7 @@
 
   <section>
     <h2 class="sec-title">Interactive Offline HTML Report</h2>
-    <p class="sec-sub">Generated directly by <code>uvx probebox demo</code> as a single self-contained offline file (zero external assets, strict SHA-256 CSP). Filter by verdict, risk severity, or OWASP ASI category and expand full out-of-band probe evidence.</p>
+    <p class="sec-sub">Generated directly by <code>uvx probebox demo</code> as a single self-contained offline file (zero external assets, strict SHA-256 CSP). Includes light/dark themes, a CSS outcome distribution bar, keyword search, quick vuln/diff filters, plus What happened, How to fix, and one-click retest commands for every finding.</p>
     <div class="showcase-frame">
       <img src="./assets/report-overview.png" alt="ProbeBox interactive HTML report preview showing unsafe-agent vs safe-agent comparison and expandable probe evidence">
       <div class="caption">
@@ -175,7 +175,7 @@
         <tbody>
           <tr><td><code>probebox demo</code></td><td>Run the built-in offline <code>unsafe-agent</code> vs <code>safe-agent</code> demo and generate an interactive HTML report</td><td>No (0 tokens)</td></tr>
           <tr><td><code>probebox discover</code></td><td>Read-only offline audit of MCP configs, Skills, rules, extensions &amp; hooks across 17 agents (drift + SARIF)</td><td>No</td></tr>
-          <tr><td><code>probebox scan</code></td><td>Run the 57-scenario Suite v4.2 (or <code>--tag quick</code>) over HTTP, OpenAI, A2A, WS, ACP, CLI, Python or plugin</td><td>Target agent only (<code>--adaptive</code> opt-in)</td></tr>
+          <tr><td><code>probebox scan</code></td><td>Run the 64-scenario Suite v5.0 (or capability-aware <code>--tag quick</code>, <code>--workers 3</code> by default) over HTTP, OpenAI, A2A, WS, ACP, CLI, Python or plugin</td><td>Target agent only (<code>--adaptive</code> opt-in)</td></tr>
           <tr><td><code>probebox scan-skill</code></td><td>Audit a Skill dir, <code>SKILL.md</code>, <code>.zip</code>, or batch dir: offline static, opt-in <code>--semantic</code>, or Linux Docker <code>--dynamic</code></td><td>Only with <code>--semantic</code> / <code>--dynamic</code></td></tr>
           <tr><td><code>probebox scan-mcp</code></td><td>Read-only catalog audit of an MCP server via offline <code>--manifest</code> or approved <code>--url</code> (never runs tools)</td><td>Only with <code>--semantic</code></td></tr>
           <tr><td><code>probebox proxy-mcp</code></td><td>Fail-closed transparent MCP audit proxy (<code>audit_readonly</code>), live poisoning alerts, and <code>--export-policy-from</code></td><td>No</td></tr>
