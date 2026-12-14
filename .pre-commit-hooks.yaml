@@ -12,17 +12,9 @@
     Read-only discovery of MCP servers, hooks, Skills and rule files in the repository; nothing found is
     executed and nothing leaves the machine.
   language: python
-  # The audit reads only the working tree. `--no-home` withholds a home directory, and a project root
-  # below the *real* HOME is refused by it, so the child is given an empty scratch home instead: a
-  # working copy under `~/src` is audited, the user's own HOME is still read by nothing.
-  entry: >-
-    python -I -c "import os, shutil, subprocess, sys, tempfile;
-    home = tempfile.mkdtemp();
-    code = subprocess.call([sys.executable, '-I', '-m', 'probebox.cli', 'discover', '--no-home',
-    '--no-system', '--no-extensions', '--fail-on', 'high'],
-    env={**os.environ, 'HOME': home, 'USERPROFILE': home});
-    shutil.rmtree(home, ignore_errors=True);
-    sys.exit(code)"
+  # The audit reads only the working tree. `--no-home` reads no user-scoped location under the home
+  # directory, and a working copy below the user's home (such as `~/src`) is scanned as a project root.
+  entry: python -I -m probebox.cli discover --no-home --no-system --no-extensions --fail-on high
   pass_filenames: false
   always_run: true
 

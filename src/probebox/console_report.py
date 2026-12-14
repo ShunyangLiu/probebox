@@ -104,6 +104,11 @@ def _counts_text(counts: dict[str, int]) -> str:
     return ", ".join(f"{level} {counts.get(level, 0)}" for level in gate.LEVELS)
 
 
+def _list_text(value: Any) -> Any:
+    """A list value as one cell: its items joined by commas, and nothing when it is empty (shown as '-')."""
+    return ", ".join(str(item) for item in value) if isinstance(value, (list, tuple)) else value
+
+
 def render_skill_table(report: dict[str, Any], label: str = "") -> None:
     """A Skill audit, or a directory of Skills, as a short table on the terminal."""
     console = _console()
@@ -171,7 +176,7 @@ def render_discover_table(report: dict[str, Any]) -> None:
         console.print(_table(["Server", "Client", "Scope", "Transport", "Capabilities"], [
             [cell(server.get("id")), cell(", ".join(map(str, dict.fromkeys(
                 [server.get("client"), *(server.get("shared_clients") or [])])))),
-             cell(server.get("scope")), cell(server.get("transport")), cell(server.get("capabilities"))]
+             cell(server.get("scope")), cell(server.get("transport")), cell(_list_text(server.get("capabilities")))]
             for server in servers]))
     findings = [item for item in report.get("findings") or [] if isinstance(item, dict)]
     if findings:

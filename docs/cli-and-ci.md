@@ -279,6 +279,8 @@ jobs:
           sarif_file: results/discover.sarif.json
 ```
 
+`--no-home` leaves out user-scoped locations under the runner's home directory while a workspace below it (such as `/home/runner/work/...` on `ubuntu-latest`) is scanned as a project root, so no scratch home directory is needed.
+
 ### Offline pre-commit Hooks (`.pre-commit-hooks.yaml`)
 
 Add ProbeBox to `.pre-commit-config.yaml` to audit repository configs and changed Skills offline before every commit (zero network requests, no `.env` loaded):
@@ -292,7 +294,7 @@ repos:
       - id: probebox-scan-skill
 ```
 
-- `probebox-discover`: runs `probebox discover --no-home --no-system --no-extensions --fail-on high` against the repository working tree using an empty scratch `HOME` so working copies inside `$HOME` still scan cleanly without reading your real home directory.
+- `probebox-discover`: runs `probebox discover --no-home --no-system --no-extensions --fail-on high` against the repository working tree. `--no-home` reads no user-scoped location under `$HOME`, while a working copy below `$HOME` (such as `~/src/project`) is scanned as a project root, so no scratch home directory is needed.
 - `probebox-scan-skill`: walks each staged file to its nearest ancestor containing `SKILL.md` inside the working tree, deduplicates Skill directories, and runs offline `probebox scan-skill <dir> --fail-on high`.
 
 ### Custom Workflow Templates
@@ -392,7 +394,9 @@ jobs:
         with:
           enable-cache: true
       - run: uv sync --locked
-      # --no-home: judge the project's files, not the runner's own configuration
+      # --no-home: judge the project's files, not the runner's own configuration. A project below
+      # $HOME (as a runner's workspace is) is scanned as a project root; user-scoped locations under
+      # $HOME are not read, and a root that is $HOME or contains it is refused.
       - run: uv run --no-sync probebox discover --no-home --fail-on high --output results/discover.json --sarif results/discover.sarif.json
       - uses: actions/upload-artifact@v4
         if: always()

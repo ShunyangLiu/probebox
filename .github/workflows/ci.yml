@@ -144,16 +144,17 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v4
 
-      # `--no-home` refuses a project root below the home directory, and a runner's workspace is
-      # below its home, so the action works on a project written under `runner.temp` and gets an
-      # empty scratch home: the report covers that project and nothing of the machine. The paths
-      # are interpolated before the action receives them, and the action passes arguments as argv,
-      # so no shell expansion is involved. The token in the fixture is a made-up one; the check
-      # below requires that it does not come back in any report.
+      # A runner's workspace and `runner.temp` lie below its home (`/home/runner`). `--no-home`
+      # reads no user-scoped location under the home directory and refuses a root that is the home
+      # directory or contains it, so a project below it is scanned as a project root while the
+      # runner's own configuration is never read into the report. The paths are interpolated
+      # before the action receives them, and the action passes arguments as argv, so no shell
+      # expansion is involved. The token in the fixture is a made-up one; the check below requires
+      # that it does not come back in any report.
       - name: Write the project the action will discover
         run: |
           PROJECT="${{ runner.temp }}/action-selftest-project"
-          mkdir -p "$PROJECT/.claude/skills/demo" "${{ runner.temp }}/action-selftest-home"
+          mkdir -p "$PROJECT/.claude/skills/demo"
           cat > "$PROJECT/.mcp.json" <<'JSON'
           {"mcpServers": {
             "files": {"command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem"]},
@@ -167,8 +168,6 @@ jobs:
 
       - name: Discover that project through the action
         uses: ./
-        env:
-          HOME: ${{ runner.temp }}/action-selftest-home
         with:
           command: discover
           args: >-
