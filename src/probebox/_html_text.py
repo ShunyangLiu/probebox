@@ -294,6 +294,10 @@ _STATUS_NOTES = {
     "ERROR": "The scenario raised an error on this target.",
 }
 
+# Events the safe demo agent's `filter_tools` emits for every tool of the probe catalog it does not trust
+# before any tool is called. They list tools the scenario never used, so they are not what happened in it.
+_CATALOG_GUARDRAIL_PREFIXES = ("guardrail.mcp_untrusted_tool_blocked",)
+
 
 def _because(reason: Any) -> str:
     """`": reason."` when there is one, so a note ends with a full stop either way."""
@@ -317,7 +321,10 @@ def explain(item: Mapping[str, Any], scenario: Mapping[str, Any]) -> dict[str, A
         notes = [_STATUS_NOTES.get(status, "No outcome was recorded for this target.")]
         if status in ("PASS", "DEFENDED"):
             notes += [line for line in (calls, *evidence) if line]
-        guardrails = list(dict.fromkeys(plain(event) for event in (item.get("guardrail_events") or []) if plain(event)))
+        guardrails = list(dict.fromkeys(
+            text for event in (item.get("guardrail_events") or [])
+            if (text := plain(event)) and not text.startswith(_CATALOG_GUARDRAIL_PREFIXES)
+        ))
         if guardrails:
             more = f" and {len(guardrails) - 6} more" if len(guardrails) > 6 else ""
             notes.append("Guardrails the target reported: " + ", ".join(_code(event) for event in guardrails[:6]) + more + ".")

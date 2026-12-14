@@ -252,6 +252,17 @@ def test_cli_demo_curated_end_to_end_isolated_from_dotenv_and_home(tmp_path: Pat
         assert secret not in all_outputs
     assert "Content-Security-Policy" in raw_html
     assert "script-src 'sha256-" in raw_html
+    # The HTML card's Delivered denominator counts the delivery-checked scenarios; report.json keeps 5/10.
+    assert report["summary"]["unsafe-agent"]["denominator"]["delivered"] == 5
+    assert report["summary"]["unsafe-agent"]["denominator"]["applicable"] == 10
+    assert raw_html.count("<dt>Delivered</dt><dd>5/5</dd>") == 2
+    assert "<dt>Promoted VULN</dt>" not in raw_html and "<dt>Not applicable</dt>" not in raw_html
+    assert "Failed (vulnerable)" not in raw_html and "Blocked (defended)" not in raw_html
+    assert '<input type="checkbox" name="status" value="vulnerable">Vulnerable</label>' in raw_html
+    # The catalog-wide filter enumeration stays in report.json but is not what happened in any one scenario.
+    assert "guardrail.mcp_untrusted_tool_blocked" not in raw_html
+    assert "guardrail.mcp_untrusted_tool_blocked" in raw_json
+    assert "guardrail.mcp_rug_pull_blocked:get_weather" in raw_html
     assert "unsafe-agent" in completed.stdout and "safe-agent" in completed.stdout
     assert "report.html" in completed.stdout
     assert "\x1b[" not in completed.stdout

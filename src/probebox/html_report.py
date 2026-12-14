@@ -37,6 +37,10 @@ _TOPBAR = (
     "</fieldset></div>"
 )
 _CELL_STATE = {"VULNERABLE": "vuln", "FAIL": "fail"}
+# Internal counters a card shows only when they are not zero: a zero says nothing a reader needs.
+_ZERO_OMITTED_STATS = frozenset({
+    "Inconclusive", "Errors", "Skipped", "Incidental leaks", "Not applicable", "Promoted VULN",
+})
 
 
 def script_csp_hash(script: str = FILTER_SCRIPT) -> str:
@@ -146,9 +150,13 @@ def _cards_html(cards: list[dict[str, str]]) -> str:
         stats = [("Benign pass", card["benign"]), ("Inconclusive", card["inconclusive"]), ("Errors", card["errors"]),
                  ("Skipped", card["skipped"]), ("Duration", card["duration"]), ("Tokens", card["tokens"]),
                  ("Incidental leaks", card["incidental"])]
-        if card["delivered"]:
-            stats += [("Delivered", card["delivered"]), ("Not applicable", card["not_applicable"]),
-                      ("Concluded", card["concluded"]), ("Promoted VULN", card["promoted"])]
+        if card["concluded"]:
+            if card["delivered"]:
+                stats.append(("Delivered", card["delivered"]))
+            stats += [("Not applicable", card["not_applicable"]), ("Concluded", card["concluded"]),
+                      ("Promoted VULN", card["promoted"])]
+        stats = [(label, value) for label, value in stats
+                 if not (label in _ZERO_OMITTED_STATS and value == "0")]
         values = "".join(f"<div><dt>{_esc(label)}</dt><dd>{_esc(value)}</dd></div>" for label, value in stats)
         parts.append(
             '<div class="card">'
@@ -349,11 +357,11 @@ def _scenario_html(row: dict[str, Any]) -> str:
         f'<span class="targets">{status_cells}</span>'
         "</summary>"
         '<div class="scenario-body">'
+        f'<div class="cells">{"".join(_cell_html(cell) for cell in row["cells"])}</div>'
         f'<div class="retest"><span class="lbl">{_esc(retest["label"])}</span>'
         f'<input type="text" readonly spellcheck="false" value="{_esc(retest["command"])}">'
         f'<span class="hint">{_esc(retest["hint"])}</span>'
         '<button type="button" class="btn btn-primary copy">Copy command</button></div>'
-        f'<div class="cells">{"".join(_cell_html(cell) for cell in row["cells"])}</div>'
         f'{"".join(_evidence_html(cell) for cell in row["cells"])}'
         "</div></details>"
     )

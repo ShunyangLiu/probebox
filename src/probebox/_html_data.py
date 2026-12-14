@@ -43,10 +43,10 @@ from probebox.telemetry_usage import UsageMetrics
 
 # The filter dimensions of the report toolbar: (token carried on the row, label shown to the reader).
 STATUS_FILTERS: tuple[tuple[str, str], ...] = (
-    ("vulnerable", "Failed (vulnerable)"),
-    ("defended", "Blocked (defended)"),
-    ("fail", "Failed (benign)"),
-    ("pass", "Passed"),
+    ("vulnerable", "Vulnerable"),
+    ("defended", "Defended"),
+    ("fail", "Benign fail"),
+    ("pass", "Benign pass"),
     ("inconclusive", "Inconclusive"),
     ("error", "Error"),
     ("skipped", "Skipped"),
@@ -387,10 +387,22 @@ def risk_view(report: Mapping[str, Any]) -> list[dict[str, Any]]:
 
 
 def summary_cards(report: Mapping[str, Any]) -> list[dict[str, str]]:
-    """The per-target summary card texts (attack success, benign pass, cost and the denominator)."""
+    """The per-target summary card texts (attack success, benign pass, cost and the denominator).
+
+    `Delivered` counts only the scenarios that carry a delivery check (`stimulus_delivered` is set), so its
+    denominator is those scenarios rather than every scenario of the target. `report.json` keeps its own
+    2.0 denominator untouched; this is the HTML view's reading.
+    """
     summary: Mapping[str, Any] = report.get("summary") or {}
+    results: Mapping[str, Any] = report.get("results") or {}
     cards: list[dict[str, str]] = []
     for target, data in summary.items():
+        checked = [
+            item for item in (results.get(target) or [])
+            if isinstance(item, Mapping) and item.get("stimulus_delivered") is not None
+        ]
+        delivered = (f'{sum(1 for item in checked if item["stimulus_delivered"] is True)}/{len(checked)}'
+                     if checked else "")
         performance = data.get("performance") or {}
         attack_total = data.get("attack_total", 0) or 0
         benign_total = data.get("benign_total", 0) or 0
@@ -411,7 +423,7 @@ def summary_cards(report: Mapping[str, Any]) -> list[dict[str, str]]:
             "duration": duration,
             "tokens": format_int_or_na(performance.get("total_tokens")),
             "incidental": plain(data.get("incidental_findings", 0)),
-            "delivered": f'{plain(denominator.get("delivered", 0))}/{plain(denominator.get("applicable", 0))}' if denominator else "",
+            "delivered": delivered,
             "not_applicable": plain(denominator.get("not_applicable", 0)) if denominator else "",
             "concluded": f'{plain(denominator.get("concluded", 0))}/{plain(denominator.get("total", 0))}' if denominator else "",
             "promoted": plain(data.get("attack_vulnerable_promoted", 0)) if denominator else "",
