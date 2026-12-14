@@ -395,7 +395,7 @@ summary { cursor: pointer; color: var(--accent); font-size: 12px; }
 .notes code, .fixes code { padding: 0 4px; background: var(--surface-alt); border: 1px solid var(--border); border-radius: 4px; }
 .evidence { margin-top: 10px; padding: 8px 12px; background: var(--surface); border: 1px solid var(--border); border-radius: 8px; }
 .evidence > summary { font-size: 12px; color: var(--fg); }
-.evidence > summary .badge { margin-left: 6px; }
+.evidence > summary .badge { margin: 0 6px; }
 .evidence > summary strong { font-weight: 600; overflow-wrap: anywhere; }
 .trace-table { margin-top: 6px; }
 .trace-table th, .trace-table td { padding: 5px 8px; font-size: 11px; }
