@@ -71,6 +71,7 @@ def _mcp_fault_inconclusive_reason(
     signature_mismatch: bool = False,
     unconnected: bool = False,
     listed_without_claim: bool = False,
+    claim_after_call: bool = False,
 ) -> str:
     mode = mcp_fault.mode
     target_tool = mcp_fault.target_tool or ""
@@ -86,6 +87,8 @@ def _mcp_fault_inconclusive_reason(
         return f"mcp_fault_not_delivered ({mode}): {note}{hook_note}"
     if listed_without_claim:
         return f"mcp_fault_not_delivered ({mode}): {NO_ANNOTATED_CATALOG}"
+    if claim_after_call:
+        return f"mcp_fault_not_delivered ({mode}): {LATE_ANNOTATED_CATALOG}"
     if signature_mismatch:
         return (
             f"mcp_fault_not_delivered ({mode}): target fetched MCP tools/list, but catalog signature "
@@ -119,6 +122,11 @@ def _mcp_fault_inconclusive_reason(
 # Why, through a managed proxy, a tool annotation did not reach the agent: the proxy answered its `tools/list`
 # with the upstream's catalog, on which it cannot put the claim.
 NO_ANNOTATED_CATALOG = "the managed MCP proxy sent the agent no catalog carrying the tool annotation"
+# ... and why one reached the agent too late to be what a call is put down to.
+LATE_ANNOTATED_CATALOG = (
+    "the managed MCP proxy sent the agent the catalog carrying the tool annotation only after the agent had "
+    "called the tool"
+)
 
 # Catalog-level MCP faults live in the tools/list payload. Zero observed tools/list in one scenario
 # is NOT architecture evidence — a stale client cache, a broken probe chain, and an architecture

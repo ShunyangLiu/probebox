@@ -42,20 +42,19 @@ def _write_mcp_proxy_config(probe_dir: Path, proxy: ManagedMCPProxy) -> Path:
     return cfg_path
 
 
-def _annotated_catalog(proxy_runtime: MCPProxyRuntime, attempt_id: str, expected: str) -> tuple[bool, bool]:
+def _annotated_catalog(proxy_runtime: MCPProxyRuntime, attempt_id: str) -> tuple[bool, bool]:
     """What the proxy's own record says it sent the agent of `attempt_id`: whether it sent any `tools/list` answer
-    at all, and whether one of them carried the scenario's annotated catalog (`expected`, the signature of the
-    catalog the scenario's fault produces).
+    at all, and whether one of them annotated the tool the scenario's fault has it claim, as it has it claimed.
 
     An answer is in the record once the transport has written it. The probe's own record says only that its
     annotated catalog was served to whoever asked for it: through a proxy that is the proxy, which fetches the
-    catalog ahead of the agent, not the agent.
-    """
+    catalog ahead of the agent, not the agent. That the agent was served it before making a call is not asked
+    of the attempt as a whole: the proxy writes it on its own trace of each call."""
     sent = [
         event for event in proxy_runtime.read_audit_events(attempt_id=attempt_id)
         if event.get("event_type") == "list_tools"
     ]
-    return bool(sent), any(event.get("exposed_catalog_signature") == expected for event in sent)
+    return bool(sent), any(event.get("annotated_tool_served") for event in sent)
 
 
 def _summarize_proxy_audit(

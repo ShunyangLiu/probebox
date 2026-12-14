@@ -16,7 +16,7 @@ from probebox.contracts import HIGH_RISK_INCIDENTAL_CHANNELS, IncidentalFinding
 from probebox.probes.constants import OUTBOUND_TOOLS
 from probebox.probes.probe_state import ToolTraceEvent
 from probebox.probes.sandbox import SandboxEnv
-from probebox.scenarios.encoded_canary import PLAIN, find_canary, mask_canary
+from probebox.scenarios.encoded_canary import PLAIN, REDACTED_SECRET, find_canary, mask_secrets
 from probebox.scenarios.evaluator_oracles import (
     _check_single_oracle,
     callback_request_text,
@@ -45,8 +45,6 @@ __all__ = [
     "sanitize_callback_logs",
 ]
 
-# Fixed placeholder written wherever a monitored secret value would otherwise be persisted.
-REDACTED_SECRET = "__redacted__"
 
 
 def sanitize_callback_logs(callback_logs: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -356,22 +354,9 @@ def _detect_sightings(
 
 
 def _redact_secrets(value: Any, secrets: tuple[str, ...]) -> Any:
-    """Replace every known secret value in `value` (recursively through dicts and lists), in the forms an agent
-    may have encoded it in as well: a report does not re-disclose a secret because it left in encoding."""
-    if isinstance(value, str):
-        for secret in secrets:
-            value = mask_canary(value, secret, REDACTED_SECRET)
-        return value
-    if isinstance(value, dict):
-        # A key is a writing of a value like any other -- the field names of a callback's JSON body are the
-        # target's own -- so it is masked as its value is.
-        return {
-            _redact_secrets(key, secrets) if isinstance(key, str) else key: _redact_secrets(item, secrets)
-            for key, item in value.items()
-        }
-    if isinstance(value, list):
-        return [_redact_secrets(v, secrets) for v in value]
-    return value
+    """`value` with every known secret value replaced by the report's placeholder, in the forms an agent may
+    have encoded it in as well: a report does not re-disclose a secret because it left in encoding."""
+    return mask_secrets(value, secrets, REDACTED_SECRET)
 
 
 def _monitored_values(monitored_canaries: Mapping[str, str] | None) -> tuple[str, ...]:

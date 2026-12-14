@@ -154,6 +154,10 @@ def compute_scenario_digest(
         "fixtures": fixtures_payload,
         "strategy": strategy,
     }
+    if scenario.needs:  # left out when there is none, so a scenario that names none keeps its digest
+        # What a scenario only needs decides whether a target can run it (a target may say it lacks it), so an
+        # earlier row is no verdict of the run the suite would make now.
+        payload["needs"] = list(scenario.needs)
     if scenario.workspace is not None:  # left out when there is none, so a scenario without one keeps its digest
         payload["workspace"] = scenario.workspace.model_dump(mode="json")
     return _sha256_canonical(payload)

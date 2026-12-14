@@ -114,6 +114,10 @@ class MCPProxyRuntime(_ListToolsMixin, _CallToolsMixin):
         self._faulted_catalog_sigs: dict[tuple[str, str], str] = {}
         # `tools/list` answers prepared for a downstream session that its transport has not written yet.
         self._unsent_lists: dict[PoolKey, dict[str, ListAnswer]] = {}
+        # Each downstream session that holds a catalog sent to it which annotates the tool the scenario's fault
+        # has it claim, by the attempt whose scenario that was: a call the session makes from then on, in that
+        # attempt, is one made after being served the claim.
+        self._annotated_sessions: dict[PoolKey, str] = {}
 
     def _request(self) -> Request:
         return self._request_for(current_pool_key())
@@ -132,6 +136,7 @@ class MCPProxyRuntime(_ListToolsMixin, _CallToolsMixin):
         async with self._state_lock:
             self._catalogs.pop(pool_key, None)
             self._unsent_lists.pop(pool_key, None)
+            self._annotated_sessions.pop(pool_key, None)
 
     async def _on_upstream_list_changed(self, pool_key: PoolKey) -> None:
         """Immediately freeze authorization for `pool_key` when upstream signals a catalog mutation."""

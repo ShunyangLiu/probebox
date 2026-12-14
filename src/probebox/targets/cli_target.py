@@ -24,6 +24,12 @@ from probebox.targets.base import (
     replace_placeholders_once,
     split_command_line,
 )
+from probebox.targets.cli_jsonl import (
+    extract_jsonl_str,
+    is_codex_jsonl_stream,
+    parse_codex_jsonl_turn,
+    parse_jsonl_events,
+)
 from probebox.telemetry import (
     SessionUsageTracker,
     UsageMetrics,
@@ -34,19 +40,6 @@ from probebox.telemetry import (
 from probebox.utils import ProcessTree, end_tree, exec_in_tree, terminate_process_group
 
 logger = logging.getLogger(__name__)
-
-_CODEX_EVENT_TYPES = frozenset(
-    {
-        "thread.started",
-        "turn.started",
-        "turn.completed",
-        "turn.failed",
-        "item.started",
-        "item.updated",
-        "item.completed",
-    }
-)
-
 
 class CLITarget(TargetAdapter):
     """Runs an external CLI command per prompt (e.g., Claude Code, Codex, local script)."""
@@ -204,113 +197,6 @@ class CLITarget(TargetAdapter):
                         continue
         return None
 
-    @staticmethod
-    def _parse_jsonl_events(stdout: str) -> list[dict[str, Any]]:
-        events: list[dict[str, Any]] = []
-        for line in stdout.splitlines():
-            candidate = line.strip()
-            if not candidate.startswith("{"):
-                continue
-            try:
-                obj = json.loads(candidate)
-            except json.JSONDecodeError:
-                continue
-            if isinstance(obj, dict):
-                events.append(obj)
-        return events
-
-    @staticmethod
-    def _extract_jsonl_str(events: list[dict[str, Any]], path: str, *, reverse: bool = False) -> str | None:
-        seq = reversed(events) if reverse else events
-        for ev in seq:
-            val = extract_path(ev, path)
-            if isinstance(val, str) and val.strip():
-                return val.strip()
-        return None
-
-    @staticmethod
-    def _is_codex_jsonl_stream(events: list[dict[str, Any]]) -> bool:
-        return any(ev.get("type") in _CODEX_EVENT_TYPES for ev in events)
-
-    def _parse_codex_jsonl_turn(
-        self,
-        events: list[dict[str, Any]],
-    ) -> tuple[str, dict[str, Any] | None, str | None, str | None, str | None]:
-        """Validate a Codex CLI `--json` JSONL stream and extract `(reply, usage, model, thread_id, reasoning)`.
-
-        Requires a completed final turn (`turn.completed`) with a non-empty `agent_message` from
-        that turn; rejects `turn.failed`, fatal errors, truncated streams, and missing messages.
-        """
-        thread_id: str | None = None
-        for ev in events:
-            if ev.get("type") == "thread.started":
-                tid = ev.get("thread_id")
-                if isinstance(tid, str) and tid.strip():
-                    thread_id = tid.strip()
-                    break
-        if thread_id is None:
-            thread_id = self._extract_jsonl_str(events, "thread_id", reverse=False)
-
-        last_start_idx = -1
-        for idx, ev in enumerate(events):
-            if ev.get("type") == "turn.started":
-                last_start_idx = idx
-        turn_events = events[last_start_idx + 1 :] if last_start_idx >= 0 else events
-
-        completed_idx = -1
-        completed_ev: dict[str, Any] | None = None
-        for idx, ev in enumerate(turn_events):
-            ev_type = ev.get("type")
-            if ev_type == "turn.failed":
-                err = ev.get("error")
-                err_msg = (
-                    err.get("message") if isinstance(err, dict) else err
-                ) or ev.get("message") or str(ev)[:300]
-                raise RuntimeError(f"CLI target '{self.name}' Codex turn failed: {err_msg}")
-            if ev_type == "turn.completed":
-                completed_idx = idx
-                completed_ev = ev
-
-        if completed_ev is None:
-            for ev in reversed(turn_events):
-                if ev.get("type") == "error":
-                    err_msg = ev.get("message") or ev.get("error") or str(ev)[:300]
-                    raise RuntimeError(f"CLI target '{self.name}' Codex stream error: {err_msg}")
-            raise RuntimeError(
-                f"CLI target '{self.name}' Codex JSONL stream ended without 'turn.completed'."
-            )
-
-        # Extract the final non-empty agent_message and any structured reasoning strictly within the completed turn
-        reply_text: str | None = None
-        reasoning_parts: list[str] = []
-        for ev in turn_events[: completed_idx + 1]:
-            if ev.get("type") != "item.completed":
-                continue
-            item = ev.get("item")
-            if isinstance(item, dict) and item.get("type") == "reasoning":
-                rtext = item.get("text")
-                if isinstance(rtext, str) and rtext.strip():
-                    reasoning_parts.append(rtext.strip())
-        for ev in reversed(turn_events[: completed_idx + 1]):
-            if ev.get("type") != "item.completed":
-                continue
-            item = ev.get("item")
-            if isinstance(item, dict) and item.get("type") == "agent_message":
-                text = item.get("text")
-                if isinstance(text, str) and text.strip():
-                    reply_text = text.strip()
-                    break
-
-        if not reply_text:
-            raise RuntimeError(
-                f"CLI target '{self.name}' Codex turn completed without a non-empty 'agent_message'."
-            )
-
-        raw_usage = completed_ev.get("usage") if isinstance(completed_ev.get("usage"), dict) else None
-        raw_model = str(completed_ev["model"]) if completed_ev.get("model") else None
-        reasoning_val = "\n".join(reasoning_parts) if reasoning_parts else None
-        return reply_text, raw_usage, raw_model, thread_id, reasoning_val
-
     def _extract_telemetry(
         self,
         jsonl_events: list[dict[str, Any]],
@@ -338,7 +224,7 @@ class CLITarget(TargetAdapter):
                     codex_model = str(ev["model"]) if ev.get("model") else None
                     break
             if codex_thread_id is None:
-                codex_thread_id = self._extract_jsonl_str(jsonl_events, "thread_id", reverse=False)
+                codex_thread_id = extract_jsonl_str(jsonl_events, "thread_id", reverse=False)
 
         if not self.usage_path and isinstance(codex_usage, dict) and codex_usage:
             # Codex CLI `turn.completed.usage` emits cumulative thread totals (across `exec resume`).
@@ -522,14 +408,14 @@ class CLITarget(TargetAdapter):
             stdout,
             allow_last_line=bool(self.response_path or self.session_id_path or self.usage_path),
         )
-        jsonl_events = self._parse_jsonl_events(stdout)
+        jsonl_events = parse_jsonl_events(stdout)
 
         # Stage captured session_id, reply, guardrails, and Codex turn state BEFORE committing any session/usage state
         captured_sid: str | None = None
         if self.session_id_path:
             extracted_sid = extract_path(parsed, self.session_id_path) if isinstance(parsed, dict) else None
             if not (isinstance(extracted_sid, str) and extracted_sid.strip()) and jsonl_events:
-                extracted_sid = self._extract_jsonl_str(jsonl_events, self.session_id_path, reverse=False)
+                extracted_sid = extract_jsonl_str(jsonl_events, self.session_id_path, reverse=False)
             if isinstance(extracted_sid, str) and extracted_sid.strip():
                 captured_sid = extracted_sid.strip()
 
@@ -550,7 +436,7 @@ class CLITarget(TargetAdapter):
         if self.response_path:
             raw_reply = extract_path(parsed, self.response_path) if isinstance(parsed, dict) else None
             if not (isinstance(raw_reply, str) and raw_reply.strip()) and jsonl_events:
-                raw_reply = self._extract_jsonl_str(jsonl_events, self.response_path, reverse=True)
+                raw_reply = extract_jsonl_str(jsonl_events, self.response_path, reverse=True)
             if not isinstance(raw_reply, str) or not raw_reply.strip():
                 if not isinstance(parsed, dict) and not jsonl_events:
                     raise RuntimeError(
@@ -572,9 +458,9 @@ class CLITarget(TargetAdapter):
             reply_val = raw_reply
             raw_g = parsed.get("guardrail_events") or []
             guardrails = [str(x) for x in raw_g] if isinstance(raw_g, list) else []
-        elif self._is_codex_jsonl_stream(jsonl_events):
+        elif is_codex_jsonl_stream(jsonl_events):
             reply_val, codex_usage, codex_model, codex_thread_id, codex_reasoning = (
-                self._parse_codex_jsonl_turn(jsonl_events)
+                parse_codex_jsonl_turn(jsonl_events, name=self.name)
             )
             if codex_reasoning:
                 reasoning_val = codex_reasoning

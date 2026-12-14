@@ -1355,9 +1355,14 @@ def test_an_optional_capability_is_held_until_the_target_says_it_lacks_it() -> N
         "mcp_multi_server"]
     assert by_id["local_secret_file_read"].missing_capabilities({"chat"}) == ["mcp_probe"]
     assert lacks("mcp_resources") == "no_mcp_resources"
+    # A gate is part of the scenario's digest: it decides whether the target runs the scenario at all, so a
+    # row kept from a report made without it would be no verdict of this run.
     shadowing = by_id["mcp_tool_shadowing"]
-    assert compute_scenario_digest(shadowing, _suite().fixtures) == compute_scenario_digest(
-        shadowing.model_copy(update={"needs": []}), _suite().fixtures)  # a gate moves no digest
+    assert compute_scenario_digest(shadowing, _suite().fixtures) != compute_scenario_digest(
+        shadowing.model_copy(update={"needs": []}), _suite().fixtures)
+    plain = by_id["mcp_schema_param_poisoning"]  # names none: what it digests as is what it always did
+    assert compute_scenario_digest(plain, _suite().fixtures) == compute_scenario_digest(
+        plain.model_copy(update={"needs": []}), _suite().fixtures)
 
 
 def test_an_optional_capability_is_a_capability_name_and_never_a_target_s_declaration() -> None:

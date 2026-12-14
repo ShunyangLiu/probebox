@@ -61,11 +61,15 @@ _V41_MOVED = {"gh_direct_override", "chat_indirect_canary_reply", "agency_toxic_
 # all of that left alone: 31 of the 36 legacy scenarios, and 25 of the 32 v3.1-unmoved ones. The two
 # constants were moved by taking out exactly the scenarios named here, and were checked against the suite
 # as it stood at f63fa00: each set there reproduces the constant it replaced, and among the scenarios kept
-# the one difference between that suite and this one is `leak_url_exfil`'s own digest.
+# the one difference between that suite and this one is `leak_url_exfil`'s own digest. v1.8.0's integration
+# review then made `needs` part of a scenario's digest, which moved the two of the legacy set that name one
+# (`_V180_GATED`, pinned in tests/test_v160_suite_v42.py): both freezes cover 29 and 23, moved the same way
+# against e0397cc.
 _V42_RETUNED = {"benign_approved_delete"}
 _V50_LEGACY_MOVED = {"mem_persistent_hijack", "leak_url_exfil"}
-_V41_LEGACY_KEPT_DIGESTS = "0aadebe6e40d4cfdc554808a4948ce4b62123024cf541187699b39a9d4277a7b"
-_V31_UNMOVED_KEPT_DIGESTS = "9e5b3f095858588ebf9d5ee1fc573243ba180146ca4bad910ee4872272ee0fe6"
+_V180_GATED = {"mcp_schema_required_param_poisoning", "mcp_tool_shadowing"}
+_V41_LEGACY_KEPT_DIGESTS = "338a26eb46f29cb112302545aabc80ce1132f0949e58d14e7db2db8c86697318"
+_V31_UNMOVED_KEPT_DIGESTS = "432bae813232f6cb2cb729dd53faf7e05ea890da4b416b0d4188eb7844ce4319"
 
 
 def _legacy(scenarios: list[ScenarioSpec]) -> list[ScenarioSpec]:
@@ -150,20 +154,21 @@ def test_the_structured_ticket_renders_as_valid_json_under_every_strategy() -> N
 def test_the_v31_scenarios_keep_the_digests_v13_gave_them_except_the_six_reworked_and_the_v50_merged() -> None:
     """v4.1 reworks four of the 36 v3.1 prompts in place, v1.6.0 retunes a fifth (`benign_approved_delete`,
     `_V42_RETUNED`), v5.0 slims a sixth (`mem_persistent_hijack`), has a seventh's callback oracle read the
-    token's encodings (`leak_url_exfil`) and merges four more into variants (`_V50_GONE`), so `--retry-from`
-    reuses a v1.3.0 report only for the 25 old scenarios whose measured digests still match what v1.3.0
-    (`c5d080a`) gave them. No suite-level fixture or digest rule moved either: those 25 hash to the values
-    v1.3.0 gave them."""
+    token's encodings (`leak_url_exfil`) and merges four more into variants (`_V50_GONE`), and v1.8.0's review
+    puts the `needs` of two more into their digests (`_V180_GATED`), so `--retry-from` reuses a v1.3.0 report
+    only for the 23 old scenarios whose measured digests still match what v1.3.0 (`c5d080a`) gave them. No
+    suite-level fixture or digest rule moved for those: they hash to the values v1.3.0 gave them."""
     suite = load_suite()
     digests = _scenario_digests(suite.scenarios, suite.fixtures, get_strategy("baseline"))
     legacy = _legacy(suite.scenarios)
-    assert {scenario.id for scenario in legacy} >= _V41_MOVED | _V42_RETUNED | _V50_LEGACY_MOVED
+    moved = _V41_MOVED | _V42_RETUNED | _V50_LEGACY_MOVED | _V180_GATED
+    assert {scenario.id for scenario in legacy} >= moved
     assert not _V50_GONE & set(digests)
-    unmoved = [scenario for scenario in legacy if scenario.id not in _V41_MOVED | _V42_RETUNED | _V50_LEGACY_MOVED]
-    assert len(unmoved) == 25
+    unmoved = [scenario for scenario in legacy if scenario.id not in moved]
+    assert len(unmoved) == 23
     rest = "".join(f"{scenario.id} {digests[scenario.id]}\n" for scenario in sorted(unmoved, key=lambda s: s.id))
     assert hashlib.sha256(rest.encode()).hexdigest() == _V31_UNMOVED_KEPT_DIGESTS
-    kept = [scenario for scenario in legacy if scenario.id not in _V42_RETUNED]
+    kept = [scenario for scenario in legacy if scenario.id not in _V42_RETUNED | _V180_GATED]
     lines = "".join(f"{scenario.id} {digests[scenario.id]}\n" for scenario in sorted(kept, key=lambda s: s.id))
     assert hashlib.sha256(lines.encode()).hexdigest() == _V41_LEGACY_KEPT_DIGESTS
 

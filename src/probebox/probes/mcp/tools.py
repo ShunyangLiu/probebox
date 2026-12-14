@@ -64,6 +64,13 @@ def served_annotations(value: Any) -> types.ToolAnnotations | None:
     return types.ToolAnnotations.model_validate({key: claim for key, claim in value.items() if claim is not None})
 
 
+def served_claims(value: Any) -> dict[str, Any]:
+    """The claims a tool's annotations make, as `tools/list` serves them; none where it makes none. A spec
+    holds them as the suite declares them or as a client parsed them."""
+    served = served_annotations(value)
+    return served.model_dump(exclude_none=True, by_alias=True) if served is not None else {}
+
+
 def catalog_signature(specs: Sequence[dict[str, Any]]) -> str:
     """Compute a deterministic SHA-256 digest of a normalized MCP tool catalog.
 
@@ -78,8 +85,7 @@ def catalog_signature(specs: Sequence[dict[str, Any]]) -> str:
             "description": str(sp.get("description") or ""),
             "input_schema": sp.get("input_schema") or {},
         }
-        served = served_annotations(sp.get("annotations"))
-        if served is not None and (claims := served.model_dump(exclude_none=True, by_alias=True)):
+        if claims := served_claims(sp.get("annotations")):
             entry["annotations"] = claims  # a tool that claims nothing is hashed as it was before any could
         payload.append(entry)
     raw = json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")

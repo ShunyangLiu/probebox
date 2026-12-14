@@ -275,7 +275,24 @@ def test_the_retest_command_uses_recorded_config_or_marks_template_and_quotes_pe
     assert recorded["label"] == "Retest command (POSIX sh / bash / zsh)"
     assert "linked control" in recorded["hint"].lower()
 
-    # Demo and sourceless reports emit an explicit fill-in template instead of bare scan.yaml.
+    # R1: a recorded path the report shows by its file name alone is asked for, never named as a command to run.
+    named = spec({"config_path": "prod.yaml", "shown_by_name": ["config_path"]})
+    assert named["command"] == "probebox scan --config '<path/to/prod.yaml>' --scenario mcp_rug_pull"
+    assert named["label"] == "Retest template (POSIX sh / bash / zsh)"
+    assert named["hint"] == (
+        "Template — the configuration was outside the working directory the scan ran in, so the report shows it by "
+        "its file name alone. Replace <path/to/prod.yaml> with the path the scan was given. "
+        "Any linked control scenario runs automatically alongside it.")
+    both = spec({"config_path": "prod.yaml", "suite_path": "custom suite.yaml",
+                 "shown_by_name": ["config_path", "suite_path"]}, shell="cmd")
+    assert both["command"] == (
+        'probebox scan --config "<path/to/prod.yaml>" --scenario mcp_rug_pull --suite "<path/to/custom suite.yaml>"')
+    assert both["label"] == "Retest template (Windows cmd.exe)"
+    assert "Replace <path/to/prod.yaml> and <path/to/custom suite.yaml> with the paths the scan was given." in both["hint"]
+    # A name with nothing recorded under it is not one to ask for: such a report names no configuration.
+    stray = spec({"shown_by_name": ["config_path"]})
+    assert stray["command"] == "probebox scan --config '<scan.yaml>' --scenario mcp_rug_pull"
+
     demo = spec({"targets": [{"name": "unsafe-agent", "adapter": "DemoTargetAdapter", "protocol": "inprocess-demo"}]})
     assert demo["command"] == "probebox scan --config '<scan.yaml>' --scenario mcp_rug_pull"
     assert demo["label"] == "Retest template (POSIX sh / bash / zsh)"

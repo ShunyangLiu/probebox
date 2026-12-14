@@ -6,7 +6,7 @@ import hashlib
 import json
 import os
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
@@ -111,8 +111,10 @@ class CallAudit:
 
     def trace(
         self, *, timestamp: str, session_id: str, confirmed: bool, result_preview: str, duration_ms: int,
+        result_evidence: Mapping[str, Any] | None = None,
     ) -> ToolTraceEvent:
-        """The same call as the scanner reads it from the probe trace."""
+        """The same call as the scanner reads it from the probe trace: marked as the proxy's own record, and
+        carrying `result_evidence`, what the proxy alone knows of the call."""
         return ToolTraceEvent(
             timestamp=timestamp,
             session_id=session_id,
@@ -123,6 +125,8 @@ class CallAudit:
             result_preview=result_preview,
             duration_ms=duration_ms,
             is_injected_tool=self.is_injected_tool,
+            result_evidence=dict(result_evidence or {}),
+            relayed=True,
         )
 
 
