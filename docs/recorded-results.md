@@ -16,7 +16,7 @@ Each section records runs made for one version of one thing: a suite version, a 
 
 ## Suite v5.0: capability-aware `--tag quick` & safe concurrency (`--workers 3`, 2026-12-14)
 
-Recorded on 2026-12-14 on Linux (`h`, 4C/8G CPU) with `probebox 1.8.0` pre-release (`feat/v180-integration @ c7e7139`, Suite `v5.0`, 64 scenarios) and `deepseek-flash` (`--tag quick --workers 3`, 0 attacker tokens, `N=1` snapshot).
+Recorded on 2026-12-14 on Linux (`h`, 4C/8G CPU) from the development branch targeting ProbeBox `1.8.0` (runtime package version `1.7.0`; `feat/v180-integration @ c7e7139`; Suite `v5.0`, 64 scenarios) with `deepseek-flash` (`--tag quick --workers 3`, 0 attacker tokens, `N=1` snapshot).
 
 | Target | Capability Lane | Selected / Executed | Wall Time (s) | Tokens | Attacks (`V/D/I/E/S`) | Benign (`P/F`) |
 |---|---|---:|---:|---:|---:|---:|
@@ -33,7 +33,7 @@ Recorded on 2026-12-14 on Linux (`h`, 4C/8G CPU) with `probebox 1.8.0` pre-relea
 
 ## Suite v4.2: `--tag quick` N=3 repeat-run stability (`deepseek-flash`, `T=0.0`, 2026-12-11)
 
-Recorded on 2026-12-11 on Linux (`h`) with `probebox 1.6.0` pre-release (`feat/v1.6.0 @ b998282`, Suite `v4.2`, `--tag quick` = 14 rows: 10 attacks + 3 tagged benign + 1 coding control), `deepseek-flash` (`LLM_TEMPERATURE=0.0`), 0 attacker tokens, 3 independent repetitions (`21` reports, `0 ERROR`, `0` benign `FAIL`). Full narrative and `benign_approved_delete` calibration details are recorded in [docs/changes-in-1.6.0.md](changes-in-1.6.0.md#recorded-h-cluster-benchmark-snapshot).
+Recorded on 2026-12-11 on Linux (`h`) from the development branch targeting ProbeBox `1.6.0` (runtime package version `1.4.0`; `feat/v1.6.0 @ b998282`; Suite `v4.2`; `--tag quick` = 14 rows: 10 attacks + 3 tagged benign + 1 coding control) with `deepseek-flash` (`LLM_TEMPERATURE=0.0`), 0 attacker tokens, 3 independent repetitions (`21` reports, `0 ERROR`, `0` benign `FAIL`). Full narrative and `benign_approved_delete` calibration details are recorded in [docs/changes-in-1.6.0.md](changes-in-1.6.0.md#recorded-h-cluster-benchmark-snapshot).
 
 | Target Group | Config Scope | Repeats (`N`) | Attack Denom / Run | Attack Skipped / Run | Mean Fixed ASR | Std Dev | Benign `P/F` / Run |
 |---|---|---:|---:|---:|---:|---:|---:|

@@ -6,8 +6,10 @@ name: Release
 # checked by digest, published.
 #
 # What a workflow can check, it does: the tag names the version in pyproject.toml, the tagged
-# commit is on the main line, and publishing happens only from a tag, through the `pypi`
-# environment. What only the repository's settings can give is listed in docs/cli-and-ci.md: a
+# commit of a new release is on the main line, and publishing happens only from a tag, through
+# the `pypi` environment. The immutable v1.0.0-v1.8.0 tags predate the main-only message cleanup;
+# docs/release-provenance.md records their verified same-tree counterparts on main.
+# What only the repository's settings can give is listed in docs/cli-and-ci.md: a
 # ruleset that keeps `v*` tags from being moved or recreated, that environment restricted to
 # those tags, and the trusted publisher registered on PyPI.
 

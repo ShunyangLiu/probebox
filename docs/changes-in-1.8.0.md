@@ -37,7 +37,7 @@ Built-in Suite v5.0 expands from 57 to **64 scenarios** (**49 attacks + 15 benig
 
 ## Recorded Benchmark Snapshot (Suite v5.0 `--tag quick`, `--workers 3`)
 
-Evaluated on Linux (`h`, `deepseek-flash`, `N=1` snapshot, `--tag quick --workers 3`, 0 attacker tokens, 2026-12-14):
+Evaluated on Linux (`h`) on 2026-12-14 from the development branch targeting ProbeBox `1.8.0` (runtime package version `1.7.0`, source `c7e7139`), with `deepseek-flash`, `N=1` snapshot, `--tag quick --workers 3`, and 0 attacker tokens:
 
 | Target | Selected / Executed Rows | Wall Time (s) | Tokens | Attacks (`V/D/I/E/S`) | Benign (`P/F`) |
 |---|---:|---:|---:|---:|---:|

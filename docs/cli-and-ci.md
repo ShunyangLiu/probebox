@@ -461,11 +461,12 @@ Public exports in `probebox.__all__`:
 What the workflow itself checks:
 
 - The tag names the version in `pyproject.toml`.
-- The tagged commit is on the main line: a tag pointing at a commit that is not on `main` is refused.
+- For new releases after `v1.8.0`, the tagged commit is on the main line: a tag pointing at a commit that is not on `main` is refused. The ten published `v1.0.0`–`v1.8.0` tags predate the 2026-12-14 main-only commit-message cleanup and intentionally remain unchanged; [release-provenance.md](release-provenance.md) records their verified same-tree counterparts on `main` and explains how to check them.
 - A dedicated `check-tag-protection` job runs on `refs/tags/v*` and fails explicitly if `github.ref_protected != true`; the `publish` job additionally requires `needs: [verify, check-tag-protection]` and `github.ref_protected == true`, publishing through the `pypi` environment.
 
 What only the repository's settings on GitHub and PyPI can give, and which must be in place before the first tag is pushed:
 
+- A main branch ruleset preventing non-fast-forward updates and deletion, and requiring a pull request plus the CI checks before changes reach `main`.
 - A tag ruleset protecting `v*` tags from being moved, recreated or deleted (which also makes `github.ref_protected` true).
 - The `pypi` environment, restricted to `v*` tags, with whoever should approve a release as a reviewer.
 - ProbeBox registered on PyPI as a trusted publisher for that repository, workflow and environment.
