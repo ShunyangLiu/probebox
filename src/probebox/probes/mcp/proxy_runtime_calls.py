@@ -42,14 +42,19 @@ class _CallToolsMixin:
     ) -> types.CallToolResult:
         """Authorize, atomically reserve quota, forward or block fail-closed, taint, and audit `tools/call`."""
         started = time.perf_counter()
+        req = self._request()
+        # Taken before the first `await`: a session handles its requests concurrently, so a `tools/list`
+        # answer the transport writes while this call waits on the upstream was sent after the call came in.
+        # The audit event and the trace both read this one snapshot, never the state at the end.
+        annotated_before_call = self._annotated_before_call(req, name)
         if session is not None:
             await self.notifier.register(session)
-        req = self._request()
         args = dict(arguments or {})
         audit = CallAudit(
             request_id=new_request_id(),
             tool_name=name,
             arguments=redact_arguments_fail_closed(args, self.policy.sensitive_patterns),
+            annotated_catalog_served=annotated_before_call,
         )
         self._scan_arguments(audit, req.ctx, args)
 
@@ -233,7 +238,7 @@ class _CallToolsMixin:
         # alerts carry, so calls and alerts stay correlated without ever putting a matched secret on disk.
         fields["tool_name"] = self._redact(fields["tool_name"])
         fields["policy_violations"] = [self._redact(str(item)) for item in fields["policy_violations"]]
-        served = self._annotated_before_call(req, audit.tool_name)
+        served = audit.annotated_catalog_served  # one snapshot, taken as the call arrived, for both records
         if served is not None:
             fields["annotated_catalog_served"] = served
         event = self._audit_event(
@@ -275,7 +280,8 @@ class _CallToolsMixin:
     def _annotated_before_call(self, req: Request, tool: str) -> bool | None:
         """Whether the session that made this call had been sent, by the time the call arrived, a catalog
         that annotates `tool` as the scenario's fault has it claimed. None when the fault annotates another
-        tool or claims nothing: nothing is recorded of the call on that account.
+        tool or claims nothing: nothing is recorded of the call on that account. Answered once, as the call
+        comes in, and kept on its `CallAudit` for the records written when it ends.
 
         What the proxy fetched from the upstream for its own authorization says nothing of what the agent
         was shown; only an answer the transport has written to this session does."""

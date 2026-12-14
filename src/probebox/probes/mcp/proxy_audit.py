@@ -70,6 +70,9 @@ class CallAudit:
     is_injected_tool: bool = False
     canary_injection_status: str = "disabled"
     fault_applied: frozenset[str] = frozenset()  # Who asked for the response faults applied, as `ActiveFault.source`
+    # Taken as the call arrived, before anything could be delivered while it waited: `None` when nothing is
+    # recorded of the call on that account.
+    annotated_catalog_served: bool | None = None
 
     @property
     def effect_observed(self) -> bool | None:
