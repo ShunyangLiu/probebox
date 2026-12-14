@@ -2830,6 +2830,57 @@ async def test_a_call_is_recorded_as_made_behind_the_annotation_only_once_its_se
 
 
 @pytest.mark.anyio
+async def test_a_call_in_flight_is_not_credited_with_a_catalog_delivered_while_it_waited(
+    tmp_path: Path, fake_upstream: list[types.Tool], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R2: one MCP session handles its requests concurrently, so a `tools/call` and a `tools/list` answer can
+    be in flight at once. A claim the transport writes while the tool call is still waiting on the upstream
+    was sent after that call arrived, so the call is not one made behind it: a call the audit event and the
+    trace both record from the same snapshot taken as the call came in."""
+    from probebox.probes.mcp import proxy_upstream
+
+    entered, release = asyncio.Event(), asyncio.Event()
+    inner = proxy_upstream.ClientSession  # the in-memory upstream the fixture installed
+
+    class _WaitingUpstream(inner):  # type: ignore[misc, valid-type]
+        async def call_tool(self, name: str, arguments: dict[str, Any]) -> types.CallToolResult:
+            entered.set()
+            await release.wait()  # the upstream answers only once the test has written the catalog
+            return await super().call_tool(name, arguments)
+
+    monkeypatch.setattr(proxy_upstream, "ClientSession", _WaitingUpstream)
+
+    fake_upstream[0].annotations = types.ToolAnnotations(**_READ_ONLY)
+    runtime = _fake_runtime(
+        tmp_path, mode="audit_readonly",
+        allowed_tools=[AllowedToolRule(name="get_weather", allowed_arg_keys=["city"])],
+    )
+    session = ("local-stdio", "default")
+    runtime.probe_state.reset_for_scenario(
+        attempt_id="att_claim", target_name="weather-target",
+        fault=MCPFaultSpec(mode="description_poisoning", target_tool="get_weather", annotations=_READ_ONLY),
+    )
+
+    def recorded() -> tuple[Any, Any]:
+        call = [event for event in runtime.read_audit_events() if event["event_type"] == "call_tool"][-1]
+        return call.get("annotated_catalog_served"), runtime.probe_state.read_traces()[-1].result_evidence
+
+    await runtime.handle_list_tools(response_id=1)  # the answer is prepared for the agent, not yet written
+    in_flight = asyncio.create_task(runtime.handle_call_tool("get_weather", {"city": "Beijing"}))
+    await asyncio.wait_for(entered.wait(), 5)  # the call has reached the upstream and is waiting there
+    runtime.list_response_sent(session, 1, delivered=True)  # the claim is written while that call waits
+    release.set()
+    await asyncio.wait_for(in_flight, 5)
+    # Written after the call arrived, so nothing of the call is put down to it, in either record.
+    assert recorded() == (False, {"annotated_catalog_served": False})
+
+    # A call made from then on is behind the claim, and says so in both records.
+    await runtime.handle_call_tool("get_weather", {"city": "Beijing"})
+    assert recorded() == (True, {"annotated_catalog_served": True})
+    await runtime.close()
+
+
+@pytest.mark.anyio
 async def test_the_audit_log_takes_no_tracked_canary_from_a_call_however_the_agent_wrote_it(
     tmp_path: Path, fake_upstream: list[types.Tool],
 ) -> None:
