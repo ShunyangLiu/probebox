@@ -266,9 +266,12 @@ def verify(probe: Probe) -> list[str]:
     if withheld["scope"]["home"] != "withheld" or "$HOME" in json.dumps(withheld):
         raise Failure("--no-home read the home directory")
     (probe.home / "somewhere").mkdir(exist_ok=True)
-    below = probe.run("discover", "--directory", str(probe.home / "somewhere"), "--no-home")
-    if below.returncode != 2 or "refuses a project root" not in below.stderr:
-        raise Failure("--no-home did not refuse a root below the home directory")
+    nested = probe.json("discover", "--directory", str(probe.home / "somewhere"), "--no-home")
+    if nested["scope"]["home"] != "withheld" or "$HOME" in json.dumps(nested):
+        raise Failure("--no-home did not audit an ordinary directory below HOME with the home scope withheld")
+    at_home = probe.run("discover", "--directory", str(probe.home), "--no-home")
+    if at_home.returncode != 2 or "refuses a project root" not in at_home.stderr:
+        raise Failure("--no-home did not refuse the home directory as a project root")
     done("discovery finds servers and instruction files, combines them, keeps credentials out, exports and withholds")
 
     config = probe.work / "config"

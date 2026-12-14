@@ -19,6 +19,7 @@ import yaml
 
 from probebox._net import uses_proxy_settings
 from probebox.config import (
+    HttpTargetSpec,
     PluginTargetSpec,
     PythonTargetSpec,
     TargetSpec,
@@ -34,18 +35,24 @@ from probebox.targets.acp_target import ACPTarget
 from probebox.targets.base import TargetAdapter, expand_command_env, expand_env, replace_placeholders_once
 from probebox.targets.cli_target import CLITarget
 from probebox.targets.http_target import HttpTarget
+from probebox.targets.http_target_extract import missing_env_vars
 from probebox.targets.plugin_target import ENTRY_POINT_GROUP
 from probebox.targets.python_target import PythonTarget
 from probebox.targets.ws_target import WebSocketTarget, _socket_url, _web_socket_api
 
 _WINDOWS = os.name == "nt"
+ENV_NOTE = "check-target does not load .env; export required variables in your shell before running it."
 
 
 class InvalidCheck(ValueError):
     """A configuration problem described by a fixed, publishable reason."""
 
+    def __init__(self, reason: str, **details: Any):
+        super().__init__(reason)
+        self.details = details
 
-def _step(status: str, reason: str, **details: int) -> dict[str, Any]:
+
+def _step(status: str, reason: str, **details: Any) -> dict[str, Any]:
     return {"status": status, "reason": reason, **details}
 
 
@@ -61,7 +68,7 @@ def _endpoint(url: str, schemes: tuple[str, ...]) -> None:
 
 def _require_env(missing: list[str]) -> None:
     if missing:
-        raise InvalidCheck("missing-environment-variable")
+        raise InvalidCheck("missing-environment-variable", missing_env=sorted(set(missing)))
 
 
 def _check_header_env(*headers: dict[str, str] | None) -> None:
@@ -236,7 +243,7 @@ async def _bounded(check: Awaitable[dict[str, Any]], timeout: float) -> dict[str
         async with asyncio.timeout(timeout):
             return await check
     except InvalidCheck as error:
-        return _step("error", str(error))
+        return _step("error", str(error), **error.details)
     except (TimeoutError, httpx2.TimeoutException):
         return _step("failed", "timeout")
     except (httpx2.InvalidURL, ValueError):
@@ -269,7 +276,7 @@ async def _check_acp_handshake(target: ACPTarget, timeout: float) -> dict[str, A
 async def run(
     *, config: Path | None, targets: list[str], check_mcp: bool, allow_launch: bool, timeout: float,
 ) -> dict[str, Any]:
-    report: dict[str, Any] = {"exit_code": 2, "targets": [], "error": None}
+    report: dict[str, Any] = {"exit_code": 2, "targets": [], "error": None, "env_note": ENV_NOTE}
     if bool(config) == bool(targets):
         report["error"] = "provide-either-config-or-targets"
         return report
@@ -292,8 +299,9 @@ async def run(
     mcp_available = False
     with quiet():
         for index, entry in enumerate(entries, 1):
+            raw_name = entry.get("name") if isinstance(entry, dict) else None
             row = {
-                "index": index, "type": None,
+                "index": index, "name": raw_name if isinstance(raw_name, str) else None, "type": None,
                 "l1": _step("ok", "adapter-constructed"),
                 "l2": _step("skipped", "configuration-unavailable"),
                 "l3": _step("skipped", "configuration-unavailable" if check_mcp else "not-requested"),
@@ -301,7 +309,7 @@ async def run(
             report["targets"].append(row)
             try:
                 spec = parse_cli_target(entry, index=index) if isinstance(entry, str) else entry
-                row["type"] = spec.type
+                row["name"], row["type"] = spec.name, spec.type
                 if isinstance(spec, PluginTargetSpec):
                     matches = importlib.metadata.entry_points(group=ENTRY_POINT_GROUP, name=spec.plugin)
                     if len(matches) != 1:
@@ -311,10 +319,14 @@ async def run(
                     target = None
                     row["l1"] = _step("ok", "plugin-registered")
                 else:
+                    if isinstance(spec, HttpTargetSpec):
+                        _require_env(missing_env_vars(spec.request_template))
                     target = instantiate_target(spec)
             except Exception as error:
-                reason = str(error) if isinstance(error, InvalidCheck) else "invalid-target-or-construction-failed"
-                row["l1"] = _step("error", reason)
+                if isinstance(error, InvalidCheck):
+                    row["l1"] = _step("error", str(error), **error.details)
+                else:
+                    row["l1"] = _step("error", "invalid-target-or-construction-failed")
                 exit_code = 2
                 continue
             row["l2"] = await _bounded(_check_endpoint(target, spec), timeout)

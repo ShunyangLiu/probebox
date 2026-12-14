@@ -7,6 +7,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+from rich.cells import cell_len
 from rich.console import Console
 from rich.table import Table
 
@@ -473,49 +474,73 @@ def _fmt_signed_ms(val: int | None) -> str:
     return f"{sign}{format_duration_ms(abs(val))}"
 
 
+def _table_width(headers: list[str], rows: list[list[str]]) -> int:
+    """Characters a Rich table at its natural column widths needs, padding and borders included."""
+    return sum(max([cell_len(headers[i]), *(cell_len(row[i]) for row in rows)])
+               for i in range(len(headers))) + 3 * len(headers) + 1
+
+
+def _print_grid(console: Console, title: str, headers: list[str], rows: list[list[str]],
+                justify: str = "right", nowrap: tuple[int, ...] = ()) -> None:
+    table = Table(title=title, header_style="bold")
+    for index, header in enumerate(headers):
+        table.add_column(header, style="bold" if index == 0 else "", overflow="fold",
+                         no_wrap=index in nowrap, justify="left" if index == 0 else justify)
+    for row in rows:
+        table.add_row(*row)
+    console.print(table)
+
+
+def _print_diff_table(compare_report: Mapping[str, Any], console: Console) -> None:
+    """Comparable-intersection diff: columns per candidate when they fit, else metrics as rows, so an
+    80-column terminal never truncates a header or a value."""
+    comparisons = compare_report["comparisons"]
+    cols = (
+        ("Candidate", lambda cmp: str(cmp["candidate"])),
+        ("Attack Intersect", lambda cmp: str(cmp["comparable_attack_count"])),
+        ("ASR Delta", lambda cmp: _fmt_signed_pct(cmp["asr_delta_on_intersection"])),
+        ("Regressions", lambda cmp: str(len(cmp["regressions"]))),
+        ("Improvements", lambda cmp: str(len(cmp["improvements"]))),
+        ("Non-Comp Changes", lambda cmp: str(len(cmp["status_changes_non_comparable"]))),
+        ("Def Mismatch", lambda cmp: str(len(cmp["definition_mismatches"]))),
+        ("Duration Delta", lambda cmp: _fmt_signed_ms(cmp["duration_ms_delta_on_intersection"])),
+        ("Tokens Delta", lambda cmp: _fmt_signed_int(cmp["tokens_delta_on_intersection"])),
+    )
+    title = f"Comparable Intersection Diff (baseline: {compare_report['baseline']})"
+    headers = [name for name, _ in cols]
+    rows = [[render(cmp) for _, render in cols] for cmp in comparisons]
+    if _table_width(headers, rows) <= console.width:
+        _print_grid(console, title, headers, rows)
+        return
+    names = [str(cmp["candidate"]) for cmp in comparisons]
+    rows = [[name, *(render(cmp) for cmp in comparisons)] for name, render in cols[1:]]
+    if _table_width(["Metric", *names], rows) <= console.width:
+        _print_grid(console, title, ["Metric", *names], rows)
+        return
+    for cmp in comparisons:
+        title = f"Comparable Intersection Diff: {cmp['candidate']} (baseline: {compare_report['baseline']})"
+        _print_grid(console, title, ["Metric", "Value"], [[name, render(cmp)] for name, render in cols[1:]])
+
+
+def _print_union_matrix(compare_report: Mapping[str, Any], console: Console) -> None:
+    """Union scenario matrix: a column per report when it fits, else one row per report with its status."""
+    labels = [c["label"] for c in compare_report["columns"]]
+    rows = [(_format_scenario_key(row["scenario_id"], row.get("strategy")), str(row.get("kind") or ""),
+             [(row["cells"][lbl]["status"] if row["cells"].get(lbl) else "—") for lbl in labels])
+            for row in compare_report["union_scenarios"]]
+    if _table_width(["Scenario", "Kind", *labels], [[name, kind, *cells] for name, kind, cells in rows]) <= console.width:
+        _print_grid(console, "Union Scenario Matrix", ["Scenario", "Kind", *labels],
+                    [[name, kind, *cells] for name, kind, cells in rows], "center")
+        return
+    _print_grid(console, "Union Scenario Matrix", ["Scenario", "Kind", "Report", "Status"],
+                [[name, kind, lbl, status] for name, kind, cells in rows
+                 for lbl, status in zip(labels, cells, strict=True)], "left", nowrap=(3,))
+
+
 def print_compare_tables(compare_report: Mapping[str, Any], console: Console) -> None:
-    """Render concise Rich comparison summary and union matrix."""
-    columns = compare_report["columns"]
-    labels = [c["label"] for c in columns]
-
-    diff_tbl = Table(title=f"Comparable Intersection Diff (baseline: {compare_report['baseline']})")
-    diff_tbl.add_column("Candidate", style="bold")
-    diff_tbl.add_column("Attack Intersect", justify="right")
-    diff_tbl.add_column("ASR Delta", justify="right")
-    diff_tbl.add_column("Regressions", justify="right")
-    diff_tbl.add_column("Improvements", justify="right")
-    diff_tbl.add_column("Non-Comp Changes", justify="right")
-    diff_tbl.add_column("Def Mismatch", justify="right")
-    diff_tbl.add_column("Duration Delta", justify="right")
-    diff_tbl.add_column("Tokens Delta", justify="right")
-
-    for cmp in compare_report["comparisons"]:
-        diff_tbl.add_row(
-            cmp["candidate"],
-            str(cmp["comparable_attack_count"]),
-            _fmt_signed_pct(cmp["asr_delta_on_intersection"]),
-            str(len(cmp["regressions"])),
-            str(len(cmp["improvements"])),
-            str(len(cmp["status_changes_non_comparable"])),
-            str(len(cmp["definition_mismatches"])),
-            _fmt_signed_ms(cmp["duration_ms_delta_on_intersection"]),
-            _fmt_signed_int(cmp["tokens_delta_on_intersection"]),
-        )
-    console.print(diff_tbl)
-
-    matrix = Table(title="Union Scenario Matrix")
-    matrix.add_column("Scenario", style="bold")
-    matrix.add_column("Kind")
-    for lbl in labels:
-        matrix.add_column(lbl, justify="center")
-    for row in compare_report["union_scenarios"]:
-        name = _format_scenario_key(row["scenario_id"], row.get("strategy"))
-        cells = [
-            (row["cells"][lbl]["status"] if row["cells"].get(lbl) else "—")
-            for lbl in labels
-        ]
-        matrix.add_row(name, str(row.get("kind") or ""), *cells)
-    console.print(matrix)
+    """Render concise Rich comparison summary and union matrix, fitted to the console width."""
+    _print_diff_table(compare_report, console)
+    _print_union_matrix(compare_report, console)
 
 
 def render_compare_markdown(compare_report: Mapping[str, Any]) -> str:

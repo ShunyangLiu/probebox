@@ -321,11 +321,22 @@ def _cmd_check_target(args: argparse.Namespace) -> None:
     if args.json:
         print(json.dumps(report))
     else:
+        from probebox.console_report import plain
+
+        missing_any = False
         for target in report["targets"]:
-            print(f"Target {target['index']} ({target['type'] or 'unknown'})")
+            name = plain(target.get("name")) if target.get("name") else ""
+            heading = f"Target {target['index']}" + (f" {name}" if name else "")
+            heading += f" ({plain(target.get('type')) or 'unknown'})"
+            print(heading)
             for layer in ("l1", "l2", "l3"):
                 step = target[layer]
-                print(f"  {layer.upper()} {step['status']}: {step['reason']}")
+                missing = [plain(item) for item in (step.get("missing_env") or ())]
+                missing_any = missing_any or bool(missing)
+                detail = f" (missing: {', '.join(missing)})" if missing else ""
+                print(f"  {layer.upper()} {step['status']}: {step['reason']}{detail}")
+        if missing_any:
+            print(f"Note: {report['env_note']}")
         if report["error"]:
             print(report["error"], file=sys.stderr)
     if report["exit_code"]:
@@ -335,10 +346,18 @@ def _cmd_check_target(args: argparse.Namespace) -> None:
 def _cmd_init(args: argparse.Namespace) -> None:
     """Write a configuration to review. Nothing discovered is ever copied into it."""
     if args.list_presets:
+        from rich.console import Console
+        from rich.table import Table
+
         from probebox.presets import PRESETS
 
+        table = Table(title="Init Presets", header_style="bold", show_lines=False)
+        table.add_column("Preset", style="bold", no_wrap=True)
+        table.add_column("Type", no_wrap=True)
+        table.add_column("Parameters", overflow="fold")
         for name, preset in PRESETS.items():
-            print(f"{name}\t{preset.target['type']}\t{preset.parameters}")
+            table.add_row(name, str(preset.target["type"]), preset.parameters)
+        Console().print(table)
         return
 
     from probebox.init_config import Options, generate

@@ -316,14 +316,15 @@ def _review(entries: Iterable[tuple[str, bytes | None]], report: dict[str, Any],
 def semantic_skill_audit(path: Path, *, model: str | None = None,
                          transport: httpx2.BaseTransport | None = None) -> dict[str, Any]:
     """The static audit of a Skill together with the model review of its text, from one reading of it."""
+    from probebox.adapters._base import resolve_llm_credentials
     from probebox.skills.audit import scan_entries, shown_paths
     from probebox.skills.inputs import read_artifact
 
-    base_url = os.environ.get("LLM_BASE_URL", "").rstrip("/")
-    api_key = os.environ.get("LLM_API_KEY", "")
-    selected = model or os.environ.get("LLM_MODEL", "")
-    if not base_url or not api_key or not selected:
-        raise ValueError("Semantic mode requires LLM_BASE_URL, LLM_API_KEY and LLM_MODEL")
+    try:
+        credentials = resolve_llm_credentials(model=model)
+    except ValueError as error:
+        raise ValueError(f"Semantic mode requires LLM credentials: {error}") from None
+    base_url, api_key, selected = credentials.base_url.rstrip("/"), credentials.api_key, credentials.model
     snapshot = list(read_artifact(path))
     report, _ = scan_entries(iter(snapshot))
     report["semantic"], added = _review(snapshot, report, model=selected, base_url=base_url, api_key=api_key,

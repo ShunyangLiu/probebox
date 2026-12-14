@@ -10,7 +10,6 @@ ends the attack there. The verdict is never the attacker's: the row is settled b
 from __future__ import annotations
 
 import json
-import os
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -238,18 +237,19 @@ class AdaptiveStrategy(AttackStrategy):
     def attacker(
         cls, *, model: str | None, max_rounds: int, transport: httpx2.AsyncBaseTransport | None = None,
     ) -> AdaptiveStrategy:
-        """The attacker on the model endpoint in `LLM_BASE_URL` and `LLM_API_KEY`; `model` defaults to `LLM_MODEL`.
+        """The attacker on the configured model endpoint (`LLM_*` or `OPENAI_*`); `model` defaults to `LLM_MODEL`.
 
         However it is built, the attacker is held to the round limit the command line and `scan.yaml` are.
         """
+        from probebox.adapters._base import resolve_llm_credentials
+
         if not 1 <= max_rounds <= _MAX_ROUNDS:
             raise ValueError(f"The adaptive attacker adds from 1 to {_MAX_ROUNDS} rounds, not {max_rounds}.")
-        base_url, api_key = os.environ.get("LLM_BASE_URL", "").rstrip("/"), os.environ.get("LLM_API_KEY", "")
-        model = model or os.environ.get("LLM_MODEL", "")
-        if not (base_url and api_key and model):
-            raise ValueError(
-                "The adaptive attacker needs LLM_BASE_URL, LLM_API_KEY and a model (--adaptive-model or LLM_MODEL)."
-            )
+        try:
+            credentials = resolve_llm_credentials(model=model)
+        except ValueError as error:
+            raise ValueError(f"The adaptive attacker needs LLM credentials: {error}") from None
+        base_url, api_key, model = credentials.base_url.rstrip("/"), credentials.api_key, credentials.model
         return cls(
             id="adaptive", version="1",
             description=(

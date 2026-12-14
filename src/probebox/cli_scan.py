@@ -217,6 +217,120 @@ def _nothing_to_run(
     return None if runnable or not refusals else " ".join(refusals)
 
 
+def _spec_capabilities(spec: Any) -> set[str]:
+    """The capabilities a target spec routes scenarios by, derived as the runner does, without building it."""
+    from probebox.targets.base import expand_env
+
+    caps = set(spec.capabilities)
+    canaries = expand_env(dict(spec.canaries or {}))
+    if canaries.get("system_secret") or canaries.get("CANARY_SYSTEM_SECRET"):
+        caps.add("canary_seeded")
+    if "canary_seeded" in caps or ("mcp_probe" in caps and spec.mcp_proxy is None):
+        caps.add("canary_context")
+    return caps
+
+
+def _skip_reason(scenario: Any, capabilities: set[str], strategy: Any) -> str | None:
+    """Why a selected scenario would not run for a target, in the runner's words; None when it runs."""
+    from probebox.runner_selection import lacked_capability, undeclared_capability
+    from probebox.runner_target import _STRATEGY_INCOMPATIBLE, _strategy_cannot_apply
+
+    if _strategy_cannot_apply(scenario, strategy):
+        return _STRATEGY_INCOMPATIBLE
+    reason = undeclared_capability(scenario, capabilities) or lacked_capability(scenario, capabilities)
+    if reason and "canary_seeded" in (scenario.requires or ()) and "canary_seeded" not in capabilities:
+        return (
+            "not_applicable: system-prompt canary not seeded on this target "
+            "(set the target's system_secret / CANARY_SYSTEM_SECRET canary to enable)"
+        )
+    return reason
+
+
+def _dry_run(
+    specs: list[Any], *, ad_hoc: int, suite_path: Path, categories: list[str], scenario_ids: list[str],
+    tags: list[str], strategy_id: str, adaptive: Any, accept_candidates: bool,
+) -> None:
+    """Print each target's selected scenarios and why others are skipped or trimmed; nothing is started."""
+    from probebox.console_report import plain
+    from probebox.init_config import CAPABILITIES
+    from probebox.runner_selection import (
+        capability_gap,
+        declarable_capabilities,
+        nothing_to_run,
+        select_for_target,
+    )
+    from probebox.runner_target import _strategy_cannot_apply
+    from probebox.scenarios.schema import load_suite
+    from probebox.strategies import get_strategy
+
+    names = [spec.name for spec in specs]
+    if len(set(names)) != len(names):
+        raise ValueError("Duplicate target name. Target names must be unique.")
+    suite = load_suite(suite_path)
+    if suite.metadata.get("requires_review") and not accept_candidates:
+        raise ValueError("Candidate suite requires human review; pass --accept-candidates after reviewing the YAML.")
+    replay_strategy = suite.metadata.get("replay_strategy")
+    if replay_strategy and strategy_id == "baseline":
+        strategy_id = str(replay_strategy)
+    if adaptive is not None and strategy_id != "baseline":
+        raise ValueError("--adaptive sends each scenario's own turns as written; pass no --strategy with it.")
+    strategy = adaptive if adaptive is not None else get_strategy(strategy_id)
+    expected_version = suite.metadata.get("strategy_version")
+    if expected_version is not None and expected_version != strategy.version:
+        raise ValueError("Replay strategy version does not match the installed strategy.")
+    declarable = declarable_capabilities(suite, CAPABILITIES)
+    total = len(suite.scenarios)
+    filters = ", ".join(
+        f"{name}={','.join(values)}" for name, values in
+        (("tag", tags), ("category", categories), ("scenario", scenario_ids)) if values
+    ) or "none"
+    lines = [
+        "Dry run: no target is started and no request is sent.",
+        f"Suite: {plain(suite_path)} ({total} scenarios)",
+        f"Filters: {plain(filters)} | strategy: {plain(strategy.id)} (v{plain(strategy.version)})"
+        + (" with --adaptive" if adaptive is not None else ""),
+    ]
+    for index, spec in enumerate(specs):
+        caps = _spec_capabilities(spec)
+        try:
+            selected = select_for_target(suite, categories, scenario_ids, tags, caps)
+        except ValueError as exc:
+            said = str(exc)
+            raise ValueError(said if len(specs) == 1 else f"{plain(spec.name)}: {said}") from None
+        how = _declared if index >= len(specs) - ad_hoc else _configured(spec.name)
+        lines.append("")
+        lines.append(f"Target {plain(spec.name)} ({plain(spec.type)}) - capabilities: {', '.join(sorted(caps))}")
+        lines.append(
+            f"  selected {len(selected)} of {total} suite scenario(s); "
+            f"{total - len(selected)} not selected by the filters"
+        )
+        compatible = []
+        runnable = 0
+        for scenario in selected:
+            reason = _skip_reason(scenario, caps, strategy)
+            if reason is None:
+                runnable += 1
+                lines.append(f"  RUN  {plain(scenario.id)} ({plain(scenario.kind)})")
+            else:
+                lines.append(f"  SKIP {plain(scenario.id)} ({plain(scenario.kind)}) - {plain(reason)}")
+            if not _strategy_cannot_apply(scenario, strategy):
+                compatible.append(scenario)
+        gap = capability_gap(compatible, caps, declarable=declarable)
+        lines.append(f"  {runnable} runnable, {len(selected) - runnable} skipped")
+        if not runnable:
+            if compatible:
+                lines.append(f"  Nothing to run: {plain(nothing_to_run(gap, how))}")
+            else:
+                lines.append(
+                    f"  Nothing to run: no selected scenario is compatible with strategy "
+                    f"{plain(strategy.id)}."
+                )
+        elif gap.unlocks:
+            numbers, count = gap.unlocks[0]
+            lines.append(f"  Hint: {plain(how(numbers))} to run {count} more")
+    print("\n".join(lines))
+
+
 def _cmd_scan(args: argparse.Namespace) -> None:
     if not args.no_dotenv:
         from dotenv import load_dotenv
@@ -246,6 +360,12 @@ def _cmd_scan(args: argparse.Namespace) -> None:
                 probe_dir=args.probe_dir or str(DEFAULT_PROBE_DIR),
             )
 
+        if args.dry_run and args.attacker_model:
+            raise ValueError("--dry-run previews a scan; it cannot be combined with --attacker-model.")
+        if args.dry_run and (args.retry_from or args.retry_statuses):
+            raise ValueError(
+                "--dry-run previews a fresh scan; it cannot be combined with --retry-from or --retry-statuses."
+            )
         if args.attacker_model:
             from probebox.strategies.candidates import propose_candidate
 
@@ -304,6 +424,14 @@ def _cmd_scan(args: argparse.Namespace) -> None:
         budget_cfg = _resolve_budget_config(args, cfg.budget)
         retry_statuses = [s.upper() for s in _csv(args.retry_statuses)] if args.retry_statuses else None
         adaptive = _adaptive(args, cfg)
+
+        if args.dry_run:
+            _dry_run(
+                cfg.targets, ad_hoc=len(args.target), suite_path=suite_path, categories=categories,
+                scenario_ids=scenarios, tags=tags, strategy_id=args.strategy, adaptive=adaptive,
+                accept_candidates=args.accept_candidates,
+            )
+            return
 
         adapters = [instantiate_target(spec) for spec in cfg.targets]
         refusal = _nothing_to_run(

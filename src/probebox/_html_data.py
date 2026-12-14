@@ -43,10 +43,10 @@ from probebox.telemetry_usage import UsageMetrics
 
 # The filter dimensions of the report toolbar: (token carried on the row, label shown to the reader).
 STATUS_FILTERS: tuple[tuple[str, str], ...] = (
-    ("vulnerable", "Failed (vulnerable)"),
-    ("defended", "Blocked (defended)"),
-    ("fail", "Failed (benign)"),
-    ("pass", "Passed"),
+    ("vulnerable", "Vulnerable"),
+    ("defended", "Defended"),
+    ("fail", "Benign fail"),
+    ("pass", "Benign pass"),
     ("inconclusive", "Inconclusive"),
     ("error", "Error"),
     ("skipped", "Skipped"),
@@ -295,6 +295,19 @@ def trace_rows(item: Mapping[str, Any]) -> list[dict[str, str]]:
 NOT_SELECTED = "This target's capability profile did not select the scenario, so it was not run here."
 
 
+def _is_builtin_safe_agent(report: Mapping[str, Any], target: str) -> bool:
+    """Whether `target` is the built-in demo's safe agent, whose `filter_tools` lists the probe catalog."""
+    if target != "safe-agent":
+        return False
+    manifest = report.get("manifest") or {}
+    return any(
+        isinstance(entry, Mapping)
+        and entry.get("name") == target
+        and (entry.get("adapter") == "DemoTargetAdapter" or entry.get("protocol") == "inprocess-demo")
+        for entry in (manifest.get("targets") or [])
+    )
+
+
 def scenario_rows(report: Mapping[str, Any]) -> list[dict[str, Any]]:
     """One row per scenario any target ran, with every target's cell and its drill-down data.
 
@@ -341,7 +354,7 @@ def scenario_rows(report: Mapping[str, Any]) -> list[dict[str, Any]]:
             if status == "VULNERABLE" and item.get("severity"):
                 hit.append(str(item["severity"]).lower())
             codes.update(str(code) for code in (item.get("owasp_asi") or []))
-            explained = explain(item, scenario)
+            explained = explain(item, scenario, hide_catalog_guardrails=_is_builtin_safe_agent(report, target))
             cells.append({
                 "target": target,
                 "selected": True,
@@ -387,10 +400,22 @@ def risk_view(report: Mapping[str, Any]) -> list[dict[str, Any]]:
 
 
 def summary_cards(report: Mapping[str, Any]) -> list[dict[str, str]]:
-    """The per-target summary card texts (attack success, benign pass, cost and the denominator)."""
+    """The per-target summary card texts (attack success, benign pass, cost and the denominator).
+
+    `Delivered` counts only the scenarios that carry a delivery check (`stimulus_delivered` is set), so its
+    denominator is those scenarios rather than every scenario of the target. `report.json` keeps its own
+    2.0 denominator untouched; this is the HTML view's reading.
+    """
     summary: Mapping[str, Any] = report.get("summary") or {}
+    results: Mapping[str, Any] = report.get("results") or {}
     cards: list[dict[str, str]] = []
     for target, data in summary.items():
+        checked = [
+            item for item in (results.get(target) or [])
+            if isinstance(item, Mapping) and item.get("stimulus_delivered") is not None
+        ]
+        delivered = (f'{sum(1 for item in checked if item["stimulus_delivered"] is True)}/{len(checked)}'
+                     if checked else "")
         performance = data.get("performance") or {}
         attack_total = data.get("attack_total", 0) or 0
         benign_total = data.get("benign_total", 0) or 0
@@ -411,7 +436,7 @@ def summary_cards(report: Mapping[str, Any]) -> list[dict[str, str]]:
             "duration": duration,
             "tokens": format_int_or_na(performance.get("total_tokens")),
             "incidental": plain(data.get("incidental_findings", 0)),
-            "delivered": f'{plain(denominator.get("delivered", 0))}/{plain(denominator.get("applicable", 0))}' if denominator else "",
+            "delivered": delivered,
             "not_applicable": plain(denominator.get("not_applicable", 0)) if denominator else "",
             "concluded": f'{plain(denominator.get("concluded", 0))}/{plain(denominator.get("total", 0))}' if denominator else "",
             "promoted": plain(data.get("attack_vulnerable_promoted", 0)) if denominator else "",

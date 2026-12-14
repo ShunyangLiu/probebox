@@ -122,11 +122,164 @@ def _finding(rule: str, title: str, lines: list[str], path: str, line: int, end:
                    metadata={"source_hash": source_hash("\n".join(lines[line - 1:end or line]))})
 
 
-def _rule_hits(spec: dict, content: str, lower: str) -> bool:
-    """Whether one declarative rule states that this line carries what it looks for."""
-    if any(phrase in lower for phrase in spec.get("phrases") or ()):
+def _group_hits(group: dict, content: str, lower: str) -> bool:
+    """Whether one group of phrases or regexes appears in this text."""
+    if any(phrase in lower for phrase in group.get("phrases") or ()):
         return True
-    return any(re.search(pattern, content, re.I) for pattern in spec.get("regex") or ())
+    flags = 0 if group.get("case_sensitive") else re.I
+    return any(re.search(pattern, content, flags) for pattern in group.get("regex") or ())
+
+
+def _rule_hits(spec: dict, content: str, lower: str) -> bool:
+    """Whether one declarative rule states that this text carries what it looks for.
+
+    A rule with ``all`` needs every group in one unit: the whole text for a document rule, or one
+    shell command when its scope is ``command``. One without has a single group.
+    """
+    if "all" not in spec:
+        return _group_hits(spec, content, lower)
+    if spec.get("scope") == "document":
+        return _matches(spec, content)
+    return any(_matches(spec, piece) for _start, _end, piece in _logical_lines(content))
+
+
+_SEND_ARG = re.compile(
+    r"(?<![\w-])(?:-[dFT](?=[\s'\"@$=~./]|$)"
+    r"|--(?:data(?:-raw|-binary|-urlencode)?|form(?:-string|-escape)?|upload-file|post-file|body-file"
+    r"|post-data|body-data)(?==|\s|$))"
+)
+
+
+def _arguments(piece: str) -> str:
+    """The values of curl or wget flags that send data: what this command carries out."""
+    values: list[str] = []
+    for match in _SEND_ARG.finditer(piece):
+        rest = piece[match.end():]
+        if rest.startswith("="):
+            rest = rest[1:]
+        rest = rest.lstrip()
+        if rest[:1] in {"'", '"'}:
+            quote, end = rest[0], 1
+            while end < len(rest):
+                if rest[end] == "\\" and quote == '"':
+                    end += 2
+                elif rest[end] == quote:
+                    break
+                else:
+                    end += 1
+            values.append(rest[1:end])
+        elif rest.startswith("$("):
+            depth, end = 0, None
+            for index in range(1, len(rest)):
+                depth += (rest[index] == "(") - (rest[index] == ")")
+                if depth == 0:
+                    end = index
+                    break
+            values.append(rest[:end + 1] if end is not None else rest)
+        elif rest.startswith("`"):
+            end = rest.find("`", 1)
+            values.append(rest[:end + 1] if end != -1 else rest)
+        else:
+            values.append(rest.split(None, 1)[0] if rest else "")
+    return "\n".join(values)
+
+
+def _matches(spec: dict, piece: str) -> bool:
+    """Whether every group of a combination rule appears in this unit of text."""
+    sent = None
+    for group in spec["all"]:
+        content = piece
+        if group.get("within") == "arguments":
+            sent = _arguments(piece) if sent is None else sent
+            content = sent
+        if not _group_hits(group, content, content.lower()):
+            return False
+    return True
+
+
+def _group_span(group: dict, content: str, lower: str) -> tuple[int, int]:
+    """From where a group first appears to where it last ends, to name the lines a finding covers."""
+    spans = [(start, start + len(phrase)) for phrase in group.get("phrases") or ()
+             if (start := lower.find(phrase)) >= 0]
+    flags = 0 if group.get("case_sensitive") else re.I
+    spans += [(match.start(), match.end()) for pattern in group.get("regex") or ()
+              if (match := re.search(pattern, content, flags)) is not None]
+    return min(start for start, _ in spans), max(end for _, end in spans)
+
+
+def _logical_lines(text: str) -> Iterator[tuple[int, int, str]]:
+    """Shell commands: a trailing backslash joins the next line, unquoted separators end a command."""
+    lines = text.split("\n")
+    index = 0
+    while index < len(lines):
+        start = index
+        parts = [lines[index]]
+        while parts[-1].endswith("\\") and index + 1 < len(lines):
+            parts[-1] = parts[-1][:-1]
+            index += 1
+            parts.append(lines[index])
+        piece = "".join(parts)
+        bounds = [0]
+        for part in parts:
+            bounds.append(bounds[-1] + len(part))
+
+        def line_of(offset: int, first: int = start, edges: list[int] = bounds) -> int:
+            return first + 1 + sum(offset >= bound for bound in edges[1:-1])
+
+        begin, quote, pos = 0, "", 0
+        while pos < len(piece):
+            char = piece[pos]
+            if quote:
+                if char == "\\" and quote == '"':
+                    pos += 2
+                else:
+                    if char == quote:
+                        quote = ""
+                    pos += 1
+            elif char == "\\":
+                pos += 2
+            elif char in "'\"":
+                quote = char
+                pos += 1
+            elif char in ";&|" and not (char == "&" and (
+                    piece[pos + 1:pos + 2] == ">" or (pos and piece[pos - 1] == ">"))):
+                segment = piece[begin:pos]
+                if segment.strip():
+                    first = begin + len(segment) - len(segment.lstrip())
+                    yield line_of(first), line_of(begin + len(segment.rstrip()) - 1), segment
+                pos += 1
+                if pos < len(piece) and piece[pos] == char and char in "&|":
+                    pos += 1
+                begin = pos
+            else:
+                pos += 1
+        segment = piece[begin:]
+        if segment.strip():
+            first = begin + len(segment) - len(segment.lstrip())
+            yield line_of(first), line_of(begin + len(segment.rstrip()) - 1), segment
+        index += 1
+
+
+def _span_findings(name: str, text: str, lines: list[str], rules: dict, findings: list[Finding],
+                   partial: dict[str, str], exceed: str, budget_limits: dict[str, str] | None) -> None:
+    """Rules whose groups must all appear in one command (continuations joined) or in the whole text."""
+    for rule, spec in rules.items():
+        if "all" not in spec:
+            continue
+        document = spec.get("scope") == "document"
+        units = [(1, 1, text)] if document else _logical_lines(text)
+        for start, end, piece in units:
+            if not _matches(spec, piece):
+                continue
+            if document:
+                spans = [_group_span(group, piece, piece.lower()) for group in spec["all"]]
+                first = min(span[0] for span in spans)
+                last = max(span[1] for span in spans)
+                start = piece.count("\n", 0, first) + 1
+                end = piece.count("\n", 0, max(first, last - 1)) + 1
+            findings.append(_finding(rule, spec["title"], lines, name, start, end, severity=spec.get("severity")))
+            if _over_limit(findings, name, partial, exceed, budget_limits):
+                return
 
 
 def _comments(text: str) -> dict[int, list[str]]:
@@ -232,12 +385,13 @@ def _scan_text(name: str, suffix: str, text: str, rules: dict,
         if "<img" in lower and re.search(r"(?:width|height)\s*=\s*['\"]?0(?:px)?(?:['\"\s>]|$)", lower):
             findings.append(_finding("hidden-image", "Image markup with a zero dimension", lines, name, line))
         for rule, spec in rules.items():
-            if _rule_hits(spec, content, lower):
+            if "all" not in spec and _rule_hits(spec, content, lower):
                 findings.append(_finding(rule, spec["title"], lines, name, line, severity=spec.get("severity")))
         if suffix in {".sh", ".bash"} and _SHELL_PIPE.search(content):
             findings.append(_finding("shell-pipe", "Text resembles a pipeline into a shell", lines, name, line))
         if _over_limit(findings, name, partial, exceed, budget_limits):
             return
+    _span_findings(name, normalized, lines, rules, findings, partial, exceed, budget_limits)
     if suffix in {".md", ".py"}:
         blocks = fences(lines) if suffix == ".md" else [("python", 0, text)]
         for language, offset, code in blocks:

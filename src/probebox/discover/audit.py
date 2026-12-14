@@ -1,15 +1,18 @@
 """The read-only discovery audit: what agents on this machine are configured with, what that
 implies, and what was not looked at.
 
-Nothing discovered is executed. With ``--no-home`` nothing below the user's home directory is
-read, the files ``--baseline`` and ``--suppress-file`` name included, with ``--no-system`` nothing
-from the directories an administrator deploys to, and with ``--no-extensions`` nothing that
-installed extensions and plugins add. No environment variable
-that moves a client's configuration elsewhere is honoured at any time, so there is no second
-route back to the home directory.
+Nothing discovered is executed. With ``--no-home`` user-scoped locations below the home directory
+are not read, a project root that is the home directory, contains it, or overlaps one of those
+user-scoped locations is refused, and a project directory below the home directory is scanned as a
+project root only; a file named by ``--baseline`` or ``--suppress-file`` is read there only when it
+lies inside a scanned project root, and a file reached through a link is refused at any time. With
+``--no-system`` nothing from the directories an administrator deploys to is read, and with
+``--no-extensions`` nothing that installed extensions and plugins add. No environment variable that
+moves a client's configuration elsewhere is honoured at any time, so there is no second route back
+to the home directory.
 
 Every root is reached by walking to it from the top of its file system without following a
-link, and is refused when it is the home directory, below it, or reached through it. Paths that
+link, and a root that cannot be reached that way is refused. Paths that
 come from configuration files are never opened or resolved: they are compared as text with the
 roots that were opened, and a project that is not one of them is reported under an opaque label.
 """
@@ -17,25 +20,21 @@ roots that were opened, and a project that is not one of them is reported under 
 from __future__ import annotations
 
 import asyncio
-import os
 import platform
 import re
-import stat
 from collections import Counter
 from collections.abc import Iterable
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from pathlib import Path
 from typing import Any
 
 from probebox import __version__, gate
-from probebox._safefs import display_path, is_link, path_identity
+from probebox._safefs import path_identity
 from probebox.contracts import EXIT_BUDGET_EXCEEDED, REPORT_SCHEMA_VERSION
 from probebox.discover import baseline, catalog, cross_asset, extensions, hooks, probe, sanitize, servers
 from probebox.discover.approval import _TRANSPORTS, _headers_problem, _resolved, _url_problem, approval_token
 from probebox.discover.catalog import (
     CLIENTS,
-    CWD_LABEL,
     HOME_LABEL,
     MCP_CONFIGS,
     PROJECT,
@@ -47,15 +46,13 @@ from probebox.discover.catalog import (
 from probebox.discover.collect import OUTSIDE_ROOTS as OUTSIDE_ROOTS
 from probebox.discover.collect import _collect_instructions, _collect_servers, add_servers
 from probebox.discover.collect import reason_of as reason_of
+from probebox.discover.pathscope import DiscoveryError as DiscoveryError
+from probebox.discover.pathscope import named_file, project_roots
 from probebox.discover.sources import (
     Rejected,
     Root,
-    inside,
     locate,
-    open_root,
     record,
-    shown_root,
-    split_path,
     withered,
 )
 from probebox.skills.audit import load_rules
@@ -105,10 +102,6 @@ class Options:
     fail_on_drift: bool = False
     ignore_rules: tuple[str, ...] = ()  # Repeatable rule IDs to suppress auditably.
     suppress_file: str | None = None  # YAML/JSON file with auditable suppression rules.
-
-
-class DiscoveryError(ValueError):
-    """The request cannot be carried out as asked."""
 
 
 @dataclass
@@ -196,15 +189,18 @@ def run(options: Options) -> dict[str, Any]:
     approved = _approvals(options.probe_tools)
     home_path = sanitize.home_of()  # Looked at even when withheld: a root or a named file must not lead back to it.
     home = None if options.no_home else home_path
-    earlier = _named_file(options.baseline, "--baseline", options, home_path) if options.baseline else None
-    named = _named_file(options.suppress_file, "--suppress-file", options, home_path) if options.suppress_file else None
+    projects = project_roots(  # Validated first: a named file may lie inside a scanned root.
+        directory=options.directory, roots=options.roots, no_home=options.no_home, home=home_path)
+    earlier = named_file(options.baseline, "--baseline", no_home=options.no_home, home=home_path,
+                         projects=projects) if options.baseline else None
+    named = named_file(options.suppress_file, "--suppress-file", no_home=options.no_home, home=home_path,
+                       projects=projects) if options.suppress_file else None
     try:
         baseline_doc = baseline.load_baseline(earlier) if earlier is not None else None
         suppression_rules = baseline.load_suppressions(options.ignore_rules, named)
     except baseline.BaselineError as error:
         raise DiscoveryError(str(error)) from None
 
-    projects = _project_roots(options, home_path)
     home_status, home_root = _home_root(home)
     system_status, sys_roots = _system_roots(options, home_path)
     roots = ([home_root] if home_root else []) + sys_roots + projects
@@ -294,107 +290,6 @@ def _approvals(raw: tuple[str, ...]) -> dict[str, str]:
     return approved
 
 
-def _identity_of(path: str | None) -> tuple[int, int] | None:
-    """Get HOME's directory identity without visiting its contents."""
-    return None if path is None else path_identity(path)
-
-
-def _named_file(raw: str, option: str, options: Options, home_path: str | None) -> Path:
-    """A file the operator named with ``option``, after the check ``--no-home`` makes of every path
-    it is given: the file is reached without following a link, and is refused when it is the home
-    directory, below it, or reached through a link on the way, since that could lead back into it."""
-    path = Path(os.path.abspath(os.path.expanduser(raw)))
-    if options.no_home:
-        try:
-            open_root(Root(option, str(path.parent), PROJECT, exclude=_identity_of(home_path)))
-        except Rejected as error:
-            if error.reason == "home-withheld":
-                raise DiscoveryError(f"--no-home refuses a file that is the home directory or below it: "
-                                     f"{option} '{raw}'. It is the user's own file.") from None
-            if error.reason == "link":
-                raise DiscoveryError(f"--no-home refuses a file reached through a link: {option} '{raw}'. "
-                                     "A file is reached without following a link; give its plain path.") from None
-    return path
-
-
-def _project_roots(options: Options, home: str | None) -> list[Root]:
-    """The working directory and the explicit roots, each opened once and remembered by what it is.
-
-    With ``--no-home`` a root that is the home directory, below it, or reaches it through another
-    path is refused before opening anything inside HOME, and HOME's identity is excluded from every
-    subsequent descent. Duplicate roots resolving to the same directory identity are collapsed.
-    """
-    directory = options.directory or os.getcwd()
-    exclude = _identity_of(home) if options.no_home else None
-    wanted = [Root(CWD_LABEL, os.path.abspath(directory), PROJECT, exclude=exclude)]
-    for raw in options.roots:
-        if not raw.strip():
-            raise DiscoveryError("--root needs a directory")
-        path = os.path.abspath(os.path.expanduser(raw))
-        # Called in the report by its path as a report shows one, so that a finding under it is written here
-        # as it is read back from a report used as a baseline, and said to the operator by the path they gave.
-        wanted.append(Root(shown_root(path), path, PROJECT, exclude=exclude, given=path))
-    roots: list[Root] = []
-    seen_identities: set[tuple[int, int]] = set()
-    for candidate in wanted:
-        label, path = candidate.given or candidate.label, candidate.path
-        if options.no_home and home is not None and inside(path, home):
-            raise DiscoveryError("--no-home refuses a project root that is the home directory or below it: "
-                                 f"'{label}'. Its project files are the user's own configuration.")
-        try:
-            _, identity = open_root(candidate)
-            root = replace(candidate, identity=identity)
-        except Rejected as error:
-            if error.reason == "home-withheld":
-                raise DiscoveryError("--no-home refuses a project root that is the home directory or below it: "
-                                     f"'{label}'. Its project files are the user's own configuration.") from None
-            hint = _plain_hint(path) if error.reason == "link" else ""
-            raise DiscoveryError(f"project root '{label}' is not a directory that can be read: {error.reason}. "
-                                 f"A root is reached without following a link; give its plain path{hint}.") from None
-        if root.identity is not None and root.identity in seen_identities:
-            continue
-        if root.identity is not None:
-            seen_identities.add(root.identity)
-        roots.append(root)
-    return roots
-
-
-def _plain_hint(path: str) -> str:
-    """Where a path that runs through a link leads, to say so in the message that refuses it.
-
-    Nothing is looked for where the link leads. The path is walked as the operator wrote it up to
-    its first link, which is read, and the rest is joined on as text. If any earlier component is
-    not a plain non-link directory (or cannot be inspected), the hint is omitted rather than
-    probing further.
-    """
-    try:
-        anchor, parts = split_path(path)
-    except ValueError:
-        return ""
-    reached = anchor
-    for position, part in enumerate(parts):
-        step = os.path.join(reached, part)
-        try:
-            target = os.readlink(step)
-        except OSError:
-            try:
-                info = os.lstat(step)
-            except OSError:
-                return ""
-            if not stat.S_ISDIR(info.st_mode) or is_link(step):
-                return ""
-            reached = step
-            continue
-        remainder = os.path.join(*parts[position + 1:]) if position + 1 < len(parts) else ""
-        if not os.path.isabs(target):
-            target = os.path.join(reached, target)
-        if os.name == "nt":
-            target = display_path(target)
-        plain = os.path.normpath(os.path.join(target, remainder)) if remainder else os.path.normpath(target)
-        return f", which is '{plain}'" if plain != os.path.normpath(path) else ""
-    return ""
-
-
 def _home_root(home: str | None) -> tuple[str, Root | None]:
     """HOME as a root: opened like any other, and withheld whole when it cannot be opened."""
     if home is None:
@@ -409,7 +304,7 @@ def _system_roots(options: Options, home_path: str | None) -> tuple[str, list[Ro
     """Fixed system-managed root directories for the current platform, unless ``--no-system``."""
     if options.no_system:
         return "withheld", []
-    exclude = _identity_of(home_path) if options.no_home else None
+    exclude = path_identity(home_path) if options.no_home and home_path is not None else None
     roots: list[Root] = []
     any_read = False
     for base_key, base_path in catalog.SYSTEM_BASES.items():

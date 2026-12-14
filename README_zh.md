@@ -162,7 +162,7 @@ probebox scan-mcp --url https://mcp.example.com/mcp --format markdown --fail-on 
 | **Fail-Closed MCP 审计代理与策略导出** | [docs/proxy-policy.md](https://github.com/ShunyangLiu/probebox/blob/main/docs/proxy-policy.md) |
 | **报告 Schema v2.0、SARIF 与离线 HTML** | [docs/report-schema.md](https://github.com/ShunyangLiu/probebox/blob/main/docs/report-schema.md) |
 | **完整实测数据与局限性说明** | [在线实测结果页](https://shunyangliu.github.io/probebox/results.html) · [docs/recorded-results.md](https://github.com/ShunyangLiu/probebox/blob/main/docs/recorded-results.md) |
-| **1.8.0 版本变化** | [docs/changes-in-1.8.0.md](https://github.com/ShunyangLiu/probebox/blob/main/docs/changes-in-1.8.0.md) · [全部版本发布](https://github.com/ShunyangLiu/probebox/releases) |
+| **1.8.1 版本变化** | [docs/changes-in-1.8.1.md](https://github.com/ShunyangLiu/probebox/blob/main/docs/changes-in-1.8.1.md) · [全部版本发布](https://github.com/ShunyangLiu/probebox/releases) |
 | **参与贡献与本地开发** | [CONTRIBUTING.md](https://github.com/ShunyangLiu/probebox/blob/main/CONTRIBUTING.md) |
 | **安全漏洞私下披露政策** | [SECURITY.md](https://github.com/ShunyangLiu/probebox/blob/main/SECURITY.md) |
 | **讨论区与问题反馈** | [GitHub Discussions](https://github.com/ShunyangLiu/probebox/discussions) · [Issues](https://github.com/ShunyangLiu/probebox/issues) |
@@ -177,6 +177,6 @@ probebox scan-mcp --url https://mcp.example.com/mcp --format markdown --fail-on 
   author  = {Liu, Shunyang},
   year    = {2026},
   url     = {https://github.com/ShunyangLiu/probebox},
-  version = {1.8.0}
+  version = {1.8.1}
 }
 ```

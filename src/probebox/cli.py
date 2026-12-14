@@ -236,8 +236,10 @@ def _add_discover(sub: argparse._SubParsersAction) -> None:
                          "claude-desktop, vscode, gemini-cli, cline, roo-code, zed, opencode, openclaw, "
                          "antigravity, kiro, amazon-q, amp, github-copilot)")
     flag(p_discover, "--no-home",
-         "Read nothing under the home directory, and refuse any project root, --baseline or --suppress-file file "
-         "that is it, below it, or reaches it through a link")
+         "Do not scan user-scoped client configuration under the home directory, and refuse a project root that "
+         "is the home directory, contains it, or is or overlaps a user-scoped configuration location; a project "
+         "directory below the home directory is scanned as a project. A --baseline or --suppress-file below the "
+         "home directory is read only inside a scanned project root; a file reached through a link is refused")
     flag(p_discover, "--no-system",
          "Do not read machine-wide system-managed policies, MCP configs, or hooks")
     flag(p_discover, "--no-extensions",

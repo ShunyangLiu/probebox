@@ -162,7 +162,7 @@ probebox scan-mcp --url https://mcp.example.com/mcp --format markdown --fail-on 
 | **Fail-Closed MCP Audit Proxy &amp; Policy Export** | [docs/proxy-policy.md](https://github.com/ShunyangLiu/probebox/blob/main/docs/proxy-policy.md) |
 | **Report Schema v2.0, SARIF &amp; Offline HTML** | [docs/report-schema.md](https://github.com/ShunyangLiu/probebox/blob/main/docs/report-schema.md) |
 | **Recorded Benchmark Details &amp; Caveats** | [Recorded Results Site](https://shunyangliu.github.io/probebox/results.html) · [docs/recorded-results.md](https://github.com/ShunyangLiu/probebox/blob/main/docs/recorded-results.md) |
-| **What's New in 1.8.0** | [docs/changes-in-1.8.0.md](https://github.com/ShunyangLiu/probebox/blob/main/docs/changes-in-1.8.0.md) · [All Releases](https://github.com/ShunyangLiu/probebox/releases) |
+| **What's New in 1.8.1** | [docs/changes-in-1.8.1.md](https://github.com/ShunyangLiu/probebox/blob/main/docs/changes-in-1.8.1.md) · [All Releases](https://github.com/ShunyangLiu/probebox/releases) |
 | **Contributing &amp; Dev Setup** | [CONTRIBUTING.md](https://github.com/ShunyangLiu/probebox/blob/main/CONTRIBUTING.md) |
 | **Security Policy (Private Disclosure)** | [SECURITY.md](https://github.com/ShunyangLiu/probebox/blob/main/SECURITY.md) |
 | **Questions &amp; Feedback** | [GitHub Discussions](https://github.com/ShunyangLiu/probebox/discussions) · [Issues](https://github.com/ShunyangLiu/probebox/issues) |
@@ -177,6 +177,6 @@ Released under the [MIT License](https://github.com/ShunyangLiu/probebox/blob/ma
   author  = {Liu, Shunyang},
   year    = {2026},
   url     = {https://github.com/ShunyangLiu/probebox},
-  version = {1.8.0}
+  version = {1.8.1}
 }
 ```

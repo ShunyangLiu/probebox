@@ -41,10 +41,10 @@ _MIN_EVIDENCE_WIDTH = 56
 _NEXT_STEPS = (
     "Scan your own agent with the same probes:",
     "  probebox init --list-presets",
-    "  probebox init --preset <name> --capabilities chat,web",
+    "  probebox init --preset <name>",
     "  # or HTTP: probebox init --target my-agent=http://127.0.0.1:8000/chat",
-    "  # match capabilities in scan.yaml to what your agent actually supports",
-    "  # (add web, mcp_probe, or coding_workspace; quick takes the lanes for it)",
+    "  # presets declare their own capabilities; add --capabilities only to override them",
+    "  # (chat, web, mcp_probe, coding_workspace; quick takes the lanes for it)",
     "  probebox check-target --config scan.yaml",
     "  probebox scan --config scan.yaml --tag quick --html",
     "probebox demo --full      every scenario of the built-in suite, offline",

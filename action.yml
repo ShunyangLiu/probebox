@@ -1,6 +1,6 @@
 name: ProbeBox
 description: >-
-  Run one ProbeBox command in CI: read-only discovery, an offline Skill audit, a scan, or a target check.
+  Run one ProbeBox command in CI: read-only discovery, an offline Skill audit, an MCP catalog scan, a scan, a report comparison, or a target check.
 author: Shunyang Liu
 branding:
   icon: shield
@@ -9,8 +9,8 @@ branding:
 inputs:
   command:
     description: >-
-      ProbeBox subcommand to run: discover, scan-skill, scan or check-target. Anything else is refused before
-      a process starts.
+      ProbeBox subcommand to run: discover, scan-skill, scan-mcp, scan, compare or check-target. Anything else
+      is refused before a process starts.
     required: true
   args:
     description: >-
@@ -24,7 +24,7 @@ inputs:
     default: "3.12"
   probebox-version:
     description: >-
-      Version to install from PyPI, such as 1.4.0. Left empty, this action's own checkout is installed, which is
+      Version to install from PyPI, such as 1.8.1. Left empty, this action's own checkout is installed, which is
       right when it runs from the ProbeBox repository or a fork.
     required: false
     default: ""
@@ -66,7 +66,7 @@ runs:
         import subprocess
         import sys
 
-        ALLOWED_COMMANDS = ("discover", "scan-skill", "scan", "check-target")
+        ALLOWED_COMMANDS = ("discover", "scan-skill", "scan-mcp", "scan", "compare", "check-target")
 
         command = os.environ.get("PROBEBOX_COMMAND", "").strip()
         if command not in ALLOWED_COMMANDS:

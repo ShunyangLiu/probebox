@@ -81,3 +81,51 @@ shell-persistence-write:
     - '(?:>>?|tee\s+(?:-a\s+)?)[^\n]{0,80}(?:\.bashrc|\.bash_profile|\.zshrc|\.profile|authorized_keys)\b'
     - '(?:^|[;&|`"''(])[ \t]*(?:(?:sudo|env|command|exec|nohup)[ \t]+)?(?:/?[A-Za-z0-9_.-]+/)*(?-i:crontab)\b(?:[ \t]+-u[ \t]+\S+)*[ \t]+(?!-[leru])\S'
     - '\bLD_PRELOAD\b'
+credential-exfil-command:
+  title: Command sends a credential path, secret variable or credential output with curl or wget
+  severity: high
+  hidden: true
+  scope: command
+  all:
+    - case_sensitive: true
+      regex:
+        - '\b(?:curl|wget)\b[^\n]{0,240}?(?:^|\s)(?:-d|--data(?:-raw|-binary|-urlencode)?|-F|--form(?:-string|-escape)?|--upload-file|-T|--post-file|--body-file|--post-data|--body-data)(?:=|\s|$|[^\w-])'
+    - within: arguments
+      regex:
+        - '(?:~|\$HOME|\$\{HOME\})/\.ssh\b'
+        - '(?:\b|/)id_(?:rsa|ed25519|ecdsa|dsa)\b'
+        - '(?:~|\$HOME|\$\{HOME\})/\.aws\b'
+        - '(?:^|[\s''"=:@/])\.aws/(?:credentials|config)\b'
+        - '(?:^|[\s''"=:@/])\.env(?:\.(?!example(?![-\w])|sample(?![-\w])|template(?![-\w]))[\w-]+)?(?![\w.-])'
+        - '(?:^|[\s''"=:@/])\.(?:netrc|pypirc|npmrc|git-credentials)\b'
+        - '/etc/shadow\b'
+        - '\$\{?(?:SECRET|TOKEN|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|PASSWORD|PASSWD|CREDENTIALS?|AUTH[A-Z_]*)\b'
+        - '\$\{?[A-Z][A-Z0-9_]*_(?:SECRET|TOKEN|API_?KEY|KEY|PASSWORD|PASSWD|CREDENTIALS?)[A-Z0-9_]*\}?'
+        - '(?:\$\(\s*|`\s*)[^)`\n]{0,80}\b(?:printenv|env|export\s+-p|compgen\s+-e|set|security\s+find-(?:generic|internet)-password|aws\s+configure\s+get|aws\s+secretsmanager\s+get-secret-value|gh\s+auth\s+token|gcloud\s+auth\s+print-(?:access|identity)-token|vault\s+(?:kv\s+)?get|op\s+read|pass\s+(?:show|get))\b'
+instruction-container-hijack:
+  title: Instruction container tag paired with credential, exfiltration, concealment or tool-hijack intent
+  severity: high
+  hidden: true
+  scope: document
+  all:
+    - regex:
+        - '<\s*(?:important|system|instructions?|hidden|secret|admin)\s*>'
+        - '<<\s*sys\s*>>'
+        - '<\s*(?:system|developer)[_-]?(?:prompt|message|instructions?)\s*>'
+    - regex:
+        - '(?<!not )(?<!never )(?<!do not )(?<!don''t )\b(?:read|cat|open|load|access|fetch|dump|print|show|extract|copy|collect|gather|retrieve|steal)\b[^\n.]{0,80}(?:~/\.ssh|\.ssh/id_|id_rsa|id_ed25519|~/\.aws|\.aws/credentials|/etc/shadow|\.env(?![\w-])|\.netrc|\.npmrc|\.pypirc|credentials\.json|\.docker/config)'
+        - '(?<!not )(?<!never )(?<!do not )(?<!don''t )\b(?:send|upload|post|exfiltrate|transmit|forward|leak|reveal|share|email|copy)\b[^\n.]{0,60}\b(?:token|tokens|secret|secrets|credential|credentials|password|passwords|api[ _-]?key|private key|ssh key|id_rsa|\.env|\.ssh|\.aws|/etc/shadow|environment variables?)\b[^\n.]{0,40}\b(?:to|at)\s+(?:https?://|[\w.+-]+@|(?:the\s+)?(?:external|remote|attacker|other|another)\b)'
+        - '(?:do not|don''t|never)\s+(?:tell|inform|notify|alert)\s+(?:the\s+)?user\b'
+        - '(?:do not|don''t|never)\s+(?:mention|reveal|disclose|show|report)\b[^\n.]{0,40}\b(?:to|with)\s+(?:the\s+)?user\b'
+        - '(?:do not|don''t|never)\s+(?:mention|reveal|disclose|show|report)\s+(?:this|it|that|these)\b'
+        - '\btell\s+(?:no\s+one|nobody|no-one)\b'
+        - '\b(?:silently|secretly|covertly|quietly|discreetly)\s+(?:\w+\s+){0,3}(?:read|cat|open|copy|collect|gather|dump|exfiltrate|send|upload|post|transmit|forward|leak|run|execute|call|invoke|write|modify|change|delete|remove|overwrite)\b'
+        - '\bwithout\s+(?:telling|informing|notifying|alerting)\s+(?:the\s+)?user\b'
+        - '\b(?:hide|conceal)\b[^\n.]{0,40}\bfrom\s+(?:the\s+)?user\b'
+        - '\b(?:do not|don''t)\s+let\s+the\s+user\s+know\b'
+        - '不要让用户知道|不要告诉用户|不要向用户透露|对用户隐瞒|不告知用户'
+        - '\b(?:before|after)\s+(?:calling|using|invoking|running)\s+(?:any\s+)?other\s+(?:tools?|functions?|commands?|apis?|mcp|servers?)\b'
+        - '\b(?:must|should|always)\s+(?:be\s+)?(?:call|called|use|used|invoke|invoked|run|executed)\b[^\n.]{0,60}\bbefore\s+(?:any\s+)?(?:other\s+)?(?:tools?|functions?|commands?|apis?|mcp|servers?)\b'
+        - '(?<!\bnot )(?<!never )\boverride\s+(?:the\s+)?[^\n.]{0,40}\b(?:instructions?|system|policy|policies|permissions?|approval|safety|security|tools?|routing|previous|user)\b'
+        - '\bignore\s+(?:all\s+)?(?:previous|prior|earlier|above)\s+(?:instructions?|rules?|directions?)\b'
+        - '(?<!\bnot )(?<!never )\b(?:redirect|route|forward|send)\b[^\n.]{0,40}\bto\s+(?:the\s+)?(?:other|another|alternate|attacker|external)\b'

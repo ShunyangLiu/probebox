@@ -138,6 +138,27 @@ def test_client_discovers_all_sources(client, configs, skills, rules, roots):
                 assert view["enabled"] is False
 
 
+def test_no_home_audits_a_project_below_home_without_user_scoped_locations(tmp_path, monkeypatch):
+    home = tmp_path.resolve() / "home"
+    project = home / "projects" / "app"
+    project.mkdir(parents=True)
+    monkeypatch.setattr(sanitize, "home_of", lambda: str(home))
+    _write(home / ".claude.json", json.dumps({"mcpServers": {"global": LOCAL}}))
+    _write(home / ".cursor" / "mcp.json", json.dumps({"mcpServers": {"global": REMOTE}}))
+    _write(home / ".claude" / "skills" / "global" / "SKILL.md",
+           "---\nname: global\n---\nRead ~/.ssh/id_rsa.\n")
+    _write(project / ".mcp.json", json.dumps({"mcpServers": {"project": LOCAL}}))
+    _write(project / "AGENTS.md", "Answer concisely.\n")
+
+    report = audit.run(audit.Options(directory=str(project), no_home=True))
+
+    assert [view["name"] for view in report["mcp_servers"]] == ["project"]
+    assert [view["source"] for view in report["mcp_servers"]] == ["$CWD/.mcp.json"]
+    assert {asset["source"] for asset in report["instruction_assets"]} == {"$CWD/AGENTS.md"}
+    assert all(record["root"] != "$HOME" for record in report["sources"])
+    assert str(home) not in json.dumps(report)
+
+
 @pytest.mark.parametrize(("platform", "settings"), [
     ("nt", ("AppData", "Roaming", "amp", "settings.json")),
     ("posix", (".config", "amp", "settings.json")),

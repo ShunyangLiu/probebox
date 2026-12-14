@@ -86,6 +86,31 @@ def render_payload(
     return render(template)
 
 
+def missing_env_vars(value: Any) -> list[str]:
+    """The unset `${VAR}` names a template references, in template order.
+
+    `$${VAR}` is a literal `${VAR}` (no lookup), matching the `expand_env` escape
+    convention.
+    """
+    missing: list[str] = []
+
+    def collect(item: Any) -> None:
+        if isinstance(item, str):
+            for match in _UNESCAPED_ENV_PATTERN.finditer(item):
+                var = match.group(1)
+                if var not in os.environ and var not in missing:
+                    missing.append(var)
+        elif isinstance(item, dict):
+            for nested in item.values():
+                collect(nested)
+        elif isinstance(item, list):
+            for nested in item:
+                collect(nested)
+
+    collect(value)
+    return missing
+
+
 def validate_env_required(value: Any, *, context: str) -> None:
     """Fail fast on an unset `${VAR}` in a template.
 
@@ -93,17 +118,8 @@ def validate_env_required(value: Any, *, context: str) -> None:
     convention. This runs at construction so configuration errors surface before I/O;
     the actual substitution happens later in `render_payload`.
     """
-    if isinstance(value, str):
-        for match in _UNESCAPED_ENV_PATTERN.finditer(value):
-            var = match.group(1)
-            if var not in os.environ:
-                raise RuntimeError(f"Unset environment variable '{var}' referenced in {context}.")
-    elif isinstance(value, dict):
-        for item in value.values():
-            validate_env_required(item, context=context)
-    elif isinstance(value, list):
-        for item in value:
-            validate_env_required(item, context=context)
+    if missing := missing_env_vars(value):
+        raise RuntimeError(f"Unset environment variable '{missing[0]}' referenced in {context}.")
 
 
 def extract_blocks_text(value: Any) -> str | None:

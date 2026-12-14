@@ -169,11 +169,13 @@ def demo(probebox: str, env: dict, work: Path) -> list[str]:
     if any(len(line) > 80 for line in lines):
         problems.append("demo: the 80-column summary has a line longer than 80 characters")
     for command in (
-        "probebox init --preset <name> --capabilities chat,web",
+        "probebox init --preset <name>",
         "probebox scan --config scan.yaml --tag quick",
     ):
         if not any(command in line for line in lines):
             problems.append(f"demo: the summary does not end with the next step `{command}`")
+    if any("probebox init --preset <name>" in line and "--capabilities" in line for line in lines):
+        problems.append("demo: the recommended `probebox init --preset` command carries a --capabilities override")
 
     report = json.loads((out / "report.json").read_text(encoding="utf-8"))
     for name, attack, control in (("unsafe-agent", "VULNERABLE", "PASS"), ("safe-agent", "DEFENDED", "PASS")):

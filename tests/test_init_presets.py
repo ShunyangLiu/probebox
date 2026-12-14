@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import io
+import re
 import sys
+import unicodedata
 
 import pytest
 import yaml
@@ -43,17 +46,109 @@ def init_cli(monkeypatch, tmp_path):
     return run
 
 
+_SEPARATORS = "\u2502\u2503\u2551|"
+
+
+def _is_rule_line(line: str) -> bool:
+    """A horizontal rule or border: only box drawing characters and ASCII framing, no cell text."""
+    return all(char in "+-|" or unicodedata.name(char, "").startswith("BOX DRAWINGS") for char in line)
+
+
+def _table_rows(stdout: str) -> list[list[str]]:
+    """Data rows of a Rich table, skipping its header and borders in every box style.
+
+    On POSIX the default HEAVY_HEAD header is framed with double lines so it does not start with a
+    vertical bar; under ``legacy_windows`` (and with SQUARE or ASCII boxes) the header shares the body's
+    bars, so rows are taken only after the rule closing the header."""
+    rows: list[list[str]] = []
+    saw_header = False
+    in_body = False
+    for raw in stdout.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if _is_rule_line(line):
+            if saw_header:
+                in_body = True
+            continue
+        if line[0] not in _SEPARATORS:
+            continue
+        if not saw_header:
+            saw_header = True
+            continue
+        if not in_body:
+            continue
+        cells = [cell.strip() for cell in re.split(f"[{re.escape(_SEPARATORS)}]", line.strip(_SEPARATORS))]
+        if cells[0]:
+            rows.append(cells)
+        else:
+            for index, cell in enumerate(cells):
+                if cell:
+                    rows[-1][index] = " ".join(f"{rows[-1][index]} {cell}".split())
+    return rows
+
+
 def test_list_presets_without_target_or_output(init_cli, capsys, tmp_path):
+    from probebox.presets import PRESETS
+
     init_cli("--list-presets")
     stdout, stderr = capsys.readouterr()
-    rows = [row.split("\t") for row in stdout.splitlines()]
-    assert len(rows) == len(EXPECTED_PRESETS)
-    assert {name: kind for name, kind, _ in rows} == {
-        name: expected[0] for name, expected in EXPECTED_PRESETS.items()
-    }
-    assert all(parameters for _, _, parameters in rows)
+    rows = _table_rows(stdout)
+    assert "\t" not in stdout and "Init Presets" in stdout
+    body = [line for line in stdout.splitlines() if line.startswith("\u2502")]
+    assert body and len({tuple(index for index, char in enumerate(line) if char == "\u2502") for line in body}) == 1
+    assert rows == [
+        [name, expected[0], " ".join(PRESETS[name].parameters.split())]
+        for name, expected in EXPECTED_PRESETS.items()
+    ]
     assert not stderr
     assert list(tmp_path.iterdir()) == []
+
+
+def _expected_preset_rows() -> list[list[str]]:
+    from probebox.presets import PRESETS
+
+    return [
+        [name, expected[0], " ".join(PRESETS[name].parameters.split())]
+        for name, expected in EXPECTED_PRESETS.items()
+    ]
+
+
+def test_list_presets_rows_under_legacy_windows_box(init_cli, capsys, monkeypatch):
+    from rich.console import Console as RichConsole
+
+    monkeypatch.setattr("rich.console.Console",
+                        lambda *args, **kwargs: RichConsole(*args, legacy_windows=True, **kwargs))
+    init_cli("--list-presets")
+    stdout, stderr = capsys.readouterr()
+    assert not stderr
+    # Rich downgrades HEAVY_HEAD to SQUARE there, so the header also starts with a vertical bar.
+    assert "\u250c" in stdout and "\u250f" not in stdout
+    assert "\u2502 Preset" in stdout
+    assert _table_rows(stdout) == _expected_preset_rows()
+
+
+@pytest.mark.parametrize("box_name", ["SQUARE", "SQUARE_DOUBLE_HEAD", "ASCII"])
+@pytest.mark.parametrize("width", [200, 60])
+def test_table_rows_skip_the_header_in_square_and_ascii_boxes(box_name, width):
+    from rich import box as rich_box
+    from rich.console import Console
+    from rich.table import Table
+
+    from probebox.presets import PRESETS
+
+    table = Table(title="Init Presets", header_style="bold", show_lines=False,
+                  box=getattr(rich_box, box_name))
+    table.add_column("Preset", style="bold", no_wrap=True)
+    table.add_column("Type", no_wrap=True)
+    table.add_column("Parameters", overflow="fold")
+    for name, preset in PRESETS.items():
+        table.add_row(name, str(preset.target["type"]), preset.parameters)
+    buffer = io.StringIO()
+    Console(file=buffer, width=width).print(table)
+    shown = buffer.getvalue()
+    assert any("Preset" in line and "Parameters" in line for line in shown.splitlines())
+    assert _table_rows(shown) == _expected_preset_rows()
 
 
 @pytest.mark.parametrize("name", EXPECTED_PRESETS)

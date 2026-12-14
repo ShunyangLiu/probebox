@@ -73,6 +73,7 @@ CLI flags override corresponding keys in `--config <scan.yaml>` when both are pr
 | `--accept-candidates` | — | — | `false` | Confirm that a generated candidate suite was reviewed before running it |
 | `--retry-from <report.json>` | — | — | `None` | Re-run selected statuses from an earlier report after checking that the target and scenarios are unchanged |
 | `--retry-statuses <csv>` | — | — | `ERROR,INCONCLUSIVE` | Which statuses `--retry-from` runs again |
+| `--dry-run` | — | — | `false` | Preview the selection and exit `0` without starting a target or sending a request: prints each target's selected scenarios (`RUN`) and the ones skipped or trimmed with their reason, the runnable/skipped counts, and a capability hint when one exists. Resolves the suite, filters, strategy and credentials as a real scan does (`--adaptive` still needs configured LLM credentials, though nothing is sent); cannot be combined with `--retry-from`, `--retry-statuses` or `--attacker-model` |
 | `--max-tokens` · `--max-cost-usd` · `--max-provider-credits` · `--max-duration` · `--max-requests` | — | `budget` | `None` | Budget limits of the active run; USD and provider credits are never added together |
 | `--budget-mode <soft\|hard>` | — | `budget.enforcement` | `soft` | `hard` refuses a call that would exceed a limit; `soft` stops after one does |
 | `--allow-shell-hooks` | — | — | `false` | Authorize fixed-argument `type: shell` pre-scenario hooks; without it such a hook is an error |
@@ -125,7 +126,7 @@ Use `probebox check-target -c scan.yaml --json` to check the targets in a config
 - **L2** uses HTTP GET for `health_url` and A2A `agent_card_url`, HEAD for other HTTP endpoints, and a WebSocket upgrade for WebSocket targets. It checks the main HTTP URL and required header environment variables before probing. If the A2A card supplies the RPC address, the check validates its same-origin JSON-RPC interface without contacting it. HTTP 401 and 403 indicate an authentication failure; 405 confirms that an HTTP endpoint responded. Local targets receive executable and path checks. `--allow-launch` additionally permits the ACP `initialize` handshake without inheriting MCP upstream-only environment variables, followed by bounded process cleanup outside the handshake timeout.
 - **L3** runs with `--check-mcp`. It initializes each explicitly configured remote MCP proxy upstream over Streamable HTTP or SSE and lists its tools. Missing upstreams and stdio upstreams are skipped.
 
-The checks use no prompts, lifecycle setup, reset commands, or hooks. JSON rows identify targets by configuration order and type, with fixed reasons that exclude configured names, addresses, and credentials.
+The checks use no prompts, lifecycle setup, reset commands, or hooks. JSON rows carry each target's `name` (when it has one), `type` and configuration order (`index`); fixed reasons exclude addresses and credentials, and a missing required environment variable is reported by its name in `missing_env`, never its value. `check-target` does not load `.env`; the report carries an `env_note` saying so and text output prints it when a variable is missing (see [discover-and-init.md](discover-and-init.md#check-target)).
 
 ## 4. `probebox probe-mcp` Options
 
@@ -250,14 +251,14 @@ Local paths in reports keep their native form. Paths in a `discover` report are 
 
 ### Official Composite GitHub Action (`action.yml`)
 
-Use `ShunyangLiu/probebox@main` (or pin a release tag / commit SHA) to run `discover`, `scan-skill`, `scan`, or `check-target` without maintaining custom install steps. Every input reaches the runner via `env:` and is passed as an `argv` list (never interpolated into a shell command), running `python -I -m probebox.cli`:
+Use `ShunyangLiu/probebox@main` (or pin a release tag / commit SHA) to run `discover`, `scan-skill`, `scan-mcp`, `scan`, `compare`, or `check-target` without maintaining custom install steps. Every input reaches the runner via `env:` and is passed as an `argv` list (never interpolated into a shell command), running `python -I -m probebox.cli`:
 
 | Input | Required | Default | Description |
 |---|---|---|---|
-| `command` | yes | — | Whitelisted subcommand: `discover`, `scan-skill`, `scan`, or `check-target` |
+| `command` | yes | — | Whitelisted subcommand: `discover`, `scan-skill`, `scan-mcp`, `scan`, `compare`, or `check-target` (anything else is refused before a process starts) |
 | `args` | no | `""` | Arguments split with Python `shlex.split` and forwarded as `argv` |
 | `python-version` | no | `"3.12"` | Python version set up via `actions/setup-python@v5` |
-| `probebox-version` | no | `""` | PyPI version to install (e.g. `1.4.0`); left empty, installs the action checkout itself |
+| `probebox-version` | no | `""` | PyPI version to install (e.g. `1.8.1`); left empty, installs the action checkout itself |
 
 ```yaml
 name: ProbeBox Offline Audit
@@ -279,6 +280,8 @@ jobs:
           sarif_file: results/discover.sarif.json
 ```
 
+`--no-home` leaves out user-scoped locations under the runner's home directory while a workspace below it (such as `/home/runner/work/...` on `ubuntu-latest`) is scanned as a project root, so no scratch home directory is needed.
+
 ### Offline pre-commit Hooks (`.pre-commit-hooks.yaml`)
 
 Add ProbeBox to `.pre-commit-config.yaml` to audit repository configs and changed Skills offline before every commit (zero network requests, no `.env` loaded):
@@ -292,7 +295,7 @@ repos:
       - id: probebox-scan-skill
 ```
 
-- `probebox-discover`: runs `probebox discover --no-home --no-system --no-extensions --fail-on high` against the repository working tree using an empty scratch `HOME` so working copies inside `$HOME` still scan cleanly without reading your real home directory.
+- `probebox-discover`: runs `probebox discover --no-home --no-system --no-extensions --fail-on high` against the repository working tree. `--no-home` reads no user-scoped location under `$HOME`, while a working copy below `$HOME` (such as `~/src/project`) is scanned as a project root, so no scratch home directory is needed.
 - `probebox-scan-skill`: walks each staged file to its nearest ancestor containing `SKILL.md` inside the working tree, deduplicates Skill directories, and runs offline `probebox scan-skill <dir> --fail-on high`.
 
 ### Custom Workflow Templates
@@ -392,7 +395,9 @@ jobs:
         with:
           enable-cache: true
       - run: uv sync --locked
-      # --no-home: judge the project's files, not the runner's own configuration
+      # --no-home: judge the project's files, not the runner's own configuration. A project below
+      # $HOME (as a runner's workspace is) is scanned as a project root; user-scoped locations under
+      # $HOME are not read, and a root that is $HOME or contains it is refused.
       - run: uv run --no-sync probebox discover --no-home --fail-on high --output results/discover.json --sarif results/discover.sarif.json
       - uses: actions/upload-artifact@v4
         if: always()
