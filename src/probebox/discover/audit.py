@@ -1,15 +1,17 @@
 """The read-only discovery audit: what agents on this machine are configured with, what that
 implies, and what was not looked at.
 
-Nothing discovered is executed. With ``--no-home`` nothing below the user's home directory is
-read, the files ``--baseline`` and ``--suppress-file`` name included, with ``--no-system`` nothing
-from the directories an administrator deploys to, and with ``--no-extensions`` nothing that
-installed extensions and plugins add. No environment variable
-that moves a client's configuration elsewhere is honoured at any time, so there is no second
-route back to the home directory.
+Nothing discovered is executed. With ``--no-home`` user-scoped locations below the home directory
+are not read, a project root that is the home directory or contains it is refused, and a project
+directory below the home directory is scanned as a project root only; the files ``--baseline`` and
+``--suppress-file`` name are refused there too when they are below the home directory or reached
+through a link. With ``--no-system`` nothing from the directories an administrator deploys to is
+read, and with ``--no-extensions`` nothing that installed extensions and plugins add. No
+environment variable that moves a client's configuration elsewhere is honoured at any time, so
+there is no second route back to the home directory.
 
 Every root is reached by walking to it from the top of its file system without following a
-link, and is refused when it is the home directory, below it, or reached through it. Paths that
+link, and a root that cannot be reached that way is refused. Paths that
 come from configuration files are never opened or resolved: they are compared as text with the
 roots that were opened, and a project that is not one of them is reported under an opaque label.
 """
@@ -317,40 +319,47 @@ def _named_file(raw: str, option: str, options: Options, home_path: str | None) 
     return path
 
 
+def _refuses_home_root(label: str) -> DiscoveryError:
+    """The error for a root that would cover the user's own home directory under ``--no-home``."""
+    return DiscoveryError(
+        "--no-home refuses a project root that is the home directory or contains it: "
+        f"'{label}'. Give a project directory below the home directory instead.")
+
+
 def _project_roots(options: Options, home: str | None) -> list[Root]:
     """The working directory and the explicit roots, each opened once and remembered by what it is.
 
-    With ``--no-home`` a root that is the home directory, below it, or reaches it through another
-    path is refused before opening anything inside HOME, and HOME's identity is excluded from every
-    subsequent descent. Duplicate roots resolving to the same directory identity are collapsed.
+    With ``--no-home`` a root that is the home directory or contains it is refused before any
+    directory is opened: it would cover the user's own configuration. A project directory below the
+    home directory is a root like any other and is scanned for project-scoped locations only.
+    Duplicate roots resolving to the same directory identity are collapsed.
     """
-    directory = options.directory or os.getcwd()
-    exclude = _identity_of(home) if options.no_home else None
-    wanted = [Root(CWD_LABEL, os.path.abspath(directory), PROJECT, exclude=exclude)]
+    directory = os.path.abspath(options.directory or os.getcwd())
+    # An error names a root as the operator gave it: --directory by its path, the default by $CWD.
+    wanted: list[tuple[Root, str]] = [
+        (Root(CWD_LABEL, directory, PROJECT), directory if options.directory else CWD_LABEL)]
     for raw in options.roots:
         if not raw.strip():
             raise DiscoveryError("--root needs a directory")
         path = os.path.abspath(os.path.expanduser(raw))
         # Called in the report by its path as a report shows one, so that a finding under it is written here
         # as it is read back from a report used as a baseline, and said to the operator by the path they gave.
-        wanted.append(Root(shown_root(path), path, PROJECT, exclude=exclude, given=path))
+        wanted.append((Root(shown_root(path), path, PROJECT, given=path), path))
+    home_identity = _identity_of(home) if options.no_home else None
     roots: list[Root] = []
     seen_identities: set[tuple[int, int]] = set()
-    for candidate in wanted:
-        label, path = candidate.given or candidate.label, candidate.path
-        if options.no_home and home is not None and inside(path, home):
-            raise DiscoveryError("--no-home refuses a project root that is the home directory or below it: "
-                                 f"'{label}'. Its project files are the user's own configuration.")
+    for candidate, label in wanted:
+        if options.no_home and home is not None and inside(home, candidate.path):
+            raise _refuses_home_root(label)
         try:
             _, identity = open_root(candidate)
             root = replace(candidate, identity=identity)
         except Rejected as error:
-            if error.reason == "home-withheld":
-                raise DiscoveryError("--no-home refuses a project root that is the home directory or below it: "
-                                     f"'{label}'. Its project files are the user's own configuration.") from None
-            hint = _plain_hint(path) if error.reason == "link" else ""
+            hint = _plain_hint(candidate.path) if error.reason == "link" else ""
             raise DiscoveryError(f"project root '{label}' is not a directory that can be read: {error.reason}. "
                                  f"A root is reached without following a link; give its plain path{hint}.") from None
+        if home_identity is not None and identity == home_identity:
+            raise _refuses_home_root(label)
         if root.identity is not None and root.identity in seen_identities:
             continue
         if root.identity is not None:

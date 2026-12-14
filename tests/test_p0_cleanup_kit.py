@@ -5,13 +5,14 @@ hooks.
 The action and the hooks are tested as the files they are: the input whitelist, the env-only inputs and
 the argv assembly are properties of the YAML, and three tests run the extracted programs for real — the
 action runner and the Skill hook against a throwaway interpreter whose `probebox.cli` records its argv,
-and the discover hook against the installed CLI, from a working copy placed below a fake HOME.
+and the discover hook against the installed CLI, from a working copy placed below a synthetic HOME.
 """
 
 from __future__ import annotations
 
 import ast
 import importlib
+import json
 import os
 import shlex
 import subprocess
@@ -242,12 +243,11 @@ def test_pre_commit_hooks_declare_the_two_offline_hooks() -> None:
     assert discover["pass_filenames"] is False
     assert discover["always_run"] is True
     argv = shlex.split(discover["entry"])
-    assert argv[:3] == ["python", "-I", "-c"]
-    for flag in ("'discover'", "'--no-home'", "'--no-system'", "'--no-extensions'", "'--fail-on'", "'high'"):
-        assert flag in argv[3], flag
-    assert "'probebox.cli'" in argv[3] and "sys.executable" in argv[3]
-    # The audited home is a scratch one, so a working copy below the real HOME is still audited.
-    assert "'HOME'" in argv[3] and "'USERPROFILE'" in argv[3]
+    assert argv == ["python", "-I", "-m", "probebox.cli", "discover", "--no-home", "--no-system",
+                    "--no-extensions", "--fail-on", "high"]
+    # No scratch home: --no-home withholds user-scoped configuration and scans a working copy
+    # below HOME as a project root by itself.
+    assert "HOME" not in discover["entry"] and "tempfile" not in discover["entry"]
 
     skill = hooks["probebox-scan-skill"]
     assert skill["language"] == "python"
@@ -262,11 +262,12 @@ def test_pre_commit_hooks_declare_the_two_offline_hooks() -> None:
 
 
 def test_discover_hook_audits_a_working_copy_below_home(tmp_path: Path) -> None:
-    """`--no-home` refuses a project root below the real home; the hook hands it a scratch home instead."""
+    """The hook audits a working copy below HOME as a project root and reads nothing user-scoped under HOME."""
     home = tmp_path / "home"
     project = home / "project"
     project.mkdir(parents=True)
     (project / "AGENTS.md").write_text("# Project rules\n", encoding="utf-8")
+    (home / ".claude.json").write_text('{"mcpServers": {"home-server": {"command": "npx"}}}\n', encoding="utf-8")
     env = {**os.environ, "HOME": str(home), "USERPROFILE": str(home)}
 
     direct = subprocess.run(
@@ -274,10 +275,14 @@ def test_discover_hook_audits_a_working_copy_below_home(tmp_path: Path) -> None:
          "--no-extensions", "--fail-on", "high"],
         cwd=project, env=env, text=True, capture_output=True, check=False,
     )
-    assert direct.returncode == 2
-    assert "--no-home refuses a project root" in direct.stdout + direct.stderr
+    assert direct.returncode == 0, direct.stderr
+    report = json.loads(direct.stdout)
+    assert report["scope"]["home"] == "withheld" and report["mcp_servers"] == []
+    assert "home-server" not in direct.stdout
 
-    argv = shlex.split(next(hook for hook in _yaml(HOOKS_PATH) if hook["id"] == "probebox-discover")["entry"])
+    entry = next(hook for hook in _yaml(HOOKS_PATH) if hook["id"] == "probebox-discover")["entry"]
+    assert "tempfile" not in entry and "HOME" not in entry
+    argv = shlex.split(entry)
     argv[0] = sys.executable
     audited = subprocess.run(argv, cwd=project, env=env, text=True, capture_output=True, check=False)
     assert audited.returncode == 0, audited.stderr

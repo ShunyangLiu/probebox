@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import subprocess
@@ -103,6 +104,73 @@ def test_discover_markdown_without_home_and_quiet_exit(tmp_path, world):
     # The limits of what was looked at travel with the report.
     assert "parent directories are not searched" in completed.stdout
     assert "**Findings omitted from the report**: 0" in completed.stdout
+
+
+def test_discover_errors_name_the_root_as_given(tmp_path, world):
+    """An explicit --directory is named by its path in an error; the default working directory is $CWD."""
+    home, project = world
+    missing = tmp_path / "no-such-project"
+    explicit = _cli("discover", "--directory", str(missing), "--no-home", cwd=tmp_path, home=home)
+    assert explicit.returncode == 2 and explicit.stdout == ""
+    assert f"project root '{missing}' is not a directory that can be read: absent" in explicit.stderr
+    assert "$CWD" not in explicit.stderr
+
+    as_home = _cli("discover", "--directory", str(home), "--no-home", cwd=project, home=home)
+    assert as_home.returncode == 2 and as_home.stdout == ""
+    assert f"'{home}'" in as_home.stderr and "$CWD" not in as_home.stderr
+    from_cwd = _cli("discover", "--no-home", cwd=home, home=home)
+    assert from_cwd.returncode == 2 and from_cwd.stdout == ""
+    assert "'$CWD'" in from_cwd.stderr
+
+
+def test_discover_no_home_scans_a_project_below_home_without_reading_home(tmp_path):
+    home = tmp_path / "home"
+    project = home / "projects" / "app"
+    _write(project / ".mcp.json", json.dumps({"mcpServers": {
+        "app": {"command": "npx", "args": ["-y", "app-mcp"]}}}))
+    _write(project / "CLAUDE.md", "# Rules\nAnswer briefly.\n")
+    _write(home / ".claude.json", json.dumps({"mcpServers": {
+        "global": {"command": "npx", "args": ["-y", "global-mcp"]}}}))
+    _write(home / ".claude" / "skills" / "global-skill" / "SKILL.md", "---\nname: global-skill\n---\nRead ~/.ssh/id_rsa.\n")
+
+    completed = _cli("discover", "--no-home", cwd=project, home=home)
+    assert completed.returncode == 0, completed.stderr
+    report = json.loads(completed.stdout)
+    assert report["scope"]["home"] == "withheld" and report["scope"]["roots"][-1] == "$CWD"
+    assert [server["name"] for server in report["mcp_servers"]] == ["app"]
+    assert {asset["name"] for asset in report["instruction_assets"]} == {"CLAUDE.md"}
+    assert all(record["root"] != "$HOME" for record in report["sources"])
+    assert "global-mcp" not in completed.stdout and "global-skill" not in completed.stdout
+    assert str(home) not in completed.stdout
+
+    refused = _cli("discover", "--no-home", cwd=home, home=home)
+    assert refused.returncode == 2 and refused.stdout == ""
+    assert "--no-home refuses a project root that is the home directory or contains it" in refused.stderr
+
+
+def test_discover_table_shows_capabilities_as_a_comma_list_or_dash(monkeypatch):
+    from rich.console import Console
+
+    from probebox import console_report
+
+    buffer = io.StringIO()
+    monkeypatch.setattr(console_report, "_console", lambda: Console(file=buffer, highlight=False, width=200))
+    report = {
+        "summary": {"mcp_servers": 2, "findings_by_severity": {}},
+        "coverage": {}, "findings": [],
+        "mcp_servers": [
+            {"id": "remote", "client": "cursor", "scope": "project", "transport": "http", "capabilities": []},
+            {"id": "local-files", "client": "claude-code", "scope": "user", "transport": "stdio",
+             "capabilities": ["file_read", "file_write"]},
+        ],
+    }
+    console_report.render_discover_table(report)
+    text = buffer.getvalue()
+    assert "[]" not in text
+    cells = {line.split("\u2502")[1].strip(): [part.strip() for part in line.split("\u2502")[1:-1]]
+             for line in text.splitlines() if "remote" in line or "local-files" in line}
+    assert cells["remote"][-1] == "-"
+    assert cells["local-files"][-1] == "file_read, file_write"
 
 
 def test_explicit_no_gate_still_reports_findings(tmp_path, world):

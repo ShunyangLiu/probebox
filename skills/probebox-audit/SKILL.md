@@ -20,12 +20,13 @@ configuration files and Skill text, and never start, install or run anything the
    server.
 
    Discovery covers the project directories it is given, the working directory by default, never
-   the whole machine. `--no-home` reads nothing under the home directory, `--no-system` nothing
-   from machine-wide system-managed policies, and `--no-extensions` nothing that installed
-   extensions and plugins add. Pass a project directory that the operator names, outside the home
-   directory: with `--no-home`, a root that is inside the home directory is refused, because its
-   files are the user's own configuration. If there is no such directory to give, skip this step
-   and say in the report that this part was not scanned.
+   the whole machine. `--no-home` leaves out every user-scoped location under the home directory
+   and refuses a root that is the home directory or contains it; a project directory below the
+   home directory is scanned as a project root, reading only project-scoped locations below it.
+   `--no-system` nothing from machine-wide system-managed policies, and `--no-extensions` nothing
+   that installed extensions and plugins add. Pass a project directory that the operator names,
+   never the home directory itself or a directory above it; if there is no such directory to
+   give, skip this step and say in the report that this part was not scanned.
 2. `probebox scan-skill <directory> --fail-on high` audits one Skill directory, a Skill's own
    `SKILL.md`, or every Skill directly inside a directory of them, and reports each finding with
    its file and line.
