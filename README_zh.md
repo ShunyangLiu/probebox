@@ -177,6 +177,6 @@ probebox scan-mcp --url https://mcp.example.com/mcp --format markdown --fail-on 
   author  = {Liu, Shunyang},
   year    = {2026},
   url     = {https://github.com/ShunyangLiu/probebox},
-  version = {1.8.0}
+  version = {1.8.1}
 }
 ```

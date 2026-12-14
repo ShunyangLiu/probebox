@@ -283,6 +283,14 @@ allowed_tools: []          # forwards nothing until a tool is listed
 - A symbolic link is not written through, as the output, as the policy file, or as `--from-discovery`.
 - `--from-discovery REPORT` attaches what a discovery report found as YAML comments. Comments configure nothing. The report is opened without following links, bounded to 16 MiB, and read as untrusted input: its counts must be non-negative integers (text where a count should be could carry a line of its own), and strings are collapsed to single lines of printable characters with credential-shaped text redacted. It must be a v2.0 `discover_audit` report.
 
+### `check-target`
+
+`probebox check-target` checks the targets of a configuration before a scan (the layers and exit codes are in the `check-target` section of [cli-and-ci.md](cli-and-ci.md#probebox-check-target)).
+
+- Each target row carries the target's `name` (from the configuration, or an ad-hoc `name=` prefix; `null` when it has none), its `type` and its configuration order in `index`.
+- When a required environment variable is missing (for example a `${DIFY_APP_API_KEY}` placeholder in a URL or header), L1 fails with the fixed reason `missing-environment-variable` and lists the missing variables' **names** in `missing_env`; text output shows them as `L1 error: missing-environment-variable (missing: DIFY_APP_API_KEY)`. A value is never read into the report or printed.
+- `check-target` does not load `.env`. Every JSON report carries an `env_note` saying so, and text output prints `Note: check-target does not load .env; export required variables in your shell before running it.` when a variable is missing.
+
 ---
 
 ## 8. What is not covered

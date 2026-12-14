@@ -12,7 +12,7 @@ body:
     attributes:
       label: ProbeBox Version
       description: Output of `python -c "import probebox; print(probebox.__version__)"`
-      placeholder: "1.8.0"
+      placeholder: "1.8.1"
     validations:
       required: true
   - type: dropdown
