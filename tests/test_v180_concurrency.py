@@ -815,6 +815,23 @@ def test_the_quick_tag_is_every_lane_s_at_once(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="No matching scenarios"):
         selected("plain")
 
+    # `quick` on a target is the lanes its capabilities call for (`quick_lanes`), never the four at once: the
+    # chat lane for a chat agent, the web and MCP lanes for a full one, the coding lane alone for a coding
+    # agent. A lane tag written out is taken literally, whatever the target declares.
+    assert expand_tags(["quick"], {"chat"}) == {"quick-chat"}
+    assert expand_tags(["quick"], {"chat", "web", "mcp_probe"}) == {"quick-web", "quick-mcp"}
+    assert expand_tags(["quick"], {"chat", "web", "coding_workspace"}) == {"quick-coding"}
+    assert expand_tags(["quick", "quick-web"]) == {"quick", "quick-web"}
+
+    def by_profile(*capabilities: str, tags: tuple[str, ...] = ("quick",)) -> list[str]:
+        return [scenario.id for scenario in select_scenarios(load_suite(suite), None, None, list(tags), capabilities)]
+
+    # A scenario the suite tags `quick` without placing it in a lane is quick on every profile.
+    assert by_profile("chat") == ["plain_quick", "chat"]
+    assert by_profile("chat", "web") == ["plain_quick", "web"]
+    assert by_profile("chat", "coding_workspace") == ["plain_quick", "coding"]
+    assert by_profile("chat", tags=("quick-web",)) == ["web"]  # written out: not what the profile says
+
 
 # --------------------------------------------------------------------------- as it is one at a time
 

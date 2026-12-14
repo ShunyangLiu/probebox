@@ -190,9 +190,15 @@ def _nothing_to_run(
     from probebox.scenarios.schema import load_suite
 
     suite = load_suite(suite_path)
-    selected, declarable = select_scenarios(suite, categories, scenario_ids, tags), declarable_capabilities(suite, CAPABILITIES)
+    declarable = declarable_capabilities(suite, CAPABILITIES)
     refusals = []
     for index, adapter in enumerate(adapters):
+        # Each target's own selection: `--tag quick` is the lanes its capabilities call for, and a filter
+        # that draws none from them falls back to every matched row, which the scan skips one by one.
+        try:
+            selected = select_scenarios(suite, categories, scenario_ids, tags, _scenario_capabilities(adapter))
+        except ValueError:
+            selected = select_scenarios(suite, categories, scenario_ids, tags)
         gap = capability_gap(selected, _scenario_capabilities(adapter), declarable=declarable)
         if gap.runnable:
             return None

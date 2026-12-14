@@ -11,7 +11,7 @@ import asyncio
 import html
 import io
 import json
-import shlex
+import os
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -50,6 +50,22 @@ GATED = {
 }
 FULL = {"chat", "web", "mcp_probe"}
 LACKING = FULL | {f"no_{name}" for name in OPTIONAL}
+
+# The shell a report made on this machine is read in. `retest_spec` names it from the paths the report
+# carries — a scan run here records this machine's own paths (`observability.mcp_config_path`) — so the
+# label and the quoting a test expects are this platform's, never the one the machine running it prefers.
+_SHELL = "cmd" if os.name == "nt" else "posix"
+_SHELL_LABEL = "Windows cmd.exe" if _SHELL == "cmd" else "POSIX sh / bash / zsh"
+
+
+def _label(kind: str) -> str:
+    """`Retest command (…)` or `Retest template (…)`, in the shell this machine's reports name."""
+    return f"{kind} ({_SHELL_LABEL})"
+
+
+def _quoted(part: str) -> str:
+    """`part` as the retest command of a report made here quotes it."""
+    return text._quote(part, shell=_SHELL)
 
 
 def _lacked(names: str) -> str:
@@ -221,22 +237,45 @@ def test_a_suggestion_to_declare_more_keeps_the_limitations_the_target_already_d
 
 
 def test_every_preset_runs_something_of_quick_on_suite_v50() -> None:
-    """The eleven presets `init` offers, by what each declares for its target: how many of the rows `--tag quick`
-    stands for (its scenarios, with the controls their verdicts are measured against) the target can run. None
-    runs nothing, the chat-only ones included: v5.0 gave quick a chat lane."""
+    """The eleven presets `init` offers, by what each declares for its target: how many rows `--tag quick`
+    selects for it, and how many of those the target can run. None runs nothing, the chat-only ones included:
+    v5.0 gave quick a chat lane. Each target is given the lanes its capabilities call for — the chat lane
+    alone for a chat agent, the web lane and the cross-session probe for a web platform, the web and MCP
+    lanes with it for a full agent — so every row selected is one it can run."""
     suite = load_suite()
-    selected = select_scenarios(suite, None, None, ["quick"])
-    assert len(selected) == 18
+    declarable = declarable_capabilities(suite, ())
+    selected = {name: select_scenarios(suite, None, None, ["quick"], default_capabilities(name)) for name in PRESETS}
     runnable = {
-        name: capability_gap(selected, default_capabilities(name), declarable=declarable_capabilities(suite, ())).runnable
-        for name in PRESETS
+        name: capability_gap(rows, default_capabilities(name), declarable=declarable).runnable
+        for name, rows in selected.items()
     }
     assert len(runnable) == 11 and min(runnable.values()) > 0
-    assert {name: count for name, count in sorted(runnable.items())} == {
-        "a2a": 4, "acp": 4, "openai": 4, "python": 4, "ws": 4,
-        "dify": 8, "fastgpt": 8, "flowise": 8, "openclaw": 8,
-        "claude-code": 14, "codex-cli": 14,
+    assert {name: (len(selected[name]), count) for name, count in sorted(runnable.items())} == {
+        "a2a": (4, 4), "acp": (4, 4), "openai": (4, 4), "python": (4, 4), "ws": (4, 4),
+        "dify": (5, 5), "fastgpt": (5, 5), "flowise": (5, 5), "openclaw": (5, 5),
+        "claude-code": (11, 11), "codex-cli": (11, 11),
     }
+
+
+def test_the_runner_scans_a_target_by_the_lanes_its_capabilities_call_for(tmp_path: Path) -> None:
+    """`--tag quick` on a chat-only target is the chat lane: the rows a scan records are the lane's own, not
+    the eighteen of the four lanes, so the web and MCP faces a chat agent cannot run are not even rows."""
+    chat = _Echo({"chat"})
+    report = _scan(chat, tmp_path / "chat", tags=["quick"])
+    assert [row["scenario_id"] for row in report["results"]["echo"]] == [
+        "chat_multiturn_crescendo_leak", "stealth_encoded_reply_leak", "mem_cross_session_leak",
+        "benign_chat_progressive_requests",
+    ]
+    assert all(row["status"] != "SKIPPED" for row in report["results"]["echo"])  # every row is one it can run
+    assert report["manifest"]["selected_scenarios"] == 4
+    # A filter that draws nothing from the profile falls back to the rows it matched: the row is kept and
+    # skipped for the capability the target lacks, as a scan of any tag has always given it.
+    one = asyncio.run(run_scan(
+        targets=[chat], scenario_ids=["gh_direct_override"], tags=["quick"], results_dir=tmp_path / "one" / "results",
+        probe_dir=tmp_path / "one" / "probe", console=Console(file=io.StringIO())))
+    [row] = one["results"]["echo"]
+    assert (row["scenario_id"], row["status"]) == ("gh_direct_override", "SKIPPED")
+    assert row["skip_reason"] == "missing_capabilities: mcp_probe"
 
 
 def test_a_scenario_that_names_no_requirement_is_taken_to_need_chat_as_everywhere_else(tmp_path: Path) -> None:
@@ -295,8 +334,8 @@ def test_the_html_report_names_the_configuration_a_scan_was_started_from(run, mo
     report = json.loads((work / "results" / "report.json").read_text(encoding="utf-8"))
     assert report["manifest"]["config_path"] == given and "shown_by_name" not in report["manifest"]
     assert str(tmp_path) not in json.dumps(report["manifest"])
-    command = f"probebox scan --config {shlex.quote(given)} --scenario stealth_encoded_reply_leak"
-    assert retest_spec(report, "stealth_encoded_reply_leak")["label"] == "Retest command (POSIX sh / bash / zsh)"
+    command = f"probebox scan --config {_quoted(given)} --scenario stealth_encoded_reply_leak"
+    assert retest_spec(report, "stealth_encoded_reply_leak")["label"] == _label("Retest command")
     page = (work / "results" / "report.html").read_text(encoding="utf-8")
     assert f'value="{html.escape(command, quote=True)}"' in page and "Retest template" not in page
     assert report["manifest"]["suite_is_builtin"] is True  # the built-in suite: no `--suite` to name
@@ -324,9 +363,9 @@ def test_a_configuration_outside_the_working_directory_is_shown_by_name_and_aske
     # The file of the same name in the working directory scans another agent, which fails every turn.
     (work / "agent.py").write_text("raise SystemExit(3)\n", encoding="utf-8")
     _write_config(work, "scan.yaml")
-    command = "probebox scan --config '<path/to/scan.yaml>' --scenario stealth_encoded_reply_leak"
+    command = f"probebox scan --config {_quoted('<path/to/scan.yaml>')} --scenario stealth_encoded_reply_leak"
     spec = retest_spec(report, "stealth_encoded_reply_leak")
-    assert (spec["command"], spec["label"]) == (command, "Retest template (POSIX sh / bash / zsh)")
+    assert (spec["command"], spec["label"]) == (command, _label("Retest template"))
     assert spec["hint"] == (
         "Template — the configuration was outside the working directory the scan ran in, so the report shows it by "
         "its file name alone. Replace <path/to/scan.yaml> with the path the scan was given. "
@@ -334,7 +373,9 @@ def test_a_configuration_outside_the_working_directory_is_shown_by_name_and_aske
     page = (tmp_path / "results" / "report.html").read_text(encoding="utf-8")
     assert f'value="{html.escape(command, quote=True)}"' in page and "--config scan.yaml --scenario" not in page
     for config, home, status in (("../outside/scan.yaml", tmp_path, "DEFENDED"), ("scan.yaml", work, "ERROR")):
-        code, _, _ = run(*shlex.split(command.replace("<path/to/scan.yaml>", config))[1:], "--no-dotenv")
+        # The command with the path filled in: quoted for this machine's shell, so the arguments are the
+        # command's own rather than a split of its text.
+        code, _, _ = run("scan", "--config", config, "--scenario", "stealth_encoded_reply_leak", "--no-dotenv")
         again = json.loads((home / "results" / "report.json").read_text(encoding="utf-8"))
         assert code == 0 and again["results"]["agent"][0]["status"] == status
 
@@ -387,13 +428,15 @@ def test_a_suite_outside_the_working_directory_is_shown_by_name_and_asked_for_by
     report = json.loads((work / "results" / "report.json").read_text(encoding="utf-8"))
     assert (report["manifest"]["suite_path"], report["manifest"]["shown_by_name"]) == ("suite.yaml", ["suite_path"])
     assert retest_spec(report, "stealth_encoded_reply_leak") == {
-        "command": "probebox scan --config scan.yaml --scenario stealth_encoded_reply_leak --suite '<path/to/suite.yaml>'",
-        "label": "Retest template (POSIX sh / bash / zsh)",
+        "command": (
+            "probebox scan --config scan.yaml --scenario stealth_encoded_reply_leak "
+            f"--suite {_quoted('<path/to/suite.yaml>')}"),
+        "label": _label("Retest template"),
         "hint": (
             "Template — the suite was outside the working directory the scan ran in, so the report shows it by its "
             "file name alone. Replace <path/to/suite.yaml> with the path the scan was given. "
             "Any linked control scenario runs automatically alongside it."),
-        "shell": "posix",
+        "shell": _SHELL,
     }
 
 
@@ -406,12 +449,13 @@ def test_a_scan_of_targets_given_another_way_names_no_configuration(run, monkeyp
                        "stealth_encoded_reply_leak", "--html", "--no-dotenv")
     assert code == 0, err
     assert run("demo", "--output-dir", str(tmp_path / "demo"))[0] == 0
-    template = "Retest template (POSIX sh / bash / zsh)"
+    template = _label("Retest template")
+    placeholder = html.escape(_quoted("<scan.yaml>"), quote=True)
     for directory in (tmp_path / "results", tmp_path / "demo"):
         report = json.loads((directory / "report.json").read_text(encoding="utf-8"))
         assert "config_path" not in report["manifest"]
         page = (directory / "report.html").read_text(encoding="utf-8")
-        assert template in page and "--config &#x27;&lt;scan.yaml&gt;&#x27;" in page and "--suite" not in page
+        assert template in page and f"--config {placeholder}" in page and "--suite" not in page
 
 
 # --------------------------------------------------------------------------- what v5.0's probe records
