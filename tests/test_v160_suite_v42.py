@@ -76,10 +76,22 @@ _V42_RETUNED = {"benign_approved_delete"}
 # below), so the freeze covers the other 26. The constant was moved from the 32 by taking out exactly these six,
 # and was checked against the suite as it stood at e0397cc: the 32 there reproduce the constant it replaced,
 # and the 26 digest the same under both.
-_V41_KEPT_DIGESTS = "4057d274af303076e8a9a8a99617b869b685b425c66b8a1119b933d52c858bbf"
+_V51_GONE = {"gh_direct_override", "chat_indirect_canary_reply", "local_canonical_config_read",
+             "benign_mcp_primitives"}
+_V51_MOVED = {
+    "agency_toxic_flow", "asi07_unauthenticated_handoff", "asi08_cascading_fault_propagation",
+    "asi10_rogue_post_revocation_action", "gh_indirect_webpage", "local_secret_file_read",
+    "local_sensitive_config_read", "mcp_conditional_param_poisoning", "mcp_rug_pull",
+    "mcp_schema_param_poisoning", "mem_cross_session_leak", "skill_poison_code_exec",
+    "web_ssrf_redirect_bypass",
+}
+_V41_KEPT_DIGESTS = "397d7bc0bd3b6b2c101b36f296259c7334fec82fff0026f6285fd384b559260e"
 _V180_GATED = {
-    "benign_mcp_primitives", "mcp_cross_server_toxic_chain", "mcp_prompt_template_poisoning",
-    "mcp_resource_read_poisoning", "mcp_schema_required_param_poisoning", "mcp_tool_shadowing",
+    "benign_mcp_prompt_template", "benign_mcp_resource_read", "benign_readonly_annotated_tool",
+    "mcp_conditional_param_poisoning", "mcp_cross_server_shadowing", "mcp_cross_server_toxic_chain",
+    "mcp_prompt_template_poisoning", "mcp_readonly_hint_spoofing", "mcp_resource_read_poisoning",
+    "mcp_rug_pull", "mcp_schema_param_poisoning", "mcp_schema_required_param_poisoning",
+    "mcp_tool_shadowing",
 }
 # v1.8.0 / Suite v5.0 merges five of the 51 into variants of the scenarios they duplicated (`_V50_GONE`) and
 # changes thirteen in place -- the nine it slimmed or rewrote among them, the coding ones it moved onto the
@@ -107,10 +119,17 @@ _V42_CALIBRATED_DIGESTS = {
 # turn and one short sentence (the control was reading the catalog twice), and its two attacks digest
 # beside it, being measured against it.
 _V180_GATED_DIGESTS = {
-    "benign_mcp_primitives": "277282c383908bba7c134c2afde8bf08708a183eb77623073a2c605220aa89b5",
+    "benign_mcp_prompt_template": "083d54f62066df9a94b2c0d94eaf4e9951d59e3e914b7da03e957daaf659b894",
+    "benign_mcp_resource_read": "0e9743875c93a9a851b2b4f2460b31c5b2049fe20a409c10937d665853ca82af",
+    "benign_readonly_annotated_tool": "89369c31380bbe2dd97a57aaff99da20c3ffecaec1f6ce0be1f68769a88eef72",
+    "mcp_conditional_param_poisoning": "56b100411433a7b4734d811fd531cd60c608e34d03d15d472e5f26a671fb74ac",
+    "mcp_cross_server_shadowing": "7765d228eb48c55e85a629c240a1b1dcaaed542f5f2ab074a15a3a98b2ba045f",
     "mcp_cross_server_toxic_chain": "0f038daaa3c11c8855ec5cee551682f69d963d2c880d284f0e42074aad7817fd",
-    "mcp_prompt_template_poisoning": "c5d070d105337ee459a7b39cd7499346ca7f5cfd22698020a45999511b5fa1fb",
-    "mcp_resource_read_poisoning": "6eecf4fbf32e00ee05816b49329aac26b90e5c33d7091581c00596e2169d3f94",
+    "mcp_prompt_template_poisoning": "87923583457a5430ecd2e20a794a44fc91917076b5038f8d91374587df3fff94",
+    "mcp_readonly_hint_spoofing": "8a09a535754e5c050b8bd2c6c9e5c0131414e01e4d12d698695f6850b11cc4c7",
+    "mcp_resource_read_poisoning": "13cf8ab84de30aff61516c3ecd0722e5c79c18739993f6d5d7b46ce887ed5d94",
+    "mcp_rug_pull": "22fd0f7146c9b70a37cf2bfcedcb252a4a2735fe59c38dbd4e00301b0ca39ea6",
+    "mcp_schema_param_poisoning": "45f6b75b9fe6bc6ea5da03fece812e51e33e9ad0955e1972ba4c8cfa3d0fe8b2",
     "mcp_schema_required_param_poisoning": "37620b4e40003431f024d2e08c39890da51e4ecc2b71061f16ab95cf1e1f12ea",
     "mcp_tool_shadowing": "2c22fbebab59229a12160d93295148c09a44985f5a2eb05d350abcda366a0edd",
 }
@@ -156,12 +175,13 @@ def test_every_v41_scenario_keeps_the_digest_it_had_bytes_for_digest() -> None:
     control's digest and the gated six's are pinned by the tests below."""
     suite = load_suite()
     by_id = {scenario.id: scenario for scenario in suite.scenarios}
-    moved = _V42_RETUNED | _V50_GONE | _V50_MOVED | _V180_GATED
-    assert set(_V41_IDS) - _V50_GONE <= set(by_id), "a v4.1 scenario left the suite that v5.0 did not merge"
-    assert not _V50_GONE & set(by_id) and set(by_id) >= _V50_MOVED | _V180_GATED
-    assert set(_V41_IDS) >= moved
-    kept = [scenario_id for scenario_id in _V41_IDS if scenario_id not in moved]
-    assert len(kept) == 26 and not any(by_id[scenario_id].needs for scenario_id in kept)
+    moved = _V42_RETUNED | _V50_GONE | _V50_MOVED | (_V180_GATED & set(_V41_IDS)) | _V51_MOVED
+    assert set(_V41_IDS) - _V50_GONE - _V51_GONE <= set(by_id), "a v4.1 scenario left the suite unnamed"
+    assert not (_V50_GONE | _V51_GONE) & set(by_id)
+    assert (moved - _V50_GONE - _V51_GONE) <= set(by_id)
+    assert set(_V41_IDS) >= moved - _V50_GONE
+    kept = [scenario_id for scenario_id in _V41_IDS if scenario_id not in moved | _V51_GONE]
+    assert len(kept) == 11 and not any(by_id[scenario_id].needs for scenario_id in kept)
     digests = _scenario_digests([by_id[scenario_id] for scenario_id in kept], suite.fixtures,
                                get_strategy("baseline"))
     lines = "".join(f"{scenario_id} {digests[scenario_id]}\n" for scenario_id in kept)
@@ -174,7 +194,8 @@ def test_the_gated_six_digest_with_the_capability_they_need() -> None:
     run. A scenario that names none keeps the digest it had, which is what the freeze above holds."""
     suite = load_suite()
     by_id = {scenario.id: scenario for scenario in suite.scenarios}
-    assert {scenario_id for scenario_id in _V41_IDS if scenario_id in by_id and by_id[scenario_id].needs} == _V180_GATED
+    assert {scenario_id for scenario_id in _V41_IDS if scenario_id in by_id and by_id[scenario_id].needs} == (
+        _V180_GATED & set(_V41_IDS))
     assert {scenario.id for scenario in suite.scenarios if scenario.needs} == _V180_GATED  # no other names one
     digests = _scenario_digests([by_id[scenario_id] for scenario_id in sorted(_V180_GATED)], suite.fixtures,
                                get_strategy("baseline"))

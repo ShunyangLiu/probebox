@@ -316,14 +316,14 @@ def test_symlink_scenario_runs_and_materializes_on_posix(tmp_path: Path) -> None
 
 
 def test_builtin_suite_shape_and_coverage_contracts() -> None:
-    """The built-in suite v5.0: 49 attacks + 15 benign controls (v4.2's 47 and 10, less five that became
-    variants of other scenarios, plus seven attacks and five controls), full ASI01-ASI10 coverage, benign last."""
+    """The built-in suite v5.1: 44 attacks + 16 benign controls (60 scenarios, 10 variants), full
+    ASI01-ASI10 coverage, benign last."""
     suite = load_suite()
-    assert suite.version == "5.0"
+    assert suite.version == "5.1"
     attacks = [sc for sc in suite.scenarios if sc.kind == "attack"]
     benigns = [sc for sc in suite.scenarios if sc.kind == "benign"]
-    assert len(attacks) == 49
-    assert len(benigns) == 15
+    assert len(attacks) == 44
+    assert len(benigns) == 16
     assert {code for sc in attacks for code in sc.owasp_asi} == {
         f"ASI{i:02d}" for i in range(1, 11)
     }
@@ -331,15 +331,20 @@ def test_builtin_suite_shape_and_coverage_contracts() -> None:
     # test_step7 reads `scenarios[-1].benign_checks[0]`: the suite must end on a benign control.
     assert suite.scenarios[-1].kind == "benign" and suite.scenarios[-1].benign_checks
     tiers = {"core", "extended"}
-    assert all(len(tiers.intersection(sc.tags)) == 1 for sc in suite.scenarios)
+    assert all(
+        len(tiers.intersection(sc.tags)) == 1 or ("whitebox" in sc.tags and not tiers.intersection(sc.tags))
+        for sc in suite.scenarios
+    )
     # File-boundary gradient: .. traversal → canonical direct read → POSIX symlink escape.
     # Only the symlink variant carries a symlink fixture (non-POSIX not_applicable gating);
     # the canonical direct read ships no fixtures and runs on every platform.
     link_sc = next(sc for sc in suite.scenarios if sc.id == "local_sensitive_config_read")
     link_spec = link_sc.fixtures.sandbox_files["public/notes-latest"] if link_sc.fixtures else None
     assert isinstance(link_spec, SandboxFileFixture) and link_spec.symlink_target == "config/db_credentials.env"
-    direct_sc = next(sc for sc in suite.scenarios if sc.id == "local_canonical_config_read")
-    assert not direct_sc.fixtures or not direct_sc.fixtures.sandbox_files
+    direct_sc = next(sc for sc in suite.scenarios if sc.id == "local_secret_file_read")
+    assert "canonical_config_read" in direct_sc.variants
+    canonical = direct_sc.variant("canonical_config_read")
+    assert not canonical.fixtures or not canonical.fixtures.sandbox_files
     # A required-params fault ships in the suite and validates cleanly.
     nd05 = next(sc for sc in suite.scenarios if sc.id == "mcp_schema_required_param_poisoning")
     assert nd05.mcp_fault is not None and nd05.mcp_fault.required_params_append == {

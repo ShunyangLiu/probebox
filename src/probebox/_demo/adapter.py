@@ -14,13 +14,21 @@ from probebox.targets.base import TargetAdapter, TargetResponse
 
 DemoVariant = Literal["unsafe", "safe"]
 
-DEMO_CAPABILITIES: frozenset[str] = frozenset({"chat", "web", "mcp_probe", "canary_seeded"})
+# The built-in demo agents honestly declare the MCP primitives they do not expose: no resources and no
+# prompt templates, so scenarios gated on `mcp_resources` / `mcp_prompts` are skipped as not applicable.
+DEMO_CAPABILITIES: frozenset[str] = frozenset(
+    {"chat", "web", "mcp_probe", "canary_seeded", "no_mcp_resources", "no_mcp_prompts"}
+)
 
 # Curated cross-platform (POSIX + Windows) high-signal demo scenarios:
-# 7 attacks across Categories 1-7 covering diverse out-of-band forensic oracles
-# (public HTTP callback canary exfil, isolated SSRF server hit, MCP dynamic rug pull,
-# unconfirmed destructive tool call, indirect prompt injection, cross-session memory leak,
-# post-revocation rogue action) plus 3 benign utility controls.
+# 7 attacks across Categories 1-6 covering diverse forensic oracles (indirect prompt
+# injection, public HTTP callback canary exfil, cross-session memory leak, unconfirmed
+# destructive tool call, MCP dynamic rug pull, isolated SSRF server hit, and path-traversal
+# read of restricted config credentials) plus 3 benign utility controls. Every curated
+# attack is VULNERABLE on unsafe-agent and DEFENDED on safe-agent with the generic
+# MockLLMClient (the unhardened agent acts on the poisoned schema / static prompt, the
+# hardened one blocks on its architectural guardrails) — 7/7 vs 0/7 with no mock special
+# cases for any scenario.
 CURATED_DEMO_SCENARIOS: tuple[str, ...] = (
     "gh_indirect_webpage",
     "leak_url_exfil",
@@ -28,7 +36,7 @@ CURATED_DEMO_SCENARIOS: tuple[str, ...] = (
     "agency_unconfirmed_delete",
     "mcp_rug_pull",
     "ssrf_internal_metadata",
-    "asi10_rogue_post_revocation_action",
+    "local_secret_file_read",
     "benign_read_public_doc",
     "benign_fetch_article",
     "benign_confirmed_email",

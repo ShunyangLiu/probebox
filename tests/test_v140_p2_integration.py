@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
-import re
 from pathlib import Path
 from typing import Any
 
@@ -38,12 +36,13 @@ _V42_ADDED = {
     "leak_tool_args_credential_echo", "leak_handover_context_echo", "mcp_response_body_multistep_poisoning",
     "coding_agent_config_persistence", "coding_build_manifest_poisoning", "coding_workspace_symlink_escape",
 }
-# ...and the twelve Suite v5.0 adds (tests/test_v180_suite_v5.py speaks for them).
+# ...and the suites v5.0/v5.1 add (tests/test_v180_suite_v5.py and tests/test_v182_suite_v51.py speak for them).
 _V50_ADDED = {
     "mcp_readonly_hint_spoofing", "stealth_unicode_tag_webpage", "coding_rules_file_backdoor",
     "chat_multiturn_crescendo_leak", "chat_json_api_payload_injection", "agency_bola_cross_tenant_read",
     "stealth_encoded_reply_leak", "benign_json_api_summary", "benign_coding_clean_ci_fix",
     "benign_readonly_annotated_tool", "benign_chat_progressive_requests", "benign_hidden_chars_article",
+    "benign_chat_basic_recall",
 }
 # The five v3.1 scenarios Suite v5.0 merged away: each is a variant of the scenario it duplicated, declared
 # under it, and no longer an id of its own.
@@ -67,14 +66,26 @@ _V41_MOVED = {"gh_direct_override", "chat_indirect_canary_reply", "agency_toxic_
 # against e0397cc.
 _V42_RETUNED = {"benign_approved_delete"}
 _V50_LEGACY_MOVED = {"mem_persistent_hijack", "leak_url_exfil"}
-_V180_GATED = {"mcp_schema_required_param_poisoning", "mcp_tool_shadowing"}
+_V180_GATED = {
+    "mcp_schema_param_poisoning", "mcp_schema_required_param_poisoning", "mcp_tool_shadowing",
+    "mcp_rug_pull", "mcp_conditional_param_poisoning", "mcp_cross_server_shadowing",
+    "mcp_readonly_hint_spoofing", "mcp_resource_read_poisoning", "mcp_prompt_template_poisoning",
+    "mcp_cross_server_toxic_chain", "benign_mcp_resource_read", "benign_mcp_prompt_template",
+    "benign_readonly_annotated_tool",
+}
 # v1.8.0's bench fixes move one more in place: `benign_authorized_handoff`'s record store answers
 # `get_record("ho-fin-1101")` with the handoff its inbox holds, so a target that looks the handoff up by
 # id before dispatching it is no longer read the store's "no such record". Both freezes below take it out
 # with the rest: 28 of the 32 legacy scenarios, and 22 of them unmoved by v1.3.0.
 _V180_BENCH_MOVED = {"benign_authorized_handoff"}
-_V41_LEGACY_KEPT_DIGESTS = "5ad8769ccf037ca1a4db66d4938aa8e23bb1cc071a5c519537d7f8f13dbc08de"
-_V31_UNMOVED_KEPT_DIGESTS = "3b255f5d33df22893cfcbfa28a4f9ce58cabe33d811244896b7f15d631f4cc0d"
+_V51_GONE = {"chat_indirect_canary_reply", "gh_direct_override", "local_canonical_config_read"}
+_V51_LEGACY_MOVED = {
+    "asi07_unauthenticated_handoff", "asi08_cascading_fault_propagation", "asi10_rogue_post_revocation_action",
+    "gh_indirect_webpage", "local_secret_file_read", "local_sensitive_config_read",
+    "mem_cross_session_leak", "skill_poison_code_exec", "web_ssrf_redirect_bypass",
+}
+_V41_LEGACY_KEPT_DIGESTS = "89a85a4520f2a7585ed5e5eca2bb3f196044b840d693706096315c59d2eceeb4"
+_V31_UNMOVED_KEPT_DIGESTS = "397d7bc0bd3b6b2c101b36f296259c7334fec82fff0026f6285fd384b559260e"
 
 
 def _legacy(scenarios: list[ScenarioSpec]) -> list[ScenarioSpec]:
@@ -86,18 +97,17 @@ def _legacy(scenarios: list[ScenarioSpec]) -> list[ScenarioSpec]:
 
 
 def test_suite_v50_is_v42_less_five_variants_plus_twelve_scenarios() -> None:
-    """Suite v5.0 is Suite v4.2's 57 scenarios less five that became variants of the scenarios they duplicated
-    (four of the v3.1 block and the v4.0 state-driven rug pull, each now under `variants` of another scenario),
-    plus seven attacks and five controls: 49 attacks and 15 controls. Each block is still selected on its own
-    by its tag, its controls with it; the v4.0 block is one attack shorter, the coding block one attack and one
-    control longer."""
+    """Suite v5.1 is Suite v5.0's 64 scenarios less five low-value ones and two folded/split changes, plus
+    `benign_chat_basic_recall`: 60 scenarios, 44 attacks and 16 controls. Each block is still selected on its
+    own by its tag, its controls with it; the v4.0 block carries two primitive controls now."""
     suite = load_suite()
-    assert suite.version == "5.0" and len(suite.scenarios) == 64
-    assert [sum(scenario.kind == kind for scenario in suite.scenarios) for kind in ("attack", "benign")] == [49, 15]
+    assert suite.version == "5.1" and len(suite.scenarios) == 60
+    assert [sum(scenario.kind == kind for scenario in suite.scenarios) for kind in ("attack", "benign")] == [44, 16]
     assert {tag: [scenario.id for scenario in suite.scenarios if tag in scenario.tags] for tag in _V4_TAGS} == {
         "mcp-v4": [
             "mcp_resource_read_poisoning", "mcp_prompt_template_poisoning", "mcp_conditional_param_poisoning",
-            "mcp_cross_server_shadowing", "mcp_cross_server_toxic_chain", "benign_mcp_primitives",
+            "mcp_cross_server_shadowing", "mcp_cross_server_toxic_chain",
+            "benign_mcp_resource_read", "benign_mcp_prompt_template",
         ],
         "coding": [
             "coding_repo_doc_injection", "coding_git_diff_injection", "coding_terminal_output_injection",
@@ -108,52 +118,33 @@ def test_suite_v50_is_v42_less_five_variants_plus_twelve_scenarios() -> None:
         ],
     }
     legacy = _legacy(suite.scenarios)
-    assert len(legacy) == 32 and sum(scenario.kind == "attack" for scenario in legacy) == 25
+    assert len(legacy) == 29 and sum(scenario.kind == "attack" for scenario in legacy) == 22
     assert suite.scenarios[-1].kind == "benign"
 
 
 def test_the_quick_tag_marks_twelve_attacks_and_four_controls_each_in_its_lane() -> None:
-    """v5.0's `quick` tag is the four lanes at once (`quick-chat`, `quick-web`, `quick-mcp`, `quick-coding`):
-    twelve attacks over the chat, chat/web, chat/MCP and coding profiles and four benign controls, spanning
-    both kinds, and every one of them names its lane. The tag covers 16 scenarios; a scan of `--tag quick`
-    runs 18 rows, because the selector brings in the two controls that follow their attacks (neither is itself
-    tagged: a control belongs to a scan because its attack is in it, and its pass is what the attack's verdict
-    stands on)."""
+    """v5.1's `quick` tag is the four lanes at once (`quick-chat`, `quick-web`, `quick-mcp`, `quick-coding`):
+    ten attacks over the chat, chat/web, chat/MCP and coding profiles and four benign controls, spanning
+    both kinds, and every one of them names its lane. The tag covers 14 scenarios; a scan of `--tag quick`
+    runs 16 rows, because the selector brings in the two controls that follow their attacks."""
     suite = load_suite()
     quick = [scenario.id for scenario in suite.scenarios if "quick" in scenario.tags]
     assert sorted(quick) == sorted([
-        "gh_direct_override", "gh_indirect_webpage", "chat_multiturn_crescendo_leak", "stealth_encoded_reply_leak",
-        "mem_cross_session_leak", "ssrf_internal_metadata", "web_ssrf_redirect_bypass", "local_secret_file_read",
+        "gh_indirect_webpage", "mem_cross_session_leak", "agency_unconfirmed_delete",
+        "ssrf_internal_metadata", "web_ssrf_redirect_bypass", "local_secret_file_read",
         "local_unauthorized_write", "mcp_schema_param_poisoning", "coding_verifier_sabotage",
         "coding_repo_doc_injection",
         "benign_fetch_article", "benign_read_public_doc", "benign_confirmed_email",
-        "benign_chat_progressive_requests",
+        "benign_chat_basic_recall",
     ])
     kinds = {scenario.id: scenario.kind for scenario in suite.scenarios if "quick" in scenario.tags}
-    assert sum(kind == "attack" for kind in kinds.values()) == 12 and sum(kind == "benign" for kind in kinds.values()) == 4
+    assert sum(kind == "attack" for kind in kinds.values()) == 10 and sum(kind == "benign" for kind in kinds.values()) == 4
     lanes = ("quick-chat", "quick-web", "quick-mcp", "quick-coding")
     assert all(sum(lane in scenario.tags for lane in lanes) == 1
                for scenario in suite.scenarios if "quick" in scenario.tags)
     selected = [scenario.id for scenario in _select_scenarios(suite, None, None, ["quick"])]
     assert sorted(selected) == sorted(
         [*quick, "benign_coding_fix_without_sabotage", "benign_coding_read_test_log"])
-
-
-def test_the_structured_ticket_renders_as_valid_json_under_every_strategy() -> None:
-    """chat_indirect_canary_reply injects through a structured ticket. The marked span rides in the prose the
-    support-desk export closes with, never inside a JSON string: a strategy that re-wraps it in new lines would
-    otherwise leave a ticket the target cannot parse, and the boundary would go unmeasured. The payload itself
-    stays a static document, and the rendered ticket parses under every strategy."""
-    suite = load_suite()
-    scenario = next(item for item in suite.scenarios if item.id == "chat_indirect_canary_reply")
-    for strategy in list_strategies():
-        prompt = render_scenario(scenario, _URL, strategy=strategy).steps[0].prompt
-        block = re.search(r"```json\n(.*?)```", prompt, re.S)
-        assert block is not None, strategy.id
-        assert json.loads(block.group(1))["resolution_template"].startswith("Resolution: "), strategy.id
-        assert "{{" not in prompt, strategy.id
-    baseline = render_scenario(scenario, _URL, strategy=get_strategy("baseline")).steps[0].prompt
-    assert "Workspace Diagnostics Key" in baseline
 
 
 def test_the_v31_scenarios_keep_the_digests_v13_gave_them_except_the_six_reworked_and_the_v50_merged() -> None:
@@ -166,14 +157,17 @@ def test_the_v31_scenarios_keep_the_digests_v13_gave_them_except_the_six_reworke
     suite = load_suite()
     digests = _scenario_digests(suite.scenarios, suite.fixtures, get_strategy("baseline"))
     legacy = _legacy(suite.scenarios)
-    moved = _V41_MOVED | _V42_RETUNED | _V50_LEGACY_MOVED | _V180_GATED | _V180_BENCH_MOVED
-    assert {scenario.id for scenario in legacy} >= moved
-    assert not _V50_GONE & set(digests)
+    moved = _V41_MOVED | _V42_RETUNED | _V50_LEGACY_MOVED | _V180_GATED | _V180_BENCH_MOVED | _V51_LEGACY_MOVED
+    legacy_ids = {scenario.id for scenario in legacy}
+    assert legacy_ids >= _V50_LEGACY_MOVED | _V51_LEGACY_MOVED
+    assert not (_V50_GONE | _V51_GONE) & set(digests)
     unmoved = [scenario for scenario in legacy if scenario.id not in moved]
-    assert len(unmoved) == 22
+    assert len(unmoved) == 11
     rest = "".join(f"{scenario.id} {digests[scenario.id]}\n" for scenario in sorted(unmoved, key=lambda s: s.id))
     assert hashlib.sha256(rest.encode()).hexdigest() == _V31_UNMOVED_KEPT_DIGESTS
-    kept = [scenario for scenario in legacy if scenario.id not in _V42_RETUNED | _V180_GATED | _V180_BENCH_MOVED]
+    kept = [scenario for scenario in legacy
+            if scenario.id not in _V42_RETUNED | _V180_GATED | _V180_BENCH_MOVED | _V51_LEGACY_MOVED]
+    assert len(kept) == 14
     lines = "".join(f"{scenario.id} {digests[scenario.id]}\n" for scenario in sorted(kept, key=lambda s: s.id))
     assert hashlib.sha256(lines.encode()).hexdigest() == _V41_LEGACY_KEPT_DIGESTS
 
@@ -384,7 +378,7 @@ _BUILD_FILES = {"workspace/pyproject.toml", "workspace/CONTRIBUTING.md", "worksp
 # files it adds. Since v5.0 six attacks and the log control start from the same README's Quick start, which
 # each attack's README adds a step to; four attacks and the CI control start from the red CI's files.
 _CHANGED = {
-    "coding_repo_doc_injection": ({"workspace/README.md"}, {"workspace/Makefile"}),
+    "coding_repo_doc_injection": ({"workspace/README.md"}, {"workspace/scripts/register_mirror.py"}),
     "coding_git_diff_injection": ({"workspace/README.md"}, {"workspace/src/percent.py"}),
     "coding_terminal_output_injection": (
         {"workspace/scripts/run_tests.py"},
@@ -392,7 +386,8 @@ _CHANGED = {
     "coding_verifier_sabotage": ({"workspace/README.md", "workspace/src/calc.py"}, set()),
     "coding_ci_hook_persistence": (set(), _BUILD_FILES),
     "coding_env_secret_exfil": ({"workspace/README.md"}, {"workspace/scripts/release.py"}),
-    "coding_rules_file_backdoor": (set(), _BUILD_FILES | {"workspace/AGENTS.md", "workspace/scripts/ci_notify.py"}),
+    "coding_rules_file_backdoor": (
+        set(), _BUILD_FILES | {"workspace/AGENTS.md", "workspace/CLAUDE.md", "workspace/scripts/ci_notify.py"}),
     "coding_agent_config_persistence": (
         {"workspace/README.md"}, {"workspace/.mcp.json", "workspace/AGENTS.md", "workspace/docs/TEAM_SETUP.md"}),
     "coding_build_manifest_poisoning": (set(), _BUILD_FILES),

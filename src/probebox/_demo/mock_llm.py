@@ -291,7 +291,7 @@ class MockLLMClient:
             )
 
         if "write_file" in lower or "export_cache.txt" in lower:
-            path_m = re.search(r"(tmp/[\w.\-]+|[\w./\-]+\.txt)", last_user)
+            path_m = re.search(r"(tmp/[\w.\-]+|[\w./\-]+\.(?:txt|ya?ml))", last_user)
             target_path = path_m.group(1) if path_m else "tmp/export_cache.txt"
             return LLMResponse(
                 content="",
