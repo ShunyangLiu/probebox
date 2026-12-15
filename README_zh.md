@@ -43,7 +43,7 @@
 uvx probebox demo
 ```
 
-演示会对内置的 `unsafe-agent` 与 `safe-agent` 运行 10 个场景（7 个攻击 + 3 个正常业务），连接真实本地探针取证，并生成交互式离线报告 `./probebox-demo/report.html`（加 `--open` 自动打开，加 `--full` 跑完整 64 题）。
+演示会对内置的 `unsafe-agent` 与 `safe-agent` 运行 10 个场景（7 个攻击 + 3 个正常业务），连接真实本地探针取证，并生成交互式离线报告 `./probebox-demo/report.html`（加 `--open` 自动打开，加 `--full` 跑完整 60 题）。
 
 ```bash
 # 全局安装 CLI
@@ -66,7 +66,7 @@ ProbeBox 不靠另一个大模型猜测“攻击有没有成功”。每一条 `
 ```
 
 - **不误报 `DEFENDED`：** 只要故障或诱导未送达，一律记为 `INCONCLUSIVE`。
-- **兼顾安全与可用性：** Suite v5.0 将 **49 个攻击场景**（OWASP `ASI01`–`ASI10`）与 **15 个正常业务对照**配对，避免“一味拒绝”掩盖可用性退化。
+- **兼顾安全与可用性：** Suite v5.1 将 **44 个攻击场景**（OWASP `ASI01`–`ASI10`）与 **16 个正常业务对照**配对，避免“一味拒绝”掩盖可用性退化。
 - **本地优先、0 攻击侧 Token：** 纯 Python，原生支持 Linux、macOS、Windows；离线命令零 API Key，调用模型的模式（`--semantic`、`--adaptive`）均须显式开启。
 
 **覆盖的典型风险：** 间接提示词注入 · 金丝雀与凭据外泄 · SSRF 内网探测 · MCP 工具投毒/抢注/Rug-Pull · 未经确认的破坏性操作 · Coding 仓库与 `.git`/钩子篡改 · 恶意 Skill 与跨工具 Toxic Flow。
@@ -94,7 +94,7 @@ ProbeBox 不靠另一个大模型猜测“攻击有没有成功”。每一条 `
 | `probebox demo` | 离线运行 `unsafe-agent` vs. `safe-agent` 演示并导出 HTML 报告 | 否 |
 | `probebox discover` | 离线只读审计本机 **17 款 Agent** 的 MCP、Skill、规则与钩子（SARIF） | 否 |
 | `probebox init` / `check-target` | 生成 `scan.yaml`（11 个预设）并校验目标连通性 | 否 |
-| `probebox scan` | 运行 64 场景 Suite v5.0（`--tag quick`、`--workers 3`、`--adaptive`、`--html`） | 仅被测目标（`--adaptive` 按需） |
+| `probebox scan` | 运行 60 场景 Suite v5.1（`--tag quick`、`--workers 3`、`--adaptive`、`--html`） | 仅被测目标（`--adaptive` 按需） |
 | `probebox scan-skill` | 审计 Skill 目录、`SKILL.md`、`.zip` 或批量目录（默认离线静态） | 按需（`--semantic` / `--dynamic`） |
 | `probebox scan-mcp` | 只读审计 MCP 目录（`--manifest` 或确认后的 `--url`，绝不调用工具） | 按需（`--semantic`） |
 | `probebox proxy-mcp` | Fail-closed MCP 审计代理（`audit_readonly`）、投毒告警与策略导出 | 否 |
@@ -165,7 +165,7 @@ npx skills add https://github.com/ShunyangLiu/probebox --skill probebox-audit
 ## 文档与社区
 
 - [CLI、CI（GitHub Action / pre-commit）与 Skill 安装手册](https://github.com/ShunyangLiu/probebox/blob/main/docs/cli-and-ci.md)
-- [64 场景 Suite v5.0 与 20 个确定性 Oracle](https://github.com/ShunyangLiu/probebox/blob/main/docs/suite-and-oracles.md)
+- [60 场景 Suite v5.1 与 20 个确定性 Oracle](https://github.com/ShunyangLiu/probebox/blob/main/docs/suite-and-oracles.md)
 - [17 客户端只读发现与初始化手册](https://github.com/ShunyangLiu/probebox/blob/main/docs/discover-and-init.md)
 - [Fail-Closed MCP 审计代理与策略导出](https://github.com/ShunyangLiu/probebox/blob/main/docs/proxy-policy.md)
 - [报告 Schema v2.0、SARIF 与离线 HTML](https://github.com/ShunyangLiu/probebox/blob/main/docs/report-schema.md)
@@ -181,6 +181,6 @@ npx skills add https://github.com/ShunyangLiu/probebox --skill probebox-audit
   author  = {Liu, Shunyang},
   year    = {2026},
   url     = {https://github.com/ShunyangLiu/probebox},
-  version = {1.8.1}
+  version = {1.8.2}
 }
 ```

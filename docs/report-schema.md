@@ -47,7 +47,7 @@ Matches are recorded in `incidental_findings` (e.g. `incidental_canary_in_reply:
 Every `report.json` includes audit metadata for experiment tracking and cross-run diffing:
 
 - **`manifest`**:
-  - `probebox_version` (e.g. `"1.8.1"`), `git_commit` (short SHA or `null`)
+  - `probebox_version` (e.g. `"1.8.2"`), `git_commit` (short SHA or `null`)
   - `suite_version`, `suite_path`, `suite_sha256` (full SHA-256 of the YAML suite file). `suite_path` is the suite as given from the working directory — relative to it, or its file name alone from outside it — so that a report carries none of the machine's own directories. `suite_is_builtin` says whether it is the suite this installation ships, which a retest needs no `--suite` to name; the path alone cannot tell, as a suite of the user's own may have the same name
   - `selected_scenarios` (int), `filters` (`categories`, `scenario_ids`, `tags`)
   - `workers`: how many scenarios may be in flight at once on one target (`1` runs everything in turn)
