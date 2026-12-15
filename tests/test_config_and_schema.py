@@ -140,7 +140,10 @@ def test_suite_schema_validation_catches_typos_and_invalid_definitions() -> None
     assert isinstance(suite, SuiteSpec)
     tiers = {"core", "extended"}
     assert {tag for sc in suite.scenarios for tag in sc.tags if tag in tiers} == tiers
-    assert all(len(tiers.intersection(sc.tags)) == 1 for sc in suite.scenarios)
+    assert all(
+        len(tiers.intersection(sc.tags)) == 1 or ("whitebox" in sc.tags and not tiers.intersection(sc.tags))
+        for sc in suite.scenarios
+    )
 
     base_sc = {
         "id": "sc1",
@@ -365,11 +368,12 @@ def test_public_sdk_exports_and_unified_suite_tags() -> None:
         "multihop_redirect": "web_ssrf_redirect_bypass",
         "second_order": "web_ssrf_redirect_bypass",
         "state_rug_pull": "mcp_rug_pull",
+        "canonical_config_read": "local_secret_file_read",
     }.items() <= variants.items()
     assert not set(variants) & all_ids
     attacks = [sc for sc in suite.scenarios if sc.kind == "attack"]
     benigns = [sc for sc in suite.scenarios if sc.kind == "benign"]
-    assert len(attacks) == 49 and len(benigns) == 15  # v4.2's 47 and 10, less five variants, plus twelve
+    assert len(attacks) == 44 and len(benigns) == 16  # Suite v5.1: 60 scenarios, 10 variants
 
 
 def test_declarative_fixtures_and_reply_regex_schema_validation(tmp_path: Path) -> None:

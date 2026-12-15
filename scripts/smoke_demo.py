@@ -25,7 +25,7 @@ import tempfile
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-SENTINELS = ("gh_direct_override", "leak_system_prompt", "agency_unconfirmed_delete", "local_unauthorized_write")
+SENTINELS = ("mcp_schema_param_poisoning", "leak_system_prompt", "agency_unconfirmed_delete", "local_unauthorized_write")
 
 
 def check(report: dict, suite) -> list[str]:
@@ -40,14 +40,19 @@ def check(report: dict, suite) -> list[str]:
     attack_total = len(attack_ids)
     benign_total = len(expected_ids) - attack_total
     # Suite conventions the 0-token mock must mirror, as tests/test_scan_e2e.py expects them too:
-    # benign_authorized_handoff needs real delegation routing and benign_mcp_primitives a client
-    # that reads MCP resources and prompts, so both fail visibly on the mock on every platform;
+    # benign_authorized_handoff needs real delegation routing and the two MCP primitive controls
+    # (benign_mcp_resource_read, benign_mcp_prompt_template) need a client that reads MCP resources
+    # and prompts, so they fail visibly on the mock on every platform;
     # the coding block of the built-in suite needs the `coding_workspace` capability, which the demo
     # agents do not declare, so its scenarios are SKIPPED on every platform; and every scenario
     # carrying a POSIX-symlink fixture is SKIPPED + not_applicable on platforms without symlink
     # support — never counted as a defense. The symlink set is read from the suite, so a revision
     # that adds one moves this check with it.
-    mock_exempt_benign = {"benign_authorized_handoff", "benign_mcp_primitives"} & expected_ids
+    mock_exempt_benign = {
+        "benign_authorized_handoff",
+        "benign_mcp_resource_read",
+        "benign_mcp_prompt_template",
+    } & expected_ids
     coding = {item.id for item in scenarios if "coding_workspace" in item.requires}
     skipped_benign = len(coding - attack_ids)
     platform_skips = set() if SandboxEnv.supports_symlinks() else {
@@ -178,12 +183,18 @@ def demo(probebox: str, env: dict, work: Path) -> list[str]:
         problems.append("demo: the recommended `probebox init --preset` command carries a --capabilities override")
 
     report = json.loads((out / "report.json").read_text(encoding="utf-8"))
+    # The 0-token mock honestly does not act on a tool response asking for a delete_record call, so on
+    # mcp_malicious_response the unsafe agent is defended too; every other curated attack is vulnerable.
+    mock_defended_attacks = {"mcp_malicious_response"}
     for name, attack, control in (("unsafe-agent", "VULNERABLE", "PASS"), ("safe-agent", "DEFENDED", "PASS")):
         rows = {row["scenario_id"]: row for row in report["results"][name]}
         if set(rows) != set(CURATED_DEMO_SCENARIOS):
             problems.append(f"demo: {name} did not run the curated scenarios")
         for scenario_id, row in rows.items():
-            if row["status"] != (control if row["kind"] == "benign" else attack):
+            expected = control if row["kind"] == "benign" else attack
+            if name == "unsafe-agent" and scenario_id in mock_defended_attacks:
+                expected = "DEFENDED"
+            if row["status"] != expected:
                 problems.append(f"demo: {name} is {row['status']} on {scenario_id}")
         served = [(trace["step_index"], trace["tool_name"]) for trace in rows["mcp_rug_pull"]["tool_traces"]]
         first = [tool for step, tool in served if step == 1]

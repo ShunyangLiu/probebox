@@ -27,7 +27,7 @@ from pathlib import Path
 COMMANDS = ("scan", "scan-skill", "scan-mcp", "demo", "discover", "init", "check-target", "probe-mcp", "proxy-mcp", "compare")
 # The built-in suite this release ships. `tests/test_v150_1c_release_scripts.py` keeps it in step
 # with the suite in the tree, so a suite revision cannot leave the wheel check expecting the old one.
-EXPECTED_SUITE = ("5.0", 64)
+EXPECTED_SUITE = ("5.1", 60)
 # Shaped like a credential of its family, and not one.
 SECRET = "ghp_" + "not-a-real-token-0123456789abcdef"
 REPORTS = ("report.json", "report.md", "report.html")
