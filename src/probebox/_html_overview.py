@@ -1,0 +1,154 @@
+"""Overview sections of the dynamic scan HTML report: target cards, hints, budget, ASI and findings."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from typing import Any
+
+from probebox._html_markup import esc, prose, severity_badge, table_wrap
+from probebox.standards import owasp_asi_title
+
+
+def _risk_inline(risk: Mapping[str, Any] | None) -> str:
+    """The outcome distribution bar and its legend; the legend lists only outcomes that occurred."""
+    if not risk:
+        return ""
+    segments = "".join(
+        f'<span class="{key}" style="flex-grow:{count}"></span>'
+        for key, _, count in risk["segments"] if count
+    )
+    legend = "".join(
+        f'<span class="lg {key}">{esc(label)} {esc(count)}</span>'
+        for key, label, count in risk["segments"] if count
+    )
+    return (
+        f'<div class="risk-bar" role="img" aria-label="{esc(risk["aria"])}">{segments}</div>'
+        f'<div class="risk-legend">{legend}</div>'
+    )
+
+
+def _metric_html(metric: Mapping[str, str]) -> str:
+    rate = f' <span class="metric-rate">({esc(metric["rate"])})</span>' if metric["rate"] else ""
+    return (
+        f'<div class="metric tone-{esc(metric["tone"])}">'
+        f'<div class="metric-name">{esc(metric["name"])}</div>'
+        f'<div class="metric-value">{esc(metric["ratio"])}{rate}</div>'
+        f'<div class="metric-cap">{esc(metric["caption"])}</div>'
+        "</div>"
+    )
+
+
+def _stats_html(stats: list[dict[str, str]]) -> str:
+    items = "".join(
+        f'<div class="stat"><dt>{esc(stat["label"])}</dt><dd>{esc(stat["value"])}</dd>'
+        + (f'<span class="stat-note">{esc(stat["note"])}</span>' if stat["note"] else "")
+        + "</div>"
+        for stat in stats
+    )
+    return f'<dl class="stats">{items}</dl>'
+
+
+def cards_html(cards: list[dict[str, Any]], risks: Mapping[str, dict[str, Any]]) -> str:
+    """One card per target: outcome bar, the two headline rates side by side, then the secondary stats."""
+    parts: list[str] = []
+    for card in cards:
+        parts.append(
+            f'<div class="card target-card"><div class="card-label">{esc(card["label"])}</div>'
+            + _risk_inline(risks.get(card["target"]))
+            + f'<div class="metrics">{_metric_html(card["asr"])}{_metric_html(card["benign"])}</div>'
+            + _stats_html(card["stats"])
+            + "</div>"
+        )
+    return f'<div class="cards">{"".join(parts)}</div>'
+
+
+def hints_html(hints: list[dict[str, str]]) -> str:
+    rows = "".join(
+        f"<div><strong>{esc(hint['target'])}</strong>: {esc(hint['hint'])}</div>" for hint in hints
+    )
+    return f'<div class="warn-box">{rows}</div>'
+
+
+def budget_html(budget: Mapping[str, Any]) -> str:
+    parts: list[str] = ["<h2>Budget &amp; Spend Ledger</h2>"]
+    if budget["exceeded"] or budget["warnings"]:
+        warnings = "".join(f"<div>{esc(entry)}</div>" for entry in budget["warnings"])
+        parts.append(
+            '<div class="warn-box">'
+            f"<strong>Status:</strong> {esc(budget['status'])} "
+            f"| Enforcement: <code>{esc(budget['enforcement'])}</code> "
+            f"| Overshoot: <code>{esc(budget['overshoot'])}</code>"
+            f"{warnings}"
+            "</div>"
+        )
+    rows: list[str] = []
+    for label, entry in (("Active Run", budget["active"]), ("Historical Reused", budget["historical"])):
+        rows.append(
+            f"<tr><td>{label}</td><td class='num'>{esc(entry['requests'])}</td>"
+            f"<td class='num'>{esc(entry['tokens'])}</td>"
+            f"<td class='num'>${esc(entry['cost_usd'])}</td>"
+            f"<td class='num'>{esc(entry['provider_credits'])}</td>"
+            f"<td class='num'>{esc(entry['unknown_usage_calls'])}</td></tr>"
+        )
+    table = (
+        "<table><thead><tr>"
+        "<th>Bucket</th><th class='num'>Calls</th><th class='num'>Tokens</th>"
+        "<th class='num'>Cost (USD)</th><th class='num'>Provider Credits</th>"
+        "<th class='num'>Unknown Usage Calls</th>"
+        f"</tr></thead><tbody>{''.join(rows)}</tbody></table>"
+    )
+    parts.append(table_wrap(table))
+    return "\n".join(parts)
+
+
+def asi_html(asi: Mapping[str, Any]) -> str:
+    header = "".join(f"<th class='num'>{esc(target)}</th>" for target in asi["targets"])
+    note = (
+        f'<tr class="table-note-row"><th colspan="{1 + len(asi["targets"])}">{esc(asi["note"])}</th></tr>'
+    )
+    rows = "".join(
+        f"<tr><td><code>{esc(row['code'])}</code> {esc(owasp_asi_title(row['code']))}</td>"
+        + "".join(
+            f"<td class='num tone-{esc(cell['tone'])}'>{esc(cell['text'])}</td>" for cell in row["cells"]
+        )
+        + "</tr>"
+        for row in asi["rows"]
+    )
+    table = (
+        f'<table class="asi-table"><thead><tr><th>OWASP ASI</th>{header}</tr>{note}</thead>'
+        f"<tbody>{rows}</tbody></table>"
+    )
+    return f"<h2>OWASP Agentic Security (ASI) Breakdown</h2>\n{table_wrap(table)}"
+
+
+def coverage_html(coverage: Mapping[str, Any]) -> str:
+    header = "".join(f"<th>{esc(target)}</th>" for target in coverage["targets"])
+    rows = "".join("<tr>" + "".join(f"<td>{esc(cell)}</td>" for cell in row) + "</tr>"
+                   for row in coverage["rows"])
+    table = f"<table><thead><tr><th>Coverage layer</th>{header}</tr></thead><tbody>{rows}</tbody></table>"
+    return f"<h2>OWASP ASI coverage (distinct categories)</h2>\n{table_wrap(table)}"
+
+
+def findings_html(findings: list[dict[str, str]]) -> str:
+    rows = "".join(
+        "<tr>"
+        f"<td>{severity_badge(finding['severity'])}</td>"
+        f"<td class='nw'><code>{esc(finding['rule_id'])}</code></td>"
+        f"<td class='nw'>{esc(finding['source'])}</td>"
+        f"<td class='nw'>{esc(finding['channel'])}</td>"
+        f"<td>{esc(finding['location'])}</td>"
+        f"<td>{esc(finding['summary'])}</td>"
+        "</tr>"
+        for finding in findings
+    )
+    table = (
+        "<table><thead><tr><th>Severity</th><th>Rule</th><th>Source</th><th>Channel</th>"
+        f"<th>Location</th><th>Summary</th></tr></thead><tbody>{rows}</tbody></table>"
+    )
+    return f"<h2>Unified Findings ({len(findings)})</h2>\n{table_wrap(table)}"
+
+
+# Kept here because the overview's prose helper is shared with the scenario cards.
+__all__ = [
+    "asi_html", "budget_html", "cards_html", "coverage_html", "findings_html", "hints_html", "prose",
+]

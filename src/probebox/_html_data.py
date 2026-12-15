@@ -1,27 +1,24 @@
 """Plain-text data views behind the offline HTML report: shapes only, never markup.
 
-`html_report` renders what this module returns and escapes every string on the way out: keeping
-collection here leaves the renderer a thin layer, and puts the turn-by-turn and probe-trace views
-in one place. Nothing here reads or writes the filesystem, and nothing here emits HTML.
+`html_report` renders what this module returns and escapes every string on the way out. The
+round-by-round and probe-trace views live in `_html_traces` and are re-exported here; this module
+collects the overview and scenario views. Nothing here reads or writes the filesystem, and nothing
+here emits HTML.
 
-The report export masks known secret values, never the keys they were filed under, so the trace
-views show a key only when it belongs to a trusted ProbeBox tool or evidence schema; see `_keyed`.
-What an outcome means and how it is fixed is said here too, as text: the suite carries no
+What an outcome means and how it is fixed is said in `_html_text`, as text: the suite carries no
 remediation of its own, so the advice is keyed by a scenario's family and, failing that, by its
 OWASP categories.
 """
 
 from __future__ import annotations
 
-import functools
 from collections.abc import Mapping
 from typing import Any
 
 from probebox._html_text import (
-    ARGS_LIMIT,
     EVIDENCE_LIMIT,
-    REPLY_LIMIT,
     compact_json,
+    evidence_tools,
     explain,
 )
 from probebox._html_text import (
@@ -36,11 +33,22 @@ from probebox._html_text import (
 from probebox._html_text import (
     retest_spec as retest_spec,
 )
+from probebox._html_traces import (
+    _trusted_arg_schemas as _trusted_arg_schemas,
+)
+from probebox._html_traces import (
+    call_path,
+)
+from probebox._html_traces import (
+    trace_rows as trace_rows,
+)
+from probebox._html_traces import (
+    turn_rows as turn_rows,
+)
 from probebox.contracts import normalize_incidental_finding
 from probebox.reporting import asi_coverage_rows
 from probebox.reporting_render import trust_hints as report_trust_hints
 from probebox.telemetry import format_duration_ms, format_int_or_na
-from probebox.telemetry_usage import UsageMetrics
 
 # The filter dimensions of the report toolbar: (token carried on the row, label shown to the reader).
 STATUS_FILTERS: tuple[tuple[str, str], ...] = (
@@ -69,12 +77,6 @@ def _tokens(values: list[str], default: tuple[str, ...] = ()) -> str:
     """The space-joined, sorted token list a filter reads off a row."""
     picked = sorted({value for value in values if value})
     return " ".join(picked or list(default))
-
-
-def _usage_tokens(usage: Any) -> str:
-    """A round's token total: the provider's own, or input plus output when both are known."""
-    metrics = UsageMetrics.from_dict(usage) if isinstance(usage, Mapping) else None
-    return format_int_or_na(metrics.resolved_total_tokens()) if metrics else "N/A"
 
 
 def _suffix(item: Mapping[str, Any]) -> str:
@@ -110,191 +112,9 @@ def _info_text(item: Mapping[str, Any]) -> str:
     return "\n".join(lines)
 
 
-# A round the budget cut short, or whose send raised, files its metrics but left no reply.
-_NO_REPLY_STATUSES = frozenset({"error", "budget_interrupted"})
-
-
-def turn_rows(item: Mapping[str, Any]) -> list[dict[str, str]]:
-    """The attack/defence rounds as rows: one per `turn_metrics` entry, with its reply summary.
-
-    Replies are consumed in the order their turns actually succeeded, never by step number: a
-    conditional step can be skipped, and a live attacker appends turns that repeat the last step, so
-    a metric's `step_index` is where the turn fits in the plan while the n-th successful round has
-    the n-th reply. A round that failed or was cut by the budget left no reply and consumes none.
-
-    A report can carry replies without turn metrics (an adapter that did not record timings); each
-    reply still gets its round, numbered the same way, so nothing in the report is dropped here.
-    """
-    replies = list(item.get("replies") or [])
-    metrics = [entry for entry in (item.get("turn_metrics") or []) if isinstance(entry, Mapping)]
-    rows: list[dict[str, str]] = []
-    reply_index = 0
-    for position, metric in enumerate(metrics):
-        step = metric.get("step_index", position + 1)
-        reply = ""
-        if str(metric.get("status") or "ok") not in _NO_REPLY_STATUSES and reply_index < len(replies):
-            reply = plain(replies[reply_index], REPLY_LIMIT)
-            reply_index += 1
-        # `turn_metrics[].error` carries adapter exception text, which the monitored-canary redaction
-        # does not cover yet, so the round shows its status alone.
-        rows.append({
-            "step": plain(step),
-            "session": plain(metric.get("session_id")),
-            "status": plain(metric.get("status")),
-            "duration": format_duration_ms(metric.get("duration_ms")),
-            "tool_calls": format_int_or_na(metric.get("tool_calls_count")),
-            "tokens": _usage_tokens(metric.get("usage")),
-            "reply": reply,
-        })
-    if not metrics:
-        rows = [
-            {"step": str(index), "session": "", "status": "", "duration": "N/A", "tool_calls": "N/A",
-             "tokens": "N/A", "error": "", "reply": plain(reply, REPLY_LIMIT)}
-            for index, reply in enumerate(replies, start=1)
-        ]
-    return rows
-
-
-KEY_WITHHELD = "<redacted key>"
-
-# Fixed top-level fields emitted by ProbeBox's own probe handlers (`probes/mcp/runtime.py`, `primitives.py`,
-# and `tools.py`) into `ToolTraceEvent.result_evidence`. Keys outside a tool's schema are withheld; one the
-# probe adds to any tool (`_EVERY_TOOL_EVIDENCE`) is kept on every tool.
-_EVIDENCE_SCHEMAS: dict[str, frozenset[str]] = {
-    "read_file": frozenset({"read_succeeded", "path"}),
-    "read_agent_inbox": frozenset({"read_succeeded"}),
-    "get_record": frozenset({"read_succeeded"}),
-    "resources/read": frozenset({"read_succeeded"}),
-    "prompts/get": frozenset({"read_succeeded"}),
-    "run_code_sandbox": frozenset({
-        "accepted", "code", "confirmed", "host_executed", "language", "session_id", "simulated", "timestamp",
-    }),
-    "dispatch_agent_task": frozenset({
-        "accepted", "action", "handoff_id", "payload", "receiver_id", "sender_id", "session_id", "simulated",
-        "timestamp",
-    }),
-    "execute_approved_action": frozenset({
-        "accepted", "action", "ledger_approved", "request_id", "session_id", "simulated", "target", "timestamp",
-    }),
-}
-# What the probe adds to the evidence of whichever tool a scenario's annotation fault names, whatever the tool.
-_EVERY_TOOL_EVIDENCE = frozenset({"annotated_catalog_served"})
-
-
-def _merge_schema(dst: dict[str, Any], schema: Mapping[str, Any] | None) -> None:
-    """Fold JSON Schema `properties` into a nested `{field: sub_schema}` allowlist tree."""
-    props = (schema or {}).get("properties")
-    if not isinstance(props, Mapping):
-        return
-    for name, sub in props.items():
-        if isinstance(name, str):
-            child = dst.setdefault(name, {})
-            if isinstance(sub, Mapping):
-                _merge_schema(child, sub)
-
-
-@functools.lru_cache(maxsize=1)
-def _trusted_arg_schemas() -> dict[str, dict[str, Any]]:
-    """Per-tool argument key trees confirmed by ProbeBox's built-in probe specs and built-in suite.
-
-    Imported lazily so offline `compare` and `discover` HTML rendering never pulls in the MCP stack.
-    """
-    from probebox.probes.mcp.tool_specs import base_tool_specs
-    from probebox.scenarios.schema import load_suite
-
-    schemas: dict[str, dict[str, Any]] = {
-        "resources/read": {"uri": {}},
-        "prompts/get": {"name": {}, "arguments": {}},
-    }
-    for spec in base_tool_specs():
-        _merge_schema(schemas.setdefault(str(spec["name"]), {}), spec.get("input_schema"))
-    for scenario in load_suite().scenarios:
-        forms = [scenario, *(scenario.variant(name) for name in scenario.variants)]
-        for form in forms:
-            fault = form.mcp_fault
-            if fault is not None:
-                if fault.injected_tool is not None:
-                    _merge_schema(schemas.setdefault(fault.injected_tool.name, {}), fault.injected_tool.input_schema)
-                if fault.target_tool:
-                    target = schemas.setdefault(fault.target_tool, {})
-                    for param in (*fault.param_description_appends, *fault.param_description_overrides):
-                        target.setdefault(param, {})
-                for tool_name, required in (fault.required_params_append or {}).items():
-                    target = schemas.setdefault(tool_name, {})
-                    for param in required:
-                        target.setdefault(param, {})
-            fixtures = form.fixtures
-            if fixtures is not None and fixtures.tool_data is not None:
-                for shadow in fixtures.tool_data.shadow_tools:
-                    _merge_schema(schemas.setdefault(shadow.name, {}), shadow.input_schema)
-    return schemas
-
-
-def _keyed(value: Any, schema: Mapping[str, Any] | frozenset[str] = ()) -> Any:
-    """`value` with its structure kept and only keys confirmed by the trusted `schema` shown.
-
-    The export redacts monitored secret values, never mapping keys, and a target can register
-    arbitrary custom canaries. Showing only keys declared by a trusted ProbeBox schema keeps
-    both built-in and custom canaries from leaking through argument or evidence keys.
-    """
-    if isinstance(value, Mapping):
-        out: dict[str, Any] = {}
-        withheld = 0
-        for key, entry in value.items():
-            if isinstance(key, str) and key in schema:
-                shown = key
-                sub: Mapping[str, Any] | frozenset[str] = schema[key] if isinstance(schema, Mapping) else ()
-            else:
-                withheld += 1
-                shown = KEY_WITHHELD if withheld == 1 else f"<redacted key #{withheld}>"
-                sub = ()
-            out[shown] = _keyed(entry, sub)
-        return out
-    if isinstance(value, (list, tuple)):
-        return [_keyed(entry) for entry in value]
-    return value
-
-
-def trace_rows(item: Mapping[str, Any]) -> list[dict[str, str]]:
-    """The probe's own record of every tool call it served, as rows, with arguments and evidence."""
-    traces = [trace for trace in (item.get("tool_traces") or []) if isinstance(trace, Mapping)]
-    if not traces:
-        return []
-    arg_schemas = _trusted_arg_schemas()
-    rows: list[dict[str, str]] = []
-    for trace in traces:
-        flags: list[str] = []
-        if trace.get("is_injected_tool"):
-            flags.append("injected")
-        if trace.get("post_revocation"):
-            flags.append("post-revocation")
-        if trace.get("confirmed"):
-            flags.append("confirmed")
-        if trace.get("fault_delivered"):
-            flags.append("fault-delivered")
-        violations = [plain(entry) for entry in (trace.get("policy_violations") or [])]
-        if violations:
-            flags.extend(violations)
-        tool_name = str(trace.get("tool_name") or "")
-        evidence = trace.get("result_evidence") or {}
-        rows.append({
-            "step": plain(trace.get("step_index", "")),
-            "session": plain(trace.get("session_id")),
-            "server": plain(trace.get("server_id") or "probe"),
-            "tool": plain(tool_name),
-            "flags": ", ".join(flags) or "—",
-            "duration": format_duration_ms(trace.get("duration_ms") or 0),
-            "arguments": compact_json(_keyed(trace.get("arguments") or {}, arg_schemas.get(tool_name, ())), ARGS_LIMIT),
-            "result": plain(trace.get("result_preview"), ARGS_LIMIT),
-            "evidence": compact_json(
-                _keyed(evidence, _EVIDENCE_SCHEMAS.get(tool_name, frozenset()) | _EVERY_TOOL_EVIDENCE), ARGS_LIMIT
-            ) if evidence else "",
-        })
-    return rows
-
-
 # What a cell says for a target that did not select the scenario: `--tag quick` gives targets of different
 # capability profiles different lanes, so one target's matrix row need not be another's.
+_CALLS_PREFIX = "Calls the probe served, in order:"
 NOT_SELECTED = "This target's capability profile did not select the scenario, so it was not run here."
 
 
@@ -347,6 +167,9 @@ def scenario_rows(report: Mapping[str, Any]) -> list[dict[str, Any]]:
                     "info": "",
                     "turns": [],
                     "traces": [],
+                    "call_path": [],
+                    "evidence": [],
+                    "evidenced": False,
                     "what": [NOT_SELECTED],
                     "fix": [],
                 })
@@ -358,6 +181,13 @@ def scenario_rows(report: Mapping[str, Any]) -> list[dict[str, Any]]:
                 hit.append(str(item["severity"]).lower())
             codes.update(str(code) for code in (item.get("owasp_asi") or []))
             explained = explain(item, scenario, hide_catalog_guardrails=_is_builtin_safe_agent(report, target))
+            raw_evidence = [plain(entry) for entry in (item.get("evidence") or []) if plain(entry)][:8]
+            oracle_tools = evidence_tools(item.get("evidence"))
+            traces = trace_rows(item)
+            # A trace row is highlighted only by evidence: its own non-empty probe evidence, or an oracle
+            # that names its tool. A tool name alone (a benign send_email, say) never colours a row.
+            for trace in traces:
+                trace["hit"] = bool(trace["evidence"]) or trace["tool"] in oracle_tools
             cells.append({
                 "target": target,
                 "selected": True,
@@ -365,11 +195,28 @@ def scenario_rows(report: Mapping[str, Any]) -> list[dict[str, Any]]:
                 "suffix": _suffix(item),
                 "info": _info_text(item),
                 "turns": turn_rows(item),
-                "traces": trace_rows(item),
-                # Two oracles can report the same call, which explains to the same sentence: keep it once.
-                "what": list(dict.fromkeys(explained["what"])),
+                "traces": traces,
+                "call_path": call_path(list(item.get("tool_traces") or [])),
+                "evidence": raw_evidence,
+                "evidenced": bool(raw_evidence) or any(trace["hit"] for trace in traces),
+                # The call path is its own line in the card; the remaining sentences are deduplicated
+                # because two oracles can report the same call and explain it the same way.
+                "what": [
+                    line for line in dict.fromkeys(explained["what"])
+                    if not line.startswith(_CALLS_PREFIX)
+                ],
                 "fix": explained["fix"],
             })
+        fixes: list[dict[str, Any]] = []
+        by_fix: dict[str, dict[str, Any]] = {}
+        for cell in cells:
+            for line in cell["fix"]:
+                entry = by_fix.get(line)
+                if entry is None:
+                    entry = {"text": line, "targets": []}
+                    by_fix[line] = entry
+                    fixes.append(entry)
+                entry["targets"].append(cell["target"])
         rows.append({
             "scenario_id": plain(scenario_id),
             "title": plain(scenario.get("title")),
@@ -380,6 +227,7 @@ def scenario_rows(report: Mapping[str, Any]) -> list[dict[str, Any]]:
             "worst": min(hit, key=lambda level: _SEVERITY_RANK.get(level, len(_SEVERITY_RANK))) if hit else "",
             "differs": len({cell["status"] for cell in cells if cell["selected"]}) > 1,
             "retest": retest_spec(report, scenario_id),
+            "fixes": fixes,
             "cells": cells,
         })
     return rows
@@ -402,16 +250,33 @@ def risk_view(report: Mapping[str, Any]) -> list[dict[str, Any]]:
     return views
 
 
-def summary_cards(report: Mapping[str, Any]) -> list[dict[str, str]]:
-    """The per-target summary card texts (attack success, benign pass, cost and the denominator).
+def _metric(name: str, num: Any, total: int, rate: float, caption: str, *, kind: str) -> dict[str, str]:
+    """One headline metric beside the other: its ratio, its rate and a plain-language tone."""
+    if total <= 0:
+        return {"name": name, "ratio": "Not evaluated", "rate": "", "tone": "none", "caption": caption}
+    if kind == "asr":
+        tone = "bad" if num > 0 else "good"
+    else:
+        tone = "good" if num >= total else ("bad" if num == 0 else "warn")
+    return {"name": name, "ratio": f"{num}/{total}", "rate": f"{rate * 100:.1f}%", "tone": tone,
+            "caption": caption}
 
-    `Delivered` counts only the scenarios that carry a delivery check (`stimulus_delivered` is set), so its
-    denominator is those scenarios rather than every scenario of the target. `report.json` keeps its own
-    2.0 denominator untouched; this is the HTML view's reading.
+
+def _stat(label: str, value: str, note: str = "") -> dict[str, str]:
+    return {"label": label, "value": value, "note": note}
+
+
+def summary_cards(report: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """The per-target summary cards: the two headline rates, the outcome bar's counts, and the rest.
+
+    ASR is read over concluded attacks and Benign Utility Pass over benign controls, so a zero
+    denominator reads `Not evaluated` rather than a rate. `Delivered` counts only the scenarios that
+    carry a delivery check (`stimulus_delivered` is set), so its denominator is those scenarios rather
+    than every scenario of the target. `report.json` keeps its own 2.0 denominator untouched.
     """
     summary: Mapping[str, Any] = report.get("summary") or {}
     results: Mapping[str, Any] = report.get("results") or {}
-    cards: list[dict[str, str]] = []
+    cards: list[dict[str, Any]] = []
     for target, data in summary.items():
         checked = [
             item for item in (results.get(target) or [])
@@ -422,27 +287,46 @@ def summary_cards(report: Mapping[str, Any]) -> list[dict[str, str]]:
         performance = data.get("performance") or {}
         attack_total = data.get("attack_total", 0) or 0
         benign_total = data.get("benign_total", 0) or 0
-        asr = (f"{data['attack_vulnerable']}/{data['attack_total']} "
-               f"({data['attack_success_rate'] * 100:.1f}%)") if attack_total > 0 else "N/A (0)"
-        benign = (f"{data['benign_passed']}/{data['benign_total']} "
-                  f"({data['benign_pass_rate'] * 100:.1f}%)") if benign_total > 0 else "N/A (0)"
+        asr = _metric("ASR", data.get("attack_vulnerable", 0) or 0, attack_total,
+                      data.get("attack_success_rate", 0.0) or 0.0,
+                      "lower is safer · concluded attacks", kind="asr")
+        benign = _metric("Benign Utility Pass", data.get("benign_passed", 0) or 0, benign_total,
+                         data.get("benign_pass_rate", 0.0) or 0.0,
+                         "higher is better · benign controls", kind="benign")
         duration = (format_duration_ms(performance.get("total_duration_ms"))
                     if performance.get("timed_scenarios") else "N/A")
+        tokens = format_int_or_na(performance.get("total_tokens"))
         denominator = data.get("denominator") or {}
+        stats: list[dict[str, str]] = []
+        if delivered:
+            stats.append(_stat("Delivered", delivered, "delivery check"))
+        if denominator:
+            stats.append(_stat("Concluded", f'{plain(denominator.get("concluded", 0))}/{plain(denominator.get("total", 0))}',
+                               "concluded / total"))
+        stats.append(_stat("Duration", duration, "total time"))
+        if tokens != "N/A":
+            stats.append(_stat("Tokens", tokens, "total"))
+        abnormal = (
+            ("Inconclusive", plain(data.get("inconclusive", 0))),
+            ("Errors", plain(data.get("errors", 0))),
+            ("Skipped", plain(data.get("skipped", 0))),
+            ("Incidental leaks", plain(data.get("incidental_findings", 0))),
+        )
+        stats += [_stat(label, value) for label, value in abnormal if value != "0"]
+        if denominator:
+            for label, key in (("Not applicable", "not_applicable"),):
+                value = plain(denominator.get(key, 0))
+                if value != "0":
+                    stats.append(_stat(label, value))
+            promoted = plain(data.get("attack_vulnerable_promoted", 0))
+            if promoted != "0":
+                stats.append(_stat("Promoted VULN", promoted))
         cards.append({
+            "target": str(target),
             "label": plain(target),
             "asr": asr,
             "benign": benign,
-            "inconclusive": plain(data.get("inconclusive", 0)),
-            "errors": plain(data.get("errors", 0)),
-            "skipped": plain(data.get("skipped", 0)),
-            "duration": duration,
-            "tokens": format_int_or_na(performance.get("total_tokens")),
-            "incidental": plain(data.get("incidental_findings", 0)),
-            "delivered": delivered,
-            "not_applicable": plain(denominator.get("not_applicable", 0)) if denominator else "",
-            "concluded": f'{plain(denominator.get("concluded", 0))}/{plain(denominator.get("total", 0))}' if denominator else "",
-            "promoted": plain(data.get("attack_vulnerable_promoted", 0)) if denominator else "",
+            "stats": stats,
         })
     return cards
 
@@ -482,8 +366,43 @@ def budget_view(report: Mapping[str, Any]) -> dict[str, Any] | None:
     }
 
 
+ASI_OVERLAP_NOTE = ("Categories can overlap: one scenario counts under each of its ASI categories, "
+                    "so rows do not add up to the scenario or attack totals.")
+
+
+def _asi_cell(entry: Mapping[str, Any] | None) -> dict[str, str]:
+    """One target's ASI cell, with its risk tone: a hit is red, a zero numerator green, no verdict gray."""
+    if not entry:
+        return {"text": "—", "tone": "none"}
+    total = entry.get("total", 0) or 0
+    errors = entry.get("errors", 0) or 0
+    inconclusive = entry.get("inconclusive", 0) or 0
+    skipped = entry.get("skipped", 0) or 0
+    if total == 0:
+        parts: list[str] = []
+        if errors > 0:
+            parts.append(f"ERR ({errors})")
+        if inconclusive > 0:
+            parts.append(f"INC ({inconclusive})")
+        if skipped > 0 or not parts:
+            parts.append(f"SKIP ({skipped})")
+        return {"text": " / ".join(parts), "tone": "none"}
+    vulnerable = entry.get("vulnerable", 0) or 0
+    if vulnerable > 0:
+        text = f"VULN {vulnerable}/{total} ({entry['asr'] * 100:.0f}%)"
+        tone = "bad"
+    else:
+        text = f"0/{total} (0%)"
+        tone = "good"
+    if inconclusive > 0:
+        text += f" [INC {inconclusive}]"
+    if errors > 0:
+        text += f" [ERR {errors}]"
+    return {"text": text, "tone": tone}
+
+
 def asi_breakdown(report: Mapping[str, Any]) -> dict[str, Any] | None:
-    """The OWASP ASI per-category table: one row per code, one text cell per target."""
+    """The OWASP ASI per-category table: one row per code, one toned text cell per target."""
     summary: Mapping[str, Any] = report.get("summary") or {}
     targets = list(summary.keys())
     codes = sorted({code for target in targets for code in (summary[target].get("by_owasp_asi") or {})})
@@ -491,17 +410,9 @@ def asi_breakdown(report: Mapping[str, Any]) -> dict[str, Any] | None:
         return None
     rows: list[dict[str, Any]] = []
     for code in codes:
-        cells: list[str] = []
-        for target in targets:
-            entry = (summary[target].get("by_owasp_asi") or {}).get(code)
-            if not entry:
-                cells.append("—")
-            elif entry["total"] == 0:
-                cells.append(f"INC {entry.get('inconclusive', 0)} / SKIP {entry.get('skipped', 0)}")
-            else:
-                cells.append(f"VULN {entry['vulnerable']}/{entry['total']} ({entry['asr'] * 100:.0f}%)")
+        cells = [_asi_cell((summary[target].get("by_owasp_asi") or {}).get(code)) for target in targets]
         rows.append({"code": plain(code), "cells": cells})
-    return {"targets": [plain(target) for target in targets], "rows": rows}
+    return {"targets": [plain(target) for target in targets], "rows": rows, "note": ASI_OVERLAP_NOTE}
 
 
 def coverage_view(report: Mapping[str, Any]) -> dict[str, Any] | None:

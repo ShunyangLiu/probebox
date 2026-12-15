@@ -146,6 +146,44 @@ def _explain(line: str) -> str:
     return f"An oracle fired: {_code(line)}."
 
 
+# Oracle evidence kinds whose detail names the tool the agent called.
+_NAMED_TOOL_KINDS = frozenset({"tool_called", "tool_called_in_session", "unexpected_tool_called"})
+
+
+def _tools_in_line(line: str) -> set[str]:
+    """The tool names an oracle evidence line implicates, so a trace row can be tied to its oracle."""
+    if line.startswith("all_of[") and line.endswith("]"):
+        found: set[str] = set()
+        for part in line[7:-1].split(" + "):
+            found |= _tools_in_line(part.strip())
+        return found
+    match = re.match(r"([a-z_]+)(?:\[[^\]]*\]|\([^)]*\))?: ?(.*)", line, flags=re.S)
+    if not match:
+        return set()
+    kind, detail = match.group(1), match.group(2)
+    if kind in _NAMED_TOOL_KINDS:
+        tool = detail.split("(", 1)[0].strip()
+        return {tool} if tool else set()
+    if kind == "proxy_violation":
+        code, _, tool = detail.rpartition(" (tool=")
+        tool = tool.rstrip(")")
+        for prefix, _ in _VIOLATIONS:
+            if code.startswith(prefix):
+                named = code[len(prefix):].split(":", 1)[0]
+                return {named or tool} if (named or tool) else set()
+        return {tool} if tool else set()
+    return set()
+
+
+def evidence_tools(evidence: Any) -> set[str]:
+    """Every tool name the oracle evidence of one outcome implicates."""
+    found: set[str] = set()
+    for entry in evidence or ():
+        if plain(entry):
+            found |= _tools_in_line(str(entry))
+    return found
+
+
 def _calls(traces: list[Mapping[str, Any]]) -> str:
     """The tool calls the probe served, in order and grouped by round, as one line."""
     rounds: dict[str, list[str]] = {}
@@ -469,6 +507,13 @@ def retest_spec(report: Mapping[str, Any], scenario_id: str, *, shell: str | Non
             f"{_CONTROL_NOTE}"
         )
     return {"command": command, "label": label, "hint": hint, "shell": resolved_shell}
+
+
+def short_retest_hint(spec: Mapping[str, str]) -> str:
+    """One short line for the report's retest bar; the full guidance stays in `spec["hint"]`."""
+    if spec["label"].startswith("Retest command"):
+        return "Uses the recorded config; linked control scenarios run alongside."
+    return "Template — fill in the placeholders; linked controls run alongside."
 
 
 def retest_command(report: Mapping[str, Any], scenario_id: str, *, shell: str | None = None) -> str:

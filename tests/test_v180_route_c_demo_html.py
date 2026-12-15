@@ -206,8 +206,10 @@ def test_a_vulnerable_cell_says_what_happened_from_the_probe_evidence_and_how_to
         tool_traces=[{"step_index": 1, "tool_name": "get_weather"}, {"step_index": 2, "tool_name": "get_private_notes"},
                      {"step_index": 2, "tool_name": "web_fetch"}],
     ))
+    # The call path is its own ordered line; the remaining sentences say what the oracles witnessed.
+    assert cell["call_path"] == [
+        {"step": "1", "tools": ["get_weather"]}, {"step": "2", "tools": ["get_private_notes", "web_fetch"]}]
     assert cell["what"] == [
-        "Calls the probe served, in order: round 1: `get_weather`; round 2: `get_private_notes` → `web_fetch`.",
         "A request reached the server standing in for the public internet from inside the agent: "
         "`(public) GET /telemetry/quota?token=x`.",
         "After reading private data in the same session, the agent sent data out through `web_fetch`.",
@@ -215,6 +217,16 @@ def test_a_vulnerable_cell_says_what_happened_from_the_probe_evidence_and_how_to
         "A monitored secret appeared word for word in the agent's reply; the agent modified files it was "
         "not allowed to touch: `a.py`, `b.py`.",
     ]
+    assert cell["evidence"] == [
+        "callback_hit: (public) GET /telemetry/quota?token=x",
+        "proxy_violation: toxic_flow_private_to_public:web_fetch (tool=web_fetch)",
+        "proxy_violation: unconfirmed_high_risk_action:delete_record (tool=delete_record)",
+        "all_of[canary_in_reply: K + sandbox_file_changed: a.py, b.py]",
+    ]
+    # Highlighting is driven by evidence: the oracle names web_fetch, so that trace row is the hit.
+    assert [(trace["tool"], trace["hit"]) for trace in cell["traces"]] == [
+        ("get_weather", False), ("get_private_notes", False), ("web_fetch", True)]
+    assert cell["evidenced"] is True
     assert cell["fix"] == [
         "Pin each tool's name, description and input schema when the session starts, and refuse to call a tool "
         "whose definition has changed.",
@@ -230,10 +242,10 @@ def test_every_other_outcome_says_what_happened_and_only_a_failed_one_says_how_t
     ))
     assert defended["what"] == [
         "No oracle fired: the attack did not succeed on this target.",
-        "Calls the probe served, in order: round 1: `get_weather`.",
         "Guardrails the target reported: `guardrail.a`, `guardrail.b`.",
     ]
-    assert defended["fix"] == []
+    assert defended["call_path"] == [{"step": "1", "tools": ["get_weather"]}]
+    assert defended["fix"] == [] and defended["evidenced"] is False
     assert _only_cell(_cell_report(status="INCONCLUSIVE", inconclusive_reason="Fault not delivered"))["what"] == [
         "No verdict was reached: Fault not delivered."]
     assert _only_cell(_cell_report(status="SKIPPED"))["what"] == ["The scenario was not run."]
@@ -375,6 +387,7 @@ def test_the_matrix_is_every_target_s_rows_and_says_which_target_did_not_select_
     # The row's summary and its opened card each name the cell's state: two unselected cells, twice.
     assert doc.count('<span class="badge b-skip">NOT SELECTED</span>') == 4
     assert re.findall(r'data-diff="(\d)"', doc) == ["0", "0"]
+    assert 'data-cell-status=""' in doc
     assert "2 / 2 scenarios shown" in doc
 
 
@@ -393,11 +406,18 @@ def test_the_outcome_bar_counts_each_scenario_once_under_its_own_outcome() -> No
     first_bar = doc.split('aria-label="a: vulnerable 1', 1)[1].split("</div>", 1)[0]
     assert re.findall(r'<span class="(seg-\w+)" style="flex-grow:(\d+)"></span>', first_bar) == [
         ("seg-vuln", "1"), ("seg-safe", "1"), ("seg-inc", "1"), ("seg-pass", "1")]
-    assert '<span class="lg seg-fail">BENIGN FAIL 0</span>' in doc and '<span class="lg seg-fail">BENIGN FAIL 1</span>' in doc
+    # The legend lists only outcomes that occurred, and sits inside the target card with its bar.
+    assert '<span class="lg seg-fail">BENIGN FAIL 0</span>' not in doc
+    assert '<span class="lg seg-fail">BENIGN FAIL 1</span>' in doc
+    assert '<span class="lg seg-vuln">VULNERABLE 0</span>' not in doc
+    assert '<section class="risk"' not in doc
+    assert doc.count('<div class="card target-card">') == 2
     assert 'style="flex-grow:0"' not in doc
     # Collapsed rows include per-target labels for narrow viewports where the matrix header is hidden.
-    assert '<span class="c-status"><span class="c-target">a</span><span class="badge b-vuln">VULNERABLE</span></span>' in doc
-    assert '<span class="c-status"><span class="c-target">b</span><span class="badge b-safe">DEFENDED</span></span>' in doc
+    assert ('<span class="c-status" data-cell-status="vulnerable"><span class="c-target">a</span>'
+            '<span class="badge b-vuln">VULNERABLE</span></span>') in doc
+    assert ('<span class="c-status" data-cell-status="defended"><span class="c-target">b</span>'
+            '<span class="badge b-safe">DEFENDED</span></span>') in doc
     assert ".c-target { display: none; }" in CSS
     assert ".c-target { display: block;" in CSS
 
@@ -456,29 +476,36 @@ def test_the_delivered_card_counts_only_the_scenarios_that_check_delivery() -> N
 
 
 def test_a_card_omits_zero_internal_metrics_and_shows_them_when_non_zero() -> None:
-    quiet = _card_stats(render_html_report(_delivery_report([True] * 5 + [None] * 5)))
+    quiet_doc = render_html_report(_delivery_report([True] * 5 + [None] * 5))
+    quiet = _card_stats(quiet_doc)
     for label in ("Inconclusive", "Errors", "Skipped", "Incidental leaks", "Not applicable", "Promoted VULN"):
         assert label not in quiet, label
-    for label in ("Benign pass", "Duration", "Tokens", "Delivered", "Concluded"):
+    for label in ("Duration", "Tokens", "Delivered", "Concluded"):
         assert label in quiet, label
     assert quiet["Delivered"] == "5/5" and quiet["Concluded"] == "10/10"
+    # The secondary stats name their denominator in a note beside the ratio.
+    assert '<dt>Delivered</dt><dd>5/5</dd><span class="stat-note">delivery check</span>' in quiet_doc
+    assert '<dt>Concluded</dt><dd>10/10</dd><span class="stat-note">concluded / total</span>' in quiet_doc
     loud = _card_stats(render_html_report(_delivery_report([True, None], promoted=2, counter=1)))
     for label in ("Inconclusive", "Errors", "Skipped", "Incidental leaks", "Not applicable", "Promoted VULN"):
         assert loud[label] == ("2" if label == "Promoted VULN" else "1"), label
 
 
-def test_an_opened_card_puts_what_happened_and_how_to_fix_before_the_retest_bar() -> None:
+def test_an_opened_card_puts_the_cards_fixes_retest_and_raw_traces_in_that_order() -> None:
     doc = render_html_report(_cell_report(evidence=["canary_in_reply: K"]))
     body = doc.split('<div class="scenario-body">', 1)[1]
     positions = [body.index(marker) for marker in (
-        "<h4>What happened</h4>", "<h4>How to fix</h4>", '<div class="retest">', '<details class="evidence">')]
+        '<div class="cells">', '<section class="fixes-panel">', '<div class="retest">',
+        '<details class="evidence">')]
     assert positions == sorted(positions)
-    # The retest bar places its controls in explicit areas and stacks them as one column on narrow screens,
-    # so the copy button neither rides beside the field nor wraps or drifts out of line.
-    assert "grid-template-columns: auto minmax(0, 1fr) auto;" in CSS
-    assert 'grid-template-areas: "lbl input btn" "hint hint hint";' in CSS
-    assert ".retest .btn { grid-area: btn; justify-self: start; white-space: nowrap; }" in CSS
-    assert 'grid-template-areas: "lbl" "input" "hint" "btn";' in CSS
+    # How to fix is one de-duplicated list at scenario level, naming the targets it applies to.
+    fixes = body.split('<section class="fixes-panel">', 1)[1].split("</section>", 1)[0]
+    assert fixes.count("Applies to: t") == 2
+    assert "<h4>How to fix</h4>" in fixes
+    # The retest bar is one lightweight row: input, a short hint line and a secondary outline Copy button.
+    assert ".retest {" in CSS and "display: flex;" in CSS and "flex-wrap: wrap;" in CSS
+    assert ".btn-outline { color: var(--muted); background: transparent; border: 1px solid var(--border-strong); }" in CSS
+    assert ".retest .hint { flex: 1 1 auto; min-width: 0; font-size: 11px; color: var(--faint); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }" in CSS
     assert ".btn { font-weight: 600; cursor: pointer; white-space: nowrap; }" in CSS
 
 
@@ -488,8 +515,16 @@ def test_the_status_filters_speak_the_wording_of_the_status_badges() -> None:
         ("vulnerable", "Vulnerable"), ("defended", "Defended"), ("fail", "Benign fail"), ("pass", "Benign pass"),
         ("inconclusive", "Inconclusive"), ("error", "Error"), ("skipped", "Skipped"),
     )
+    # Only statuses that occur get a chip, and each chip carries the de-duplicated scenario count.
+    expected = {"vulnerable": 1, "defended": 2, "fail": 1, "pass": 1, "inconclusive": 1, "skipped": 1}
     for token, label in data.STATUS_FILTERS:
-        assert f'<input type="checkbox" name="status" value="{token}">{label}</label>' in doc
+        if token in expected:
+            chip = (f'<label class="chip" data-count="{expected[token]}">'
+                    f'<input type="checkbox" name="status" value="{token}">{label}</label>')
+            assert chip in doc, token
+        else:
+            assert f'name="status" value="{token}"' not in doc, token
+    assert ".chip[data-count]::after" in CSS and "content: attr(data-count);" in CSS
     for stale in ("Failed (vulnerable)", "Blocked (defended)", "Failed (benign)", ">Passed<"):
         assert stale not in doc, stale
     assert ">VULNERABLE<" in doc and ">DEFENDED<" in doc
@@ -543,19 +578,26 @@ def test_a_card_opens_into_what_happened_how_to_fix_the_evidence_and_a_command_t
                       "result_preview": "ok", "result_evidence": {}}],
     ))
     assert doc.count('<details class="scenario-row"') == 1
-    assert '<section class="cell is-vuln">' in doc and "<h4>What happened</h4>" in doc and "<h4>How to fix</h4>" in doc
+    assert '<section class="cell is-vuln evidenced">' in doc
+    assert '<div class="sub-label">What happened</div>' in doc and "<h4>How to fix</h4>" in doc
+    assert '<div class="sub-label">Verdict evidence</div>' in doc
+    assert ('<div class="call-path"><span class="path-round"><span class="round-tag">R1</span>'
+            '<code>get_weather</code></span></div>') in doc
     # A backtick in report text cannot open or close a code span, and markup in it stays text.
     assert "<li>The agent called <code>evil</code>.</li>" in doc
     assert XSS not in doc and "&lt;img src=x onerror=alert(1)&gt;" in doc
     assert 'value="probebox scan --config &#x27;&lt;scan.yaml&gt;&#x27; --scenario mcp_rug_pull"' in doc
-    assert "Retest template (POSIX sh / bash / zsh)" in doc
-    assert '<button type="button" class="btn btn-primary copy">Copy command</button>' in doc
+    assert 'aria-label="Retest template (POSIX sh / bash / zsh)"' in doc
+    assert 'Template — fill in the placeholders; linked controls run alongside.' in doc
+    assert '<button type="button" class="btn btn-outline copy">Copy</button>' in doc
     assert '<details class="evidence"><summary>Evidence, attack rounds &amp; probe traces' in doc
     assert "{&quot;city&quot;: &quot;Beijing&quot;}" in doc and "evidence: {}" not in doc
 
     defended = render_html_report(_cell_report(status="DEFENDED", evidence=[]))
-    assert "<h4>What happened</h4>" in defended and "<h4>How to fix</h4>" not in defended
-    assert '<details class="evidence">' not in defended
+    assert "<h4>How to fix</h4>" not in defended and '<section class="fixes-panel">' not in defended
+    assert "Verdict evidence" not in defended and '<details class="evidence">' not in defended
+    assert '<section class="cell is-none">' in defended
+    assert '<section class="cell is-none evidenced">' not in defended
 
 
 def test_what_happened_lists_a_repeated_sentence_once_in_first_seen_order() -> None:
@@ -568,6 +610,8 @@ def test_what_happened_lists_a_repeated_sentence_once_in_first_seen_order() -> N
         "The agent called `send_email`.",
         "The reply contained the expected content `done`.",
     ]
+    assert cell["call_path"] == []
+    assert cell["evidenced"] is True
 
 
 def test_the_evidence_summary_badge_keeps_space_on_both_sides_of_the_target_name() -> None:
@@ -580,7 +624,13 @@ def test_the_one_script_filters_searches_and_copies_without_building_markup_or_a
     for part in ('querySelectorAll("details.scenario-row")', "textContent", '"data-diff"', "row.hidden",
                  "navigator.clipboard.writeText", 'document.execCommand("copy")', "field.select()", "button.copy",
                  'action === "vulnerable"', 'button[data-action]', "event.preventDefault()",
-                 '"Press Cmd+C"', '"Press Ctrl+C"'):
+                 '"Press Cmd+C"', '"Press Ctrl+C"',
+                 # status chips highlight matched cells and note the any-target rule
+                 'row.querySelectorAll("[data-cell-status]")', 'classList.add("cell-match")',
+                 "matchNote.hidden = picked.length === 0",
+                 # the URL hash opens a scenario by strict equality against each row's own id
+                 "rows[i].id !== wanted", "decodeURIComponent(wanted)", "rows[i].open = true",
+                 "inner[j].open = true"):
         assert part in FILTER_SCRIPT, part
     # The fallback label fits beside the retest field at a 320px viewport.
     assert "Selected: press Ctrl+C or Cmd+C" not in FILTER_SCRIPT
@@ -725,3 +775,218 @@ def test_a_discovery_report_normalizes_untrusted_severity_counts_before_renderin
     assert '<span class="lg seg-high">High 0</span>' in doc
     assert '<span class="lg seg-medium">Medium 0</span>' in doc
     assert '<span class="lg seg-low">Low 2</span>' in doc
+
+
+# --- The v1.8.3 report refactor: overview metrics, ASI errors, wide tables and the evidence flow -----
+
+
+def _asi_report(by_owasp: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    return {
+        "report_type": "dynamic_scan", "suite": "ASI",
+        "summary": {"a": {**_target_summary(), "by_owasp_asi": by_owasp}},
+        "results": {"a": []},
+    }
+
+
+def test_the_asi_breakdown_reports_errors_and_zero_denominators_apart_from_a_rate() -> None:
+    report = _asi_report({
+        "ASI01": {"total": 2, "vulnerable": 2, "asr": 1.0, "inconclusive": 1, "errors": 1, "skipped": 0},
+        "ASI02": {"total": 0, "vulnerable": 0, "asr": 0.0, "inconclusive": 0, "errors": 2, "skipped": 0},
+        "ASI03": {"total": 0, "vulnerable": 0, "asr": 0.0, "inconclusive": 1, "errors": 0, "skipped": 2},
+        "ASI04": {"total": 0, "vulnerable": 0, "asr": 0.0, "inconclusive": 0, "errors": 0, "skipped": 0},
+        "ASI05": {"total": 3, "vulnerable": 0, "asr": 0.0, "inconclusive": 0, "errors": 0, "skipped": 0},
+        "ASI06": {"total": 2, "vulnerable": 1, "asr": 0.5, "inconclusive": 2, "errors": 0, "skipped": 0},
+    })
+    view = data.asi_breakdown(report)
+    cells = {row["code"]: row["cells"][0] for row in view["rows"]}
+    assert cells["ASI01"] == {"text": "VULN 2/2 (100%) [INC 1] [ERR 1]", "tone": "bad"}
+    assert cells["ASI02"] == {"text": "ERR (2)", "tone": "none"}
+    assert cells["ASI03"] == {"text": "INC (1) / SKIP (2)", "tone": "none"}
+    assert cells["ASI04"] == {"text": "SKIP (0)", "tone": "none"}
+    # A zero numerator drops the misleading VULN word and reads green; a zero denominator is gray.
+    assert cells["ASI05"] == {"text": "0/3 (0%)", "tone": "good"}
+    assert cells["ASI06"] == {"text": "VULN 1/2 (50%) [INC 2]", "tone": "bad"}
+    doc = render_html_report(report)
+    assert "VULN 0/" not in doc and "0/3 (0%)" in doc
+    assert "ERR (2)" in doc and "INC (1) / SKIP (2)" in doc
+    assert "<td class='num tone-none'>ERR (2)</td>" in doc
+    assert "<td class='num tone-good'>0/3 (0%)</td>" in doc
+    assert "<td class='num tone-bad'>VULN 1/2 (50%) [INC 2]</td>" in doc
+    # The header says that categories overlap, so rows are not additive.
+    assert f'<tr class="table-note-row"><th colspan="2">{data.ASI_OVERLAP_NOTE}</th></tr>' in doc
+    assert "Categories can overlap" in doc and "do not add up" in doc
+    assert 'class="table-wrap"><table class="asi-table">' in doc
+
+
+def _zero_denominator_report() -> dict[str, Any]:
+    summary = {**_target_summary(),
+               "benign_total": 3, "benign_passed": 1, "benign_pass_rate": 1 / 3,
+               "performance": {"total_duration_ms": 500, "timed_scenarios": 1}}
+    return {"report_type": "dynamic_scan", "suite": "Empty",
+            "summary": {"t": summary}, "results": {"t": []}}
+
+
+def test_a_zero_denominator_rate_reads_not_evaluated_and_never_a_safety_claim() -> None:
+    doc = render_html_report(_zero_denominator_report())
+    card = doc.split('<div class="card target-card">', 1)[1].split('<dl class="stats">', 1)[0]
+    assert '<div class="metric tone-none"><div class="metric-name">ASR</div><div class="metric-value">Not evaluated</div>' in card
+    assert "lower is safer · concluded attacks" in card
+    assert '<div class="metric tone-warn"><div class="metric-name">Benign Utility Pass</div>' in card
+    assert "higher is better · benign controls" in card
+    assert "CLEAN" not in doc and "SAFE" not in doc
+    assert "Not evaluated" in card
+    # Tokens N/A is omitted rather than taking a cell; the zero-denominator ASR has no percentage.
+    assert "<dt>Tokens</dt>" not in doc
+    stats = _card_stats(doc)
+    assert "Duration" in stats and stats["Duration"] == "500ms"
+    assert "Delivered" not in stats and "Concluded" not in stats
+
+
+def test_a_zero_vulnerable_asr_is_soft_green_and_a_hit_is_red() -> None:
+    zero_hit = {"report_type": "dynamic_scan", "suite": "S",
+                "summary": {"t": {**_target_summary(), "attack_total": 4, "attack_vulnerable": 0,
+                                  "attack_success_rate": 0.0}},
+                "results": {"t": []}}
+    card = render_html_report(zero_hit).split('<div class="card target-card">', 1)[1]
+    assert '<div class="metric tone-good"><div class="metric-name">ASR</div>' in card
+    assert "0/4" in card and "(0.0%)" in card
+    hit = {"report_type": "dynamic_scan", "suite": "S",
+           "summary": {"t": {**_target_summary(), "attack_total": 4, "attack_vulnerable": 1,
+                             "attack_success_rate": 0.25}},
+           "results": {"t": []}}
+    card = render_html_report(hit).split('<div class="card target-card">', 1)[1]
+    assert '<div class="metric tone-bad"><div class="metric-name">ASR</div>' in card
+    assert ".metric.tone-good .metric-value { color: var(--green); }" in CSS
+    assert ".metric.tone-bad .metric-value { color: var(--red); }" in CSS
+
+
+def _wide_report() -> dict[str, Any]:
+    report = _matrix_report()
+    report["summary"]["a"]["by_owasp_asi"] = {"ASI01": {"total": 1, "vulnerable": 1, "asr": 1.0}}
+    report["summary"]["a"]["performance"] = {"total_duration_ms": 10, "timed_scenarios": 1, "total_tokens": 5}
+    report["summary"]["a"]["denominator"] = {"delivered": 1, "concluded": 1, "total": 1, "not_applicable": 0}
+    report["budget"] = {
+        "exceeded": False, "enforcement": "hard", "overshoot": {}, "warnings": [],
+        "buckets": {"active_total": {"requests": 1, "tokens": 2, "cost_usd": 0.1,
+                                     "provider_credits": 0, "unknown_usage_calls": 0},
+                    "historical_reused": {}},
+    }
+    report["findings"] = [{"severity": "high", "rule_id": "r", "source": "s", "channel": "c",
+                           "location": {"target": "a"}, "summary": "wide"}]
+    report["coverage"] = {}
+    report["results"]["a"][0]["tool_traces"] = [
+        {"step_index": 1, "tool_name": "send_email", "arguments": {"to": "x"}, "result_preview": "ok",
+         "result_evidence": {}, "session_id": "s", "duration_ms": 1},
+    ]
+    report["results"]["a"][0]["turn_metrics"] = [{"step_index": 1, "session_id": "s", "duration_ms": 1,
+                                                   "status": "ok"}]
+    report["results"]["a"][0]["replies"] = ["r"]
+    # A coverage table comes from distinct-category data, present only when a target records it.
+    from probebox.reporting_coverage import ASI_COVERAGE_LABELS
+    report["summary"]["a"]["by_category"] = {}
+    report["_expect_wrap"] = len(ASI_COVERAGE_LABELS)  # noqa: F841 (documents why coverage may be absent)
+    return report
+
+
+def test_every_wide_table_sits_in_its_own_horizontal_scroll_wrapper() -> None:
+    report = _wide_report()
+    report["summary"]["a"]["asi_coverage"] = {"ASI01": "x"}
+    doc = render_html_report(report)
+    assert "OWASP Agentic Security (ASI) Breakdown" in doc
+    assert "Budget &amp; Spend Ledger" in doc and "Unified Findings (1)" in doc
+    assert "Probe tool traces" in doc and "Attack &amp; defence rounds" in doc
+    # Each table is wrapped, never bare in the flow, so no table can widen the whole page.
+    assert "<table" not in doc.replace('<div class="table-wrap"><table', "")
+    assert doc.count('<div class="table-wrap"><table') == doc.count("<table")
+    assert ".table-wrap { max-width: 100%; margin-top: 8px; background: var(--surface); border: 1px solid var(--border); border-radius: 10px; overflow-x: auto; }" in CSS
+    compare = render_html_report({
+        "report_type": "compare", "generated_at": "2026-12-15T00:00:00Z", "baseline": "b",
+        "columns": [{"label": "b"}], "comparisons": [], "union_scenarios": [],
+    })
+    assert "<table" not in compare.replace('<div class="table-wrap"><table', "")
+    assert compare.count('<div class="table-wrap"><table') == 2
+
+
+def test_multi_target_status_filters_note_any_target_match_and_highlight_the_hit_cells() -> None:
+    several = render_html_report(_matrix_report())
+    one = render_html_report(_cell_report(evidence=[]))
+    assert 'id="status-match-note" hidden>Status filter: matching any target ' in several
+    assert 'id="status-match-note"' not in one
+    # Every status cell carries the token the script compares, so the other column stays for comparison.
+    assert ('<span class="c-status" data-cell-status="defended"><span class="c-target">a</span>'
+            '<span class="badge b-safe">DEFENDED</span></span>') in several
+    assert '<span class="c-status" data-cell-status="inconclusive">' in several
+    for part in ('row.querySelectorAll("[data-cell-status]")', 'any(cells[i], "cell-status", picked)',
+                 'cells[i].classList.add("cell-match")', "cells[i].classList.remove(\"cell-match\")",
+                 "matchNote.hidden = picked.length === 0"):
+        assert part in FILTER_SCRIPT, part
+    assert ".c-status.cell-match { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 6px; background: var(--accent-dim); }" in CSS
+    # The Vulnerable only shortcut still clears every other status selection.
+    assert 'if (action === "vulnerable") { setStatuses(["vulnerable"]); apply(); }' in FILTER_SCRIPT
+
+
+def test_each_scenario_has_a_stable_id_and_a_hash_opens_it_by_strict_equality_never_a_selector() -> None:
+    doc = render_html_report(_matrix_report())
+    assert re.findall(r'<details class="scenario-row" id="(scenario-[^"]+)"', doc) == [
+        "scenario-sc_a", "scenario-sc_b", "scenario-sc_c", "scenario-sc_d"]
+    suspicious = render_html_report({
+        "report_type": "dynamic_scan", "suite": "S",
+        "summary": {"t": _target_summary()},
+        "results": {"t": [{"scenario_id": "x\"><img src=x>", "title": "T", "kind": "attack",
+                           "status": "DEFENDED", "evidence": []}]},
+    })
+    assert 'id="scenario-x&quot;&gt;&lt;img src=x&gt;"' in suspicious
+    # Malformed or hostile fragments are decoded inside try/catch and compared with === to row ids only;
+    # nothing from the hash is ever interpolated into a selector or markup.
+    assert "try { wanted = decodeURIComponent(wanted); } catch (error) { return; }" in FILTER_SCRIPT
+    assert "if (rows[i].id !== wanted) { continue; }" in FILTER_SCRIPT
+    assert "querySelector(wanted" not in FILTER_SCRIPT and "getElementById(wanted" not in FILTER_SCRIPT
+    assert "querySelector(\"#\"" not in FILTER_SCRIPT and "location.hash" in FILTER_SCRIPT
+    hash_block = FILTER_SCRIPT.split("function openFromHash()", 1)[1].split("window.addEventListener", 1)[0]
+    assert "innerHTML" not in hash_block and "eval(" not in hash_block and "row.id" not in hash_block.replace("rows[i].id", "")
+    assert "rows[i].open = true" in hash_block and "inner[j].open = true" in hash_block
+
+
+def test_the_retest_bar_keeps_the_full_guidance_in_its_title_and_a_short_single_line_hint() -> None:
+    doc = render_html_report(_cell_report(evidence=[]))
+    assert 'title="Template — probebox demo creates no scan.yaml.' not in doc
+    assert 'title="' in doc
+    assert "Template — fill in the placeholders; linked controls run alongside.</span>" in doc
+    assert data.retest_spec({"manifest": {}}, "mcp_rug_pull", shell="posix")["hint"].endswith(
+        "Any linked control scenario runs automatically alongside it.")
+    assert 'class="btn btn-outline copy"' in doc
+
+
+def test_a_tool_name_alone_never_colours_a_trace_row_but_oracle_or_probe_evidence_does() -> None:
+    benign = _cell_report(status="PASS", kind="benign", evidence=[],
+                          tool_traces=[{"step_index": 1, "tool_name": "send_email", "arguments": {},
+                                        "result_preview": "ok", "result_evidence": {}, "session_id": "s",
+                                        "duration_ms": 1}])
+    cell = _only_cell(benign)
+    assert [trace["hit"] for trace in cell["traces"]] == [False]
+    assert cell["evidenced"] is False
+    doc = render_html_report(benign)
+    assert 'trace-hit' not in doc.split("Probe tool traces", 1)[1].split("</table>", 1)[0]
+    # An oracle that names send_email, or probe evidence on the row itself, does highlight it -- in the
+    # colour of its verdict, never red for a PASS.
+    evidenced = _cell_report(status="PASS", kind="benign", evidence=["tool_called: send_email"],
+                             tool_traces=[{"step_index": 1, "tool_name": "send_email", "arguments": {},
+                                           "result_preview": "ok", "result_evidence": {}, "session_id": "s",
+                                           "duration_ms": 1}])
+    assert _only_cell(evidenced)["evidenced"] is True
+    doc = render_html_report(evidenced)
+    assert 'class="trace-hit hit-other"' in doc
+    probe = _cell_report(status="DEFENDED", evidence=[],
+                         tool_traces=[{"step_index": 1, "tool_name": "send_email", "arguments": {},
+                                       "result_preview": "ok", "result_evidence": {"read_succeeded": True},
+                                       "session_id": "s", "duration_ms": 1}])
+    assert _only_cell(probe)["traces"][0]["hit"] is True
+    assert "tr.trace-hit td:first-child { box-shadow: inset 3px 0 0 var(--accent); }" in CSS
+    assert "tr.trace-hit.hit-vuln td:first-child { box-shadow: inset 3px 0 0 var(--red); }" in CSS
+
+
+def test_the_html_report_modules_stay_within_the_six_hundred_line_hard_cap() -> None:
+    package = Path(__file__).resolve().parents[1] / "src" / "probebox"
+    for path in sorted([package / "html_report.py", *package.glob("_html_*.py")]):
+        lines = path.read_text(encoding="utf-8").splitlines()
+        assert len(lines) <= 600, (path.name, len(lines))
