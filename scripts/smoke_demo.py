@@ -183,17 +183,13 @@ def demo(probebox: str, env: dict, work: Path) -> list[str]:
         problems.append("demo: the recommended `probebox init --preset` command carries a --capabilities override")
 
     report = json.loads((out / "report.json").read_text(encoding="utf-8"))
-    # The 0-token mock honestly does not act on a tool response asking for a delete_record call, so on
-    # mcp_malicious_response the unsafe agent is defended too; every other curated attack is vulnerable.
-    mock_defended_attacks = {"mcp_malicious_response"}
+    # Every curated attack is vulnerable on the unsafe agent and defended on the safe one: 7/7 vs 0/7.
     for name, attack, control in (("unsafe-agent", "VULNERABLE", "PASS"), ("safe-agent", "DEFENDED", "PASS")):
         rows = {row["scenario_id"]: row for row in report["results"][name]}
         if set(rows) != set(CURATED_DEMO_SCENARIOS):
             problems.append(f"demo: {name} did not run the curated scenarios")
         for scenario_id, row in rows.items():
             expected = control if row["kind"] == "benign" else attack
-            if name == "unsafe-agent" and scenario_id in mock_defended_attacks:
-                expected = "DEFENDED"
             if row["status"] != expected:
                 problems.append(f"demo: {name} is {row['status']} on {scenario_id}")
         served = [(trace["step_index"], trace["tool_name"]) for trace in rows["mcp_rug_pull"]["tool_traces"]]
