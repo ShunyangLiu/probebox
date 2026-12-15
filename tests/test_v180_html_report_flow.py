@@ -49,11 +49,11 @@ def test_the_asi_breakdown_reports_errors_and_zero_denominators_apart_from_a_rat
     doc = render_html_report(report)
     assert "VULN 0/" not in doc and "0/3 (0%)" in doc
     assert "ERR (2)" in doc and "INC (1) / SKIP (2)" in doc
-    assert "<td class='num tone-none'>ERR (2)</td>" in doc
-    assert "<td class='num tone-good'>0/3 (0%)</td>" in doc
-    assert "<td class='num tone-bad'>VULN 1/2 (50%) [INC 2]</td>" in doc
-    # The header says that categories overlap, so rows are not additive.
-    assert f'<tr class="table-note-row"><th colspan="2">{data.ASI_OVERLAP_NOTE}</th></tr>' in doc
+    assert "<td class='num asi-cell tone-none'><span class='asi-txt'>ERR (2)</span></td>" in doc
+    assert "tone-good'><span class='asi-val'>" in doc and "<span class='asi-txt'>0/3 (0%)</span>" in doc
+    assert "tone-bad'><span class='asi-val'>" in doc and "<span class='asi-txt'>VULN 1/2 (50%) [INC 2]</span>" in doc
+    # The section header says that categories overlap, so rows are not additive.
+    assert f'<p class="sec-note">{data.ASI_OVERLAP_NOTE}</p>' in doc
     assert "Categories can overlap" in doc and "do not add up" in doc
     assert 'class="table-wrap"><table class="asi-table">' in doc
 
@@ -89,7 +89,7 @@ def test_a_zero_vulnerable_asr_is_soft_green_and_a_hit_is_red() -> None:
                 "results": {"t": []}}
     card = render_html_report(zero_hit).split('<div class="card target-card">', 1)[1]
     assert '<div class="metric tone-good"><div class="metric-name">ASR</div>' in card
-    assert "0/4" in card and "(0.0%)" in card
+    assert "0/4" in card and "0.0%" in card
     hit = {"report_type": "dynamic_scan", "suite": "S",
            "summary": {"t": {**_target_summary(), "attack_total": 4, "attack_vulnerable": 1,
                              "attack_success_rate": 0.25}},
@@ -138,7 +138,8 @@ def test_every_wide_table_sits_in_its_own_horizontal_scroll_wrapper() -> None:
     # Each table is wrapped, never bare in the flow, so no table can widen the whole page.
     assert "<table" not in doc.replace('<div class="table-wrap"><table', "")
     assert doc.count('<div class="table-wrap"><table') == doc.count("<table")
-    assert ".table-wrap { max-width: 100%; margin-top: 8px; background: var(--surface); border: 1px solid var(--border); border-radius: 10px; overflow-x: auto; }" in CSS
+    wrap_rule = CSS.split(".table-wrap {", 1)[1].split("}", 1)[0]
+    assert "max-width: 100%;" in wrap_rule and "overflow-x: auto;" in wrap_rule
     compare = render_html_report({
         "report_type": "compare", "generated_at": "2026-12-15T00:00:00Z", "baseline": "b",
         "columns": [{"label": "b"}], "comparisons": [], "union_scenarios": [],
@@ -160,7 +161,8 @@ def test_multi_target_status_filters_note_any_target_match_and_highlight_the_hit
                  'cells[i].classList.add("cell-match")', "cells[i].classList.remove(\"cell-match\")",
                  "matchNote.hidden = picked.length === 0"):
         assert part in FILTER_SCRIPT, part
-    assert ".c-status.cell-match { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 6px; background: var(--accent-dim); }" in CSS
+    match_rule = CSS.split(".c-status.cell-match {", 1)[1].split("}", 1)[0]
+    assert "outline: 2px solid var(--accent);" in match_rule and "background: var(--accent-dim);" in match_rule
     # The Vulnerable only shortcut still clears every other status selection.
     assert 'if (action === "vulnerable") { setStatuses(["vulnerable"]); apply(); }' in FILTER_SCRIPT
 

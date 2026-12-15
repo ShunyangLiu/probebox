@@ -346,9 +346,9 @@ def test_an_opened_card_puts_the_cards_fixes_retest_and_raw_traces_in_that_order
     assert "<h4>How to fix</h4>" in fixes
     # The retest bar is one lightweight row: input, Copy button and a short hint below it.
     assert ".retest {" in CSS and "display: flex;" in CSS and "flex-wrap: wrap;" in CSS
-    assert ".btn-outline { color: var(--muted); background: transparent; border: 1px solid var(--border-strong); }" in CSS
+    assert ".btn-outline {" in CSS and "border: 1px solid var(--border-strong);" in CSS
     assert ".retest .hint { flex: 1 1 100%; min-width: 0; font-size: 11px; color: var(--faint); }" in CSS
-    assert ".btn { font-weight: 600; cursor: pointer; white-space: nowrap; }" in CSS
+    assert ".btn {" in CSS and "font-weight: 600;" in CSS and "white-space: nowrap;" in CSS
     retest = body.split('<div class="retest">', 1)[1].split("</div>", 1)[0]
     assert retest.index("<input") < retest.index(">Copy</button>") < retest.index('class="hint"')
     assert "text-overflow: ellipsis;" in CSS
@@ -376,7 +376,9 @@ def test_shared_fixes_are_grouped_by_the_targets_they_apply_to() -> None:
     assert '<span class="fix-targets">Applies to: gamma</span>' in panel
     assert panel.count("<li>") == 3
     # Long target lists wrap inside the pill instead of overflowing a narrow viewport.
-    assert ".fix-targets { display: inline-block; max-width: 100%; padding: 0 6px; border: 1px solid var(--border); border-radius: 999px; color: var(--muted); font-size: 11px; white-space: normal; overflow-wrap: anywhere; }" in CSS
+    fix_rule = CSS.split(".fix-targets {", 1)[1].split("}", 1)[0]
+    assert "max-width: 100%;" in fix_rule and "white-space: normal;" in fix_rule
+    assert "overflow-wrap: anywhere;" in fix_rule
 
 
 def test_the_topbar_is_opaque_and_the_round_separator_is_a_literal_middle_dot() -> None:

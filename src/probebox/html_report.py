@@ -36,10 +36,26 @@ HTML_CSP_TEMPLATE = (
 )
 HTML_CSP_CONTENT = HTML_CSP_TEMPLATE.format(script="")
 
+# Compact inline geometric brand mark (pure SVG primitives, zero external assets, CSP img-src 'none' safe).
+_BRAND_MARK = (
+    '<svg class="brand-mark" viewBox="0 0 32 32" width="22" height="22" aria-hidden="true">'
+    '<rect x="1.5" y="1.5" width="29" height="29" rx="7.5" fill="#0F172A" stroke="#334155" stroke-width="1"/>'
+    '<polygon points="16,6 7.5,11 7.5,21 16,26 24.5,21 24.5,14 21,16 21,19 16,22 11,19 11,13 16,10 19.5,12 23,10" '
+    'fill="#6366F1"/>'
+    '<path d="M19.5,12 L16,10 L11,13 L11,19 L16,22 L21,19 L21,16" fill="none" stroke="#22D3EE" '
+    'stroke-width="1.35" stroke-linejoin="round" stroke-linecap="round"/>'
+    '<line x1="29" y1="8.5" x2="16" y2="16" stroke="#22D3EE" stroke-width="2" stroke-linecap="round"/>'
+    '<circle cx="16" cy="16" r="2.2" fill="#10B981" stroke="#0F172A" stroke-width="0.7"/>'
+    "</svg>"
+)
+
 # The theme switch of every report. Its three radios are read by the stylesheet alone (`:has()`), so
 # the switch also works in the documents that carry no script.
 _TOPBAR = (
-    '<div class="topbar"><span class="brand">ProbeBox &middot; offline report</span>'
+    '<div class="topbar"><div class="brand-wrap">'
+    f"{_BRAND_MARK}"
+    '<span class="brand">ProbeBox</span>'
+    '<span class="brand-tag">Offline Report</span></div>'
     '<fieldset class="theme-switch"><legend class="visually-hidden">Theme</legend>'
     '<label><input type="radio" name="theme" id="theme-auto" checked><span>Auto</span></label>'
     '<label><input type="radio" name="theme" id="theme-light"><span>Light</span></label>'
@@ -84,27 +100,36 @@ def _wrap_document(title: str, body_html: str, script: str | None = None) -> str
     )
 
 
+def _fmt_ts(value: Any) -> str:
+    text = str(value or "").strip()
+    return text.replace("T", " ", 1) if "T" in text else text
+
+
 def _page_meta(report: Mapping[str, Any], manifest: Mapping[str, Any]) -> str:
-    """The short header line: suite, tool version and run bounds; nothing a reader has to decode."""
-    bits: list[str] = []
+    """The short header metadata pills: suite, tool version and run timestamps."""
+    pills: list[str] = []
     if manifest.get("suite_version"):
-        bits.append(f"Suite v{manifest['suite_version']}")
+        pills.append(f'<span class="meta-pill meta-accent">Suite v{_esc(manifest["suite_version"])}</span>')
     if manifest.get("probebox_version"):
-        bits.append(f"ProbeBox {manifest['probebox_version']}")
-    if report.get("started_at"):
-        bits.append(f"Started {report['started_at']}")
-    if report.get("finished_at"):
-        bits.append(f"Finished {report['finished_at']}")
-    return " &middot; ".join(_esc(bit) for bit in bits)
+        pills.append(f'<span class="meta-pill">ProbeBox {_esc(manifest["probebox_version"])}</span>')
+    started = _fmt_ts(report.get("started_at"))
+    finished = _fmt_ts(report.get("finished_at"))
+    if started and finished and started[:10] == finished[:10] and len(started) >= 19 and len(finished) >= 19:
+        pills.append(f'<span class="meta-time">{_esc(started)} &ndash; {_esc(finished[11:])}</span>')
+    else:
+        if started:
+            pills.append(f'<span class="meta-time">Started {_esc(started)}</span>')
+        if finished:
+            pills.append(f'<span class="meta-time">Finished {_esc(finished)}</span>')
+    return "".join(pills)
 
 
 def _render_dynamic_scan_html(report: Mapping[str, Any]) -> str:
     title = str(report.get("suite") or "ProbeBox Security Scan Report")
     manifest: Mapping[str, Any] = report.get("manifest") or {}
-    parts: list[str] = [f"<h1>{_esc(title)}</h1>"]
     meta = _page_meta(report, manifest)
-    if meta:
-        parts.append(f'<div class="meta page-meta">{meta}</div>')
+    meta_html = f'<div class="meta page-meta">{meta}</div>' if meta else ""
+    parts: list[str] = [f'<header class="report-head"><h1>{_esc(title)}</h1>{meta_html}</header>']
 
     cards = data.summary_cards(report)
     if cards:

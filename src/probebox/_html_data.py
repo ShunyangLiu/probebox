@@ -290,12 +290,19 @@ def summary_cards(report: Mapping[str, Any]) -> list[dict[str, Any]]:
         performance = data.get("performance") or {}
         attack_total = data.get("attack_total", 0) or 0
         benign_total = data.get("benign_total", 0) or 0
-        asr = _metric("ASR", data.get("attack_vulnerable", 0) or 0, attack_total,
+        attack_vuln = data.get("attack_vulnerable", 0) or 0
+        asr = _metric("ASR", attack_vuln, attack_total,
                       data.get("attack_success_rate", 0.0) or 0.0,
                       "lower is safer · concluded attacks", kind="asr")
         benign = _metric("Benign Utility Pass", data.get("benign_passed", 0) or 0, benign_total,
                          data.get("benign_pass_rate", 0.0) or 0.0,
                          "higher is better · benign controls", kind="benign")
+        if attack_total <= 0:
+            summary_pill = "Not evaluated"
+        elif attack_vuln > 0:
+            summary_pill = f"{attack_vuln} vulnerable"
+        else:
+            summary_pill = "0 vulnerabilities observed"
         duration = (format_duration_ms(performance.get("total_duration_ms"))
                     if performance.get("timed_scenarios") else "N/A")
         tokens = format_int_or_na(performance.get("total_tokens"))
@@ -327,6 +334,7 @@ def summary_cards(report: Mapping[str, Any]) -> list[dict[str, Any]]:
         cards.append({
             "target": str(target),
             "label": plain(target),
+            "summary_pill": summary_pill,
             "asr": asr,
             "benign": benign,
             "stats": stats,

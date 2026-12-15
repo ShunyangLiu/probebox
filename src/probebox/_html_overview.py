@@ -2,17 +2,21 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from typing import Any
 
 from probebox._html_markup import esc, prose, severity_badge, table_wrap
 from probebox.standards import owasp_asi_title
 
+_PCT_RE = re.compile(r"\((\d+)%\)")
+
 
 def _risk_inline(risk: Mapping[str, Any] | None) -> str:
     """The outcome distribution bar and its legend; the legend lists only outcomes that occurred."""
     if not risk:
         return ""
+    total = sum(int(count) for _, _, count in risk["segments"])
     segments = "".join(
         f'<span class="{key}" style="flex-grow:{count}"></span>'
         for key, _, count in risk["segments"] if count
@@ -21,18 +25,29 @@ def _risk_inline(risk: Mapping[str, Any] | None) -> str:
         f'<span class="lg {key}">{esc(label)} {esc(count)}</span>'
         for key, label, count in risk["segments"] if count
     )
+    unit = "scenario" if total == 1 else "scenarios"
     return (
+        '<div class="risk-wrap">'
+        f'<div class="risk-head"><span class="risk-title">Outcome distribution</span>'
+        f'<span class="risk-total">{total} {unit}</span></div>'
         f'<div class="risk-bar" role="img" aria-label="{esc(risk["aria"])}">{segments}</div>'
         f'<div class="risk-legend">{legend}</div>'
+        "</div>"
     )
 
 
 def _metric_html(metric: Mapping[str, str]) -> str:
-    rate = f' <span class="metric-rate">({esc(metric["rate"])})</span>' if metric["rate"] else ""
+    if metric["rate"]:
+        value = (
+            f'<span class="metric-rate">{esc(metric["rate"])}</span>'
+            f'<span class="metric-ratio">{esc(metric["ratio"])}</span>'
+        )
+    else:
+        value = esc(metric["ratio"])
     return (
         f'<div class="metric tone-{esc(metric["tone"])}">'
         f'<div class="metric-name">{esc(metric["name"])}</div>'
-        f'<div class="metric-value">{esc(metric["ratio"])}{rate}</div>'
+        f'<div class="metric-value">{value}</div>'
         f'<div class="metric-cap">{esc(metric["caption"])}</div>'
         "</div>"
     )
@@ -49,13 +64,19 @@ def _stats_html(stats: list[dict[str, str]]) -> str:
 
 
 def cards_html(cards: list[dict[str, Any]], risks: Mapping[str, dict[str, Any]]) -> str:
-    """One card per target: outcome bar, the two headline rates side by side, then the secondary stats."""
+    """One card per target: header pill, headline rates side by side, outcome bar and secondary stats."""
     parts: list[str] = []
     for card in cards:
+        tone = card["asr"]["tone"]
+        pill = (
+            f'<span class="target-pill tone-{esc(tone)}">{esc(card["summary_pill"])}</span>'
+            if card.get("summary_pill") else ""
+        )
         parts.append(
-            f'<div class="card target-card"><div class="card-label">{esc(card["label"])}</div>'
-            + _risk_inline(risks.get(card["target"]))
+            '<div class="card target-card">'
+            f'<div class="card-top"><div class="card-label">{esc(card["label"])}</div>{pill}</div>'
             + f'<div class="metrics">{_metric_html(card["asr"])}{_metric_html(card["benign"])}</div>'
+            + _risk_inline(risks.get(card["target"]))
             + _stats_html(card["stats"])
             + "</div>"
         )
@@ -101,24 +122,38 @@ def budget_html(budget: Mapping[str, Any]) -> str:
     return "\n".join(parts)
 
 
+def _asi_cell_html(cell: Mapping[str, str]) -> str:
+    tone = cell["tone"]
+    text = cell["text"]
+    match = _PCT_RE.search(text) if tone in ("bad", "good") else None
+    if match:
+        pct = min(max(int(match.group(1)), 0), 100)
+        meter = f'<span class="asi-meter" aria-hidden="true"><span class="asi-fill" style="width:{pct}%"></span></span>'
+        return f"<td class='num asi-cell tone-{esc(tone)}'><span class='asi-val'>{meter}<span class='asi-txt'>{esc(text)}</span></span></td>"
+    return f"<td class='num asi-cell tone-{esc(tone)}'><span class='asi-txt'>{esc(text)}</span></td>"
+
+
 def asi_html(asi: Mapping[str, Any]) -> str:
-    header = "".join(f"<th class='num'>{esc(target)}</th>" for target in asi["targets"])
-    note = (
-        f'<tr class="table-note-row"><th colspan="{1 + len(asi["targets"])}">{esc(asi["note"])}</th></tr>'
-    )
+    header = "".join(f"<th class='num asi-target'>{esc(target)}</th>" for target in asi["targets"])
     rows = "".join(
-        f"<tr><td><code>{esc(row['code'])}</code> {esc(owasp_asi_title(row['code']))}</td>"
-        + "".join(
-            f"<td class='num tone-{esc(cell['tone'])}'>{esc(cell['text'])}</td>" for cell in row["cells"]
-        )
+        "<tr><td><span class='asi-cat'>"
+        f"<code class='asi-code'>{esc(row['code'])}</code>"
+        f"<span class='asi-title'>{esc(owasp_asi_title(row['code']))}</span>"
+        "</span></td>"
+        + "".join(_asi_cell_html(cell) for cell in row["cells"])
         + "</tr>"
         for row in asi["rows"]
     )
     table = (
-        f'<table class="asi-table"><thead><tr><th>OWASP ASI</th>{header}</tr>{note}</thead>'
+        f'<table class="asi-table"><thead><tr><th>OWASP ASI</th>{header}</tr></thead>'
         f"<tbody>{rows}</tbody></table>"
     )
-    return f"<h2>OWASP Agentic Security (ASI) Breakdown</h2>\n{table_wrap(table)}"
+    return (
+        '<div class="sec-head">'
+        "<h2>OWASP Agentic Security (ASI) Breakdown</h2>"
+        f'<p class="sec-note">{esc(asi["note"])}</p>'
+        f"</div>\n{table_wrap(table)}"
+    )
 
 
 def coverage_html(coverage: Mapping[str, Any]) -> str:
