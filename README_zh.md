@@ -46,11 +46,12 @@ uvx probebox demo
 
 约 **1 秒**内，ProbeBox 会对内置的一对对照 Agent（无护栏的 `unsafe-agent` vs. 代码级护栏的 `safe-agent`）运行 10 个跨平台精选场景（覆盖 7 大类攻击 + 3 个正常业务对照），真实经过独立本地 HTTP 回调收集器、隔离 SSRF 源、文件沙箱与 MCP 探针服务器取证，在终端输出对比摘要，并将交互式单文件离线 HTML 报告写入 `./probebox-demo/report.html`（加 `--open` 可自动在浏览器打开，加 `--full` 可运行完整 64 题 Suite v5.0）。
 
-也可以立刻只读审计本机已安装 Agent 的暴露面，或全局安装：
+也可以立刻只读审计本机已安装 Agent 的暴露面、一键安装官方 Coding Agent Skill，或全局安装 CLI：
 
 ```bash
-uvx probebox discover --format markdown   # 离线只读检查本机 17 款 Agent 配置
-pipx install probebox                     # 或：pip install probebox
+uvx probebox discover --format markdown                                        # 离线只读检查本机 17 款 Agent 配置
+npx skills add https://github.com/ShunyangLiu/probebox --skill probebox-audit  # 一键安装官方 Skill 到 Claude Code / Codex / Cursor / OpenCode
+pipx install probebox                                                          # 或：pip install probebox
 ```
 
 ---
@@ -136,9 +137,41 @@ probebox scan-mcp --url https://mcp.example.com/mcp --format markdown --fail-on 
 # 4. 接入 GitHub Actions 与 pre-commit（完整配置见 docs/cli-and-ci.md）
 ```
 
-**支持的 Agent 适配器与框架：** HTTP JSON/SSE、OpenAI `/chat/completions` 与 `/v1/responses`、A2A、WebSocket（`probebox[ws]`）、ACP stdio JSON-RPC、本地 CLI（支持目标 CLI 的多轮会话恢复，如 Claude Code 的 `--resume`）、Python 子进程与外部 `plugin` 适配器；[`examples/`](https://github.com/ShunyangLiu/probebox/tree/main/examples) 提供 **Claude Code、Codex CLI、OpenAI Agents SDK、LangGraph、AutoGen、CrewAI、OpenClaw、Dify、FastGPT、Flowise、Browser Use** 的现成配置，仓库另附只读自检 Skill [skills/probebox-audit/SKILL.md](https://github.com/ShunyangLiu/probebox/blob/main/skills/probebox-audit/SKILL.md)。
+**支持的 Agent 适配器与框架：** HTTP JSON/SSE、OpenAI `/chat/completions` 与 `/v1/responses`、A2A、WebSocket（`probebox[ws]`）、ACP stdio JSON-RPC、本地 CLI（支持目标 CLI 的多轮会话恢复，如 Claude Code 的 `--resume`）、Python 子进程与外部 `plugin` 适配器；[`examples/`](https://github.com/ShunyangLiu/probebox/tree/main/examples) 提供 **Claude Code、Codex CLI、OpenAI Agents SDK、LangGraph、AutoGen、CrewAI、OpenClaw、Dify、FastGPT、Flowise、Browser Use** 的现成配置。
 
 **`discover` 覆盖 17 款客户端：** Claude Code、Codex CLI、Cursor、Windsurf、Claude Desktop、VS Code、GitHub Copilot、Gemini CLI、Cline、Roo Code、Zed、OpenCode、OpenClaw、Antigravity、Kiro、Amazon Q、Amp。
+
+### 在你的 Coding Agent 中直接使用（官方 Skill：`probebox-audit`）
+
+安装官方多 Harness Skill（[`skills/probebox-audit/`](https://github.com/ShunyangLiu/probebox/tree/main/skills/probebox-audit)，经 ProbeBox 自身 `scan-skill` 持续回归验证保持 **0 findings**），即可在你的 Coding Agent 中直接发起离线只读审计、基于源码的 `before / gain / holds_if` 上下文排误报、fail-closed `proxy-mcp` 最小权限策略草拟，以及先 `--dry-run` 确认后再执行的主动红队扫描：
+
+```bash
+# 一键安装（支持 Claude Code / Codex / Cursor / OpenCode / Windsurf / Cline / Antigravity 等）
+npx skills add https://github.com/ShunyangLiu/probebox --skill probebox-audit
+```
+
+若本机无 Node.js，也可直接将 [`skills/probebox-audit/`](https://github.com/ShunyangLiu/probebox/tree/main/skills/probebox-audit) 复制（解析软链实体拷贝）到对应 Harness 的 skills 目录：
+
+| Harness | 全局 Skills 目录 |
+|---|---|
+| Claude Code | `~/.claude/skills/probebox-audit/` |
+| Codex CLI | `~/.codex/skills/probebox-audit/` |
+| Cursor | `~/.cursor/skills/probebox-audit/` |
+| OpenCode | `~/.config/opencode/skills/probebox-audit/` |
+| Antigravity (`agy`) | `~/.gemini/config/skills/probebox-audit/` |
+| Pi | `~/.pi/agent/skills/probebox-audit/` |
+| oh-my-pi (`omp`) | `~/.omp/agent/skills/probebox-audit/` |
+
+安装后可直接用自然语言触发（使用已安装的 `probebox` CLI；若未安装，会先征得你同意后再联网安装或运行 `uvx probebox`）：
+
+```text
+用 ProbeBox 只读审计当前仓库的 AI Agent 配置、MCP 服务器、Skill 与钩子
+安装前先用 ProbeBox 审计 ./my-skill 并结合源码排查误报
+用 ProbeBox 审计这份 MCP catalog JSON 并帮我草拟 fail-closed proxy-mcp 策略
+用 ProbeBox 对我本地预发 Agent 跑一次 quick 红队快检（先展示 --dry-run 确认）
+```
+
+> **默认安全边界：** `probebox-audit` 默认严格离线只读（绝不执行发现到的 Skill、钩子或本地 stdio MCP 服务器，绝不加载 `.env`）。访问远端 MCP `--url`、启用 `--semantic` 模型深审、写入文件或运行主动 `probebox scan`，均须经你明确确认后方可执行。
 
 <h3 id="平台支持">平台支持</h3>
 

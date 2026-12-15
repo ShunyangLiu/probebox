@@ -201,6 +201,16 @@
   </section>
 
   <section>
+    <h2 class="sec-title">Use Inside Your Coding Agent</h2>
+    <p class="sec-sub">Install the official <code>probebox-audit</code> Skill (dogfooded to 0 findings on ProbeBox's own <code>scan-skill</code> gate) into Claude Code, Codex, Cursor, OpenCode, Antigravity, or Pi. Runs strictly offline and read-only by default, with source-grounded triage and explicit approval gates before any live MCP probe or red-team scan.</p>
+    <div class="card">
+      <span class="tag">MULTI-HARNESS SKILL · ONE-LINE INSTALL</span>
+      <div class="cmd-bar" style="margin-bottom: 14px; max-width: 100%; overflow-x: auto;"><span class="prompt">$</span> npx skills add https://github.com/ShunyangLiu/probebox --skill probebox-audit</div>
+      <p>No Node.js? Copy <a href="https://github.com/ShunyangLiu/probebox/tree/main/skills/probebox-audit"><code>skills/probebox-audit/</code></a> directly into your harness's skills directory (<code>~/.claude/skills/</code>, <code>~/.codex/skills/</code>, <code>~/.cursor/skills/</code>, <code>~/.config/opencode/skills/</code>, <code>~/.gemini/config/skills/</code>, or <code>~/.pi/agent/skills/</code>). Uses the installed <code>probebox</code> CLI; when it is missing, asks for approval before any networked install or <code>uvx probebox</code> run.</p>
+    </div>
+  </section>
+
+  <section>
     <h2 class="sec-title">Recorded Empirical Highlights</h2>
     <p class="sec-sub">Multi-agent benchmark snapshots and repeat-run stability measurements. Full denominators, skipped counts, benign pass rates, and caveats are published on the <a href="./results.html">Recorded Results</a> page.</p>
     <div class="showcase-frame">
