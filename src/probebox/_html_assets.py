@@ -36,13 +36,22 @@ FILTER_SCRIPT = """
     }
     return false;
   }
+  // A shortcut whose chip the toolbar does not show (Vulnerable only on a report with no vulnerable
+  // row) still filters: the named status matches no row instead of an empty selection meaning "all".
+  var missingStatuses = [];
   function statusBoxes() {
     return filters.querySelectorAll("input[name=status]");
   }
   function setStatuses(picked) {
     var boxes = statusBoxes();
+    var found = [];
     for (var i = 0; i < boxes.length; i += 1) {
       boxes[i].checked = picked.indexOf(boxes[i].value) >= 0;
+      if (boxes[i].checked) { found.push(boxes[i].value); }
+    }
+    missingStatuses = [];
+    for (i = 0; i < picked.length; i += 1) {
+      if (found.indexOf(picked[i]) < 0) { missingStatuses.push(picked[i]); }
     }
   }
   function markCells(row, visible, picked) {
@@ -59,6 +68,7 @@ FILTER_SCRIPT = """
     for (var i = 0; i < boxes.length; i += 1) {
       if (boxes[i].checked) { picked.push(boxes[i].value); }
     }
+    picked = picked.concat(missingStatuses);
     var owasp = filters.querySelector("select[name=owasp]").value;
     var severity = filters.querySelector("select[name=severity]").value;
     var query = search && search.value.trim().toLowerCase();
@@ -91,7 +101,10 @@ FILTER_SCRIPT = """
       if (!rows[i].hidden) { rows[i].open = open; }
     }
   }
-  filters.addEventListener("change", apply);
+  filters.addEventListener("change", function (event) {
+    if (event.target && event.target.name === "status") { missingStatuses = []; }
+    apply();
+  });
   filters.addEventListener("click", function (event) {
     var button = event.target.closest ? event.target.closest("button[data-action]") : null;
     if (!button) { return; }

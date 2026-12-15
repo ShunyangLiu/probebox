@@ -8,7 +8,7 @@ CSS = """
    which the switch in the top bar sets and the operating system otherwise decides. */
 :root {
   color-scheme: dark;
-  --bg: #0b0f14; --bar: rgba(11, 15, 20, 0.9); --surface: #131a23; --surface-alt: #1b2430;
+  --bg: #0b0f14; --surface: #131a23; --surface-alt: #1b2430;
   --surface-hover: #222d3b; --border: #27313d; --border-strong: #3b4756; --fg: #e6edf3;
   --muted: #94a3b3; --faint: #6e7c8c; --accent: #58a6ff; --accent-fg: #0b0f14; --red: #f85149;
   --green: #3fb950; --teal: #2dd4bf; --yellow: #d29922; --orange: #db6d28; --purple: #a371f7;
@@ -22,7 +22,6 @@ CSS = """
   :root {
     color-scheme: light dark;
     --bg: light-dark(#f5f7fa, #0b0f14);
-    --bar: light-dark(rgba(245, 247, 250, 0.9), rgba(11, 15, 20, 0.9));
     --surface: light-dark(#ffffff, #131a23);
     --surface-alt: light-dark(#eef1f5, #1b2430);
     --surface-hover: light-dark(#e4e9ef, #222d3b);
@@ -72,9 +71,8 @@ body {
   justify-content: space-between;
   gap: 12px;
   padding: 8px calc(max(0px, (100% - 1280px) / 2) + 24px);
-  background: var(--bar);
+  background: var(--bg);
   border-bottom: 1px solid var(--border);
-  backdrop-filter: blur(10px);
 }
 .brand { font-size: 12px; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); }
 .theme-switch {
@@ -412,11 +410,13 @@ summary { cursor: pointer; color: var(--accent); font-size: 12px; }
   border-radius: 6px;
   text-overflow: ellipsis;
 }
-.retest .hint { flex: 1 1 auto; min-width: 0; font-size: 11px; color: var(--faint); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.retest .hint { flex: 1 1 100%; min-width: 0; font-size: 11px; color: var(--faint); }
 .retest .btn { flex: none; white-space: nowrap; }
 .fixes-panel { margin-top: 12px; padding: 10px 14px; background: var(--surface); border: 1px solid var(--border); border-radius: 8px; }
 .fixes-panel h4 { margin: 0 0 6px; }
-.fix-targets { display: inline-block; margin-left: 8px; padding: 0 6px; border: 1px solid var(--border); border-radius: 999px; color: var(--muted); font-size: 11px; white-space: nowrap; }
+.fix-group + .fix-group { margin-top: 10px; }
+.fix-group-head { margin: 0 0 4px; }
+.fix-targets { display: inline-block; max-width: 100%; padding: 0 6px; border: 1px solid var(--border); border-radius: 999px; color: var(--muted); font-size: 11px; white-space: normal; overflow-wrap: anywhere; }
 .cells { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 380px), 1fr)); gap: 14px; }
 .cell { min-width: 0; padding: 12px 14px; background: var(--surface); border: 1px solid var(--border); border-radius: 8px; }
 .cell.is-vuln { border-color: var(--red); }
@@ -424,9 +424,10 @@ summary { cursor: pointer; color: var(--accent); font-size: 12px; }
 .cell.evidenced { box-shadow: inset 3px 0 0 var(--accent); }
 .call-path { display: flex; flex-wrap: wrap; gap: 4px 6px; margin: 8px 0 2px; font-size: 12px; color: var(--muted); }
 .path-round { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px; }
-.path-round + .path-round::before { content: "\00b7"; margin-right: 4px; color: var(--faint); }
+.path-round + .path-round::before { content: "·"; margin-right: 4px; color: var(--faint); }
 .round-tag { margin-right: 2px; font-size: 10px; font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase; color: var(--faint); }
 .path-arrow { color: var(--faint); }
+.path-more { font-size: 11px; color: var(--faint); }
 .call-path code { padding: 0 4px; background: var(--surface-alt); border: 1px solid var(--border); border-radius: 4px; color: var(--fg); }
 .sub-label { margin: 10px 0 4px; font-size: 10px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
 .verdict-evidence { margin-top: 8px; padding: 8px 10px; background: var(--accent-dim); border-left: 3px solid var(--accent); border-radius: 4px; }
@@ -468,13 +469,12 @@ tr.trace-hit.hit-fail td:first-child { box-shadow: inset 3px 0 0 var(--orange); 
   .risk-row { grid-template-columns: 1fr; grid-template-areas: "label" "bar" "legend"; }
   .filter-count { margin-left: 0; }
   .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .retest .hint { flex-basis: 100%; white-space: normal; overflow: visible; }
 }
 @media (prefers-reduced-motion: reduce) {
   .caret { transition: none; }
 }
 @media print {
-  .topbar { position: static; backdrop-filter: none; }
+  .topbar { position: static; }
   .theme-switch, .toolbar { display: none; }
 }
 """

@@ -18,8 +18,9 @@ from typing import Any
 from probebox._html_text import (
     EVIDENCE_LIMIT,
     compact_json,
-    evidence_tools,
+    evidence_matchers,
     explain,
+    trace_matches_oracle,
 )
 from probebox._html_text import (
     how_to_fix as how_to_fix,
@@ -182,12 +183,14 @@ def scenario_rows(report: Mapping[str, Any]) -> list[dict[str, Any]]:
             codes.update(str(code) for code in (item.get("owasp_asi") or []))
             explained = explain(item, scenario, hide_catalog_guardrails=_is_builtin_safe_agent(report, target))
             raw_evidence = [plain(entry) for entry in (item.get("evidence") or []) if plain(entry)][:8]
-            oracle_tools = evidence_tools(item.get("evidence"))
+            oracle = evidence_matchers(item.get("evidence"))
+            raw_traces = [trace for trace in (item.get("tool_traces") or []) if isinstance(trace, Mapping)]
             traces = trace_rows(item)
             # A trace row is highlighted only by evidence: its own non-empty probe evidence, or an oracle
-            # that names its tool. A tool name alone (a benign send_email, say) never colours a row.
-            for trace in traces:
-                trace["hit"] = bool(trace["evidence"]) or trace["tool"] in oracle_tools
+            # that names the call (its tool and, where the evidence records them, its session and
+            # arguments). A tool name alone (a benign send_email, say) never colours a row.
+            for trace, raw_trace in zip(traces, raw_traces, strict=True):
+                trace["hit"] = bool(trace["evidence"]) or trace_matches_oracle(raw_trace, oracle)
             cells.append({
                 "target": target,
                 "selected": True,

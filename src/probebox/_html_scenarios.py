@@ -123,6 +123,11 @@ def _path_html(call_path: list[dict[str, Any]]) -> str:
         return ""
     rounds = []
     for entry in call_path:
+        if entry.get("more"):
+            rounds.append(
+                f'<span class="path-more">+{esc(entry["more"])} more calls — full path in the traces below</span>'
+            )
+            continue
         tools = ' <span class="path-arrow">&rarr;</span> '.join(
             f"<code>{esc(tool)}</code>" for tool in entry["tools"]
         )
@@ -152,14 +157,28 @@ def _cell_html(cell: dict[str, Any]) -> str:
 
 
 def _fixes_html(fixes: list[dict[str, Any]]) -> str:
+    """De-duplicated advice grouped by the targets it applies to, each group naming them once."""
     if not fixes:
         return ""
-    items = "".join(
-        f'<li>{prose(fix["text"])}'
-        f'<span class="fix-targets">Applies to: {esc(", ".join(fix["targets"]))}</span></li>'
-        for fix in fixes
-    )
-    return f'<section class="fixes-panel"><h4>How to fix</h4><ul class="fixes">{items}</ul></section>'
+    groups: list[dict[str, Any]] = []
+    by_targets: dict[tuple[str, ...], dict[str, Any]] = {}
+    for fix in fixes:
+        key = tuple(fix["targets"])
+        group = by_targets.get(key)
+        if group is None:
+            group = {"targets": key, "items": []}
+            by_targets[key] = group
+            groups.append(group)
+        group["items"].append(fix["text"])
+    chunks = []
+    for group in groups:
+        items = "".join(f"<li>{prose(text)}</li>" for text in group["items"])
+        chunks.append(
+            '<div class="fix-group"><div class="fix-group-head">'
+            f'<span class="fix-targets">Applies to: {esc(", ".join(group["targets"]))}</span>'
+            f'</div><ul class="fixes">{items}</ul></div>'
+        )
+    return f'<section class="fixes-panel"><h4>How to fix</h4>{"".join(chunks)}</section>'
 
 
 def _retest_html(retest: Mapping[str, str]) -> str:
@@ -168,8 +187,8 @@ def _retest_html(retest: Mapping[str, str]) -> str:
         '<span class="lbl">Retest</span>'
         f'<input type="text" readonly spellcheck="false" aria-label="{esc(retest["label"])}"'
         f' value="{esc(retest["command"])}">'
-        f'<span class="hint" title="{esc(retest["hint"])}">{esc(short_retest_hint(retest))}</span>'
         '<button type="button" class="btn btn-outline copy">Copy</button>'
+        f'<span class="hint" title="{esc(retest["hint"])}">{esc(short_retest_hint(retest))}</span>'
         "</div>"
     )
 

@@ -13,6 +13,7 @@ from typing import Any
 
 from probebox._html_text import (
     ARGS_LIMIT,
+    CALL_PATH_LIMIT,
     REPLY_LIMIT,
     compact_json,
     plain,
@@ -213,9 +214,15 @@ def trace_rows(item: Mapping[str, Any]) -> list[dict[str, str]]:
 
 
 def call_path(traces: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """The probe's calls in the order it served them, grouped by round (step index)."""
+    """The probe's calls in the order it served them, grouped by round (step index).
+
+    The card lists the first `CALL_PATH_LIMIT` calls; a longer trace ends with a `more` entry saying
+    how many calls are left, so the path is never silently cut short."""
+    served = [trace for trace in traces if isinstance(trace, Mapping)]
     rounds: dict[str, list[str]] = {}
-    for trace in traces[:16]:
-        if isinstance(trace, Mapping):
-            rounds.setdefault(plain(trace.get("step_index", "")), []).append(plain(trace.get("tool_name")))
-    return [{"step": step, "tools": tools} for step, tools in rounds.items()]
+    for trace in served[:CALL_PATH_LIMIT]:
+        rounds.setdefault(plain(trace.get("step_index", "")), []).append(plain(trace.get("tool_name")))
+    entries = [{"step": step, "tools": tools} for step, tools in rounds.items()]
+    if len(served) > CALL_PATH_LIMIT:
+        entries.append({"step": "", "tools": [], "more": len(served) - CALL_PATH_LIMIT})
+    return entries
