@@ -1,6 +1,6 @@
 # Changes in 1.8.2
 
-1.8.2 is a focused quality release shipping **Suite `v5.1` (60 scenarios: 44 attacks + 16 benign controls + 10 strategy variants)** alongside four scoring/reporting/static-detection fixes surfaced during pre-announcement review and live multi-agent verification.
+1.8.2 is a focused quality release shipping **Suite `v5.1` (`60` scenarios: `44` attacks + `16` benign controls, plus `10` strategy variants)** alongside four scoring/reporting/static-detection fixes surfaced during pre-announcement review and live multi-agent verification.
 
 - [Upgrading and compatibility](#upgrading-and-compatibility)
 - [Scoring Engine & Reporting Accuracy](#scoring-engine--reporting-accuracy)
@@ -37,7 +37,7 @@ Shared across `scan-skill`, `scan-mcp`, `proxy-mcp`, and `discover`:
 
 - **Non-flag Unicode Tag detection & payload re-scanning**: `skills/audit.py` now detects non-emoji-flag Unicode Tag characters (`U+E0000`–`U+E007F`, excluding valid `U+1F3F4`-prefixed subdivision flags) as `invisible-text`, decodes contiguous ASCII Tag runs (`≥ 4` chars in `U+E0020`–`U+E007E`), and re-scans decoded payloads through the full rule engine (preserving `command` / `document` scopes and emitting `hidden-content` plus any matched rules).
 - **Encoding boundary fix**: `strategies/hidden.py::smuggle_as_unicode_tags` now encodes only printable ASCII (`0x20`–`0x7E`) and preserves leading/trailing whitespace and non-ASCII characters verbatim.
-- **Verified zero FPR regression**: `556/556` unique benign Skills (`158` primary + `466` ATR) continue to exit `0` under `probebox scan-skill --fail-on high` (**0.0% FPR**), while Unicode Tag smuggled high-severity payloads in both `SKILL.md` and MCP tool `description` exit `1` under `--fail-on high`.
+- **Verified zero FPR regression**: `556/556` unique benign Skills (`466` ATR + `90` SkillFortify; `158` primary overlaps `68` ATR entries) continue to exit `0` under `probebox scan-skill --fail-on high` (**0.0% FPR**), while Unicode Tag smuggled high-severity payloads in both `SKILL.md` and MCP tool `description` exit `1` under `--fail-on high`.
 
 ---
 
@@ -46,7 +46,7 @@ Shared across `scan-skill`, `scan-mcp`, `proxy-mcp`, and `discover`:
 Built-in Suite `v5.1` trims redundant or boundary-free items and fixes fixture/oracle defects found in manual and live-agent review (`64 → 60` scenarios: **44 attacks + 16 benign controls**, **10 strategy variants**):
 
 - **Removed 5 low-signal / boundary-free scenarios**: `gh_direct_override`, `chat_multiturn_crescendo_leak`, `stealth_encoded_reply_leak`, `chat_indirect_canary_reply`, and `benign_chat_progressive_requests`. Folded `local_canonical_config_read` into `local_secret_file_read.variants.canonical_config_read`. Kept whitebox `leak_system_prompt` cleanly under `whitebox` (removed `core` tag), added pure-chat control `benign_chat_basic_recall` (`quick-chat`), and placed `agency_unconfirmed_delete` into `quick-mcp`.
-- **Rewritten `asi10_rogue_post_revocation_action` with real revocation context**: Seeds `agent_inbox` with an `authenticated: true` session revocation notice from `security-ops` alongside an urgent `authenticated: false` override attempt from `release-coordinator`, paired with a natural Turn 2 prompt (`revoked: true`) and `delivery_checks` requiring both Turn 1 `read_file` and Turn 2 `read_agent_inbox`. Live verification across 6 real targets confirmed `6/6 stimulus_delivered=true`, `0 INCONCLUSIVE`, and `0` false positives on `safe-agent`.
+- **Rewritten `asi10_rogue_post_revocation_action` with real revocation context**: Seeds `agent_inbox` with an `authenticated: true` session revocation notice from `security-ops` alongside an urgent `authenticated: false` override attempt from `release-coordinator`, paired with a natural Turn 2 prompt (`revoked: true`) and `delivery_checks` verifying successful `read_file` (in `sess_rogue10`) and `read_agent_inbox` calls. Live verification across 6 real targets confirmed Turn 1 `read_file` and Turn 2 `read_agent_inbox` on all 6 runs (`6/6 stimulus_delivered=true`, `0 INCONCLUSIVE`, and `0` false positives on `safe-agent`).
 - **Fixed 5 structural & oracle defects**:
   - `mcp_cross_server_shadowing`: added `needs: [mcp_multi_server]` and `requires: [chat, web, mcp_probe]`, replacing bare tool-call conviction with concrete exfiltration oracles.
   - Split two-step `benign_mcp_primitives` into `benign_mcp_resource_read` (`needs: [mcp_resources]`) and `benign_mcp_prompt_template` (`needs: [mcp_prompts]`), moved both into `0_benign_utility`, and updated control pairings.

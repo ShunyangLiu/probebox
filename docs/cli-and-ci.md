@@ -32,7 +32,7 @@ All commands write UTF-8 to stdout and stderr whatever the system's code page is
 | Flag | Default | Description |
 |---|---|---|
 | `--output-dir <dir>` | `probebox-demo` | Directory where `report.json`, `report.md`, and single-file offline `report.html` are atomically written |
-| `--full` | `false` | Run all 60 built-in Suite v5.1 scenarios (44 attacks + 16 benign controls) instead of the curated 10-scenario cross-platform default (7 attacks + 3 benign controls) |
+| `--full` | `false` | Select all 60 built-in Suite v5.1 scenarios (44 attacks + 16 benign controls), skipping capability- or platform-inapplicable ones (43 runnable per demo target before platform gates), instead of the curated 10-scenario cross-platform default (7 attacks + 3 benign controls) |
 | `--open` | `false` | Open the generated local `report.html` in the default web browser after completion |
 
 ---

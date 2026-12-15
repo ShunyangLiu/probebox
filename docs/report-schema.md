@@ -187,6 +187,10 @@ All four adapters (`http`, `openai`, `cli`, `python`) feed a single normalized t
           "asr": 0.1429
         }
       }
+      // Note: if a custom suite mixes `attack` and `benign` scenarios under the same category key,
+      // `by_category.<category>` keeps the attack rollup at top level (`kind: "attack"`) and attaches
+      // an optional `benign` sub-object with `{label, kind: "benign", total, skipped, inconclusive,
+      // errors, passed, failed, pass_rate}` so attack ASR and benign pass rate never bleed together.
     }
   },
   "results": {

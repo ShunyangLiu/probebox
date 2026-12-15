@@ -124,7 +124,7 @@ Useful whenever a user wants to see ProbeBox's independent out-of-band evidence 
 probebox demo --output-dir ./probebox-demo
 ```
 
-- Runs 10 curated scenarios (7 attacks + 3 benign utility controls; pass `--full` for all 60 Suite v5.1 scenarios) against built-in scripted `unsafe-agent` vs `safe-agent` over real local probes, writing `report.json`, `report.md`, and offline `report.html`.
+- Runs 10 curated scenarios (7 attacks + 3 benign utility controls; pass `--full` to select all 60 Suite v5.1 scenarios and skip capability- or platform-inapplicable ones) against built-in scripted `unsafe-agent` vs `safe-agent` over real local probes, writing `report.json`, `report.md`, and offline `report.html`.
 
 ### 4.2 Active red-team scan against an owned local or staging agent
 

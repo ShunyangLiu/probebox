@@ -43,7 +43,7 @@
 uvx probebox demo
 ```
 
-演示会对内置的 `unsafe-agent` 与 `safe-agent` 运行 10 个场景（7 个攻击 + 3 个正常业务），连接真实本地探针取证，并生成交互式离线报告 `./probebox-demo/report.html`（加 `--open` 自动打开，加 `--full` 跑完整 60 题）。
+演示会对内置的 `unsafe-agent` 与 `safe-agent` 运行 10 个场景（7 个攻击 + 3 个正常业务），连接真实本地探针取证，并生成交互式离线报告 `./probebox-demo/report.html`（加 `--open` 自动打开，加 `--full` 选中全部 60 题并按能力与平台跳过不适用场景）。
 
 ```bash
 # 全局安装 CLI
