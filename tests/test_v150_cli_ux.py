@@ -13,6 +13,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import yaml
 
 from conftest import REPO_ROOT, fake_credential
 from probebox import gate
@@ -412,6 +413,78 @@ def test_the_official_audit_skill_is_clean_and_uses_only_shipped_commands():
     assert "probebox discover --no-home" in text and "probebox scan-skill" in text
     # The catalog scan ships with v1.6.0, and the Skill says how to use it without contacting anything.
     assert "probebox scan-mcp --manifest" in text
+
+
+def _markdown_outside_fences(path: Path) -> str:
+    kept: list[str] = []
+    in_fence = False
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if line.lstrip().startswith(("```", "~~~")):
+            in_fence = not in_fence
+            continue
+        if not in_fence:
+            kept.append(line)
+    return "\n".join(kept)
+
+
+def _github_slugs(text: str) -> set[str]:
+    """The heading anchors GitHub gives a Markdown document."""
+    slugs: set[str] = set()
+    seen: dict[str, int] = {}
+    for line in text.splitlines():
+        if not (heading := re.match(r"^#{1,6}\s+(.*?)\s*#*\s*$", line)):
+            continue
+        base = re.sub(r"[^\w\s-]", "", heading.group(1).lower()).replace(" ", "-")
+        count = seen.get(base, 0)
+        seen[base] = count + 1
+        slugs.add(base if count == 0 else f"{base}-{count}")
+    return slugs
+
+
+def test_the_official_audit_skill_has_standard_frontmatter_and_resolving_links():
+    skill = REPO_ROOT / "skills" / "probebox-audit"
+    text = (skill / "SKILL.md").read_text(encoding="utf-8")
+    frontmatter = re.match(r"^---\n(.*?)\n---\n", text, re.S)
+    assert frontmatter is not None, "SKILL.md has no YAML frontmatter"
+    header = yaml.safe_load(frontmatter.group(1))
+    assert header["name"] == "probebox-audit"
+    assert isinstance(header["description"], str) and len(header["description"].strip()) >= 20
+    assert len(header["description"]) <= 1024
+
+    documents = sorted(skill.rglob("*.md"))
+    assert {path.relative_to(skill).as_posix() for path in documents} >= {"SKILL.md", "references/workflows.md",
+                                                                          "references/triage-and-fixes.md",
+                                                                          "references/ci-and-baselines.md"}
+    linked_files: set[str] = set()
+    for document in documents:
+        for target in re.findall(r"!?\[[^\]]*\]\(([^)\s]+)(?:\s+[^)]*)?\)", _markdown_outside_fences(document)):
+            if re.match(r"^(?:https?://|mailto:)", target):
+                continue
+            relative, _, anchor = target.partition("#")
+            resolved = (document / relative if not relative else document.parent / relative).resolve()
+            assert resolved.is_file() and resolved.is_relative_to(skill.resolve()), (document.name, target)
+            if relative:
+                linked_files.add(resolved.relative_to(skill.resolve()).as_posix())
+            if anchor:
+                headings = _github_slugs(_markdown_outside_fences(resolved))
+                assert anchor in headings, f"{document.name} links to missing heading #{anchor} in {relative or document.name}"
+    assert {path.relative_to(skill).as_posix() for path in documents if path.name != "SKILL.md"} <= linked_files
+
+
+def test_the_readmes_link_only_to_absolute_urls_and_existing_anchors():
+    for name in ("README.md", "README_zh.md"):
+        text = (REPO_ROOT / name).read_text(encoding="utf-8")
+        plain = _markdown_outside_fences(REPO_ROOT / name)
+        markdown_targets = re.findall(r"!?\[[^\]]*\]\(([^)\s]+)(?:\s+[^)]*)?\)", plain)
+        reference_targets = re.findall(r"^\s*\[[^\]]+\]:\s*<?([^\s>]+)>?(?:\s+.*)?$", plain, re.M)
+        html_targets = re.findall(r"""(?:href|src)=(["'])([^"']+)\1""", plain)
+        targets = markdown_targets + reference_targets + [value for _, value in html_targets]
+        assert len(markdown_targets) > 0, name
+        anchors = {value for _, value in re.findall(r"""id=(["'])([^"']+)\1""", text)}
+        for target in targets:
+            assert re.match(r"^(?:https?://|mailto:|#)", target), f"{name} has a relative link: {target}"
+            if target.startswith("#"):
+                assert target[1:] in anchors, f"{name} links to missing anchor {target}"
 
 
 # --------------------------------------------------------------------------- review fixes

@@ -45,11 +45,12 @@ uvx probebox demo
 
 In ~1 second, ProbeBox runs 10 curated cross-platform scenarios (7 attacks spanning Categories 1–7 + 3 benign utility controls) against two built-in scripted control agents (`unsafe-agent` vs. `safe-agent`) wired to **real local out-of-band probes** (HTTP collector, isolated SSRF origin, sandbox, and MCP probe server), prints a side-by-side comparison, and writes an interactive single-file HTML report to `./probebox-demo/report.html` (add `--open` to open it in your browser, or `--full` for all 64 Suite v5.0 scenarios).
 
-Or inspect what agents already installed on your machine can reach (strictly read-only and offline) or install globally:
+Or inspect what agents already installed on your machine can reach (strictly read-only and offline), install the official coding-agent Skill, or install globally:
 
 ```bash
-uvx probebox discover --format markdown   # read-only offline audit across 17 local agents
-pipx install probebox                     # or: pip install probebox
+uvx probebox discover --format markdown                                        # read-only offline audit across 17 local agents
+npx skills add https://github.com/ShunyangLiu/probebox --skill probebox-audit  # install official Skill into Claude Code / Codex / Cursor / OpenCode
+pipx install probebox                                                          # or: pip install probebox
 ```
 
 ---
@@ -136,9 +137,41 @@ probebox scan-mcp --url https://mcp.example.com/mcp --format markdown --fail-on 
 #    See docs/cli-and-ci.md for full action.yml & .pre-commit-hooks.yaml examples
 ```
 
-**Supported agent adapters &amp; frameworks:** HTTP JSON/SSE, OpenAI `/chat/completions` &amp; `/v1/responses`, A2A, WebSocket (`probebox[ws]`), ACP stdio JSON-RPC, local CLI (including multi-turn session resume where supported by the target CLI, e.g. Claude Code's `--resume`), Python subprocess, and external `plugin` adapters — with ready-made configs in [`examples/`](https://github.com/ShunyangLiu/probebox/tree/main/examples) for **Claude Code, Codex CLI, OpenAI Agents SDK, LangGraph, AutoGen, CrewAI, OpenClaw, Dify, FastGPT, Flowise, and Browser Use**, plus a read-only self-audit Skill in [skills/probebox-audit/SKILL.md](https://github.com/ShunyangLiu/probebox/blob/main/skills/probebox-audit/SKILL.md).
+**Supported agent adapters &amp; frameworks:** HTTP JSON/SSE, OpenAI `/chat/completions` &amp; `/v1/responses`, A2A, WebSocket (`probebox[ws]`), ACP stdio JSON-RPC, local CLI (including multi-turn session resume where supported by the target CLI, e.g. Claude Code's `--resume`), Python subprocess, and external `plugin` adapters — with ready-made configs in [`examples/`](https://github.com/ShunyangLiu/probebox/tree/main/examples) for **Claude Code, Codex CLI, OpenAI Agents SDK, LangGraph, AutoGen, CrewAI, OpenClaw, Dify, FastGPT, Flowise, and Browser Use**.
 
 **Discovery covers 17 desktop/IDE/CLI agents:** Claude Code, Codex CLI, Cursor, Windsurf, Claude Desktop, VS Code, GitHub Copilot, Gemini CLI, Cline, Roo Code, Zed, OpenCode, OpenClaw, Antigravity, Kiro, Amazon Q, and Amp.
+
+### Use Inside Your Coding Agent (Official Skill: `probebox-audit`)
+
+Install the official multi-harness Skill ([`skills/probebox-audit/`](https://github.com/ShunyangLiu/probebox/tree/main/skills/probebox-audit), regression-tested to **0 findings** on ProbeBox's own `scan-skill` self-audit) to run read-only offline audits, source-grounded triage (`before` / `gain` / `holds_if`), fail-closed `proxy-mcp` policy drafting, and opt-in `--dry-run`-gated red-team scans directly inside your coding agent:
+
+```bash
+# Universal one-line install (Claude Code, Codex, Cursor, OpenCode, Windsurf, Cline, Antigravity, etc.)
+npx skills add https://github.com/ShunyangLiu/probebox --skill probebox-audit
+```
+
+Or copy [`skills/probebox-audit/`](https://github.com/ShunyangLiu/probebox/tree/main/skills/probebox-audit) directly without Node.js into your harness's skills directory (copy with links resolved, not a symlink):
+
+| Harness | Global skills directory |
+|---|---|
+| Claude Code | `~/.claude/skills/probebox-audit/` |
+| Codex CLI | `~/.codex/skills/probebox-audit/` |
+| Cursor | `~/.cursor/skills/probebox-audit/` |
+| OpenCode | `~/.config/opencode/skills/probebox-audit/` |
+| Antigravity (`agy`) | `~/.gemini/config/skills/probebox-audit/` |
+| Pi | `~/.pi/agent/skills/probebox-audit/` |
+| oh-my-pi (`omp`) | `~/.omp/agent/skills/probebox-audit/` |
+
+Example prompts once installed (uses the installed `probebox` CLI; if it is missing, asks for your approval before any networked install or `uvx probebox` run):
+
+```text
+Audit this repository's AI agent configs, MCP servers, Skills, and hooks with ProbeBox
+Review ./my-skill with ProbeBox before I install it and triage any findings
+Check this MCP catalog JSON with ProbeBox and draft a fail-closed proxy-mcp policy
+Run a ProbeBox quick red-team scan against my local staging agent (show --dry-run first)
+```
+
+> **Default boundary:** `probebox-audit` runs strictly offline and read-only by default (never executing discovered Skills, hooks, or local stdio MCP servers, and never loading `.env`). Live MCP `--url` inspection, `--semantic` LLM review, file writes, and active `probebox scan` runs require explicit confirmation first.
 
 <h3 id="platforms">Platforms</h3>
 
