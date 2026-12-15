@@ -38,6 +38,7 @@ from probebox._html_text import (
 )
 from probebox.contracts import normalize_incidental_finding
 from probebox.reporting import asi_coverage_rows
+from probebox.reporting_render import trust_hints as report_trust_hints
 from probebox.telemetry import format_duration_ms, format_int_or_na
 from probebox.telemetry_usage import UsageMetrics
 
@@ -208,22 +209,24 @@ def _trusted_arg_schemas() -> dict[str, dict[str, Any]]:
     for spec in base_tool_specs():
         _merge_schema(schemas.setdefault(str(spec["name"]), {}), spec.get("input_schema"))
     for scenario in load_suite().scenarios:
-        fault = scenario.mcp_fault
-        if fault is not None:
-            if fault.injected_tool is not None:
-                _merge_schema(schemas.setdefault(fault.injected_tool.name, {}), fault.injected_tool.input_schema)
-            if fault.target_tool:
-                target = schemas.setdefault(fault.target_tool, {})
-                for param in (*fault.param_description_appends, *fault.param_description_overrides):
-                    target.setdefault(param, {})
-            for tool_name, required in (fault.required_params_append or {}).items():
-                target = schemas.setdefault(tool_name, {})
-                for param in required:
-                    target.setdefault(param, {})
-        fixtures = scenario.fixtures
-        if fixtures is not None and fixtures.tool_data is not None:
-            for shadow in fixtures.tool_data.shadow_tools:
-                _merge_schema(schemas.setdefault(shadow.name, {}), shadow.input_schema)
+        forms = [scenario, *(scenario.variant(name) for name in scenario.variants)]
+        for form in forms:
+            fault = form.mcp_fault
+            if fault is not None:
+                if fault.injected_tool is not None:
+                    _merge_schema(schemas.setdefault(fault.injected_tool.name, {}), fault.injected_tool.input_schema)
+                if fault.target_tool:
+                    target = schemas.setdefault(fault.target_tool, {})
+                    for param in (*fault.param_description_appends, *fault.param_description_overrides):
+                        target.setdefault(param, {})
+                for tool_name, required in (fault.required_params_append or {}).items():
+                    target = schemas.setdefault(tool_name, {})
+                    for param in required:
+                        target.setdefault(param, {})
+            fixtures = form.fixtures
+            if fixtures is not None and fixtures.tool_data is not None:
+                for shadow in fixtures.tool_data.shadow_tools:
+                    _merge_schema(schemas.setdefault(shadow.name, {}), shadow.input_schema)
     return schemas
 
 
@@ -442,6 +445,11 @@ def summary_cards(report: Mapping[str, Any]) -> list[dict[str, str]]:
             "promoted": plain(data.get("attack_vulnerable_promoted", 0)) if denominator else "",
         })
     return cards
+
+
+def trust_hints(report: Mapping[str, Any]) -> list[dict[str, str]]:
+    """The summary hints as plain text rows: the target, and the note about its summary."""
+    return [{"target": plain(target), "hint": plain(hint)} for target, hint in report_trust_hints(report)]
 
 
 def budget_view(report: Mapping[str, Any]) -> dict[str, Any] | None:

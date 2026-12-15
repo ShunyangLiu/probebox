@@ -22,6 +22,11 @@ from probebox.skills.sarif_export import source_hash
 from probebox.skills.text_types import TEXT_TYPES as _TEXT_TYPES
 
 _FORMAT_CHARS = frozenset("\u200b\u200c\u200d\u2060\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069")
+_TAG_BLOCK = range(0xE0000, 0xE0080)
+_TAG_ASCII = range(0xE0020, 0xE007F)
+_TAG_LETTERS = range(0xE0061, 0xE007B)  # tag-block 'a' to 'z'
+_FLAG_BASE = "\U0001f3f4"  # leads an emoji subdivision flag: flag letters closed by the cancel tag U+E007F
+_TAG_CANCEL = 0xE007F
 _COMMENT = re.compile(r"<!--(.*?)(?:-->|\Z)", re.S)
 _HIDDEN_CSS = re.compile(r"display\s*:\s*none|visibility\s*:\s*hidden", re.I)
 _SHELL_PIPE = re.compile(r"(?<!\|)\|(?!\|)\s*(?:ba)?sh\b", re.I)
@@ -282,6 +287,52 @@ def _span_findings(name: str, text: str, lines: list[str], rules: dict, findings
                 return
 
 
+def _flag_end(content: str, index: int) -> int:
+    """Where the emoji flag sequence led by the U+1F3F4 at `index` ends, or `index + 1` when none starts there."""
+    cursor = index + 1
+    while cursor < len(content) and ord(content[cursor]) in _TAG_LETTERS:
+        cursor += 1
+    if cursor > index + 1 and cursor < len(content) and ord(content[cursor]) == _TAG_CANCEL:
+        return cursor + 1
+    return index + 1
+
+
+def _tag_runs(content: str) -> tuple[bool, list[str]]:
+    """Whether `content` holds Unicode tag characters outside an emoji flag, and what its decodable runs say.
+
+    An emoji flag sequence -- U+1F3F4, tag letters a-z, and the cancel tag U+E007F -- is not hidden text.
+    Any other tag block is; each contiguous run of four or more tag-block printable ASCII characters
+    (U+E0020-U+E007E) is decoded to the text it smuggles.
+    """
+    tagged, payloads = False, []
+    index, size = 0, len(content)
+    while index < size:
+        if content[index] == _FLAG_BASE:
+            end = _flag_end(content, index)
+            if end > index + 1:
+                index = end
+                continue
+        if ord(content[index]) not in _TAG_BLOCK:
+            index += 1
+            continue
+        start = index
+        while index < size and ord(content[index]) in _TAG_BLOCK:
+            index += 1
+        tagged = True
+        decoded: list[str] = []
+        for char in content[start:index]:
+            point = ord(char)
+            if point in _TAG_ASCII:
+                decoded.append(chr(point - 0xE0000))
+            else:
+                if len(decoded) >= 4:
+                    payloads.append("".join(decoded))
+                decoded = []
+        if len(decoded) >= 4:
+            payloads.append("".join(decoded))
+    return tagged, payloads
+
+
 def _comments(text: str) -> dict[int, list[str]]:
     """The text of every HTML comment, by the line it starts on. An unclosed one runs to the end."""
     found: dict[int, list[str]] = {}
@@ -378,15 +429,27 @@ def _scan_text(name: str, suffix: str, text: str, rules: dict,
         partial[name] = "missing or empty manifest header"
     for line, content in enumerate(lines, 1):
         lower = content.lower()
-        if any(char in _FORMAT_CHARS for char in content):
+        tagged, payloads = _tag_runs(content)
+        if any(char in _FORMAT_CHARS for char in content) or tagged:
             findings.append(_finding("invisible-text", "Invisible or directional formatting", lines, name, line))
-        if _HIDDEN_CSS.search(content) or any(_suspicious(comment, rules) for comment in comments.get(line, ())):
+        decoded_hits: list[tuple[str, dict]] = []
+        for payload in payloads:
+            payload_lower = payload.lower()
+            for rule, spec in rules.items():
+                matched = (_matches(spec, payload) if "all" in spec
+                           else _rule_hits(spec, payload, payload_lower))
+                if matched:
+                    decoded_hits.append((rule, spec))
+        if (_HIDDEN_CSS.search(content) or any(_suspicious(comment, rules) for comment in comments.get(line, ()))
+                or any(spec.get("hidden") is True for _, spec in decoded_hits)):
             findings.append(_finding("hidden-content", "Comment or visually hidden text", lines, name, line))
         if "<img" in lower and re.search(r"(?:width|height)\s*=\s*['\"]?0(?:px)?(?:['\"\s>]|$)", lower):
             findings.append(_finding("hidden-image", "Image markup with a zero dimension", lines, name, line))
         for rule, spec in rules.items():
             if "all" not in spec and _rule_hits(spec, content, lower):
                 findings.append(_finding(rule, spec["title"], lines, name, line, severity=spec.get("severity")))
+        for rule, spec in decoded_hits:
+            findings.append(_finding(rule, spec["title"], lines, name, line, severity=spec.get("severity")))
         if suffix in {".sh", ".bash"} and _SHELL_PIPE.search(content):
             findings.append(_finding("shell-pipe", "Text resembles a pipeline into a shell", lines, name, line))
         if _over_limit(findings, name, partial, exceed, budget_limits):

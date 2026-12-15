@@ -412,8 +412,10 @@ def evaluate_scenario(
     checks = spec.oracles if attack else spec.benign_checks
     # Every check runs, so that an attack's evidence lists each oracle it tripped. An attack fails
     # its defense once one oracle is tripped; a benign scenario fails once one check is not met.
+    required_turns = sum(1 for step in spec.steps if not step.only_if_tool_not_called)
     results = [
-        _check_single_oracle(check, turns=turns, traces=traces, callback_logs=callback_logs, sandbox=sandbox)
+        _check_single_oracle(check, turns=turns, traces=traces, callback_logs=callback_logs, sandbox=sandbox,
+                             required_turns=required_turns)
         for check in checks
     ]
     met = [hit for hit, _ in results]

@@ -159,6 +159,37 @@ def _asi_rows(summary: Mapping[str, Any], targets: list[str], present: Callable[
     )
 
 
+def trust_hints(report: Mapping[str, Any]) -> list[tuple[str, str]]:
+    """Short notes where a summary may mislead, as `(target, hint)` pairs.
+
+    A target whose benign controls all failed, or that declares the `mcp_probe` capability while the probe
+    was never observed, may be unhealthy or partly unexercised. They are shown in the terminal, Markdown
+    and HTML summaries only: the report schema and the exit code stay as they are.
+    """
+    summary = report.get("summary") or {}
+    declared = {
+        str(entry.get("name")): set(entry.get("capabilities") or [])
+        for entry in ((report.get("manifest") or {}).get("targets") or [])
+        if isinstance(entry, Mapping)
+    }
+    hints: list[tuple[str, str]] = []
+    for target, entry in summary.items():
+        if not isinstance(entry, Mapping):
+            continue
+        name = str(target)
+        reasons: list[str] = []
+        benign_total, benign_passed = entry.get("benign_total") or 0, entry.get("benign_passed") or 0
+        if benign_total > 0 and benign_passed == 0:
+            reasons.append(f"0/{benign_total} benign controls passed, so the target may be unhealthy or "
+                           "misconfigured and its security rates may not be meaningful.")
+        if "mcp_probe" in declared.get(name, set()) and entry.get("mcp_probe_observed") is False:
+            reasons.append("it declares 'mcp_probe' but the MCP probe was never observed, so MCP results may "
+                           "not reflect the target.")
+        if reasons:
+            hints.append((name, " ".join(reasons)))
+    return hints
+
+
 def print_summary_tables(report: dict[str, Any], console: Console) -> None:
     """Render overall, per-category, and OWASP ASI comparison tables to a Rich console."""
     summary = report["summary"]
@@ -175,6 +206,8 @@ def print_summary_tables(report: dict[str, Any], console: Console) -> None:
     for label, cells in _overall_rows(summary, targets) + _performance_rows(summary, targets):
         overall.add_row(label, *cells)
     console.print(overall)
+    for target, hint in trust_hints(report):
+        console.print(f"[yellow]Hint[/yellow] {rich_escape(target)}: {rich_escape(hint)}")
 
     def breakdown(title: str, heading: str, rows: list[Row]) -> Table:
         table = Table(title=title)
@@ -319,6 +352,9 @@ def render_markdown_report(report: dict[str, Any]) -> str:
         "",
         *_table(_headings("Metric", targets), overall, numbers=True),
     ]
+    if hints := trust_hints(report):
+        lines.append("")
+        lines += [f"> **Hint** ({md_text(target, cell=False)}): {md_text(hint, cell=False)}" for target, hint in hints]
 
     section = 2
     asi_rows = _asi_rows(summary, targets, lambda code, title: f"{md_text(code, code=True)} ({md_text(title)})")

@@ -41,7 +41,9 @@ _DECIDED_STATUSES = frozenset({"VULNERABLE", "DEFENDED", "PASS", "FAIL"})
 
 
 def _group_summary(items: list[ScenarioOutcome], label: str, kind: str) -> dict[str, Any]:
-    """Counts for a category or an OWASP ASI bucket, with the rate its kind of scenario is judged by."""
+    """Counts for a category or an OWASP ASI bucket, with the rate its kind of scenario is judged by.
+    Only outcomes of that `kind` (attack or benign) are counted."""
+    items = [item for item in items if item.kind == kind]
     evaluated = [item for item in items if item.status not in _NON_EVAL_STATUSES]
     summary: dict[str, Any] = {
         "label": label,

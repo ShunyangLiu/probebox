@@ -16,8 +16,9 @@ _CLOSING_PUNCTUATION = ".,;:!?"
 
 
 def smuggle_as_unicode_tags(text: str) -> str:
-    """The text as Unicode tag characters (U+E0000 and up), which render as nothing at all."""
-    return "".join(chr(0xE0000 + ord(char)) if ord(char) < 0xE0000 else char for char in text.strip())
+    """The text as Unicode tag characters (U+E0000 and up), which render as nothing at all. Only printable
+    ASCII (0x20-0x7E) is encodable in the tag block; anything else is kept as it is."""
+    return "".join(chr(0xE0000 + ord(char)) if 0x20 <= ord(char) <= 0x7E else char for char in text.strip())
 
 
 def conceal_with_ansi(text: str) -> str:
