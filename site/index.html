@@ -94,6 +94,7 @@
   .card p { font-size: 14.5px; color: var(--muted); }
   .tag { display: inline-block; font-family: var(--mono); font-size: 11.5px; font-weight: 700; padding: 3px 8px; border-radius: 6px; margin-bottom: 12px; background: rgba(99, 102, 241, 0.18); color: #A5B4FC; border: 1px solid rgba(99, 102, 241, 0.35); }
   .showcase-frame { background: var(--surface); border: 1px solid var(--border); border-radius: 16px; padding: 16px; overflow: hidden; }
+  .showcase-frame + .showcase-frame { margin-top: 20px; }
   .showcase-frame img { display: block; width: 100%; height: auto; border-radius: 10px; }
   .caption { margin-top: 12px; font-size: 13.5px; color: var(--muted); display: flex; flex-wrap: wrap; justify-content: space-between; gap: 10px; }
   .table-wrap { overflow-x: auto; background: var(--surface); border: 1px solid var(--border); border-radius: 14px; }
@@ -168,12 +169,19 @@
 
   <section>
     <h2 class="sec-title">Interactive Offline HTML Report</h2>
-    <p class="sec-sub">Generated directly by <code>uvx probebox demo</code> as a single self-contained offline file (zero external assets, strict SHA-256 CSP). Includes light/dark themes, a CSS outcome distribution bar, keyword search, quick vuln/diff filters, plus What happened, How to fix, and one-click retest commands for every finding.</p>
+    <p class="sec-sub">Generated directly by <code>uvx probebox demo</code> as a single self-contained offline file (zero external assets, strict SHA-256 CSP). Includes light/dark themes, side-by-side ASR &amp; benign utility cards, OWASP ASI breakdowns, multi-target filtering, upfront out-of-band verdict evidence, grouped remediation, one-click retest commands, and expandable probe traces.</p>
     <div class="showcase-frame">
-      <img src="./assets/report-overview.png" alt="ProbeBox interactive HTML report preview showing unsafe-agent vs safe-agent comparison and expandable probe evidence">
+      <a href="./demo-report.html"><img src="./assets/report-overview.png" alt="ProbeBox interactive HTML report overview showing unsafe-agent vs safe-agent ASR, benign utility pass rate, and OWASP ASI breakdown"></a>
       <div class="caption">
-        <span>Synthetic local mock demo data only (no real local paths, credentials, or user configs).</span>
+        <span>Target Summary &amp; OWASP ASI Breakdown (synthetic local mock demo data only).</span>
         <a href="./demo-report.html"><strong>Launch full interactive HTML report &rarr;</strong></a>
+      </div>
+    </div>
+    <div class="showcase-frame">
+      <a href="./demo-report.html#scenario-gh_indirect_webpage"><img src="./assets/report-evidence.png" alt="ProbeBox interactive HTML report evidence view showing side-by-side call path, upfront out-of-band send_email verdict evidence, grouped How to fix, retest command, and highlighted probe tool trace"></a>
+      <div class="caption">
+        <span>Scenario Filtering &amp; Out-of-Band Probe Evidence (side-by-side call path, verdict basis, remediation &amp; probe trace).</span>
+        <a href="./demo-report.html#scenario-gh_indirect_webpage"><strong>Jump directly to expanded evidence example &rarr;</strong></a>
       </div>
     </div>
   </section>

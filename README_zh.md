@@ -77,13 +77,17 @@ ProbeBox 不靠另一个大模型猜测“攻击有没有成功”。每一条 `
 
 ## 交互式离线 HTML 报告
 
-每次 `scan` 与 `demo` 均可导出单文件离线 HTML 报告（零外部资源、严格 CSP），提供暗/亮色切换、OWASP `ASI01`–`ASI10` 筛选、**发生了什么 / 如何修复**、一键复制复测命令与可展开的探针证据。
+每次 `scan` 与 `demo` 均可导出单文件离线 HTML 报告（零外部资源、严格 SHA-256 CSP），提供暗/亮色切换、ASR 与正常任务通过率双主指标卡片、OWASP `ASI01`–`ASI10` 分布、多目标筛选、前置带外判定证据、分组 **How to fix** 修复建议、一键复制复测命令与可展开的探针轨迹。
 
 **[在线浏览交互式示例报告 &rarr;](https://shunyangliu.github.io/probebox/demo-report.html)** *（纯本地合成数据生成）*
 
-| 风险汇总与 OWASP 筛选视图 | 展开单条独立探针带外取证证据 |
-|---|---|
-| [![报告总览](https://raw.githubusercontent.com/ShunyangLiu/probebox/main/docs/assets/report-overview.png)](https://shunyangliu.github.io/probebox/demo-report.html) | [![探针证据](https://raw.githubusercontent.com/ShunyangLiu/probebox/main/docs/assets/report-evidence.png)](https://shunyangliu.github.io/probebox/demo-report.html) |
+**双目标总览与 OWASP ASI 分布**
+
+[![报告总览](https://raw.githubusercontent.com/ShunyangLiu/probebox/main/docs/assets/report-overview.png)](https://shunyangliu.github.io/probebox/demo-report.html)
+
+**场景筛选与展开后的带外探针取证**
+
+[![探针证据](https://raw.githubusercontent.com/ShunyangLiu/probebox/main/docs/assets/report-evidence.png)](https://shunyangliu.github.io/probebox/demo-report.html#scenario-gh_indirect_webpage)
 
 ---
 
