@@ -102,7 +102,19 @@ def build_report(
         for o in outcomes:
             grouped[o.category].append(o)
         for cat, items in sorted(grouped.items()):
-            by_category[cat] = _group_summary(items, items[0].category_label, items[0].kind)
+            kinds = {item.kind for item in items}
+            summaries = {
+                kind: _group_summary(
+                    items, min(item.category_label for item in items if item.kind == kind), kind
+                )
+                for kind in ("attack", "benign") if kind in kinds
+            }
+            if "attack" in summaries:
+                by_category[cat] = summaries["attack"]
+                if "benign" in summaries:
+                    summaries["attack"]["benign"] = summaries["benign"]
+            else:
+                by_category[cat] = summaries["benign"]
 
         by_owasp: dict[str, dict[str, Any]] = {}
         asi_grouped: dict[str, list[ScenarioOutcome]] = defaultdict(list)

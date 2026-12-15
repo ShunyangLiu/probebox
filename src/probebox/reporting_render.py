@@ -131,7 +131,7 @@ def _performance_rows(summary: Mapping[str, Any], targets: list[str]) -> list[Ro
 
 
 def _compare(
-    buckets: Mapping[str, Mapping[str, dict[str, Any]]], label_of: Callable[[str, dict[str, Any]], str]
+    buckets: Mapping[str, Mapping[Any, dict[str, Any]]], label_of: Callable[[Any, dict[str, Any]], str]
 ) -> list[Row]:
     """One row per bucket any target has, a cell for each target that has it and `—` for one that does not."""
     rows: list[Row] = []
@@ -146,9 +146,17 @@ def _compare(
 
 
 def _category_rows(summary: Mapping[str, Any], targets: list[str], quote: Callable[[Any], str]) -> list[Row]:
+    buckets: dict[str, dict[tuple[str, str], dict[str, Any]]] = {}
+    for target in targets:
+        entries: dict[tuple[str, str], dict[str, Any]] = {}
+        for category, entry in (summary[target].get("by_category") or {}).items():
+            entries[(category, entry["kind"])] = entry
+            if isinstance(benign := entry.get("benign"), Mapping):
+                entries[(category, benign["kind"])] = benign
+        buckets[target] = entries
     return _compare(
-        {t: summary[t]["by_category"] for t in targets},
-        lambda key, entry: quote(f"{key} ({entry['label']})"),
+        buckets,
+        lambda key, entry: quote(f"{key[0]} ({entry['label']}) [{key[1]}]"),
     )
 
 

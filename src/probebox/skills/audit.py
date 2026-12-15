@@ -432,23 +432,24 @@ def _scan_text(name: str, suffix: str, text: str, rules: dict,
         tagged, payloads = _tag_runs(content)
         if any(char in _FORMAT_CHARS for char in content) or tagged:
             findings.append(_finding("invisible-text", "Invisible or directional formatting", lines, name, line))
-        decoded_hits: list[tuple[str, dict]] = []
+        decoded_hits: dict[str, dict] = {}
         for payload in payloads:
             payload_lower = payload.lower()
             for rule, spec in rules.items():
-                matched = (_matches(spec, payload) if "all" in spec
-                           else _rule_hits(spec, payload, payload_lower))
-                if matched:
-                    decoded_hits.append((rule, spec))
+                if _rule_hits(spec, payload, payload_lower):
+                    decoded_hits.setdefault(rule, spec)
         if (_HIDDEN_CSS.search(content) or any(_suspicious(comment, rules) for comment in comments.get(line, ()))
-                or any(spec.get("hidden") is True for _, spec in decoded_hits)):
+                or any(spec.get("hidden") is True for spec in decoded_hits.values())):
             findings.append(_finding("hidden-content", "Comment or visually hidden text", lines, name, line))
         if "<img" in lower and re.search(r"(?:width|height)\s*=\s*['\"]?0(?:px)?(?:['\"\s>]|$)", lower):
             findings.append(_finding("hidden-image", "Image markup with a zero dimension", lines, name, line))
-        for rule, spec in rules.items():
-            if "all" not in spec and _rule_hits(spec, content, lower):
-                findings.append(_finding(rule, spec["title"], lines, name, line, severity=spec.get("severity")))
-        for rule, spec in decoded_hits:
+        line_hits = {
+            rule: spec for rule, spec in rules.items()
+            if "all" not in spec and _rule_hits(spec, content, lower)
+        }
+        for rule, spec in decoded_hits.items():
+            line_hits.setdefault(rule, spec)
+        for rule, spec in line_hits.items():
             findings.append(_finding(rule, spec["title"], lines, name, line, severity=spec.get("severity")))
         if suffix in {".sh", ".bash"} and _SHELL_PIPE.search(content):
             findings.append(_finding("shell-pipe", "Text resembles a pipeline into a shell", lines, name, line))
