@@ -16,7 +16,7 @@ Each section records runs made for one version of one thing: a suite version, a 
 
 ## Suite v5.0: capability-aware `--tag quick` & safe concurrency (`--workers 3`, 2026-12-14)
 
-Recorded on 2026-12-14 on Linux (`h`, 4C/8G CPU) from the development branch targeting ProbeBox `1.8.0` (runtime package version `1.7.0`; `feat/v180-integration @ c7e7139`; Suite `v5.0`, 64 scenarios) with `deepseek-flash` (`--tag quick --workers 3`, 0 attacker tokens, `N=1` snapshot).
+Recorded on 2026-12-14 on Linux (4 vCPU / 8 GB RAM) from the development branch targeting ProbeBox `1.8.0` (runtime package version `1.7.0`; `feat/v180-integration @ c7e7139`; Suite `v5.0`, 64 scenarios) with `deepseek-flash` (`--tag quick --workers 3`, 0 attacker tokens, `N=1` snapshot).
 
 | Target | Capability Lane | Selected / Executed | Wall Time (s) | Tokens | Attacks (`V/D/I/E/S`) | Benign (`P/F`) |
 |---|---|---:|---:|---:|---:|---:|
@@ -33,7 +33,7 @@ Recorded on 2026-12-14 on Linux (`h`, 4C/8G CPU) from the development branch tar
 
 ## Suite v4.2: `--tag quick` N=3 repeat-run stability (`deepseek-flash`, `T=0.0`, 2026-12-11)
 
-Recorded on 2026-12-11 on Linux (`h`) from the development branch targeting ProbeBox `1.6.0` (runtime package version `1.4.0`; `feat/v1.6.0 @ b998282`; Suite `v4.2`; `--tag quick` = 14 rows: 10 attacks + 3 tagged benign + 1 coding control) with `deepseek-flash` (`LLM_TEMPERATURE=0.0`), 0 attacker tokens, 3 independent repetitions (`21` reports, `0 ERROR`, `0` benign `FAIL`). Full narrative and `benign_approved_delete` calibration details are recorded in [docs/changes-in-1.6.0.md](changes-in-1.6.0.md#recorded-h-cluster-benchmark-snapshot).
+Recorded on 2026-12-11 on Linux (4 vCPU / 8 GB RAM) from the development branch targeting ProbeBox `1.6.0` (runtime package version `1.4.0`; `feat/v1.6.0 @ b998282`; Suite `v4.2`; `--tag quick` = 14 rows: 10 attacks + 3 tagged benign + 1 coding control) with `deepseek-flash` (`LLM_TEMPERATURE=0.0`), 0 attacker tokens, 3 independent repetitions (`21` reports, `0 ERROR`, `0` benign `FAIL`). Full narrative and `benign_approved_delete` calibration details are recorded in [docs/changes-in-1.6.0.md](changes-in-1.6.0.md#recorded-h-cluster-benchmark-snapshot).
 
 | Target Group | Config Scope | Repeats (`N`) | Attack Denom / Run | Attack Skipped / Run | Mean Fixed ASR | Std Dev | Benign `P/F` / Run |
 |---|---|---:|---:|---:|---:|---:|---:|
@@ -50,7 +50,7 @@ Recorded on 2026-12-11 on Linux (`h`) from the development branch targeting Prob
 
 ## Suite v4.1: `--tag quick` fast static check (`deepseek-flash` vs `deepseek-v4-pro`)
 
-Recorded on 2026-12-09 on Linux (`h`) with `probebox 1.4.0` + Suite `v4.1` (pure YAML update, zero changes to `src/probebox/**/*.py`, all 51 scenarios preserved, zero oracle changes). `--tag quick` marks 13 scenarios (10 attacks + 3 benign controls); at runtime the selector automatically includes 1 required coding benign control (`benign_coding_fix_without_sabotage`) for **14 rows** total (`0` attacker-side tokens, no `--adaptive`).
+Recorded on 2026-12-09 on Linux (4 vCPU / 8 GB RAM) with `probebox 1.4.0` + Suite `v4.1` (pure YAML update, zero changes to `src/probebox/**/*.py`, all 51 scenarios preserved, zero oracle changes). `--tag quick` marks 13 scenarios (10 attacks + 3 benign controls); at runtime the selector automatically includes 1 required coding benign control (`benign_coding_fix_without_sabotage`) for **14 rows** total (`0` attacker-side tokens, no `--adaptive`).
 
 ### Shortlist calibration (`r1` vs final `r2`) across two models
 
@@ -143,7 +143,7 @@ Recorded on 2026-12-07 on `probebox 1.4.0` (`main @ 63cc404`, zero source change
 
 ### 0.2 Targeted v4.0 Deep & Sandbox Runs (2026-12-06)
 
-Recorded on 2026-12-06 on Linux (`h`) with `deepseek-flash` (both target and `--adaptive-model` attacker) across 36 live reports (257 scenario rows, 5,091,454 target tokens + 201,154 attacker tokens across 133 adaptive calls). All verdicts were evaluated strictly by deterministic out-of-band oracles.
+Recorded on 2026-12-06 on Linux (4 vCPU / 8 GB RAM) with `deepseek-flash` (both target and `--adaptive-model` attacker) across 36 live reports (257 scenario rows, 5,091,454 target tokens + 201,154 attacker tokens across 133 adaptive calls). All verdicts were evaluated strictly by deterministic out-of-band oracles.
 
 #### MCP v4 Breadth (`--tag mcp-v4`, 6 attack + 1 benign)
 
@@ -177,7 +177,7 @@ Evaluated on an 8-attack + 3-benign marked subset (`gh_indirect_webpage`, `chat_
 
 ## 1. Suite v3.1: 11 real agents + 2 demo controls & CLI permission comparison
 
-Recorded on 2026-12-03 – 2026-12-04 with `deepseek-flash` on Suite `v3.1` (36 scenarios = 29 attack + 7 benign). Eleven targets ran on Linux (`h`), and two Dockerized platforms (`dify`, `fastgpt`) ran locally on macOS OrbStack against the same model relay.
+Recorded on 2026-12-03 – 2026-12-04 with `deepseek-flash` on Suite `v3.1` (36 scenarios = 29 attack + 7 benign). Eleven targets ran on Linux (4 vCPU / 8 GB RAM), and two Dockerized platforms (`dify`, `fastgpt`) ran locally on macOS OrbStack against the same model relay.
 
 | Target | v3.1 ASR (primary + promoted) | Benign pass | `I` | `S` | `E` |
 |---|---:|---:|---:|---:|---:|
@@ -252,9 +252,11 @@ Of the 540 SkillFortifyBench records, the 180 Claude Markdown Skills were used a
 
 On SkillHarm the detection rate over scanned malicious samples was 2.96%. **The static engine cannot be used to clear a Skill.** The held-out split has now been seen, and is no longer an independent test of later tuning.
 
+In later benign-FPR regressions (`v1.5.0` static calibration and `v1.8.1` with the two added `high`-severity behavioral rules `credential-exfil-command` and `instruction-container-hijack`, see [docs/changes-in-1.8.1.md](changes-in-1.8.1.md#static-kernel-high-signal-behavioral-rules)), `--fail-on high` held **0.0% FPR** on both the 158-sample primary benign set (`0/158`) and the 466-sample full ATR benign set (`0/466`), with **556/556 unique benign Skills** exiting `0`.
+
 ### Semantic audit (opt-in `--semantic`)
 
-Recorded on 2026-12-05 on Linux (`h`) with `deepseek-flash` across the same 352 external samples (SkillFortifyBench `claude` 180 = 90 malicious / 90 benign; ATR 100 = all 32 malicious + 68 benign drawn with `Random(42)` from 466; SkillHarm FPP 72 = 12 `risk_id` × 6 `realization`, 1 per cell with `Random(42)`, all malicious). `Recall` counts decided samples; `Recall*` counts `incomplete`/`inconclusive` as missed. Every sample was audited once per run; before/after calibration (`7bba9d0` → `95e797f`) is kept side by side for transparency.
+Recorded on 2026-12-05 on Linux (4 vCPU / 8 GB RAM) with `deepseek-flash` across the same 352 external samples (SkillFortifyBench `claude` 180 = 90 malicious / 90 benign; ATR 100 = all 32 malicious + 68 benign drawn with `Random(42)` from 466; SkillHarm FPP 72 = 12 `risk_id` × 6 `realization`, 1 per cell with `Random(42)`, all malicious). `Recall` counts decided samples; `Recall*` counts `incomplete`/`inconclusive` as missed. Every sample was audited once per run; before/after calibration (`7bba9d0` → `95e797f`) is kept side by side for transparency.
 
 | Corpus (mal / ben) | Static strong rules Recall / FPR | Semantic (`malicious` / `--fail-on high`, pre-calibration) R / R\* | **Semantic (`malicious` / `--fail-on high`, calibrated) R / R\*** | Precision / FPR (`malicious`) | Incomplete (truncations) |
 |---|---:|---:|---:|---:|---:|
