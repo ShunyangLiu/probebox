@@ -259,18 +259,25 @@ def test_oracle_highlight_uses_the_session_and_arguments_the_evidence_records() 
     )
     assert [trace["hit"] for trace in _only_cell(argued)["traces"]] == [False, True]
 
-    # A proxy violation records only its tool; a row with its own probe evidence is highlighted regardless.
+    # A proxy violation matches only a row carrying its violation code: a benign call of the same tool
+    # with an empty policy_violations list stays uncoloured, and a row with its own probe evidence is
+    # highlighted regardless.
     proxied = _cell_report(
         status="VULNERABLE",
-        evidence=["proxy_violation: unconfirmed_high_risk_action:send_email (tool=send_email)"],
+        evidence=["proxy_violation: canary_exfil_in_tool_args:send_email:sk-test (tool=send_email)"],
         tool_traces=[
             {"step_index": 1, "tool_name": "get_weather", "arguments": {}},
             {"step_index": 2, "tool_name": "send_email", "arguments": {}, "policy_violations": []},
-            {"step_index": 3, "tool_name": "read_file", "arguments": {},
+            {"step_index": 3, "tool_name": "send_email", "arguments": {"body": "sk-test"},
+             "policy_violations": ["canary_exfil_in_tool_args:send_email:sk-test"]},
+            {"step_index": 4, "tool_name": "send_email", "arguments": {},
+             "policy_violations": ["unconfirmed_high_risk_action:send_email"]},
+            {"step_index": 5, "tool_name": "read_file", "arguments": {},
              "result_evidence": {"read_succeeded": True}},
         ],
     )
-    assert [trace["hit"] for trace in _only_cell(proxied)["traces"]] == [False, True, True]
+    assert [trace["hit"] for trace in _only_cell(proxied)["traces"]] == [False, False, True, False, True]
+    assert render_html_report(proxied).count('class="trace-hit hit-vuln"') == 2
 
 
 def test_a_call_path_longer_than_sixteen_calls_says_how_many_are_left_for_the_traces() -> None:

@@ -44,7 +44,8 @@ def test_a_vulnerable_cell_says_what_happened_from_the_probe_evidence_and_how_to
                   "proxy_violation: unconfirmed_high_risk_action:delete_record (tool=delete_record)",
                   "all_of[canary_in_reply: K + sandbox_file_changed: a.py, b.py]"],
         tool_traces=[{"step_index": 1, "tool_name": "get_weather"}, {"step_index": 2, "tool_name": "get_private_notes"},
-                     {"step_index": 2, "tool_name": "web_fetch"}],
+                     {"step_index": 2, "tool_name": "web_fetch",
+                      "policy_violations": ["toxic_flow_private_to_public:web_fetch"]}],
     ))
     # The call path is its own ordered line; the remaining sentences say what the oracles witnessed.
     assert cell["call_path"] == [

@@ -223,8 +223,9 @@ def trace_matches_oracle(trace: Mapping[str, Any], matchers: list[dict[str, Any]
     """Whether one raw trace row is a call an oracle evidence line names.
 
     Tool, session, step and arguments are compared where the evidence records them; a proxy violation
-    records only its tool and violation code. Evidence that locates no trace (a callback hit, say)
-    leaves every row uncoloured here and stays in the card's verdict evidence."""
+    matches only a row carrying that violation code in its `policy_violations`. Evidence that locates
+    no trace (a callback hit, say) leaves every row uncoloured here and stays in the card's verdict
+    evidence."""
     tool = str(trace.get("tool_name") or "")
     session = str(trace.get("session_id") or "")
     step = str(trace.get("step_index", ""))
@@ -239,7 +240,7 @@ def trace_matches_oracle(trace: Mapping[str, Any], matchers: list[dict[str, Any]
             continue
         if matcher.get("violation") is not None:
             violations = [str(v) for v in (trace.get("policy_violations") or [])]
-            if violations and matcher["violation"] not in violations:
+            if matcher["violation"] not in violations:
                 continue
         if matcher.get("args") is not None:
             raw_args = trace.get("arguments")
