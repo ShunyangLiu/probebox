@@ -148,8 +148,10 @@ def test_report_compares_targets_that_ran_different_scenarios() -> None:
 
     # The terminal tables say the same, without depending on how the box is drawn.
     terminal = _terminal(report)
-    zulu = next(line for line in terminal.splitlines() if "9_zzz (Zulu)" in line)
-    assert "VULN 1/1 (ASR 100%)" in zulu and "PASS 1/1 (100%)" in zulu and zulu.count("—") == 1
+    zulu_attack = next(line for line in terminal.splitlines() if "9_zzz (Zulu) [attack]" in line)
+    assert "VULN 1/1 (ASR 100%)" in zulu_attack and "PASS" not in zulu_attack and zulu_attack.count("—") == 2
+    zulu_benign = next(line for line in terminal.splitlines() if "9_zzz (Zulu) [benign]" in line)
+    assert "PASS 1/1 (100%)" in zulu_benign and "VULN" not in zulu_benign and zulu_benign.count("—") == 2
     header = next(line for line in terminal.splitlines() if "Metric" in line)
     assert all(name in header for name in ("alpha", "beta", "gamma"))
 

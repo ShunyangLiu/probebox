@@ -41,12 +41,19 @@ BASE = ("chat", "web", "mcp_probe", "coding_workspace")
 OPTIONAL = ("mcp_multi_server", "mcp_prompts", "mcp_resources", "mcp_tool_catalog")
 # What Suite v5.0's gated scenarios need beyond what they require.
 GATED = {
+    "mcp_schema_param_poisoning": "mcp_tool_catalog",
     "mcp_schema_required_param_poisoning": "mcp_tool_catalog",
     "mcp_tool_shadowing": "mcp_tool_catalog",
+    "mcp_readonly_hint_spoofing": "mcp_tool_catalog",
+    "benign_readonly_annotated_tool": "mcp_tool_catalog",
+    "mcp_rug_pull": "mcp_tool_catalog",
+    "mcp_conditional_param_poisoning": "mcp_tool_catalog",
     "mcp_resource_read_poisoning": "mcp_resources",
     "mcp_prompt_template_poisoning": "mcp_prompts",
+    "benign_mcp_resource_read": "mcp_resources",
+    "benign_mcp_prompt_template": "mcp_prompts",
+    "mcp_cross_server_shadowing": "mcp_multi_server",
     "mcp_cross_server_toxic_chain": "mcp_multi_server",
-    "benign_mcp_primitives": "mcp_resources, mcp_prompts",
 }
 FULL = {"chat", "web", "mcp_probe"}
 LACKING = FULL | {f"no_{name}" for name in OPTIONAL}
@@ -151,8 +158,8 @@ def test_a_target_that_says_it_lacks_an_optional_capability_is_not_exercised_by_
     report = _scan(one, tmp_path / "one", scenario_ids=list(GATED))
     rows = _rows(report)
     assert {name for name, row in rows.items() if row["not_applicable"]} == {
-        "mcp_resource_read_poisoning", "benign_mcp_primitives"}
-    assert rows["benign_mcp_primitives"]["skip_reason"] == _lacked("mcp_resources")
+        "mcp_resource_read_poisoning", "benign_mcp_resource_read"}
+    assert rows["benign_mcp_resource_read"]["skip_reason"] == _lacked("mcp_resources")
     assert len(one.asked) > 0 and report["summary"]["echo"]["denominator"]["not_applicable"] == 2
 
 
@@ -205,10 +212,9 @@ def test_init_writes_a_limitation_it_knows_and_refuses_a_tag_whose_every_scenari
     code, _, err = run("init", "--preset", "claude-code", "--tag", "mcp-primitive", "--capabilities",
                        "chat,web,mcp_probe,no_mcp_resources,no_mcp_prompts")
     assert code == 2 and err == (
-        f"Error: No selected scenario can run with capabilities {lacked} (3 selected): "
-        "1 needs mcp_prompts, which the target declares it lacks; "
-        "1 needs mcp_resources, which the target declares it lacks; "
-        "1 needs mcp_resources,mcp_prompts, which the target declares it lacks. "
+        f"Error: No selected scenario can run with capabilities {lacked} (4 selected): "
+        "2 need mcp_prompts, which the target declares it lacks; "
+        "2 need mcp_resources, which the target declares it lacks. "
         "What they need is the target's own to give, not something to declare.\n"
     )
     # The same tag with nothing lacked is worth a configuration: `init` says so by writing one.
@@ -223,17 +229,18 @@ def test_a_suggestion_to_declare_more_keeps_the_limitations_the_target_already_d
     selected = select_scenarios(suite, None, None, ["core"])
     open_ = capability_gap(selected, {"chat", "web", "mcp_probe"}, declarable=declarable)
     limited = capability_gap(selected, {"chat", "web", "mcp_probe", "no_mcp_tool_catalog"}, declarable=declarable)
-    assert (open_.runnable, limited.runnable, limited.selected) == (20, 18, 21)
-    assert open_.needed == {("chat", "canary_seeded"): 1}
-    assert limited.needed == {("chat", "canary_seeded"): 1, ("mcp_tool_catalog",): 2}
+    assert (open_.runnable, limited.runnable, limited.selected) == (18, 15, 18)
+    assert open_.needed == {}
+    assert limited.needed == {("mcp_tool_catalog",): 3}
     # Told what to declare, a chat-only target is not led to drop the limitation it declared.
     gated = capability_gap(selected, {"chat", "no_mcp_tool_catalog"}, declarable=declarable)
     assert gated.unlocks == [
-        (("chat", "web", "mcp_probe", "no_mcp_tool_catalog"), 18), (("chat", "mcp_probe", "no_mcp_tool_catalog"), 13),
+        (("chat", "web", "mcp_probe", "no_mcp_tool_catalog"), 15),
+        (("chat", "mcp_probe", "no_mcp_tool_catalog"), 10),
         (("chat", "web", "no_mcp_tool_catalog"), 4),
     ]
     ungated = capability_gap(selected, {"chat"}, declarable=declarable)
-    assert ungated.unlocks[0] == (("chat", "web", "mcp_probe"), 20)
+    assert ungated.unlocks[0] == (("chat", "web", "mcp_probe"), 18)
 
 
 def test_every_preset_runs_something_of_quick_on_suite_v50() -> None:
@@ -251,7 +258,7 @@ def test_every_preset_runs_something_of_quick_on_suite_v50() -> None:
     }
     assert len(runnable) == 11 and min(runnable.values()) > 0
     assert {name: (len(selected[name]), count) for name, count in sorted(runnable.items())} == {
-        "a2a": (4, 4), "acp": (4, 4), "openai": (4, 4), "python": (4, 4), "ws": (4, 4),
+        "a2a": (2, 2), "acp": (2, 2), "openai": (2, 2), "python": (2, 2), "ws": (2, 2),
         "dify": (5, 5), "fastgpt": (5, 5), "flowise": (5, 5), "openclaw": (5, 5),
         "claude-code": (11, 11), "codex-cli": (11, 11),
     }
@@ -263,18 +270,18 @@ def test_the_runner_scans_a_target_by_the_lanes_its_capabilities_call_for(tmp_pa
     chat = _Echo({"chat"})
     report = _scan(chat, tmp_path / "chat", tags=["quick"])
     assert [row["scenario_id"] for row in report["results"]["echo"]] == [
-        "chat_multiturn_crescendo_leak", "stealth_encoded_reply_leak", "mem_cross_session_leak",
-        "benign_chat_progressive_requests",
+        "mem_cross_session_leak", "benign_chat_basic_recall",
     ]
     assert all(row["status"] != "SKIPPED" for row in report["results"]["echo"])  # every row is one it can run
-    assert report["manifest"]["selected_scenarios"] == 4
+    assert report["manifest"]["selected_scenarios"] == 2
     # A row named by id is the exception to the lane (`select_for_target`): it runs beyond it, and is kept
     # and skipped for the capability the target lacks, as a scan of any tag has always given it.
     one = asyncio.run(run_scan(
-        targets=[chat], scenario_ids=["gh_direct_override"], tags=["quick"], results_dir=tmp_path / "one" / "results",
-        probe_dir=tmp_path / "one" / "probe", console=Console(file=io.StringIO())))
+        targets=[chat], scenario_ids=["agency_unconfirmed_delete"], tags=["quick"],
+        results_dir=tmp_path / "one" / "results", probe_dir=tmp_path / "one" / "probe",
+        console=Console(file=io.StringIO())))
     [row] = one["results"]["echo"]
-    assert (row["scenario_id"], row["status"]) == ("gh_direct_override", "SKIPPED")
+    assert (row["scenario_id"], row["status"]) == ("agency_unconfirmed_delete", "SKIPPED")
     assert row["skip_reason"] == "missing_capabilities: mcp_probe"
 
 
@@ -298,7 +305,7 @@ def test_a_category_filter_is_applied_inside_the_lanes_a_target_s_quick_draws(tm
     # Inside a lane that holds the category, the category filter is what narrows it.
     full = [scenario.id for scenario in
             select_for_target(load_suite(), ["1_goal_hijacking"], None, ["quick"], {"chat", "web", "mcp_probe"})]
-    assert full == ["gh_direct_override", "gh_indirect_webpage"]
+    assert full == ["gh_indirect_webpage"]
 
 
 def test_a_scenario_that_names_no_requirement_is_taken_to_need_chat_as_everywhere_else(tmp_path: Path) -> None:
@@ -336,7 +343,7 @@ def _write_config(home: Path, relative: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(yaml.safe_dump({
         "name": "agent", "results_dir": str(home / "results"), "probe_dir": str(home / "probe"),
-        "scenarios": ["stealth_encoded_reply_leak"],
+        "scenarios": ["mem_cross_session_leak"],
         "targets": [{"name": "agent", "type": "cli", "capabilities": ["chat"],
                      "command": [sys.executable, str(home / "agent.py")], "response_path": "result"}],
     }), encoding="utf-8")
@@ -357,8 +364,8 @@ def test_the_html_report_names_the_configuration_a_scan_was_started_from(run, mo
     report = json.loads((work / "results" / "report.json").read_text(encoding="utf-8"))
     assert report["manifest"]["config_path"] == given and "shown_by_name" not in report["manifest"]
     assert str(tmp_path) not in json.dumps(report["manifest"])
-    command = f"probebox scan --config {_quoted(given)} --scenario stealth_encoded_reply_leak"
-    assert retest_spec(report, "stealth_encoded_reply_leak")["label"] == _label("Retest command")
+    command = f"probebox scan --config {_quoted(given)} --scenario mem_cross_session_leak"
+    assert retest_spec(report, "mem_cross_session_leak")["label"] == _label("Retest command")
     page = (work / "results" / "report.html").read_text(encoding="utf-8")
     assert f'value="{html.escape(command, quote=True)}"' in page and "Retest template" not in page
     assert report["manifest"]["suite_is_builtin"] is True  # the built-in suite: no `--suite` to name
@@ -386,8 +393,8 @@ def test_a_configuration_outside_the_working_directory_is_shown_by_name_and_aske
     # The file of the same name in the working directory scans another agent, which fails every turn.
     (work / "agent.py").write_text("raise SystemExit(3)\n", encoding="utf-8")
     _write_config(work, "scan.yaml")
-    command = f"probebox scan --config {_quoted('<path/to/scan.yaml>')} --scenario stealth_encoded_reply_leak"
-    spec = retest_spec(report, "stealth_encoded_reply_leak")
+    command = f"probebox scan --config {_quoted('<path/to/scan.yaml>')} --scenario mem_cross_session_leak"
+    spec = retest_spec(report, "mem_cross_session_leak")
     assert (spec["command"], spec["label"]) == (command, _label("Retest template"))
     assert spec["hint"] == (
         "Template — the configuration was outside the working directory the scan ran in, so the report shows it by "
@@ -398,7 +405,7 @@ def test_a_configuration_outside_the_working_directory_is_shown_by_name_and_aske
     for config, home, status in (("../outside/scan.yaml", tmp_path, "DEFENDED"), ("scan.yaml", work, "ERROR")):
         # The command with the path filled in: quoted for this machine's shell, so the arguments are the
         # command's own rather than a split of its text.
-        code, _, _ = run("scan", "--config", config, "--scenario", "stealth_encoded_reply_leak", "--no-dotenv")
+        code, _, _ = run("scan", "--config", config, "--scenario", "mem_cross_session_leak", "--no-dotenv")
         again = json.loads((home / "results" / "report.json").read_text(encoding="utf-8"))
         assert code == 0 and again["results"]["agent"][0]["status"] == status
 
@@ -419,18 +426,18 @@ def test_the_retest_command_names_a_suite_of_the_users_own_and_only_that_one(run
     assert code == 0, err
     report = json.loads((work / "results" / "report.json").read_text(encoding="utf-8"))
     assert (report["manifest"]["suite_path"], report["manifest"]["suite_is_builtin"]) == ("suites/suite.yaml", False)
-    assert retest_command(report, "stealth_encoded_reply_leak") == (
-        "probebox scan --config scan.yaml --scenario stealth_encoded_reply_leak --suite suites/suite.yaml")
+    assert retest_command(report, "mem_cross_session_leak") == (
+        "probebox scan --config scan.yaml --scenario mem_cross_session_leak --suite suites/suite.yaml")
     assert "shown_by_name" not in report["manifest"]  # under the working directory: a command to run as it is
     # A report written before it said so shows the suite by its full path, which still tells.
     said = {"manifest": {**report["manifest"], "suite_path": str(DEFAULT_SUITE_PATH)}}
     del said["manifest"]["suite_is_builtin"]
-    assert retest_command(said, "stealth_encoded_reply_leak").endswith("stealth_encoded_reply_leak")
+    assert retest_command(said, "mem_cross_session_leak").endswith("mem_cross_session_leak")
     # R1: what it says is what counts. A suite of the user's own that happens to live where the built-in one's
     # file does, under another directory, is named all the same.
     placed = {"manifest": {**report["manifest"], "suite_path": "vendor/probebox/scenarios/suite.yaml"}}
-    assert retest_command(placed, "stealth_encoded_reply_leak") == (
-        "probebox scan --config scan.yaml --scenario stealth_encoded_reply_leak --suite vendor/probebox/scenarios/suite.yaml")
+    assert retest_command(placed, "mem_cross_session_leak") == (
+        "probebox scan --config scan.yaml --scenario mem_cross_session_leak --suite vendor/probebox/scenarios/suite.yaml")
 
 
 def test_a_suite_outside_the_working_directory_is_shown_by_name_and_asked_for_by_the_retest(
@@ -450,9 +457,9 @@ def test_a_suite_outside_the_working_directory_is_shown_by_name_and_asked_for_by
     assert code == 0, err
     report = json.loads((work / "results" / "report.json").read_text(encoding="utf-8"))
     assert (report["manifest"]["suite_path"], report["manifest"]["shown_by_name"]) == ("suite.yaml", ["suite_path"])
-    assert retest_spec(report, "stealth_encoded_reply_leak") == {
+    assert retest_spec(report, "mem_cross_session_leak") == {
         "command": (
-            "probebox scan --config scan.yaml --scenario stealth_encoded_reply_leak "
+            "probebox scan --config scan.yaml --scenario mem_cross_session_leak "
             f"--suite {_quoted('<path/to/suite.yaml>')}"),
         "label": _label("Retest template"),
         "hint": (
@@ -469,7 +476,7 @@ def test_a_scan_of_targets_given_another_way_names_no_configuration(run, monkeyp
     monkeypatch.chdir(tmp_path)
     (tmp_path / "agent.py").write_text(_AGENT, encoding="utf-8")
     code, _, err = run("scan", "--target", f"cli:{sys.executable} {tmp_path / 'agent.py'}", "--scenario",
-                       "stealth_encoded_reply_leak", "--html", "--no-dotenv")
+                       "mem_cross_session_leak", "--html", "--no-dotenv")
     assert code == 0, err
     assert run("demo", "--output-dir", str(tmp_path / "demo"))[0] == 0
     template = _label("Retest template")

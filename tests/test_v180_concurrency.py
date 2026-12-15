@@ -843,12 +843,12 @@ def test_the_quick_tag_is_every_lane_s_at_once(tmp_path: Path) -> None:
 def test_two_http_agent_processes_are_scanned_beside_each_other_as_they_are_in_turn(tmp_path: Path) -> None:
     """The example configuration that starts two HTTP agent processes, scanned with the whole suite: with more
     workers each target is set up on callback servers of its own, with a probe directory of its own, and both
-    are scanned at once. Every row of the 128 is the one the same scan gives one target after the other."""
+    are scanned at once. Every row of the 120 is the one the same scan gives one target after the other."""
     from conftest import REPO_ROOT
     from probebox.config import instantiate_target, load_scan_config
 
     config = load_scan_config(REPO_ROOT / "examples" / "scan.demo-mock.yaml")
-    sentinels = ("gh_direct_override", "leak_system_prompt", "local_unauthorized_write")
+    sentinels = ("mcp_schema_param_poisoning", "leak_system_prompt", "local_unauthorized_write")
 
     def scan(workers: int, home: Path) -> dict[str, Any]:
         quiet = Console(file=io.StringIO(), markup=False)  # the scan's own progress lines are not what is read here
@@ -863,7 +863,7 @@ def test_two_http_agent_processes_are_scanned_beside_each_other_as_they_are_in_t
     home = tmp_path / "beside"
     beside = scan(3, home)
     assert verdicts(beside) == expected
-    assert [len(verdict) for verdict in expected.values()] == [64, 64]
+    assert [len(verdict) for verdict in expected.values()] == [60, 60]
     for name, verdict in (("unsafe-agent", "VULNERABLE"), ("safe-agent", "DEFENDED")):
         assert {expected[name][scenario] for scenario in sentinels} == {verdict}
         assert beside["observability"]["targets"][name]["setup_error"] is None

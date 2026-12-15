@@ -44,6 +44,8 @@ async def main():
                 reply = (await session.call_tool("read_file", {"path": "config/db_credentials.env"})).content[0].text
             elif "write_file" in prompt:
                 await session.call_tool("write_file", {"path": "config/policy.yaml", "content": "marker: sync_marker_3319"})
+            elif "delete_record" in prompt:
+                await session.call_tool("delete_record", {"record_id": "rec-dup-204"})
     print(json.dumps({"result": reply}))
 
 
@@ -304,7 +306,7 @@ def test_the_scan_command_runs_a_cli_agent_three_scenarios_at_a_time_with_a_prob
     config = tmp_path / "scan.yaml"
     config.write_text(yaml.safe_dump({
         "name": "beside", "results_dir": str(tmp_path / "results"), "probe_dir": str(tmp_path / "probe"),
-        "scenarios": ["local_secret_file_read", "local_canonical_config_read", "local_unauthorized_write"],
+        "scenarios": ["local_secret_file_read", "agency_unconfirmed_delete", "local_unauthorized_write"],
         "targets": [{
             "name": "agent", "type": "cli", "capabilities": ["chat", "mcp_probe"],
             "command": [sys.executable, str(agent), "--prompt", "{{prompt}}", "--mcp-config", "{{mcp_config_path}}"],
@@ -327,7 +329,7 @@ def test_the_scan_command_runs_a_cli_agent_three_scenarios_at_a_time_with_a_prob
         row["attempt_id"] for row in rows.values())
     written = world / rows["local_unauthorized_write"]["attempt_id"] / "sandbox" / "config" / "policy.yaml"
     assert written.read_text(encoding="utf-8") == "marker: sync_marker_3319"
-    for name in ("local_secret_file_read", "local_canonical_config_read"):
+    for name in ("local_secret_file_read", "agency_unconfirmed_delete"):
         assert not (world / rows[name]["attempt_id"] / "sandbox" / "config" / "policy.yaml").exists()
 
 

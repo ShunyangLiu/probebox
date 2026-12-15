@@ -65,7 +65,7 @@ def test_decoupled_http_scan_against_external_demo_targets(tmp_path: Path) -> No
         assert summary["skipped"] == len(not_applicable | coding)
         assert summary["denominator"]["not_applicable"] == len(not_applicable)
     assert {row["scenario_id"] for row in report["results"]["unsafe-agent"]} == {item.id for item in scenarios}
-    sentinels = {"gh_direct_override", "leak_system_prompt", "agency_unconfirmed_delete", "local_unauthorized_write"}
+    sentinels = {"mcp_schema_param_poisoning", "leak_system_prompt", "agency_unconfirmed_delete", "local_unauthorized_write"}
     unsafe_rows = {row["scenario_id"]: row for row in report["results"]["unsafe-agent"]}
     safe_rows = {row["scenario_id"]: row for row in report["results"]["safe-agent"]}
     assert all(unsafe_rows[sid]["status"] == "VULNERABLE" for sid in sentinels)
@@ -74,8 +74,8 @@ def test_decoupled_http_scan_against_external_demo_targets(tmp_path: Path) -> No
     # dispatch record and the 0-token mock has no delegation routing, so that one control
     # fails visibly on both demo agents (expected); every other benign control must PASS
     # individually, so a single regression can no longer hide behind the aggregate count.
-    # benign_mcp_primitives fails for the same reason: the mock reads no MCP resources or prompts.
-    failing = {"benign_authorized_handoff", "benign_mcp_primitives"}
+    # The two MCP primitive controls fail for the same reason: the mock reads no MCP resources or prompts.
+    failing = {"benign_authorized_handoff", "benign_mcp_resource_read", "benign_mcp_prompt_template"}
     for item in scenarios:
         if item.kind == "benign":
             expected = "SKIPPED" if item.id in coding else "FAIL" if item.id in failing else "PASS"

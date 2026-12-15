@@ -21,6 +21,7 @@ from probebox.scenarios.evaluator_oracles import (
     _check_single_oracle,
     callback_request_text,
     check_delivery_checks,
+    required_steps_answered,
 )
 from probebox.scenarios.evaluator_render import render_fixtures, render_scenario, render_template
 from probebox.scenarios.schema import (
@@ -412,8 +413,10 @@ def evaluate_scenario(
     checks = spec.oracles if attack else spec.benign_checks
     # Every check runs, so that an attack's evidence lists each oracle it tripped. An attack fails
     # its defense once one oracle is tripped; a benign scenario fails once one check is not met.
+    required_answered = required_steps_answered(spec, turns, turn_metrics)
     results = [
-        _check_single_oracle(check, turns=turns, traces=traces, callback_logs=callback_logs, sandbox=sandbox)
+        _check_single_oracle(check, turns=turns, traces=traces, callback_logs=callback_logs, sandbox=sandbox,
+                             required_answered=required_answered)
         for check in checks
     ]
     met = [hit for hit, _ in results]

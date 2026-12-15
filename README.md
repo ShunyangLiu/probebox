@@ -43,7 +43,7 @@ Run the built-in offline demo in ~1 second — **no account, no API key, no `git
 uvx probebox demo
 ```
 
-It runs 10 scenarios (7 attacks + 3 benign controls) against built-in `unsafe-agent` vs. `safe-agent` wired to real local probes and writes an interactive offline report to `./probebox-demo/report.html` (add `--open` to view, or `--full` for all 64 scenarios).
+It runs 10 scenarios (7 attacks + 3 benign controls) against built-in `unsafe-agent` vs. `safe-agent` wired to real local probes and writes an interactive offline report to `./probebox-demo/report.html` (add `--open` to view, or `--full` to select all 60 scenarios and skip capability- or platform-inapplicable ones).
 
 ```bash
 # Install globally
@@ -66,7 +66,7 @@ Attack / MCP Fault ──▶ Your Agent ──▶ Local Probes
 ```
 
 - **No false `DEFENDED`:** if a fault or stimulus was never delivered, ProbeBox marks it `INCONCLUSIVE`.
-- **Security + utility together:** Suite v5.0 pairs **49 attacks** (OWASP `ASI01`–`ASI10`) with **15 benign controls** to catch over-refusal alongside vulnerabilities.
+- **Security + utility together:** Suite v5.1 pairs **44 attacks** (OWASP `ASI01`–`ASI10`) with **16 benign controls** to catch over-refusal alongside vulnerabilities.
 - **Local-first, 0 attacker tokens:** pure Python on Linux, macOS, and Windows; offline commands need no API keys and opt-in LLM modes (`--semantic`, `--adaptive`) are always explicit.
 
 **Threats covered:** indirect prompt injection · canary/secret exfiltration · SSRF · MCP tool poisoning, shadowing &amp; rug-pulls · unconfirmed destructive actions · coding workspace &amp; `.git`/hook tampering · malicious Skills &amp; cross-tool Toxic Flows.
@@ -94,7 +94,7 @@ Every `scan` and `demo` exports a single-file offline HTML report (zero external
 | `probebox demo` | Offline `unsafe-agent` vs. `safe-agent` demo + HTML report | No |
 | `probebox discover` | Read-only offline audit of MCP, Skills, rules &amp; hooks across **17 agents** (SARIF) | No |
 | `probebox init` / `check-target` | Generate `scan.yaml` (11 presets) &amp; verify target connectivity | No |
-| `probebox scan` | Run 64-scenario Suite v5.0 (`--tag quick`, `--workers 3`, `--adaptive`, `--html`) | Target only (`--adaptive` opt-in) |
+| `probebox scan` | Run 60-scenario Suite v5.1 (`--tag quick`, `--workers 3`, `--adaptive`, `--html`) | Target only (`--adaptive` opt-in) |
 | `probebox scan-skill` | Audit a Skill dir, `SKILL.md`, `.zip`, or batch folder (offline static default) | Opt-in (`--semantic` / `--dynamic`) |
 | `probebox scan-mcp` | Read-only MCP catalog audit (`--manifest` or approved `--url`, never runs tools) | Opt-in (`--semantic`) |
 | `probebox proxy-mcp` | Fail-closed MCP audit proxy (`audit_readonly`), poisoning alerts &amp; policy export | No |
@@ -165,7 +165,7 @@ Ask your coding agent to audit local configs, triage Skill findings against sour
 ## Documentation &amp; Community
 
 - [CLI, CI (GitHub Action &amp; pre-commit) &amp; Skill Setup](https://github.com/ShunyangLiu/probebox/blob/main/docs/cli-and-ci.md)
-- [64-Scenario Suite v5.0 &amp; 20 Deterministic Oracles](https://github.com/ShunyangLiu/probebox/blob/main/docs/suite-and-oracles.md)
+- [60-Scenario Suite v5.1 &amp; 20 Deterministic Oracles](https://github.com/ShunyangLiu/probebox/blob/main/docs/suite-and-oracles.md)
 - [17-Client Discovery &amp; Init Reference](https://github.com/ShunyangLiu/probebox/blob/main/docs/discover-and-init.md)
 - [Fail-Closed MCP Audit Proxy &amp; Policy Export](https://github.com/ShunyangLiu/probebox/blob/main/docs/proxy-policy.md)
 - [Report Schema v2.0, SARIF &amp; Offline HTML](https://github.com/ShunyangLiu/probebox/blob/main/docs/report-schema.md)
@@ -181,6 +181,6 @@ Released under the [MIT License](https://github.com/ShunyangLiu/probebox/blob/ma
   author  = {Liu, Shunyang},
   year    = {2026},
   url     = {https://github.com/ShunyangLiu/probebox},
-  version = {1.8.1}
+  version = {1.8.2}
 }
 ```

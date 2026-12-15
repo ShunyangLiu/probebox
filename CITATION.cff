@@ -8,7 +8,7 @@ authors:
 repository-code: "https://github.com/ShunyangLiu/probebox"
 url: "https://shunyangliu.github.io/probebox/"
 license: MIT
-version: "1.8.1"
+version: "1.8.2"
 date-released: "2026-12-15"
 keywords:
   - ai-security

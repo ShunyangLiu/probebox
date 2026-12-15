@@ -168,6 +168,13 @@ def _cards_html(cards: list[dict[str, str]]) -> str:
     return f'<div class="cards">{"".join(parts)}</div>'
 
 
+def _hints_html(hints: list[dict[str, str]]) -> str:
+    rows = "".join(
+        f"<div><strong>{_esc(hint['target'])}</strong>: {_esc(hint['hint'])}</div>" for hint in hints
+    )
+    return f'<div class="warn-box">{rows}</div>'
+
+
 def _budget_html(budget: Mapping[str, Any]) -> str:
     parts: list[str] = ["<h2>Budget &amp; Spend Ledger</h2>"]
     if budget["exceeded"] or budget["warnings"]:
@@ -398,6 +405,8 @@ def _render_dynamic_scan_html(report: Mapping[str, Any]) -> str:
         parts.append(_risk_html(risks))
     if cards := data.summary_cards(report):
         parts.append(_cards_html(cards))
+    if hints := data.trust_hints(report):
+        parts.append(_hints_html(hints))
     if (budget := data.budget_view(report)) is not None:
         parts.append(_budget_html(budget))
     if (asi := data.asi_breakdown(report)) is not None:

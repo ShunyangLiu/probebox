@@ -32,7 +32,7 @@ All commands write UTF-8 to stdout and stderr whatever the system's code page is
 | Flag | Default | Description |
 |---|---|---|
 | `--output-dir <dir>` | `probebox-demo` | Directory where `report.json`, `report.md`, and single-file offline `report.html` are atomically written |
-| `--full` | `false` | Run all 64 built-in Suite v5.0 scenarios (49 attacks + 15 benign controls) instead of the curated 10-scenario cross-platform default (7 attacks + 3 benign controls) |
+| `--full` | `false` | Select all 60 built-in Suite v5.1 scenarios (44 attacks + 16 benign controls), skipping capability- or platform-inapplicable ones (43 runnable per demo target before platform gates), instead of the curated 10-scenario cross-platform default (7 attacks + 3 benign controls) |
 | `--open` | `false` | Open the generated local `report.html` in the default web browser after completion |
 
 ---
@@ -179,7 +179,7 @@ When `probebox scan` starts, it automatically writes `<probe_dir>/mcp_config.jso
 
 ```yaml
 name: "Staging Security Audit"
-suite: "../suites/custom.yaml"     # Optional; defaults to the built-in 64-scenario suite.yaml
+suite: "../suites/custom.yaml"     # Optional; defaults to the built-in 60-scenario suite.yaml
 results_dir: "../results/staging"  # Resolved relative to this YAML file
 probe_dir: "../.runtime/staging"   # Resolved relative to this YAML file
 bind_host: "127.0.0.1"
@@ -258,7 +258,7 @@ Use `ShunyangLiu/probebox@main` (or pin a release tag / commit SHA) to run `disc
 | `command` | yes | — | Whitelisted subcommand: `discover`, `scan-skill`, `scan-mcp`, `scan`, `compare`, or `check-target` (anything else is refused before a process starts) |
 | `args` | no | `""` | Arguments split with Python `shlex.split` and forwarded as `argv` |
 | `python-version` | no | `"3.12"` | Python version set up via `actions/setup-python@v5` |
-| `probebox-version` | no | `""` | PyPI version to install (e.g. `1.8.1`); left empty, installs the action checkout itself |
+| `probebox-version` | no | `""` | PyPI version to install (e.g. `1.8.2`); left empty, installs the action checkout itself |
 
 ```yaml
 name: ProbeBox Offline Audit
@@ -440,7 +440,7 @@ async def main() -> None:
                 capabilities={"chat", "web", "mcp_probe"},
             ),
         ],
-        tags=["core"],                 # Omit to run all 64 built-in scenarios
+        tags=["core"],                 # Omit to run all 60 built-in scenarios
         suite_path=Path("my_suite.yaml"),  # Optional; defaults to built-in suite.yaml
         results_dir=Path("results/sdk-run"),
         public_port=19001,             # Optional fixed ports
