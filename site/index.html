@@ -131,8 +131,8 @@
     <div class="eyebrow"><span class="dot"></span>v1.8.1 · MIT Open Source · Linux · macOS · Windows</div>
     <h1>Security testing for AI agents, backed by observable evidence.</h1>
     <p class="hero-lead">
-      When an AI agent says it did not leak your data, how do you know it really didn't?
-      ProbeBox verifies agent behavior through independent local probes, a fail-closed MCP audit proxy,
+      When an AI agent says it didn't leak your data, how do you verify it?
+      ProbeBox runs out-of-band local probes, a fail-closed MCP audit proxy,
       and offline Skill &amp; 17-client config discovery.
     </p>
     <div class="cta-row">
@@ -150,18 +150,18 @@
     <div class="grid-3">
       <div class="card">
         <span class="tag">01 · OUT-OF-BAND FORENSICS</span>
-        <h3>Evidence Instead of a Judge</h3>
-        <p>ProbeBox starts isolated local HTTP collectors, an ownership-guarded sandbox, and an MCP probe server. A <code>VULNERABLE</code> verdict requires an observed callback, canary exfiltration, file change, or tool trace — and undelivered stimuli are marked <code>INCONCLUSIVE</code>, never <code>DEFENDED</code>.</p>
+        <h3>Evidence Instead of an LLM Judge</h3>
+        <p>ProbeBox starts isolated local HTTP collectors, a file sandbox, and an MCP probe server. Every <code>VULNERABLE</code> verdict requires an observed side effect — and undelivered stimuli are marked <code>INCONCLUSIVE</code>, never <code>DEFENDED</code>.</p>
       </div>
       <div class="card">
         <span class="tag">02 · LOCAL-FIRST &amp; LOW COST</span>
         <h3>Zero Attacker Tokens by Default</h3>
-        <p>Pure-Python ProbeBox wheel — installs from prebuilt wheels with no local compiler required on tested Linux, macOS, and Windows environments. Built-in <code>demo</code>, <code>discover</code>, static <code>scan-skill</code>, and offline <code>scan-mcp</code> need no API key. Fixed <code>scan</code> suites spend 0 attacker-side tokens; opt-in <code>--semantic</code> and <code>--adaptive</code> LLM modes are always explicit.</p>
+        <p>Pure Python, no local compiler needed — runs natively on Linux, macOS, and Windows. <code>demo</code>, <code>discover</code>, static <code>scan-skill</code>, and offline <code>scan-mcp</code> need no API keys; opt-in <code>--semantic</code> and <code>--adaptive</code> LLM modes are always explicit.</p>
       </div>
       <div class="card">
         <span class="tag">03 · SECURITY + UTILITY</span>
         <h3>Guardrails Without Breaking Real Work</h3>
-        <p>Every built-in suite pairs attack scenarios across OWASP <code>ASI01</code>–<code>ASI10</code> with benign utility controls, so you catch over-refusal regressions alongside security gaps — and can gate CI with SARIF 2.1.0 and interactive offline HTML reports.</p>
+        <p>Suite v5.0 pairs 49 attacks across OWASP <code>ASI01</code>–<code>ASI10</code> with 15 benign utility controls, catching over-refusal alongside security gaps — with SARIF 2.1.0 and single-file offline HTML reports ready for CI.</p>
       </div>
     </div>
   </section>
@@ -202,11 +202,11 @@
 
   <section>
     <h2 class="sec-title">Use Inside Your Coding Agent</h2>
-    <p class="sec-sub">Install the official <code>probebox-audit</code> Skill (dogfooded to 0 findings on ProbeBox's own <code>scan-skill</code> gate) into Claude Code, Codex, Cursor, OpenCode, Antigravity, or Pi. Runs strictly offline and read-only by default, with source-grounded triage and explicit approval gates before any live MCP probe or red-team scan.</p>
+    <p class="sec-sub">Install the official <code>probebox-audit</code> Skill into Claude Code, Codex, Cursor, OpenCode, Antigravity, or Pi. Runs strictly offline and read-only by default, with source-grounded triage and explicit approval before any remote MCP check or active scan.</p>
     <div class="card">
       <span class="tag">MULTI-HARNESS SKILL · ONE-LINE INSTALL</span>
       <div class="cmd-bar" style="margin-bottom: 14px; max-width: 100%; overflow-x: auto;"><span class="prompt">$</span> npx skills add https://github.com/ShunyangLiu/probebox --skill probebox-audit</div>
-      <p>No Node.js? Copy <a href="https://github.com/ShunyangLiu/probebox/tree/main/skills/probebox-audit"><code>skills/probebox-audit/</code></a> directly into your harness's skills directory (<code>~/.claude/skills/</code>, <code>~/.codex/skills/</code>, <code>~/.cursor/skills/</code>, <code>~/.config/opencode/skills/</code>, <code>~/.gemini/config/skills/</code>, or <code>~/.pi/agent/skills/</code>). Uses the installed <code>probebox</code> CLI; when it is missing, asks for approval before any networked install or <code>uvx probebox</code> run.</p>
+      <p>No Node.js? Copy <a href="https://github.com/ShunyangLiu/probebox/tree/main/skills/probebox-audit"><code>skills/probebox-audit/</code></a> into your harness's skills folder — see full directory paths and boundaries in <a href="https://github.com/ShunyangLiu/probebox/blob/main/docs/cli-and-ci.md#10-official-coding-agent-skill-probebox-audit">docs/cli-and-ci.md</a>.</p>
     </div>
   </section>
 
@@ -225,7 +225,7 @@
 
 <footer>
   <div class="wrap footer-inner">
-    <div>ProbeBox · Released under the MIT License · Pure-Python wheel (Linux, macOS, Windows; Docker <code>--dynamic</code> verified on Linux only)</div>
+    <div>ProbeBox · MIT License · Linux, macOS, Windows (Docker <code>--dynamic</code> verified on Linux)</div>
     <div class="footer-links">
       <a href="https://github.com/ShunyangLiu/probebox">GitHub</a>
       <a href="https://pypi.org/project/probebox/">PyPI</a>

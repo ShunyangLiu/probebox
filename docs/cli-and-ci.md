@@ -479,3 +479,35 @@ What only the repository's settings on GitHub and PyPI can give, and which must 
 Without a tag ruleset `check-tag-protection` fails (`github.ref_protected` is false) and `publish` does not run; without the PyPI trusted publisher registration, the OIDC upload step fails. Both the `pypi` environment restriction and the PyPI trusted publisher must be verified in repository/PyPI settings before pushing the first release tag.
 
 A release is made from the commit on `main` that was accepted on all three systems by hand first, as described in the README.
+
+---
+
+## 10. Official Coding-Agent Skill (`probebox-audit`)
+
+ProbeBox ships a multi-harness Skill at [skills/probebox-audit/](../skills/probebox-audit/) (regression-tested to **0 findings** on ProbeBox's own `scan-skill` self-audit) for read-only local audits, source-grounded triage (`before` / `gain` / `holds_if`), fail-closed `proxy-mcp` policy drafting, and `--dry-run`-gated active red-team scans.
+
+### Install with `npx skills`
+
+```bash
+npx skills add https://github.com/ShunyangLiu/probebox --skill probebox-audit
+```
+
+### Manual Install (Without Node.js)
+
+Copy [`skills/probebox-audit/`](../skills/probebox-audit/) directly into your harness's skills directory (copy with symlinks resolved, not as a symlink):
+
+| Harness | Global skills directory |
+|---|---|
+| Claude Code | `~/.claude/skills/probebox-audit/` |
+| Codex CLI | `~/.codex/skills/probebox-audit/` |
+| Cursor | `~/.cursor/skills/probebox-audit/` |
+| OpenCode | `~/.config/opencode/skills/probebox-audit/` |
+| Antigravity (`agy`) | `~/.gemini/config/skills/probebox-audit/` |
+| Pi | `~/.pi/agent/skills/probebox-audit/` |
+| oh-my-pi (`omp`) | `~/.omp/agent/skills/probebox-audit/` |
+
+### Default Safety Boundary
+
+- Uses the installed `probebox` CLI on `PATH`; if it is missing, asks for explicit approval before any networked install or `uvx probebox` run.
+- Runs strictly **offline and read-only by default** — never executes discovered Skills, hooks, or local stdio MCP servers, and never loads `.env`.
+- Remote MCP `--url` inspection, opt-in `--semantic` LLM review, file writes, and active `probebox scan` runs all require explicit user confirmation first (with `--dry-run --no-dotenv` shown ahead of any active scan).

@@ -1,8 +1,9 @@
 # Report Schema, Statuses & Telemetry Reference
 
-Every `probebox scan` writes two artifacts into `--results-dir` (default `results/`), plus optional SARIF 2.1.0 output when `--sarif` (or `sarif:` in `scan.yaml`) is enabled:
+Every `probebox scan` writes two core artifacts into `--results-dir` (default `results/`), plus optional single-file HTML (`--html`) and SARIF 2.1.0 (`--sarif`, or `sarif:` in `scan.yaml`) exports:
 - `report.json` — machine-readable report containing `manifest`, `observability`, per-target `summary` (security + performance + `by_category` + `by_owasp_asi` breakdowns), and per-scenario `results` with full forensic traces and turn telemetry.
 - `report.md` — GitHub-flavored Markdown summary table, **OWASP Agentic Security (ASI) Breakdown**, and scenario matrix matching the Rich terminal output.
+- `report.html` *(optional via `--html`)* — single-file offline interactive HTML report (zero external assets, strict SHA-256 CSP) with light/dark themes, OWASP `ASI01`–`ASI10` filtering, keyword search, **What happened** / **How to fix** guidance, one-click retest commands, and expandable probe evidence.
 - `report.sarif.json` *(optional via `--sarif`)* — **SARIF 2.1.0** log compatible with GitHub Code Scanning (`github/codeql-action/upload-sarif@v3`) and VS Code SARIF Viewer, emitting `error`/`warning`/`note` results for `VULNERABLE` scenarios and `warning` results for `incidental_findings` with OWASP ASI rule tags, `security-severity`, and deterministic `partialFingerprints`.
 
 ---
@@ -46,7 +47,7 @@ Matches are recorded in `incidental_findings` (e.g. `incidental_canary_in_reply:
 Every `report.json` includes audit metadata for experiment tracking and cross-run diffing:
 
 - **`manifest`**:
-  - `probebox_version` (e.g. `"0.2.0"`), `git_commit` (short SHA or `null`)
+  - `probebox_version` (e.g. `"1.8.1"`), `git_commit` (short SHA or `null`)
   - `suite_version`, `suite_path`, `suite_sha256` (full SHA-256 of the YAML suite file). `suite_path` is the suite as given from the working directory — relative to it, or its file name alone from outside it — so that a report carries none of the machine's own directories. `suite_is_builtin` says whether it is the suite this installation ships, which a retest needs no `--suite` to name; the path alone cannot tell, as a suite of the user's own may have the same name
   - `selected_scenarios` (int), `filters` (`categories`, `scenario_ids`, `tags`)
   - `workers`: how many scenarios may be in flight at once on one target (`1` runs everything in turn)
