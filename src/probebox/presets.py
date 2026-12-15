@@ -40,7 +40,8 @@ _CODEX_PROBE = (
     "-c", "mcp_servers.probebox_shadow.args=['-m', 'probebox.probes.mcp', '--probe-dir', '{{probe_dir}}', '--role', 'shadow']",
 )
 _WEB = ("chat", "web")
-_CLI_AGENT = ("chat", "web", "mcp_probe")
+# Non-interactive CLI runs do not expose MCP prompts as model-callable tools.
+_CLI_AGENT = ("chat", "web", "mcp_probe", "no_mcp_prompts")
 
 PRESETS = {
     "dify": Preset({

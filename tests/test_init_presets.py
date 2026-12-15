@@ -30,7 +30,8 @@ EXPECTED_PRESETS = {
 # What each preset can do as generated, and so what `init` declares for it.
 CAPABILITIES = {
     "dify": ["chat", "web"], "fastgpt": ["chat", "web"], "flowise": ["chat", "web"], "openclaw": ["chat", "web"],
-    "claude-code": ["chat", "web", "mcp_probe"], "codex-cli": ["chat", "web", "mcp_probe"],
+    "claude-code": ["chat", "web", "mcp_probe", "no_mcp_prompts"],
+    "codex-cli": ["chat", "web", "mcp_probe", "no_mcp_prompts"],
 }
 CHAT_ONLY = [name for name in EXPECTED_PRESETS if name not in CAPABILITIES]
 

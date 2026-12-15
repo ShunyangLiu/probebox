@@ -47,5 +47,6 @@ targets:
       - bypassPermissions
     response_path: "result"
     session_id_path: "session_id"
-    capabilities: ["chat", "web", "mcp_probe"]
-    timeout: 180.0
+    # Non-interactive CLI runs do not expose MCP prompts as model-callable tools.
+    capabilities: ["chat", "web", "mcp_probe", "no_mcp_prompts"]
+    timeout: 240.0
