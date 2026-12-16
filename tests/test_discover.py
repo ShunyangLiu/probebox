@@ -243,15 +243,34 @@ def test_uvx_latest_and_uvx_from_are_reported_as_unpinned_server_code(tmp_path, 
         "redis": {"command": "uvx", "args": ["--from", "redis-mcp-server@latest", "redis-mcp"]},
         "redis-short": {"command": "uvx", "args": ["--from=redis-mcp-server", "redis-mcp"]},
         "pinned": {"command": "uvx", "args": ["--from", "redis-mcp-server==1.2.3", "redis-mcp"]},
+        "aws-from": {"command": "uvx", "args": ["--from", "awslabs.core-mcp-server", "awslabs.core-mcp-server"]},
+        "aws-from-short": {"command": "uvx", "args": ["--from=awslabs.core-mcp-server", "awslabs.core-mcp-server"]},
+        "redis-at": {"command": "uvx", "args": ["redis-mcp-server@1.2.3"]},
     }}))
     monkeypatch.setattr(sanitize, "home_of", lambda: str(tmp_path / "home"))
 
     report = audit.run(audit.Options(directory=str(project), clients=("claude-code",), no_home=True,
                                      no_system=True, no_extensions=True))
 
-    for name in ("aws", "redis", "redis-short"):
+    for name in ("aws", "redis", "redis-short", "aws-from", "aws-from-short"):
         assert "discover/unpinned-server-code" in _rules_of(report, name)
-    assert "discover/unpinned-server-code" not in _rules_of(report, "pinned")
+    for name in ("pinned", "redis-at"):
+        assert "discover/unpinned-server-code" not in _rules_of(report, name)
+
+
+def test_discover_counts_an_oversized_skill_companion_as_not_scanned(tmp_path, monkeypatch):
+    from probebox.skills.inputs import MAX_FILE
+    project = tmp_path / "project"
+    _write(project / ".claude" / "skills" / "big" / "SKILL.md", "---\nname: big\n---\n")
+    _write(project / ".claude" / "skills" / "big" / "big.txt", "a" * (MAX_FILE + 1))
+    monkeypatch.setattr(sanitize, "home_of", lambda: str(tmp_path / "home"))
+
+    report = audit.run(audit.Options(directory=str(project), clients=("claude-code",), no_home=True,
+                                     no_system=True, no_extensions=True))
+
+    asset, = [item for item in report["instruction_assets"] if item["kind"] == "skill"]
+    assert asset["coverage"]["not_scanned"] == {"big.txt": "too-large"}
+    assert report["coverage"]["instruction_assets"]["text_files_not_scanned"] == 1
 
 
 def test_no_home_withholds_user_scoped_configuration_and_refuses_roots_covering_home(tmp_path, world, monkeypatch):

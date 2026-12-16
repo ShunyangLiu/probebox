@@ -590,11 +590,9 @@ def _scan(
         raise ValueError("expected SKILL.md at artifact root")
     findings.sort(key=lambda item: (item.location.path, item.location.start_line, item.rule_id))
     coverage: dict = {"scanned": scanned, "partial": partial, "skipped": skipped,
-                      "incomplete": bool(budget_limits or not_scanned)}
-    if budget_limits:
-        coverage["budget_limits"] = budget_limits
-    if not_scanned:
-        coverage["not_scanned"] = not_scanned
+                      "incomplete": bool(budget_limits or not_scanned),
+                      **({"budget_limits": budget_limits} if budget_limits else {}),
+                      **({"not_scanned": not_scanned} if not_scanned else {})}
     return {"report_type": "skill_audit", "report_schema_version": REPORT_SCHEMA_VERSION,
             "asset_capabilities": sorted(item.value for item in asset_capabilities),
             "coverage": coverage,

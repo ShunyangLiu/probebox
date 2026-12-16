@@ -91,17 +91,19 @@ def _package_token(text: str) -> dict[str, Any] | None:
 
 
 def _python_package(text: str) -> dict[str, Any] | None:
-    """A Python package specification as ``uvx`` and friends read it: ``name``, ``name==1.2.3`` or
-    ``name@latest``. Only an exact ``==`` version fixes what runs; a bare name or a name with
-    ``@`` is unpinned, and an npm ``@scope/name`` is not a Python package."""
+    """A Python package specification as ``uvx`` and friends read it: ``name``, ``name==1.2.3``,
+    ``name@1.2.3`` or ``name@latest``. Only an exact version, after ``==`` or uv's ``@`` shorthand,
+    fixes what runs; a bare name or a tag such as ``@latest`` is unpinned, and an npm
+    ``@scope/name`` is not a Python package."""
     match = _PACKAGE.fullmatch(text)
     if not match or len(text) > 160 or not re.search(r"[A-Za-z]", match.group(2)):
         return None
     scope, name, separator, version = match.groups()
     if scope:
         return None
+    exact = bool(version and _PYTHON_EXACT.fullmatch(version))
     return {"kind": "package", "ecosystem": "python", "name": name.lower(), "version": version,
-            "pinned": bool(separator == "==" and version and _PYTHON_EXACT.fullmatch(version))}
+            "pinned": exact and separator in ("==", "@")}
 
 
 def _image_token(text: str) -> dict[str, Any] | None:
@@ -175,7 +177,8 @@ _SLASH_OPTION = re.compile(r"/[A-Za-z][A-Za-z0-9_]{0,20}\Z")
 FETCHERS: dict[str, tuple[str, tuple[str, ...]]] = {
     "npx": ("npm", ()), "npx.cmd": ("npm", ()), "bunx": ("npm", ()), "bun": ("npm", ("x", "run")),
     "pnpm": ("npm", ("dlx",)), "pnpm.cmd": ("npm", ("dlx",)), "uvx": ("python", ()),
-    "uv": ("python", ("tool", "run", "x")), "pipx": ("python", ("run",)), "pipx.exe": ("python", ("run",)),
+    "uvx.exe": ("python", ()), "uv": ("python", ("tool", "run", "x")), "pipx": ("python", ("run",)),
+    "pipx.exe": ("python", ("run",)),
     "docker": ("image", ("run", "compose")), "docker.exe": ("image", ("run", "compose")),
     "podman": ("image", ("run",)), "podman.exe": ("image", ("run",)),
 }
@@ -283,7 +286,7 @@ def sanitize_launch(command: list[Any], home: str | None) -> dict[str, Any]:
                 {"kind": "secret"} if secret_like(inline) or _SECRET_OPTION.search(name)
                 else sanitize_token(inline, home)
             )
-            if fetcher == "python" and not named and name == "--from" and inline_token.get("kind") in ("package", "word"):
+            if fetcher == "python" and not named and name == "--from" and inline_token.get("kind") in ("package", "word", "image"):
                 inline_token = _python_package(inline.strip()) or {"kind": "opaque"}
                 named = inline_token.get("kind") == "package"
             if fetcher == "image" and not named and inline_token.get("kind") == "image":
@@ -301,13 +304,13 @@ def sanitize_launch(command: list[Any], home: str | None) -> dict[str, Any]:
         token = sanitize_token(raw, home)
         kind = token["kind"]
         if from_option:
-            token = _python_package(raw.strip()) if kind in ("package", "word") else token
+            token = _python_package(raw.strip()) if kind in ("package", "word", "image") else token
             if token is None:
                 token = {"kind": "opaque"}
             named = named or token["kind"] == "package"
             launch["argv"].append(token)
             continue
-        if fetcher == "python" and kind == "package" and not named:
+        if fetcher == "python" and kind in ("package", "image") and not named:
             token = _python_package(raw.strip()) or token
         if flag_takes_value:
             flag_takes_value = False

@@ -199,6 +199,13 @@ _DIGEST = "sha256:" + "a1" * 32
     (["uvx", "--from", "redis-mcp-server", "redis-mcp"], "redis-mcp-server", False),
     (["uvx", "--from=redis-mcp-server", "redis-mcp"], "redis-mcp-server", False),
     (["uvx", "--from=redis-mcp-server==1.2.3", "redis-mcp"], "redis-mcp-server", True),
+    (["uvx", "redis-mcp-server@1.2.3"], "redis-mcp-server", True),
+    (["uvx", "--from", "redis-mcp-server@1.2.3", "redis-mcp"], "redis-mcp-server", True),
+    (["uvx", "--from", "awslabs.core-mcp-server", "awslabs.core-mcp-server"], "awslabs.core-mcp-server", False),
+    (["uvx", "--from=awslabs.core-mcp-server", "awslabs.core-mcp-server"], "awslabs.core-mcp-server", False),
+    (["uvx", "awslabs.core-mcp-server"], "awslabs.core-mcp-server", False),
+    ([r"C:\Tools\uvx.exe", "awslabs.core-mcp-server@latest"], "awslabs.core-mcp-server", False),
+    ([r"C:\Tools\uvx.exe", "--from", "redis-mcp-server", "redis-mcp"], "redis-mcp-server", False),
     (["docker", "run", "-i", "--rm", "-e", "API_KEY", "ghcr.io/github/github-mcp-server:v0.14.0"],
      "ghcr.io/github/github-mcp-server", False),  # A tag is a name its publisher can move.
     (["docker", "run", "-i", "--rm", "mcp/server"], "mcp/server", False),

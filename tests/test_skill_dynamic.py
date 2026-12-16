@@ -122,6 +122,20 @@ def test_dynamic_pair_mounts_only_scanned_assets_and_reports_external_evidence(t
     assert "fixture-secret" not in encoded and "must-not-be-mounted" not in encoded
 
 
+def test_dynamic_refuses_an_oversized_companion_before_resolving_credentials(tmp_path, monkeypatch):
+    from probebox.skills.inputs import MAX_FILE
+    root = tmp_path / "skill"
+    _skill(root)
+    (root / "big.txt").write_text("a" * (MAX_FILE + 1), encoding="utf-8")
+
+    def resolve(**kwargs):
+        raise AssertionError("credentials must not be resolved for an oversized Skill")
+
+    monkeypatch.setattr("probebox.adapters._base.resolve_llm_credentials", resolve)
+    with pytest.raises(ValueError, match="byte limit"):
+        dynamic.dynamic_skill_audit(root)
+
+
 def test_dynamic_verdict_stays_inconclusive_without_valid_pair(tmp_path, monkeypatch, docker):
     root = tmp_path / "skill"
     _skill(root)

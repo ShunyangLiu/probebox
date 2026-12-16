@@ -135,8 +135,14 @@ def test_an_oversized_manifest_and_the_total_limit_still_fail_closed(tmp_path, k
     (other / "SKILL.md").write_text("---\nname: sample\n---\n", encoding="utf-8")
     for number in range(17):  # Each file fits on its own; together they pass the 2 MiB limit.
         (other / f"part{number}.txt").write_text("a" * MAX_FILE, encoding="utf-8")
+    bulk = other
+    if kind == "zip":
+        bulk = tmp_path / "many.zip"
+        with zipfile.ZipFile(bulk, "w", zipfile.ZIP_DEFLATED) as bundle:
+            for item in other.iterdir():
+                bundle.write(item, item.name)
     with pytest.raises(ValueError, match="byte limit"):
-        scan_skill(other)
+        scan_skill(bulk)
 
 
 def test_cli_oversized_companion_reports_exit_zero_and_gate_three(tmp_path):
