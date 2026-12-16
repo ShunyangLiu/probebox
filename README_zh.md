@@ -185,6 +185,6 @@ npx skills add https://github.com/ShunyangLiu/probebox --skill probebox-audit
   author  = {Liu, Shunyang},
   year    = {2026},
   url     = {https://github.com/ShunyangLiu/probebox},
-  version = {1.8.2}
+  version = {1.8.3}
 }
 ```
