@@ -227,7 +227,7 @@ def _retest_html(retest: Mapping[str, str]) -> str:
         f'<input type="text" readonly spellcheck="false" aria-label="{esc(retest["label"])}"'
         f' value="{esc(retest["command"])}">'
         "</span>"
-        '<button type="button" class="btn btn-outline copy">Copy</button>'
+        '<button type="button" class="btn btn-outline copy" aria-label="Copy command">Copy</button>'
         f'<span class="hint" title="{esc(retest["hint"])}">{esc(short_retest_hint(retest))}</span>'
         "</div>"
     )

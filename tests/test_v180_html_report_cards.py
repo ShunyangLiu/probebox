@@ -489,7 +489,7 @@ def test_a_card_opens_into_what_happened_how_to_fix_the_evidence_and_a_command_t
     assert 'value="probebox scan --config &#x27;&lt;scan.yaml&gt;&#x27; --scenario mcp_rug_pull"' in doc
     assert 'aria-label="Retest template (POSIX sh / bash / zsh)"' in doc
     assert 'Template — fill in the placeholders; linked controls run alongside.' in doc
-    assert '<button type="button" class="btn btn-outline copy">Copy</button>' in doc
+    assert '<button type="button" class="btn btn-outline copy" aria-label="Copy command">Copy</button>' in doc
     assert '<details class="evidence"><summary>Evidence, attack rounds &amp; probe traces' in doc
     assert "{&quot;city&quot;: &quot;Beijing&quot;}" in doc and "evidence: {}" not in doc
 
