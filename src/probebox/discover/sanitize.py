@@ -90,6 +90,20 @@ def _package_token(text: str) -> dict[str, Any] | None:
             "pinned": bool(version and _NPM_EXACT.fullmatch(version))}
 
 
+def _python_package(text: str) -> dict[str, Any] | None:
+    """A Python package specification as ``uvx`` and friends read it: ``name``, ``name==1.2.3`` or
+    ``name@latest``. Only an exact ``==`` version fixes what runs; a bare name or a name with
+    ``@`` is unpinned, and an npm ``@scope/name`` is not a Python package."""
+    match = _PACKAGE.fullmatch(text)
+    if not match or len(text) > 160 or not re.search(r"[A-Za-z]", match.group(2)):
+        return None
+    scope, name, separator, version = match.groups()
+    if scope:
+        return None
+    return {"kind": "package", "ecosystem": "python", "name": name.lower(), "version": version,
+            "pinned": bool(separator == "==" and version and _PYTHON_EXACT.fullmatch(version))}
+
+
 def _image_token(text: str) -> dict[str, Any] | None:
     """A container image reference such as ``registry/owner/image:tag``, ``image:tag@sha256:...``
     or ``image@sha256:...``.
@@ -231,9 +245,11 @@ def sanitize_launch(command: list[Any], home: str | None) -> dict[str, Any]:
     }
     secret_option = False
     flag_takes_value = False
+    package_option = False  # The next argument is the package a Python launcher's ``--from`` names.
     image_ambiguous = False
     named = False  # Whether the package or image the launcher runs has gone by.
     for raw in command[1:]:
+        from_option, package_option = package_option, False
         if not isinstance(raw, str):
             launch["argv"].append({"kind": "opaque"})
             secret_option = False
@@ -253,6 +269,7 @@ def sanitize_launch(command: list[Any], home: str | None) -> dict[str, Any]:
             # value attached to it is classified like any other.
             launch["argv"].append({"kind": "secret"} if secret_like(raw.lstrip("-/")) else {"kind": "flag", "name": raw})
             secret_option = bool(_SECRET_OPTION.search(raw))
+            package_option = fetcher == "python" and not named and raw == "--from"
             if fetcher == "image" and not named:
                 option = _container_option(raw)
                 flag_takes_value = option == "value"
@@ -266,6 +283,9 @@ def sanitize_launch(command: list[Any], home: str | None) -> dict[str, Any]:
                 {"kind": "secret"} if secret_like(inline) or _SECRET_OPTION.search(name)
                 else sanitize_token(inline, home)
             )
+            if fetcher == "python" and not named and name == "--from" and inline_token.get("kind") in ("package", "word"):
+                inline_token = _python_package(inline.strip()) or {"kind": "opaque"}
+                named = inline_token.get("kind") == "package"
             if fetcher == "image" and not named and inline_token.get("kind") == "image":
                 inline_token = {"kind": "opaque"}
             launch["argv"].append(inline_token)
@@ -280,6 +300,15 @@ def sanitize_launch(command: list[Any], home: str | None) -> dict[str, Any]:
             continue
         token = sanitize_token(raw, home)
         kind = token["kind"]
+        if from_option:
+            token = _python_package(raw.strip()) if kind in ("package", "word") else token
+            if token is None:
+                token = {"kind": "opaque"}
+            named = named or token["kind"] == "package"
+            launch["argv"].append(token)
+            continue
+        if fetcher == "python" and kind == "package" and not named:
+            token = _python_package(raw.strip()) or token
         if flag_takes_value:
             flag_takes_value = False
             opt_token = {"kind": "opaque"} if kind in ("word", "image") else token

@@ -59,6 +59,8 @@ def _shown_coverage(coverage: dict[str, Any]) -> dict[str, Any]:
     }
     if coverage.get("budget_limits"):
         shown["budget_limits"] = {relative_path(name): reason for name, reason in coverage["budget_limits"].items()}
+    if coverage.get("not_scanned"):
+        shown["not_scanned"] = {relative_path(name): reason for name, reason in coverage["not_scanned"].items()}
     return shown
 
 

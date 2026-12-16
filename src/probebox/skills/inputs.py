@@ -6,6 +6,7 @@ import struct
 import unicodedata
 import zipfile
 from collections.abc import Iterator
+from dataclasses import dataclass
 from pathlib import Path
 
 from probebox._safefs import (
@@ -21,6 +22,7 @@ from probebox._safefs import (
 
 MAX_ENTRIES = 256
 MAX_FILE = 128 * 1024
+MANIFEST = "SKILL.md"
 MAX_TOTAL = 2 * 1024 * 1024
 MAX_ARCHIVE = 4 * 1024 * 1024
 # Directories a Skill does not mean to carry: build and environment output, never instructions. A
@@ -29,6 +31,16 @@ _BUILD_DIRS = frozenset({
     ".git", ".hg", ".svn", "__pycache__", ".venv", "venv", "node_modules",
     ".mypy_cache", ".pytest_cache", ".ruff_cache", ".tox",
 })
+
+
+@dataclass(frozen=True)
+class Omitted:
+    """A companion file left unread, with the fixed reason its coverage records."""
+
+    reason: str
+
+
+Entry = tuple[str, bytes | Omitted | None]
 
 
 def _check_path(name: str) -> None:
@@ -43,7 +55,7 @@ def _build(name: str) -> bool:
 
 
 def _directory(directory: Path, prefix: str = "", *,
-               exclude: tuple[int, int] | None = None) -> Iterator[tuple[str, bytes | None]]:
+               exclude: tuple[int, int] | None = None) -> Iterator[Entry]:
     """Enumerate plain files below a verified directory, excluding HOME when requested."""
     if exclude is not None and path_identity(directory) == exclude:
         raise SafeFsError("home directory withheld", "home-withheld")
@@ -63,10 +75,13 @@ def _directory(directory: Path, prefix: str = "", *,
             except SafeFsError as error:
                 if error.reason == "missing":
                     continue  # Gone between listing and reading: it contributes nothing.
+                if error.reason == "limit" and name != MANIFEST:
+                    yield name, Omitted("too-large")
+                    continue
                 raise
 
 
-def _archive(bundle: zipfile.ZipFile) -> Iterator[tuple[str, bytes | None]]:
+def _archive(bundle: zipfile.ZipFile) -> Iterator[Entry]:
     seen: set[str] = set()
     directories: set[str] = set()
     files: set[str] = set()
@@ -87,7 +102,10 @@ def _archive(bundle: zipfile.ZipFile) -> Iterator[tuple[str, bytes | None]]:
         directories.update(parents)
         (directories if item.is_dir() else files).add(key)
         if item.file_size > MAX_FILE:
-            raise ValueError("file byte limit exceeded")
+            if name == MANIFEST:
+                raise ValueError("file byte limit exceeded")
+            yield name, Omitted("too-large")
+            continue
         if item.is_dir():
             yield item.filename, None
             continue
@@ -95,12 +113,12 @@ def _archive(bundle: zipfile.ZipFile) -> Iterator[tuple[str, bytes | None]]:
             yield name, stream.read(MAX_FILE + 1)
 
 
-def _bounded(entries: Iterator[tuple[str, bytes | None]]) -> Iterator[tuple[str, bytes | None]]:
+def _bounded(entries: Iterator[Entry]) -> Iterator[Entry]:
     total = 0
     for count, (name, content) in enumerate(entries, 1):
         if count > MAX_ENTRIES:
             raise ValueError("entry limit exceeded")
-        if content is not None:
+        if isinstance(content, bytes):
             total += len(content)
             if len(content) > MAX_FILE or total > MAX_TOTAL:
                 raise ValueError("expanded byte limit exceeded")
@@ -125,12 +143,12 @@ def _preflight_zip(data: bytes) -> None:
 
 
 def read_directory(directory: Path, *,
-                   exclude: tuple[int, int] | None = None) -> Iterator[tuple[str, bytes | None]]:
+                   exclude: tuple[int, int] | None = None) -> Iterator[Entry]:
     """Yield ``(relative name, content)`` for a Skill in a verified directory."""
     yield from _bounded(_directory(directory, exclude=exclude))
 
 
-def read_artifact(path: Path) -> Iterator[tuple[str, bytes | None]]:
+def read_artifact(path: Path) -> Iterator[Entry]:
     """Yield ``(relative name, content)`` for a Skill directory, its ``SKILL.md`` file, or a ZIP."""
     info = plain_stat(path, check_parents=False)
     if stat.S_ISDIR(info.st_mode):
@@ -138,7 +156,7 @@ def read_artifact(path: Path) -> Iterator[tuple[str, bytes | None]]:
         return
     if path.name.casefold() == "skill.md":
         # The manifest on its own is one Skill of one file: read it as the artifact root it names.
-        yield "SKILL.md", read_bounded(path, MAX_FILE, check_parents=False)
+        yield MANIFEST, read_bounded(path, MAX_FILE, check_parents=False)
         return
     if path.suffix.lower() != ".zip":
         raise ValueError("expected a Skill directory, a SKILL.md file or a regular ZIP file")

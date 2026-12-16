@@ -311,7 +311,7 @@ def dynamic_skill_audit(path: Path, *, model: str | None = None,
 
         staged: set[str] = set()
         for name, content in snapshot:
-            if content is None:
+            if not isinstance(content, bytes):
                 continue
             if Path(name).suffix.lower() not in _TEXT_TYPES:
                 continue

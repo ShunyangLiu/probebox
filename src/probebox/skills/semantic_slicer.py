@@ -16,6 +16,7 @@ from urllib.parse import quote
 from xml.sax.saxutils import escape as xml_escape
 
 from probebox.skills.fences import fences
+from probebox.skills.inputs import Entry, Omitted
 from probebox.skills.text_types import CODE_TYPES as _CODE
 from probebox.skills.text_types import PROSE_TYPES as _PROSE
 
@@ -180,7 +181,7 @@ def _pack(lines: list[str], pieces: list[Slice]) -> list[Slice]:
     return packed
 
 
-def slice_skill(entries: Iterable[tuple[str, bytes | None]]) -> Document:
+def slice_skill(entries: Iterable[Entry]) -> Document:
     """The text files of a Skill as slices: the manifest's passages first, then the other files by path,
     at most ``MAX_SLICES`` in all. A file system lists a directory as it likes, so the paths alone decide
     what is read first and what the limit leaves out.
@@ -196,6 +197,9 @@ def slice_skill(entries: Iterable[tuple[str, bytes | None]]) -> Document:
     files: list[tuple[list[str], list[Slice]]] = []  # the lines of a file, and the slices cut from them
     not_sent: dict[str, str] = {}
     for name, data in sorted(entries, key=lambda entry: (entry[0] != MANIFEST, entry[0])):
+        if isinstance(data, Omitted):
+            not_sent[name] = data.reason
+            continue
         if data is None:
             if not name.endswith("/"):
                 not_sent[name] = "hidden file or directory"  # never read, so not known to be empty

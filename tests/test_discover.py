@@ -236,6 +236,24 @@ def test_skills_and_rule_files_are_scanned_and_combined_with_servers(tmp_path, w
     assert audit.exit_code(report) == 0 and audit.exit_code(report, "high") == 1 and audit.exit_code(report, "critical") == 0
 
 
+def test_uvx_latest_and_uvx_from_are_reported_as_unpinned_server_code(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    _write(project / ".mcp.json", json.dumps({"mcpServers": {
+        "aws": {"command": "uvx", "args": ["awslabs.core-mcp-server@latest"]},
+        "redis": {"command": "uvx", "args": ["--from", "redis-mcp-server@latest", "redis-mcp"]},
+        "redis-short": {"command": "uvx", "args": ["--from=redis-mcp-server", "redis-mcp"]},
+        "pinned": {"command": "uvx", "args": ["--from", "redis-mcp-server==1.2.3", "redis-mcp"]},
+    }}))
+    monkeypatch.setattr(sanitize, "home_of", lambda: str(tmp_path / "home"))
+
+    report = audit.run(audit.Options(directory=str(project), clients=("claude-code",), no_home=True,
+                                     no_system=True, no_extensions=True))
+
+    for name in ("aws", "redis", "redis-short"):
+        assert "discover/unpinned-server-code" in _rules_of(report, name)
+    assert "discover/unpinned-server-code" not in _rules_of(report, "pinned")
+
+
 def test_no_home_withholds_user_scoped_configuration_and_refuses_roots_covering_home(tmp_path, world, monkeypatch):
     home, project = world
     report = audit.run(audit.Options(directory=str(project), no_home=True))

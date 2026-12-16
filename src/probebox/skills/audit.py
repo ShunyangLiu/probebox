@@ -16,7 +16,7 @@ from probebox.discover.sanitize_values import shown_path
 from probebox.skills.fences import MAX_AST_NODES as MAX_AST_NODES
 from probebox.skills.fences import AnalysisLimitError as AnalysisLimitError
 from probebox.skills.fences import NodeBudget, fences, parameters, python_clues
-from probebox.skills.inputs import read_artifact, read_directory
+from probebox.skills.inputs import MANIFEST, Entry, Omitted, read_artifact, read_directory
 from probebox.skills.sarif_export import skill_sarif as skill_sarif
 from probebox.skills.sarif_export import source_hash
 from probebox.skills.text_types import TEXT_TYPES as _TEXT_TYPES
@@ -499,7 +499,7 @@ def shown_paths(report: dict[str, Any]) -> dict[str, Any]:
         if location.get("path"):
             location["path"] = shown_path(location["path"])
     coverage = report.get("coverage") or {}
-    for key in ("partial", "skipped", "budget_limits"):
+    for key in ("partial", "skipped", "budget_limits", "not_scanned"):
         if coverage.get(key):
             coverage[key] = {shown_path(name): reason for name, reason in coverage[key].items()}
     section = report.get("semantic") or {}
@@ -520,7 +520,7 @@ def scan_skill(path: Path, *, asset_capabilities: frozenset[AssetCapability] = f
 
 
 def scan_entries(
-    entries: Iterator[tuple[str, bytes | None]],
+    entries: Iterator[Entry],
     *,
     asset_capabilities: frozenset[AssetCapability] = frozenset(),
     exceed: str = "raise",
@@ -552,6 +552,7 @@ def _scan(
 ) -> tuple[dict, str | None]:
     findings: list[Finding] = []
     skipped: dict[str, str] = {}
+    not_scanned: dict[str, str] = {}
     partial: dict[str, str] = {}
     budget_limits: dict[str, str] = {}
     scanned = 0
@@ -560,7 +561,10 @@ def _scan(
     for name, data in entries:
         if name.endswith("/"):
             continue
-        if name == "SKILL.md":
+        if isinstance(data, Omitted):
+            not_scanned[name] = data.reason
+            continue
+        if name == MANIFEST:
             manifest_seen = True
             manifest_digest = hashlib.sha256(data).hexdigest()
         suffix = Path(name).suffix.lower()
@@ -585,9 +589,12 @@ def _scan(
     if not manifest_seen:
         raise ValueError("expected SKILL.md at artifact root")
     findings.sort(key=lambda item: (item.location.path, item.location.start_line, item.rule_id))
-    coverage: dict = {"scanned": scanned, "partial": partial, "skipped": skipped, "incomplete": bool(budget_limits)}
+    coverage: dict = {"scanned": scanned, "partial": partial, "skipped": skipped,
+                      "incomplete": bool(budget_limits or not_scanned)}
     if budget_limits:
         coverage["budget_limits"] = budget_limits
+    if not_scanned:
+        coverage["not_scanned"] = not_scanned
     return {"report_type": "skill_audit", "report_schema_version": REPORT_SCHEMA_VERSION,
             "asset_capabilities": sorted(item.value for item in asset_capabilities),
             "coverage": coverage,
