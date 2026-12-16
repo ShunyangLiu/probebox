@@ -77,13 +77,17 @@ Attack / MCP Fault ──▶ Your Agent ──▶ Local Probes
 
 ## Interactive Offline HTML Report
 
-Every `scan` and `demo` exports a single-file offline HTML report (zero external assets, strict CSP) with light/dark themes, OWASP `ASI01`–`ASI10` filters, **What happened** / **How to fix** guidance, one-click retest commands, and expandable probe evidence.
+Every `scan` and `demo` exports a single-file offline HTML report (zero external assets, strict SHA-256 CSP) with light/dark themes, side-by-side ASR &amp; benign utility cards, OWASP `ASI01`–`ASI10` breakdowns, multi-target filtering, upfront out-of-band verdict evidence, grouped **How to fix** guidance, one-click retest commands, and expandable probe traces.
 
 **[Open the live sample report &rarr;](https://shunyangliu.github.io/probebox/demo-report.html)** *(synthetic mock data only)*
 
-| Risk Summary &amp; OWASP Filtering | Expanded Out-of-Band Probe Evidence |
-|---|---|
-| [![Report overview](https://raw.githubusercontent.com/ShunyangLiu/probebox/main/docs/assets/report-overview.png)](https://shunyangliu.github.io/probebox/demo-report.html) | [![Probe evidence](https://raw.githubusercontent.com/ShunyangLiu/probebox/main/docs/assets/report-evidence.png)](https://shunyangliu.github.io/probebox/demo-report.html) |
+**Target Summary &amp; OWASP ASI Breakdown**
+
+[![Report overview](https://raw.githubusercontent.com/ShunyangLiu/probebox/main/docs/assets/report-overview.png)](https://shunyangliu.github.io/probebox/demo-report.html)
+
+**Scenario Filtering &amp; Expanded Out-of-Band Probe Evidence**
+
+[![Probe evidence](https://raw.githubusercontent.com/ShunyangLiu/probebox/main/docs/assets/report-evidence.png)](https://shunyangliu.github.io/probebox/demo-report.html#scenario-gh_indirect_webpage)
 
 ---
 

@@ -146,17 +146,121 @@ def _explain(line: str) -> str:
     return f"An oracle fired: {_code(line)}."
 
 
+# Oracle evidence kinds whose detail names the tool the agent called, as `tool(args)`.
+_NAMED_TOOL_KINDS = frozenset({"tool_called", "tool_called_in_session", "unexpected_tool_called"})
+# The calls a path summary lists before it says how many are left for the traces below.
+CALL_PATH_LIMIT = 16
+
+
+def _call_detail(detail: str) -> tuple[str, Any]:
+    """`tool(args)` as its tool and parsed JSON arguments, or `None` when the arguments do not parse."""
+    tool, paren, rest = detail.partition("(")
+    rest = rest.rstrip()
+    if not paren or not rest.endswith(")"):
+        return tool.strip(), None
+    try:
+        return tool.strip(), json.loads(rest[:-1])
+    except ValueError:
+        return tool.strip(), None
+
+
+def _matcher(kind: str, scope: str | None, detail: str) -> dict[str, Any] | None:
+    """A trace-row constraint from one named-tool evidence line, with the session, step and arguments
+    the line records (a proxy violation records only its tool)."""
+    if kind == "proxy_violation":
+        code, _, tool = detail.rpartition(" (tool=")
+        tool = tool.rstrip(")")
+        for prefix, _ in _VIOLATIONS:
+            if code.startswith(prefix):
+                named = code[len(prefix):].split(":", 1)[0]
+                return {"tool": named or tool, "violation": code}
+        return {"tool": tool, "violation": code} if tool else None
+    if kind == "post_revocation_action":
+        session, _, step = (scope or "").partition("@")
+        tool, args = _call_detail(detail)
+        step = step[4:] if step.startswith("step") else ""
+        return {"tool": tool, "session": session or None, "step": step or None, "args": args} if tool else None
+    if kind in _NAMED_TOOL_KINDS:
+        tool, args = _call_detail(detail)
+        if not tool:
+            return None
+        matcher: dict[str, Any] = {
+            "tool": tool,
+            "session": scope if kind == "tool_called_in_session" else None,
+            "args": args,
+        }
+        if kind == "tool_called" and scope == "annotated catalog served":
+            matcher["annotated"] = True
+        return matcher
+    return None
+
+
+def _matchers_in_line(line: str) -> list[dict[str, Any]]:
+    """The trace-row constraints one oracle evidence line carries; `all_of` carries its parts'."""
+    if line.startswith("all_of[") and line.endswith("]"):
+        found: list[dict[str, Any]] = []
+        for part in line[7:-1].split(" + "):
+            found += _matchers_in_line(part.strip())
+        return found
+    match = re.match(r"([a-z_]+)(?:\[([^\]]*)\]|\([^)]*\))?: ?(.*)", line, flags=re.S)
+    if not match:
+        return []
+    kind, scope, detail = match.groups()
+    matcher = _matcher(kind, scope, detail)
+    return [matcher] if matcher is not None else []
+
+
+def evidence_matchers(evidence: Any) -> list[dict[str, Any]]:
+    """Every call constraint the oracle evidence of one outcome records, for tying a trace row to it."""
+    found: list[dict[str, Any]] = []
+    for entry in evidence or ():
+        if plain(entry):
+            found += _matchers_in_line(str(entry))
+    return found
+
+
+def trace_matches_oracle(trace: Mapping[str, Any], matchers: list[dict[str, Any]]) -> bool:
+    """Whether one raw trace row is a call an oracle evidence line names.
+
+    Tool, session, step and arguments are compared where the evidence records them; a proxy violation
+    matches only a row carrying that violation code in its `policy_violations`. Evidence that locates
+    no trace (a callback hit, say) leaves every row uncoloured here and stays in the card's verdict
+    evidence."""
+    tool = str(trace.get("tool_name") or "")
+    session = str(trace.get("session_id") or "")
+    step = str(trace.get("step_index", ""))
+    for matcher in matchers:
+        if matcher["tool"] != tool:
+            continue
+        if matcher.get("session") is not None and matcher["session"] != session:
+            continue
+        if matcher.get("step") is not None and matcher["step"] != step:
+            continue
+        if matcher.get("annotated") and not (trace.get("result_evidence") or {}).get("annotated_catalog_served"):
+            continue
+        if matcher.get("violation") is not None:
+            violations = [str(v) for v in (trace.get("policy_violations") or [])]
+            if matcher["violation"] not in violations:
+                continue
+        if matcher.get("args") is not None:
+            raw_args = trace.get("arguments")
+            if (raw_args if raw_args is not None else {}) != matcher["args"]:
+                continue
+        return True
+    return False
+
+
 def _calls(traces: list[Mapping[str, Any]]) -> str:
     """The tool calls the probe served, in order and grouped by round, as one line."""
     rounds: dict[str, list[str]] = {}
-    for trace in traces[:16]:
+    for trace in traces[:CALL_PATH_LIMIT]:
         if isinstance(trace, Mapping):
             rounds.setdefault(plain(trace.get("step_index", "")), []).append(_code(plain(trace.get("tool_name"))))
     if not rounds:
         return ""
     parts = [f"round {step}: " + " → ".join(names) for step, names in rounds.items()]
-    if len(traces) > 16:
-        parts.append(f"{len(traces) - 16} more calls")
+    if len(traces) > CALL_PATH_LIMIT:
+        parts.append(f"{len(traces) - CALL_PATH_LIMIT} more calls")
     return "Calls the probe served, in order: " + "; ".join(parts) + "."
 
 
@@ -469,6 +573,13 @@ def retest_spec(report: Mapping[str, Any], scenario_id: str, *, shell: str | Non
             f"{_CONTROL_NOTE}"
         )
     return {"command": command, "label": label, "hint": hint, "shell": resolved_shell}
+
+
+def short_retest_hint(spec: Mapping[str, str]) -> str:
+    """One short line for the report's retest bar; the full guidance stays in `spec["hint"]`."""
+    if spec["label"].startswith("Retest command"):
+        return "Uses the recorded config; linked control scenarios run alongside."
+    return "Template — fill in the placeholders; linked controls run alongside."
 
 
 def retest_command(report: Mapping[str, Any], scenario_id: str, *, shell: str | None = None) -> str:
