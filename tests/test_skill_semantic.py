@@ -506,6 +506,20 @@ def test_the_skill_is_read_once_for_both_audits(tmp_path, configured, monkeypatc
     assert report["coverage"]["scanned"] == 1 and report["semantic"]["slices"][0]["path"] == "SKILL.md"
 
 
+def test_an_oversized_companion_is_not_sent_and_leaves_the_review_incomplete(tmp_path, configured):
+    root = _skill(tmp_path, files={"big.txt": "a" * (inputs.MAX_FILE + 1)})
+    sent: list = []
+
+    report = semantic_skill_audit(root, transport=_endpoint([_safe(3)], sent))
+
+    assert len(sent) == 1 and "big.txt" not in json.dumps(sent[0])
+    assert report["coverage"]["not_scanned"] == {"big.txt": "too-large"}
+    assert report["coverage"]["incomplete"] is True
+    assert report["semantic"]["coverage"]["not_sent"] == {"big.txt": "too-large"}
+    assert report["semantic"]["coverage"]["incomplete"] is True
+    assert report["semantic"]["verdict"] == "inconclusive"
+
+
 def test_what_was_not_read_is_said_and_a_verdict_of_safe_is_withheld(tmp_path, configured):
     body = "\n\n".join(f"## Step {number}\nParagraph {number} " + "detail " * 120 for number in range(120))
     files = {"scripts/helper.py": "print('ok')\x00", "notes.txt": b"caf\xe9", "blob.bin": "text",

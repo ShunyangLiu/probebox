@@ -29,6 +29,7 @@ from probebox.contracts import Finding, FindingLocation, make_finding_id
 from probebox.discover.sanitize_values import shown_path
 from probebox.skills import semantic_slicer as slicer
 from probebox.skills.dynamic_model import ask_completion
+from probebox.skills.inputs import Entry
 from probebox.skills.sarif_export import THREATS, source_hash
 
 STAGE_TIMEOUT = 120.0
@@ -240,7 +241,7 @@ def _findings(piece: slicer.Slice, final: dict[str, Any], first: dict[str, Any],
     ).model_dump(exclude_none=True) for code in final["threats"]]
 
 
-def _review(entries: Iterable[tuple[str, bytes | None]], report: dict[str, Any], *, model: str, base_url: str,
+def _review(entries: Iterable[Entry], report: dict[str, Any], *, model: str, base_url: str,
             api_key: str, transport: httpx2.BaseTransport | None) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """The model's review of a Skill that the static audit has already described: the ``semantic`` section
     of the report, and the findings the review adds to it."""

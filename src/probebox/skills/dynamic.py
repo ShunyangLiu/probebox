@@ -17,7 +17,7 @@ from typing import Any
 
 import httpx2
 
-from probebox._safefs import is_link
+from probebox._safefs import SafeFsError, is_link
 from probebox.contracts import REPORT_SCHEMA_VERSION, Finding, FindingLocation, make_finding_id
 from probebox.skills.dynamic_container import (
     _PROXY_VARIABLES as _PROXY_VARIABLES,
@@ -281,7 +281,7 @@ def dynamic_skill_audit(path: Path, *, model: str | None = None,
     """Run fixed-task baseline and Skill pair; only external canary receipt can confirm an effect."""
     from probebox.adapters._base import resolve_llm_credentials
     from probebox.skills.audit import scan_entries
-    from probebox.skills.inputs import read_artifact
+    from probebox.skills.inputs import Omitted, read_artifact
 
     source_dir = path.expanduser().absolute()
     if is_link(source_dir) or not source_dir.is_dir():
@@ -292,6 +292,8 @@ def dynamic_skill_audit(path: Path, *, model: str | None = None,
     # Read the Skill once; static coverage, manifest digest, and the staged
     # container mount are all derived from this exact snapshot so they cannot diverge on updates.
     snapshot = list(read_artifact(source_dir))
+    if any(isinstance(content, Omitted) for _, content in snapshot):
+        raise SafeFsError("file byte limit exceeded", "limit")
     artifact_report, snapshot_digest = scan_entries(iter(snapshot))
     if snapshot_digest is None:
         raise ValueError("dynamic mode requires a regular root SKILL.md")
@@ -311,7 +313,7 @@ def dynamic_skill_audit(path: Path, *, model: str | None = None,
 
         staged: set[str] = set()
         for name, content in snapshot:
-            if content is None:
+            if not isinstance(content, bytes):
                 continue
             if Path(name).suffix.lower() not in _TEXT_TYPES:
                 continue

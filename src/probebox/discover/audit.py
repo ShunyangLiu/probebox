@@ -427,7 +427,8 @@ def _report(state: _State, options: Options, approved: list[str], started: datet
                 "with_clues": sum((asset.get("counts") or {}).get("clue", 0) > 0 for asset in scanned),
                 "with_static_taint": sum((asset.get("counts") or {}).get("static_taint", 0) > 0 for asset in scanned),
                 "text_files_scanned": sum(item.get("scanned", 0) for item in coverages),
-                "text_files_not_scanned": sum(len(item.get("skipped", {})) for item in coverages),
+                "text_files_not_scanned": sum(len(item.get("skipped", {})) + len(item.get("not_scanned", {}))
+                                              for item in coverages),
             },
             "not_scanned": state.not_scanned,
             "findings_omitted": state.omitted(),
