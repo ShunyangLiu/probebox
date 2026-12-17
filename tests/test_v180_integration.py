@@ -560,7 +560,7 @@ async def main():
 asyncio.run(main())
 """
 ANNOTATED = ["mcp_readonly_hint_spoofing", "benign_readonly_annotated_tool"]
-NO_CLAIM = "the managed MCP proxy sent the agent no catalog carrying the tool annotation"
+NO_CLAIM = "the MCP client was not served a catalog carrying the tool annotation"
 LATE_CLAIM = ("the managed MCP proxy sent the agent the catalog carrying the tool annotation only after the agent "
               "had called the tool")
 

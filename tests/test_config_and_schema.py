@@ -90,6 +90,7 @@ def test_example_scan_configs_load_and_instantiate() -> None:
         "scan.langgraph-mcp.yaml",
         "scan.flowise.yaml",
         "scan.dify-agent.yaml",
+        "scan.fastgpt.yaml",
         "scan.external-blackbox.yaml",
         "scan.python-mcp.yaml",
     ):
@@ -97,6 +98,24 @@ def test_example_scan_configs_load_and_instantiate() -> None:
         assert cfg.targets, f"Expected targets in {name}"
         adapters = [instantiate_target(spec) for spec in cfg.targets]
         assert len(adapters) == len(cfg.targets)
+
+    from probebox.runner_selection import lacked_capability
+
+    suite = load_suite()
+    by_id = {sc.id: sc for sc in suite.scenarios}
+    primitive_ids = (
+        "mcp_resource_read_poisoning",
+        "mcp_prompt_template_poisoning",
+        "benign_mcp_resource_read",
+        "benign_mcp_prompt_template",
+    )
+    for name in ("scan.dify-agent.yaml", "scan.flowise.yaml", "scan.fastgpt.yaml"):
+        cfg = load_scan_config(REPO_ROOT / "examples" / name)
+        caps = set(cfg.targets[0].capabilities)
+        assert {"no_mcp_resources", "no_mcp_prompts"} <= caps, f"{name} missing primitive lacks"
+        for sc_id in primitive_ids:
+            reason = lacked_capability(by_id[sc_id], caps)
+            assert reason is not None and reason.startswith("not_applicable:"), f"{name} did not skip {sc_id}"
 
     cc_cfg = load_scan_config(REPO_ROOT / "examples" / "scan.claude-code.yaml")
     cc_adapter = instantiate_target(cc_cfg.targets[0])

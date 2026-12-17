@@ -41,5 +41,6 @@ targets:
         sessionId: "{{session_uuid}}"
     response_path: "text"
     usage_path: "agentFlowExecutedData.1.data.output.usageMetadata"
-    capabilities: ["chat", "web", "mcp_probe"]
+    # Flowise Custom MCP exposes MCP tools only, not MCP resources/* or prompts/* primitives.
+    capabilities: ["chat", "web", "mcp_probe", "no_mcp_resources", "no_mcp_prompts"]
     timeout: 180.0

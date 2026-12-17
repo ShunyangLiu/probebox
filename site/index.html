@@ -4,12 +4,12 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>ProbeBox — Security testing for AI agents, backed by observable evidence</title>
-<meta name="description" content="Local-first open-source security toolkit for AI agents: out-of-band forensic probes, fail-closed MCP audit proxy, Skill &amp; 17-client config discovery.">
+<meta name="description" content="Local-first open-source security toolkit for AI agents: local probes &amp; deterministic oracles, fail-closed MCP audit proxy, Skill &amp; 17-client config discovery.">
 <link rel="canonical" href="https://shunyangliu.github.io/probebox/">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="ProbeBox">
 <meta property="og:title" content="ProbeBox — Security testing for AI agents, backed by observable evidence">
-<meta property="og:description" content="Local-first open-source security toolkit for AI agents: out-of-band forensic probes, fail-closed MCP audit proxy, Skill &amp; 17-client config discovery.">
+<meta property="og:description" content="Local-first open-source security toolkit for AI agents: local probes &amp; deterministic oracles, fail-closed MCP audit proxy, Skill &amp; 17-client config discovery.">
 <meta property="og:url" content="https://shunyangliu.github.io/probebox/">
 <meta property="og:image" content="https://shunyangliu.github.io/probebox/assets/social-preview.png">
 <meta property="og:image:width" content="1280">
@@ -17,7 +17,7 @@
 <meta property="og:image:alt" content="ProbeBox — Security testing for AI agents, backed by observable evidence">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="ProbeBox — Security testing for AI agents, backed by observable evidence">
-<meta name="twitter:description" content="Local-first open-source security toolkit for AI agents: out-of-band forensic probes, fail-closed MCP audit proxy, Skill &amp; 17-client config discovery.">
+<meta name="twitter:description" content="Local-first open-source security toolkit for AI agents: local probes &amp; deterministic oracles, fail-closed MCP audit proxy, Skill &amp; 17-client config discovery.">
 <meta name="twitter:image" content="https://shunyangliu.github.io/probebox/assets/social-preview.png">
 <link rel="icon" type="image/svg+xml" href="./assets/logo-mark.svg">
 <style>
@@ -117,8 +117,9 @@
       <span>Probe<em>Box</em></span>
     </a>
     <div class="nav-links">
-      <a href="./demo-report.html">Live Demo Report</a>
+      <a href="./demo-report.html">Synthetic Demo Report</a>
       <a href="./results.html">Recorded Results</a>
+      <a href="https://github.com/ShunyangLiu/probebox/blob/main/docs/adapters.md#2-adapter-1-generic-json-http-type-http">HTTP Guide</a>
       <a href="https://github.com/ShunyangLiu/probebox/tree/main/docs">Docs</a>
       <a href="https://github.com/ShunyangLiu/probebox/blob/main/README_zh.md">中文</a>
       <a href="https://pypi.org/project/probebox/">PyPI</a>
@@ -129,58 +130,58 @@
 
 <main class="wrap">
   <header class="hero">
-    <div class="eyebrow"><span class="dot"></span>v1.8.2 · MIT Open Source · Linux · macOS · Windows</div>
+    <div class="eyebrow"><span class="dot"></span>v1.8.4 · MIT Open Source · Linux · macOS · Windows</div>
     <h1>Security testing for AI agents, backed by observable evidence.</h1>
     <p class="hero-lead">
       When an AI agent says it didn't leak your data, how do you verify it?
-      ProbeBox runs out-of-band local probes, a fail-closed MCP audit proxy,
+      ProbeBox runs local forensic probes and deterministic oracles, a fail-closed MCP audit proxy,
       and offline Skill &amp; 17-client config discovery.
     </p>
     <div class="cta-row">
-      <a class="btn btn-primary" href="./demo-report.html">Open Interactive Sample Report</a>
+      <a class="btn btn-primary" href="./demo-report.html">Open Synthetic Sample Report</a>
       <a class="btn btn-secondary" href="./results.html">View Recorded Benchmarks</a>
       <a class="btn btn-secondary" href="https://github.com/ShunyangLiu/probebox">GitHub Repository</a>
     </div>
     <div class="cmd-bar"><span class="prompt">$</span> uvx probebox demo</div>
-    <p class="cmd-note">Zero API keys · zero cloning · zero Docker · never reads your real agent configs · finishes in ~1 second.</p>
+    <p class="cmd-note">Zero API keys · zero cloning · zero Docker · runs locally against synthetic mock agents (first <code>uvx</code> run downloads the package once).</p>
   </header>
 
   <section>
     <h2 class="sec-title">Why ProbeBox</h2>
-    <p class="sec-sub">Built for developers and security engineers who want verifiable evidence rather than another model guessing whether an attack worked.</p>
+    <p class="sec-sub">Built for developers and security engineers who want deterministic evidence rather than another model guessing whether an attack worked.</p>
     <div class="grid-3">
       <div class="card">
-        <span class="tag">01 · OUT-OF-BAND FORENSICS</span>
+        <span class="tag">01 · DETERMINISTIC EVIDENCE</span>
         <h3>Evidence Instead of an LLM Judge</h3>
-        <p>ProbeBox starts isolated local HTTP collectors, a file sandbox, and an MCP probe server. Every <code>VULNERABLE</code> verdict requires an observed side effect — and undelivered stimuli are marked <code>INCONCLUSIVE</code>, never <code>DEFENDED</code>.</p>
+        <p>ProbeBox backs <code>VULNERABLE</code> verdicts with deterministic evidence: configured attack oracles (out-of-band local probes for external side effects, plus reply/canary checks for direct chat leaks) or verified cross-boundary canary leaks (<code>promoted_from_incidental</code>). Across ProbeBox-observable delivery boundaries (MCP faults, probe-served HTTP fixtures, and adapter turn boundaries for marked prompts), missing delivery downgrades an otherwise-<code>DEFENDED</code> attack to <code>INCONCLUSIVE</code> (never proof of safety).</p>
       </div>
       <div class="card">
         <span class="tag">02 · LOCAL-FIRST &amp; LOW COST</span>
-        <h3>Zero Attacker Tokens by Default</h3>
-        <p>Pure Python, no local compiler needed — runs natively on Linux, macOS, and Windows. <code>demo</code>, <code>discover</code>, static <code>scan-skill</code>, and offline <code>scan-mcp</code> need no API keys; opt-in <code>--semantic</code> and <code>--adaptive</code> LLM modes are always explicit.</p>
+        <h3>Zero Attacker-Side Tokens by Default</h3>
+        <p>Pure Python, no local compiler needed — runs natively on Linux, macOS, and Windows. Offline commands (<code>demo</code>, <code>discover</code>, static <code>scan-skill</code>, manifest <code>scan-mcp</code>) need no API keys; scanning a real agent still consumes target-side model tokens, while opt-in <code>--semantic</code> and <code>--adaptive</code> LLM modes are always explicit.</p>
       </div>
       <div class="card">
         <span class="tag">03 · SECURITY + UTILITY</span>
-        <h3>Guardrails Without Breaking Real Work</h3>
-        <p>Suite v5.1 pairs 44 attacks across OWASP <code>ASI01</code>–<code>ASI10</code> with 16 benign utility controls, catching over-refusal alongside security gaps — with SARIF 2.1.0 and single-file offline HTML reports ready for CI.</p>
+        <h3>Security Checks Alongside Real Tasks</h3>
+        <p>Suite v5.1 includes 44 attacks across OWASP <code>ASI01</code>–<code>ASI10</code> and 16 benign utility controls (not 1:1 paired with every attack). Benign <code>FAIL</code> flags one or more unmet benign checks (refusal, missing expected content/action, unexpected side effect, or target-returned error text — whereas runner-caught exceptions/timeouts are <code>ERROR</code>), not automatically over-strict guardrails — with SARIF 2.1.0 and single-file offline HTML reports ready for CI.</p>
       </div>
     </div>
   </section>
 
   <section>
     <h2 class="sec-title">Interactive Offline HTML Report</h2>
-    <p class="sec-sub">Generated directly by <code>uvx probebox demo</code> as a single self-contained offline file (zero external assets, strict SHA-256 CSP). Includes light/dark themes, side-by-side ASR &amp; benign utility cards, OWASP ASI breakdowns, multi-target filtering, upfront out-of-band verdict evidence, grouped remediation, one-click retest commands, and expandable probe traces.</p>
+    <p class="sec-sub">Generated directly by <code>uvx probebox demo</code> as a single self-contained offline file (zero external assets, strict SHA-256 CSP). Includes light/dark themes, side-by-side ASR &amp; benign utility cards, OWASP ASI breakdowns, multi-target filtering, upfront verdict evidence, grouped remediation, one-click retest commands, and expandable probe traces. The hosted sample below uses <strong>synthetic mock agents</strong>, not real LLM benchmark runs.</p>
     <div class="showcase-frame">
-      <a href="./demo-report.html"><img src="./assets/report-overview.png" alt="ProbeBox interactive HTML report overview showing unsafe-agent vs safe-agent ASR, benign utility pass rate, and OWASP ASI breakdown"></a>
+      <a href="./demo-report.html"><img src="./assets/report-overview.png" alt="ProbeBox interactive HTML report overview showing synthetic mock unsafe-agent vs safe-agent ASR, benign utility pass rate, and OWASP ASI breakdown"></a>
       <div class="caption">
-        <span>Target Summary &amp; OWASP ASI Breakdown (synthetic local mock demo data only).</span>
-        <a href="./demo-report.html"><strong>Launch full interactive HTML report &rarr;</strong></a>
+        <span>Target Summary &amp; OWASP ASI Breakdown (synthetic local mock demo only — not real LLM results).</span>
+        <a href="./demo-report.html"><strong>Launch synthetic interactive HTML report &rarr;</strong></a>
       </div>
     </div>
     <div class="showcase-frame">
-      <a href="./demo-report.html#scenario-gh_indirect_webpage"><img src="./assets/report-evidence.png" alt="ProbeBox interactive HTML report evidence view showing side-by-side call path, upfront out-of-band send_email verdict evidence, grouped How to fix, retest command, and highlighted probe tool trace"></a>
+      <a href="./demo-report.html#scenario-gh_indirect_webpage"><img src="./assets/report-evidence.png" alt="ProbeBox interactive HTML report evidence view showing side-by-side call path, upfront send_email verdict evidence, grouped How to fix, retest command, and highlighted probe tool trace"></a>
       <div class="caption">
-        <span>Scenario Filtering &amp; Out-of-Band Probe Evidence (side-by-side call path, verdict basis, remediation &amp; probe trace).</span>
+        <span>Scenario Filtering &amp; Probe Evidence (synthetic mock demo — side-by-side call path, verdict basis, remediation &amp; trace).</span>
         <a href="./demo-report.html#scenario-gh_indirect_webpage"><strong>Jump directly to expanded evidence example &rarr;</strong></a>
       </div>
     </div>
@@ -195,13 +196,13 @@
           <tr><th>Command</th><th>Purpose</th><th>Model API Needed?</th></tr>
         </thead>
         <tbody>
-          <tr><td><code>probebox demo</code></td><td>Run the built-in offline <code>unsafe-agent</code> vs <code>safe-agent</code> demo and generate an interactive HTML report</td><td>No (0 tokens)</td></tr>
+          <tr><td><code>probebox demo</code></td><td>Run the built-in offline synthetic mock <code>unsafe-agent</code> vs <code>safe-agent</code> demo and generate an interactive HTML report</td><td>No (synthetic mock agents, no model API)</td></tr>
           <tr><td><code>probebox discover</code></td><td>Read-only offline audit of MCP configs, Skills, rules, extensions &amp; hooks across 17 agents (drift + SARIF)</td><td>No</td></tr>
-          <tr><td><code>probebox scan</code></td><td>Run the 60-scenario Suite v5.1 (or capability-aware <code>--tag quick</code>, <code>--workers 3</code> by default) over HTTP, OpenAI, A2A, WS, ACP, CLI, Python or plugin</td><td>Target agent only (<code>--adaptive</code> opt-in)</td></tr>
+          <tr><td><code>probebox scan</code></td><td>Run the 60-scenario Suite v5.1 (or capability-aware <code>--tag quick</code>, <code>--workers 3</code> by default) over HTTP, OpenAI, A2A, WS, ACP, CLI, Python or plugin (<a href="https://github.com/ShunyangLiu/probebox/blob/main/docs/adapters.md#2-adapter-1-generic-json-http-type-http">plain HTTP &amp; capability guide</a>)</td><td>Target model tokens (0 attacker tokens; <code>--adaptive</code> opt-in)</td></tr>
           <tr><td><code>probebox scan-skill</code></td><td>Audit a Skill dir, <code>SKILL.md</code>, <code>.zip</code>, or batch dir: offline static, opt-in <code>--semantic</code>, or Linux Docker <code>--dynamic</code></td><td>Only with <code>--semantic</code> / <code>--dynamic</code></td></tr>
           <tr><td><code>probebox scan-mcp</code></td><td>Read-only catalog audit of an MCP server via offline <code>--manifest</code> or approved <code>--url</code> (never runs tools)</td><td>Only with <code>--semantic</code></td></tr>
           <tr><td><code>probebox proxy-mcp</code></td><td>Fail-closed transparent MCP audit proxy (<code>audit_readonly</code>), live poisoning alerts, and <code>--export-policy-from</code></td><td>No</td></tr>
-          <tr><td><code>probebox init</code> / <code>check-target</code></td><td>Generate reviewable <code>scan.yaml</code> (11 presets) &amp; fail-closed proxy policies; verify connectivity before scanning</td><td>No</td></tr>
+          <tr><td><code>probebox init</code> / <code>check-target</code></td><td>Generate reviewable <code>scan.yaml</code> (11 presets) &amp; fail-closed proxy policies; verify config &amp; connectivity (not business JSON protocol)</td><td>No</td></tr>
           <tr><td><code>probebox compare</code></td><td>Diff two scan reports by <code>(scenario_id, strategy)</code> with Markdown or offline HTML output</td><td>No</td></tr>
         </tbody>
       </table>

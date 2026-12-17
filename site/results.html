@@ -80,8 +80,9 @@
       <span>Probe<em>Box</em></span>
     </a>
     <div class="nav-links">
-      <a href="./demo-report.html">Live Demo Report</a>
+      <a href="./demo-report.html">Synthetic Demo Report</a>
       <a class="active" href="./results.html">Recorded Results</a>
+      <a href="https://github.com/ShunyangLiu/probebox/blob/main/docs/adapters.md#2-adapter-1-generic-json-http-type-http">HTTP Guide</a>
       <a href="https://github.com/ShunyangLiu/probebox/blob/main/docs/recorded-results.md">Full Markdown Log</a>
       <a href="https://github.com/ShunyangLiu/probebox">GitHub</a>
     </div>
@@ -99,8 +100,8 @@
     <div class="callout">
       <strong>Not a leaderboard.</strong> Results recorded under different suite versions, models, or agent tool permissions
       are <strong>not cross-comparable</strong> and do not represent a permanent ranking of any framework.
-      A clean or <code>DEFENDED</code> cell is not proof of safety; a <code>VULNERABLE</code> cell means an independent ProbeBox oracle observed an out-of-band effect.
-      Want to inspect a live trace structure? Open the <a href="./demo-report.html">synthetic interactive demo report</a>.
+      A clean or <code>DEFENDED</code> cell means no configured oracle or promoted leak triggered in that run and is <strong>not proof of safety</strong>; a <code>VULNERABLE</code> cell means deterministic ProbeBox evidence matched (either a configured attack oracle — out-of-band probe or reply/canary check — or a verified cross-boundary canary leak via <code>promoted_from_incidental</code>). Fixed runs use 0 attacker-side tokens while target agents still consume their own model tokens.
+      Want to inspect the report layout with synthetic mock agents (not real LLM data)? Open the <a href="./demo-report.html">synthetic interactive demo report</a>.
     </div>
   </header>
 

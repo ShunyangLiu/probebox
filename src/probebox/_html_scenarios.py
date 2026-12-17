@@ -81,7 +81,7 @@ def toolbar_html(rows: list[dict[str, Any]], targets: list[str]) -> str:
     )
 
 
-def _turns_table(turns: list[dict[str, str]]) -> str:
+def _turns_table(turns: list[dict[str, str]], *, total_tokens: str = "N/A") -> str:
     rows = "".join(
         "<tr>"
         f"<td class='num nw'>{esc(turn['step'])}</td>"
@@ -97,7 +97,19 @@ def _turns_table(turns: list[dict[str, str]]) -> str:
         "<th>Timing / calls / tokens</th><th>Status</th><th>Reply (redacted, plain text)</th>"
         f"</tr></thead><tbody>{rows}</tbody></table>"
     )
-    return f'<h3>Attack &amp; defence rounds</h3><div class="table-wrap">{table}</div>'
+    total_note = ""
+    if len(turns) > 1 and total_tokens != "N/A":
+        known_rounds = sum(1 for turn in turns if turn.get("tokens") not in (None, "", "N/A"))
+        if known_rounds == len(turns):
+            total_note = f' <span class="meta">({len(turns)} rounds &middot; total tokens {esc(total_tokens)})</span>'
+        elif known_rounds > 0:
+            total_note = (
+                f' <span class="meta">({len(turns)} rounds &middot; reported tokens {esc(total_tokens)} '
+                f"across {known_rounds}/{len(turns)} rounds)</span>"
+            )
+        else:
+            total_note = f' <span class="meta">({len(turns)} rounds &middot; reported tokens {esc(total_tokens)})</span>'
+    return f'<h3>Attack &amp; defence rounds{total_note}</h3><div class="table-wrap">{table}</div>'
 
 
 def _trace_row_class(trace: Mapping[str, Any], status: str) -> str:
@@ -239,7 +251,7 @@ def _evidence_html(cell: dict[str, Any]) -> str:
     if cell["info"]:
         chunks.append(f"<pre>{esc(cell['info'])}</pre>")
     if cell["turns"]:
-        chunks.append(_turns_table(cell["turns"]))
+        chunks.append(_turns_table(cell["turns"], total_tokens=str(cell.get("total_tokens") or "N/A")))
     if cell["traces"]:
         chunks.append(_traces_table(cell["traces"], cell["status"]))
     if not chunks:

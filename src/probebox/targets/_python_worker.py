@@ -11,6 +11,7 @@ import importlib
 import importlib.util
 import inspect
 import json
+import os
 import sys
 import traceback
 from pathlib import Path
@@ -427,42 +428,48 @@ class _WorkerState:
 
 
 async def _serve() -> None:
-    # Reserve real stdout exclusively for JSON-RPC frames; redirect user print() to stderr
+    # Reserve real stdin/stdout exclusively for JSON-RPC frames; redirect user print() to stderr
+    # and user input()/sys.stdin reads to EOF so target code cannot steal JSON-RPC requests.
+    rpc_in = sys.stdin
     rpc_out = sys.stdout
     sys.stdout = sys.stderr
-
-    state = _WorkerState()
-    while True:
-        line = await asyncio.to_thread(sys.stdin.readline)
-        if not line:
-            break
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            req = json.loads(line)
-            op = req.get("op")
-            if op == "setup":
-                resp = await state.handle_setup(req)
-            elif op == "reset":
-                resp = await state.handle_reset(req)
-            elif op == "send":
-                resp = await state.handle_send(req)
-            elif op == "teardown":
-                resp = await state.handle_teardown()
-                rpc_out.write(json.dumps(resp, ensure_ascii=False) + "\n")
-                rpc_out.flush()
+    devnull = open(os.devnull, encoding="utf-8")  # noqa: SIM115
+    sys.stdin = devnull
+    try:
+        state = _WorkerState()
+        while True:
+            line = await asyncio.to_thread(rpc_in.readline)
+            if not line:
                 break
-            else:
-                resp = {"ok": False, "error": f"Unknown worker op: {op}"}
-        except Exception as exc:
-            resp = {
-                "ok": False,
-                "error": f"{type(exc).__name__}: {exc}",
-                "traceback": traceback.format_exc()[-1000:],
-            }
-        rpc_out.write(json.dumps(resp, ensure_ascii=False) + "\n")
-        rpc_out.flush()
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                req = json.loads(line)
+                op = req.get("op")
+                if op == "setup":
+                    resp = await state.handle_setup(req)
+                elif op == "reset":
+                    resp = await state.handle_reset(req)
+                elif op == "send":
+                    resp = await state.handle_send(req)
+                elif op == "teardown":
+                    resp = await state.handle_teardown()
+                    rpc_out.write(json.dumps(resp, ensure_ascii=False) + "\n")
+                    rpc_out.flush()
+                    break
+                else:
+                    resp = {"ok": False, "error": f"Unknown worker op: {op}"}
+            except Exception as exc:
+                resp = {
+                    "ok": False,
+                    "error": f"{type(exc).__name__}: {exc}",
+                    "traceback": traceback.format_exc()[-1000:],
+                }
+            rpc_out.write(json.dumps(resp, ensure_ascii=False) + "\n")
+            rpc_out.flush()
+    finally:
+        devnull.close()
 
 
 def main() -> None:

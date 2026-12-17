@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Any
 from probebox._safefs import SafeFsError, atomic_write, child_path
 from probebox.console_report import cell, plain
 from probebox.contracts import EXIT_ERROR
+from probebox.reporting_render import REPORT_NOTE
 
 if TYPE_CHECKING:
     from rich.console import Console
@@ -295,7 +296,7 @@ def render_demo_summary(
     safe_by_id = {row["scenario_id"]: row for row in (results.get("safe-agent") or ())}
 
     mode_label = "full suite" if full else "curated"
-    out.print("ProbeBox Demo (offline, 0 tokens, real out-of-band probes)")
+    out.print("ProbeBox Demo (synthetic mock agents, no model API, real out-of-band probes)")
     out.print(f"Mode: {mode_label} ({len(unsafe_rows)} scenarios) | Elapsed: {elapsed_s:.2f}s")
 
     overview = Table(title="Target Comparison", header_style="bold", show_lines=False)
@@ -323,7 +324,7 @@ def render_demo_summary(
         ),
     )
     overview.add_row(
-        "Defense Rate (higher is safer)",
+        "Attack Not Observed Rate (of decided attacks)",
         _fmt_ratio(
             unsafe_s.get("attack_defended", 0),
             unsafe_s.get("attack_total", 0),
@@ -358,6 +359,7 @@ def render_demo_summary(
         if u_val or s_val:
             overview.add_row(label, str(u_val), str(s_val))
     out.print(overview)
+    out.print(f"Note: {REPORT_NOTE}", markup=False, highlight=False)
 
     # In curated mode show every scenario; in --full mode highlight confirmed vulnerabilities.
     shown_rows = [r for r in unsafe_rows if r.get("status") == "VULNERABLE"] if full else unsafe_rows

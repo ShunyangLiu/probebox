@@ -107,14 +107,13 @@ def budget_html(budget: Mapping[str, Any]) -> str:
         rows.append(
             f"<tr><td>{label}</td><td class='num'>{esc(entry['requests'])}</td>"
             f"<td class='num'>{esc(entry['tokens'])}</td>"
-            f"<td class='num'>${esc(entry['cost_usd'])}</td>"
             f"<td class='num'>{esc(entry['provider_credits'])}</td>"
             f"<td class='num'>{esc(entry['unknown_usage_calls'])}</td></tr>"
         )
     table = (
         "<table><thead><tr>"
         "<th>Bucket</th><th class='num'>Calls</th><th class='num'>Tokens</th>"
-        "<th class='num'>Cost (USD)</th><th class='num'>Provider Credits</th>"
+        "<th class='num'>Provider Credits</th>"
         "<th class='num'>Unknown Usage Calls</th>"
         f"</tr></thead><tbody>{''.join(rows)}</tbody></table>"
     )
