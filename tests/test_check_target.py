@@ -362,3 +362,205 @@ def test_explicit_mcp_only_and_redaction(monkeypatch, capsys, tmp_path, transpor
     assert report["targets"][1]["l3"]["status"] == "skipped"
     assert report["exit_code"] == 0
     assert "secret" not in json.dumps(report)
+
+
+@pytest.mark.parametrize(("status", "expected"), [
+    (200, ("ok", "endpoint-responded")),
+    (204, ("ok", "endpoint-responded")),
+    (405, ("ok", "head-not-supported")),
+    (501, ("failed", "unexpected-http-status")),
+    (400, ("failed", "unexpected-http-status")),
+    (404, ("failed", "unexpected-http-status")),
+    (500, ("failed", "unexpected-http-status")),
+    (307, ("failed", "unexpected-http-status")),
+    (401, ("failed", "authentication-failed")),
+    (403, ("failed", "authentication-failed")),
+])
+def test_http_head_probe_classifies_refusal_authentication_and_other_statuses(
+    monkeypatch, capsys, status, expected,
+):
+    requests = []
+
+    def respond(request):
+        requests.append((request.method, request.url.path))
+        return httpx2.Response(status)
+
+    _mock_http(monkeypatch, respond)
+    report = _cli(monkeypatch, capsys, "--target", "https://example.test/chat")
+    row = report["targets"][0]
+    # Exactly one probe (HEAD); no follow-up GET/POST business request is sent.
+    assert requests == [("HEAD", "/chat")]
+    assert (row["l2"]["status"], row["l2"]["reason"]) == expected
+    assert row["l2"]["http_status"] == status
+    assert report["exit_code"] == (0 if expected[0] == "ok" else 1)
+
+
+def test_http_get_health_check_still_treats_405_as_responded_and_501_as_unexpected(monkeypatch, capsys, tmp_path):
+    requests = []
+
+    def respond(request):
+        requests.append((request.method, request.url.path))
+        return httpx2.Response(405 if request.url.path == "/ready" else 501)
+
+    _mock_http(monkeypatch, respond)
+    config = _config(tmp_path,
+        {"type": "http", "name": "a", "url": "https://example.test/chat",
+         "health_url": "https://example.test/ready"},
+        {"type": "http", "name": "b", "url": "https://example.test/chat",
+         "health_url": "https://example.test/missing"},
+    )
+    report = _cli(monkeypatch, capsys, "-c", config)
+    assert requests == [("GET", "/ready"), ("GET", "/missing")]
+    assert [row["l2"]["reason"] for row in report["targets"]] == ["endpoint-responded", "unexpected-http-status"]
+    assert report["exit_code"] == 1
+
+
+@pytest.mark.parametrize(("error", "reason"), [
+    (httpx2.ConnectError("Connection refused"), "unreachable"),
+    (httpx2.ReadError("Connection reset"), "unreachable"),
+    (httpx2.ProxyError("Proxy refused"), "unreachable"),
+    (httpx2.ReadTimeout("timed out"), "timeout"),
+])
+def test_http_head_probe_classifies_network_errors_and_timeouts(monkeypatch, capsys, error, reason):
+    requests = []
+
+    def respond(request):
+        requests.append((request.method, request.url.path))
+        raise error
+
+    _mock_http(monkeypatch, respond)
+    report = _cli(monkeypatch, capsys, "--target", "https://example.test/chat")
+    row = report["targets"][0]
+    assert requests == [("HEAD", "/chat")]
+    assert row["l2"]["status"] == "failed" and row["l2"]["reason"] == reason
+    assert report["exit_code"] == 1
+
+
+@pytest.mark.parametrize(("reason_phrase", "allow", "expected"), [
+    (b"Unsupported method ('HEAD')", None, ("ok", "head-not-supported")),
+    (b"Unsupported method ('HEAD')", "GET, POST", ("ok", "head-not-supported")),
+    (b"Unsupported method ('HEAD')", "GET, HEAD", ("failed", "unexpected-http-status")),
+    (b"Not Implemented", None, ("failed", "unexpected-http-status")),
+    (b"Not Implemented", "POST", ("failed", "unexpected-http-status")),
+])
+def test_http_501_is_head_not_supported_only_when_the_response_points_at_head(
+    monkeypatch, capsys, reason_phrase, allow, expected,
+):
+    requests = []
+
+    def respond(request):
+        requests.append((request.method, request.url.path))
+        headers = {"Allow": allow} if allow is not None else {}
+        return httpx2.Response(501, headers=headers, extensions={"reason_phrase": reason_phrase})
+
+    _mock_http(monkeypatch, respond)
+    report = _cli(monkeypatch, capsys, "--target", "https://example.test/chat")
+    row = report["targets"][0]
+    assert requests == [("HEAD", "/chat")]
+    assert (row["l2"]["status"], row["l2"]["reason"]) == expected
+    assert row["l2"]["http_status"] == 501
+    assert report["exit_code"] == (0 if expected[0] == "ok" else 1)
+
+
+@pytest.mark.parametrize(("status", "reason_phrase", "expected"), [
+    (405, None, ("ok", "head-not-supported")),
+    (501, b"Unsupported method ('HEAD')", ("ok", "head-not-supported")),
+    (501, b"Not Implemented", ("failed", "unexpected-http-status")),
+])
+def test_a2a_direct_rpc_url_keeps_the_precise_head_classification(
+    monkeypatch, capsys, tmp_path, status, reason_phrase, expected,
+):
+    requests = []
+
+    def respond(request):
+        requests.append((request.method, request.url.path))
+        extensions = {"reason_phrase": reason_phrase} if reason_phrase is not None else {}
+        return httpx2.Response(status, extensions=extensions)
+
+    _mock_http(monkeypatch, respond)
+    config = _config(tmp_path, {"type": "a2a", "name": "agent", "url": "https://example.test/rpc"})
+    report = _cli(monkeypatch, capsys, "-c", config)
+    assert requests == [("HEAD", "/rpc")]
+    row = report["targets"][0]
+    assert (row["l2"]["status"], row["l2"]["reason"], row["l2"]["http_status"]) == (*expected, status)
+    assert report["exit_code"] == (0 if expected[0] == "ok" else 1)
+
+
+@pytest.mark.parametrize(("status", "line"), [
+    (200, "L2 ok: endpoint-responded (HTTP 200)"),
+    (405, "L2 ok: head-not-supported (HTTP 405)"),
+    (500, "L2 failed: unexpected-http-status (HTTP 500)"),
+])
+def test_human_output_shows_the_http_status_and_the_probe_scope(monkeypatch, capsys, status, line):
+    requests = []
+
+    def respond(request):
+        requests.append((request.method, request.url.path))
+        return httpx2.Response(status)
+
+    _mock_http(monkeypatch, respond)
+    monkeypatch.setattr(sys, "argv", ["probebox", "check-target", "--target", "https://example.test/chat"])
+    try:
+        main()
+    except SystemExit as error:
+        code = error.code
+    else:
+        code = 0
+    assert code == (0 if status in (200, 405) else 1)
+    out = capsys.readouterr().out
+    assert requests == [("HEAD", "/chat")]
+    assert line in out
+    assert "HTTP probe scope" in out
+    assert "one HEAD request to the configured url" in out
+    assert "the HTTP request/response business protocol is not verified" in out
+
+
+@pytest.mark.parametrize(("head_status", "expected"), [
+    (None, ("ok", "head-not-supported", 501)),
+    (405, ("ok", "head-not-supported", 405)),
+    (501, ("failed", "unexpected-http-status", 501)),
+    (404, ("failed", "unexpected-http-status", 404)),
+    (401, ("failed", "authentication-failed", 401)),
+])
+def test_toy_http_server_receives_only_the_head_probe(monkeypatch, capsys, head_status, expected):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+
+    seen = []
+
+    class ToyHandler(BaseHTTPRequestHandler):
+        # Only GET is implemented; with no do_HEAD the base class answers HEAD with 501 by itself.
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"ok")
+
+        def log_request(self, code="-", size="-"):
+            seen.append((self.command, self.path, int(code)))
+
+        def log_message(self, format, *args):
+            pass
+
+    if head_status is not None:
+        def do_HEAD(self):
+            self.send_response(head_status)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        ToyHandler.do_HEAD = do_HEAD
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), ToyHandler)
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        report = _cli(monkeypatch, capsys, "--target", f"http://127.0.0.1:{server.server_port}/chat")
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+    status, reason, http_status = expected
+    assert seen == [("HEAD", "/chat", http_status)]
+    row = report["targets"][0]
+    assert (row["l2"]["status"], row["l2"]["reason"], row["l2"]["http_status"]) == (status, reason, http_status)
+    assert report["exit_code"] == (0 if status == "ok" else 1)

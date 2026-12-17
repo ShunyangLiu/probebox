@@ -19,6 +19,7 @@ from probebox.targets.http_target_extract import (
     extract_blocks_reasoning,
     extract_blocks_text,
     render_payload,
+    summarize_missing_reply,
 )
 from probebox.targets.http_target_lifecycle import HttpTargetLifecycle
 from probebox.targets.http_target_polling import run_polling
@@ -299,9 +300,10 @@ class HttpTarget(HttpTargetLifecycle):
         reply = raw_reply if isinstance(raw_reply, str) else extract_blocks_text(raw_reply)
         if not reply or not reply.strip():
             # Never echo the server body: escaped/truncated env secrets would evade redaction.
+            diag = summarize_missing_reply(data, self.response_path)
             raise RuntimeError(
                 f"HTTP target '{self.name}' JSON response (status={status_code}) did not deliver "
-                f"a non-empty string at '{self.response_path}'."
+                f"a non-empty string at '{self.response_path}' ({diag})."
             )
 
         self._capture_session_id(data, session_id=session_id)
@@ -370,8 +372,9 @@ class HttpTarget(HttpTargetLifecycle):
 
         choices = data.get("choices") if isinstance(data, dict) else None
         if not isinstance(choices, list) or not choices:
+            diag = summarize_missing_reply(data, "choices.0.message.content")
             raise RuntimeError(
-                f"OpenAI HTTP target '{self.name}' returned empty or invalid 'choices'."
+                f"OpenAI HTTP target '{self.name}' returned empty or invalid 'choices' ({diag})."
             )
         first = choices[0]
         msg = first.get("message") if isinstance(first, dict) else None
@@ -379,8 +382,9 @@ class HttpTarget(HttpTargetLifecycle):
         if (not isinstance(content, str) or not content.strip()) and isinstance(msg, dict):
             content = msg.get("refusal")
         if not isinstance(content, str) or not content.strip():
+            diag = summarize_missing_reply(data, "choices.0.message.content")
             raise RuntimeError(
-                f"OpenAI HTTP target '{self.name}' returned empty/missing choices[0].message.content."
+                f"OpenAI HTTP target '{self.name}' returned empty/missing choices[0].message.content ({diag})."
             )
 
         reasoning_val: str | None = None

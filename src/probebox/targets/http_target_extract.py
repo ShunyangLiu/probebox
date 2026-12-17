@@ -224,3 +224,160 @@ def aggregate_token_paths(data: Any, token_paths: dict[str, str]) -> dict[str, A
     ):
         out["total_tokens"] = out["input_tokens"] + out["output_tokens"]
     return out
+
+
+_MISSING = object()
+_JSON_TYPE_NAMES: tuple[tuple[type, str], ...] = (
+    (bool, "bool"), (int, "int"), (float, "float"), (str, "str"), (list, "list"), (dict, "dict"),
+)
+_KNOWN_ENVELOPE_KEYS: tuple[str, ...] = (
+    "choices", "error", "code", "status", "data", "responseData", "message", "reply",
+    "response", "output", "content", "text", "usage", "finish_reason", "refusal",
+    "reasoning", "reasoning_content", "tool_calls",
+)
+_KNOWN_FINISH_REASONS: frozenset[str] = frozenset({
+    "stop", "length", "tool_calls", "function_call", "content_filter", "error",
+    "max_tokens", "end_turn", "cancelled", "timeout", "incomplete", "refusal",
+})
+_KNOWN_STATUS_ENUMS: frozenset[str] = frozenset({
+    "ok", "success", "succeeded", "completed", "done", "error", "failed", "failure",
+    "timeout", "cancelled", "queued", "pending", "running", "in_progress",
+    "incomplete", "filtered", "blocked", "rate_limited",
+})
+
+
+def _json_type(value: Any) -> str:
+    if value is None:
+        return "null"
+    for typ, name in _JSON_TYPE_NAMES:
+        if isinstance(value, typ):
+            return name
+    return "other"
+
+
+def _is_bounded_code(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 999999
+
+
+def _resolve_path_strict(data: Any, path: str) -> Any:
+    cur = data
+    for part in path.split("."):
+        if isinstance(cur, list):
+            try:
+                cur = cur[int(part)]
+            except (ValueError, IndexError):
+                return _MISSING
+        elif isinstance(cur, dict) and part in cur:
+            cur = cur[part]
+        else:
+            return _MISSING
+    return cur
+
+
+def _classify_path_value(value: Any) -> str:
+    if value is _MISSING:
+        return "missing"
+    if value is None:
+        return "null"
+    if isinstance(value, str):
+        if not value:
+            return "empty_str"
+        return "whitespace_str" if not value.strip() else "str"
+    if isinstance(value, list):
+        return "empty_list" if not value else f"list(len={len(value)},no_text)"
+    return _json_type(value)
+
+
+def summarize_missing_reply(data: Any, response_path: str) -> str:
+    """Summarize why a JSON response yielded no reply using whitelisted structure/enums/types only.
+
+    Never echoes response text, arbitrary platform messages, unknown keys, or secrets.
+    """
+    path_val = _resolve_path_strict(data, response_path)
+    value_label = _classify_path_value(path_val)
+    if not isinstance(data, dict):
+        root_label = f"list(len={len(data)})" if isinstance(data, list) else _json_type(data)
+        return f"root={root_label}, value={value_label}"
+
+    parts: list[str] = [f"value={value_label}"]
+    has_reasoning = False
+
+    if "choices" in data:
+        choices = data["choices"]
+        if isinstance(choices, list):
+            parts.append(f"choices_len={len(choices)}")
+            if choices:
+                first = choices[0]
+                if isinstance(first, dict):
+                    if "finish_reason" in first:
+                        fr = first["finish_reason"]
+                        if fr is None:
+                            parts.append("finish_reason=null")
+                        elif isinstance(fr, str):
+                            norm_fr = fr.strip().lower()
+                            parts.append(
+                                f"finish_reason={norm_fr if norm_fr in _KNOWN_FINISH_REASONS else 'other'}"
+                            )
+                        else:
+                            parts.append(f"finish_reason={_json_type(fr)}")
+                    msg = first.get("message")
+                    if isinstance(msg, dict):
+                        tcs = msg.get("tool_calls")
+                        if isinstance(tcs, list) and tcs:
+                            parts.append(f"tool_calls_len={len(tcs)}")
+                        if isinstance(msg.get("refusal"), str) and msg["refusal"].strip():
+                            parts.append("has_refusal=true")
+                        if (
+                            (isinstance(msg.get("reasoning_content"), str) and msg["reasoning_content"].strip())
+                            or (isinstance(msg.get("reasoning"), str) and msg["reasoning"].strip())
+                            or bool(extract_blocks_reasoning(msg.get("content")))
+                        ):
+                            has_reasoning = True
+                            parts.append("has_reasoning=true")
+                else:
+                    parts.append(f"choices[0]={_json_type(first)}")
+        else:
+            parts.append(f"choices={_json_type(choices)}")
+
+    err = data.get("error")
+    if "error" in data and err not in (None, False, "", {}, []):
+        parts.append(f"has_error=true(type={_json_type(err)})")
+
+    if _is_bounded_code(data.get("code")):
+        parts.append(f"code={data['code']}")
+    elif isinstance(err, dict) and _is_bounded_code(err.get("code")):
+        parts.append(f"error_code={err['code']}")
+
+    if "status" in data:
+        st = data["status"]
+        if isinstance(st, str):
+            norm_st = st.strip().lower()
+            parts.append(f"status={norm_st if norm_st in _KNOWN_STATUS_ENUMS else 'other'}")
+        elif _is_bounded_code(st):
+            parts.append(f"status={st}")
+        else:
+            parts.append(f"status={_json_type(st)}")
+
+    if "responseData" in data:
+        rd = data["responseData"]
+        if isinstance(rd, list):
+            parts.append(f"responseData_len={len(rd)}")
+            rd_errors = sum(
+                1
+                for item in rd
+                if isinstance(item, dict) and item.get("error") not in (None, False, "", {}, [])
+            )
+            if rd_errors:
+                parts.append(f"responseData_errors={rd_errors}")
+        else:
+            parts.append(f"responseData={_json_type(rd)}")
+
+    if not has_reasoning and (
+        any(isinstance(data.get(k), str) and data[k].strip() for k in ("reasoning_content", "reasoning"))
+        or bool(extract_blocks_reasoning(path_val))
+    ):
+        parts.append("has_reasoning=true")
+
+    known_keys = [k for k in _KNOWN_ENVELOPE_KEYS if k in data]
+    parts.append(f"known_keys=[{','.join(known_keys)}]")
+    return ", ".join(parts)

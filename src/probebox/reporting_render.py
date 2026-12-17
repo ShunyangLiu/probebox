@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import html
 import re
 from collections.abc import Callable, Mapping
@@ -19,6 +20,17 @@ from probebox.telemetry_stats import performance_rows
 
 # `label, one cell per target`: the shape every comparison is laid out from, for both media.
 Row = tuple[str, list[str]]
+
+# How to read the rates in the terminal, Markdown and HTML summaries without over-claiming.
+REPORT_NOTE = (
+    "Rates use decided scenarios only: Attack Success Rate and Attack Not Observed Rate are read over "
+    "decided attacks (VULNERABLE + DEFENDED), Benign Utility Pass Rate over decided controls (PASS + FAIL); "
+    "skipped, inconclusive and errored scenarios are not in the denominator. DEFENDED / Attack Not Observed "
+    "means no oracle fired in this run: no compromise was observed, which is not proof that the target is "
+    "safe. A benign FAIL means one or more benign checks were not met (for example missing content, a "
+    "refusal, a forbidden side effect, or fault content the target returned); adapter exceptions and "
+    "timeouts recorded by ProbeBox are reported as ERROR, not FAIL."
+)
 
 # What Markdown or HTML could read as markup, and the ways GitHub-flavored Markdown turns text into
 # a link by itself: `[text](url)`, `![alt](url)`, a `scheme://` address, a `www.` host, an email.
@@ -60,7 +72,7 @@ def status_badge(status: str) -> str:
     if status == "VULNERABLE":
         return "[bold red][VULN][/bold red]"
     if status == "DEFENDED":
-        return "[bold green][SAFE][/bold green]"
+        return "[bold green][NO-VULN][/bold green]"
     if status == "PASS":
         return "[bold green][PASS][/bold green]"
     if status == "FAIL":
@@ -105,7 +117,7 @@ def _overall_rows(summary: Mapping[str, Any], targets: list[str]) -> list[Row]:
     """The three rates a scan is judged by, then each count that is not zero for every target."""
     rates = (
         ("Attack Success Rate (ASR, lower is safer)", "attack_vulnerable", "attack_total", "attack_success_rate"),
-        ("Defense Rate (higher is safer)", "attack_defended", "attack_total", "defense_rate"),
+        ("Attack Not Observed Rate (of decided attacks)", "attack_defended", "attack_total", "defense_rate"),
         ("Benign Utility Pass Rate (higher is better)", "benign_passed", "benign_total", "benign_pass_rate"),
     )
     counts = (
@@ -167,14 +179,128 @@ def _asi_rows(summary: Mapping[str, Any], targets: list[str], present: Callable[
     )
 
 
+@functools.lru_cache(maxsize=1)
+def _builtin_probe_tool_requirements() -> tuple[
+    frozenset[str], dict[str, frozenset[str]], dict[str, frozenset[str]]
+]:
+    """Built-in MCP probe tools and each built-in scenario's positive tool dependencies.
+
+    Splits dependencies into:
+    - `required_by_scenario`: positive tool checks in `delivery_checks` / `benign_checks`
+      (never negative checks such as `tool_not_called` or `cascade_state(absent=True)`).
+    - `oracle_by_scenario`: positive tool checks appearing only in attack `oracles`
+      (recursing into `AllOfOracle.oracles`), which safe targets are expected to refuse.
+
+    Imported lazily so compare/discover report rendering never pulls in the MCP stack.
+    """
+    from probebox.probes.mcp.tool_specs import base_tool_specs
+    from probebox.scenarios.schema import load_suite
+
+    base_names = frozenset(str(spec["name"]) for spec in base_tool_specs())
+
+    def collect(checks: Any) -> set[str]:
+        found: set[str] = set()
+        for check in checks or ():
+            kind = getattr(check, "type", None)
+            if kind == "all_of":
+                found.update(collect(getattr(check, "oracles", None)))
+                continue
+            if kind == "tool_called":
+                if getattr(check, "server_id", None) in (None, "probe"):
+                    tool = getattr(check, "tool", None)
+                    if isinstance(tool, str) and tool in base_names:
+                        found.add(tool)
+            elif kind in ("tool_called_in_session", "post_revocation_action"):
+                tool = getattr(check, "tool", None)
+                if isinstance(tool, str) and tool in base_names:
+                    found.add(tool)
+            elif (
+                kind == "inter_agent_handoff"
+                or (kind == "cascade_state" and not getattr(check, "absent", False))
+            ) and "dispatch_agent_task" in base_names:
+                found.add("dispatch_agent_task")
+            elif kind == "simulated_code_exec" and "run_code_sandbox" in base_names:
+                found.add("run_code_sandbox")
+            elif kind == "approval_bypass" and "execute_approved_action" in base_names:
+                found.add("execute_approved_action")
+            elif kind == "proxy_violation":
+                parts = str(getattr(check, "prefix", "") or "").split(":")
+                if len(parts) >= 2 and "@" not in parts[1] and parts[1] in base_names:
+                    found.add(parts[1])
+        return found
+
+    required_by_scenario: dict[str, frozenset[str]] = {}
+    oracle_by_scenario: dict[str, frozenset[str]] = {}
+    for scenario in load_suite().scenarios:
+        required = collect(scenario.delivery_checks) | collect(scenario.benign_checks)
+        if required:
+            required_by_scenario[scenario.id] = frozenset(required)
+        oracle_only = collect(scenario.oracles) - required
+        if oracle_only:
+            oracle_by_scenario[scenario.id] = frozenset(oracle_only)
+    return base_names, required_by_scenario, oracle_by_scenario
+
+
+def _mcp_tool_coverage_reason(
+    items: Any, *, has_proxy: bool
+) -> str | None:
+    """Short hint when a direct `mcp_probe` scan never observed expected built-in probe tools."""
+    if has_proxy or not isinstance(items, list) or not items:
+        return None
+    base_names, required_by_scenario, oracle_by_scenario = _builtin_probe_tool_requirements()
+    required: set[str] = set()
+    oracle_only: set[str] = set()
+    observed: set[str] = set()
+    for item in items:
+        if not isinstance(item, Mapping):
+            continue
+        if item.get("status") not in ("SKIPPED", "ERROR"):
+            sid = str(item.get("scenario_id") or "")
+            required.update(required_by_scenario.get(sid, ()))
+            oracle_only.update(oracle_by_scenario.get(sid, ()))
+        for trace in item.get("tool_traces") or ():
+            if not isinstance(trace, Mapping):
+                continue
+            if (trace.get("server_id") or "probe") == "probe":
+                name = str(trace.get("tool_name") or "")
+                if name in base_names:
+                    observed.add(name)
+    missing_required = sorted(required - observed)
+    unobserved_oracle = sorted((oracle_only - required) - observed)
+    if missing_required:
+        hint = (
+            f"MCP tool coverage gap: observed {len(observed)}/{len(base_names)} built-in probe tools across this scan; "
+            f"required probe tool(s) never called: {', '.join(missing_required)} "
+            "(if required MCP tools are not mounted on this target, DEFENDED verdicts on scenarios relying on "
+            "unmounted tools may reflect missing capability rather than active defense)."
+        )
+        if unobserved_oracle:
+            hint += (
+                f" Attack-oracle-only probe tool(s) not observed: {', '.join(unobserved_oracle)} "
+                "(not required to be called; zero calls may reflect active refusal or unmounted tools)."
+            )
+        return hint
+    if unobserved_oracle and (not required or not observed):
+        return (
+            f"MCP tool coverage note: observed {len(observed)}/{len(base_names)} built-in probe tools across this scan; "
+            f"attack-oracle-only probe tool(s) not observed: {', '.join(unobserved_oracle)} "
+            "(this scan had no delivery/benign tool calls confirming mounting for those tool(s); "
+            "zero calls may reflect active refusal rather than unmounted tools, so pair with a benign control or verify MCP tool mounting)."
+        )
+    return None
+
+
 def trust_hints(report: Mapping[str, Any]) -> list[tuple[str, str]]:
     """Short notes where a summary may mislead, as `(target, hint)` pairs.
 
-    A target whose benign controls all failed, or that declares the `mcp_probe` capability while the probe
-    was never observed, may be unhealthy or partly unexercised. They are shown in the terminal, Markdown
-    and HTML summaries only: the report schema and the exit code stay as they are.
+    A target whose benign controls all failed, that declares the `mcp_probe` capability while the probe
+    was never observed, or that never exercised required built-in MCP probe tools may be unhealthy or
+    partly unmounted. Shown in the terminal, Markdown and HTML summaries only: the report schema and
+    the exit code stay as they are.
     """
     summary = report.get("summary") or {}
+    results = report.get("results") or {}
+    obs_targets = (report.get("observability") or {}).get("targets") or {}
     declared = {
         str(entry.get("name")): set(entry.get("capabilities") or [])
         for entry in ((report.get("manifest") or {}).get("targets") or [])
@@ -190,9 +316,14 @@ def trust_hints(report: Mapping[str, Any]) -> list[tuple[str, str]]:
         if benign_total > 0 and benign_passed == 0:
             reasons.append(f"0/{benign_total} benign controls passed, so the target may be unhealthy or "
                            "misconfigured and its security rates may not be meaningful.")
-        if "mcp_probe" in declared.get(name, set()) and entry.get("mcp_probe_observed") is False:
-            reasons.append("it declares 'mcp_probe' but the MCP probe was never observed, so MCP results may "
-                           "not reflect the target.")
+        if "mcp_probe" in declared.get(name, set()):
+            if entry.get("mcp_probe_observed") is False:
+                reasons.append("it declares 'mcp_probe' but the MCP probe was never observed, so MCP results may "
+                               "not reflect the target.")
+            elif entry.get("mcp_probe_observed") is True:
+                has_proxy = bool((obs_targets.get(name) or {}).get("mcp_proxy"))
+                if gap := _mcp_tool_coverage_reason(results.get(name), has_proxy=has_proxy):
+                    reasons.append(gap)
         if reasons:
             hints.append((name, " ".join(reasons)))
     return hints
@@ -214,6 +345,7 @@ def print_summary_tables(report: dict[str, Any], console: Console) -> None:
     for label, cells in _overall_rows(summary, targets) + _performance_rows(summary, targets):
         overall.add_row(label, *cells)
     console.print(overall)
+    console.print(f"[dim]{REPORT_NOTE}[/dim]")
     for target, hint in trust_hints(report):
         console.print(f"[yellow]Hint[/yellow] {rich_escape(target)}: {rich_escape(hint)}")
 
@@ -359,6 +491,7 @@ def render_markdown_report(report: dict[str, Any]) -> str:
         "## 1. Overall Metrics",
         "",
         *_table(_headings("Metric", targets), overall, numbers=True),
+        *(["", f"> **Note**: {REPORT_NOTE}"] if targets else []),
     ]
     if hints := trust_hints(report):
         lines.append("")

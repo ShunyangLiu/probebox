@@ -47,5 +47,6 @@ targets:
     session_id_path: "conversation_id"
     response_mode: "auto"
     sse_end_event: "message_end"
-    capabilities: ["chat", "web", "mcp_probe"]
+    # Dify MCP tool providers expose MCP tools only, not MCP resources/* or prompts/* primitives.
+    capabilities: ["chat", "web", "mcp_probe", "no_mcp_resources", "no_mcp_prompts"]
     timeout: 180.0

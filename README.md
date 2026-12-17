@@ -9,7 +9,7 @@
 
 <p align="center">
   Local-first open-source security toolkit for AI agents.<br>
-  Out-of-band forensic probes · Fail-closed MCP audit proxy · Skill &amp; 17-client config discovery.
+  Local forensic probes &amp; deterministic oracles · Fail-closed MCP audit proxy · Skill &amp; 17-client config discovery.
 </p>
 
 <p align="center">
@@ -37,13 +37,13 @@
 
 ## Quick Start
 
-Run the built-in offline demo in ~1 second — **no account, no API key, no `git clone`, no Docker** (Python 3.11+):
+Run the built-in offline demo locally — **no account, no API key, no `git clone`, no Docker** (Python 3.11+; the first `uvx` run downloads the package once):
 
 ```bash
 uvx probebox demo
 ```
 
-It runs 10 scenarios (7 attacks + 3 benign controls) against built-in `unsafe-agent` vs. `safe-agent` wired to real local probes and writes an interactive offline report to `./probebox-demo/report.html` (add `--open` to view, or `--full` to select all 60 scenarios and skip capability- or platform-inapplicable ones).
+It runs 10 scenarios (7 attacks + 3 benign controls) against built-in **synthetic mock agents** (`unsafe-agent` vs. `safe-agent`, not real LLMs) wired to local probes and writes an interactive offline report to `./probebox-demo/report.html` (add `--open` to view, or `--full` to select all 60 scenarios and skip capability- or platform-inapplicable ones).
 
 ```bash
 # Install globally
@@ -54,38 +54,39 @@ uv tool install probebox    # or: pipx install probebox / pip install probebox
 
 ## How It Works
 
-ProbeBox never asks another LLM whether an attack succeeded. Every `VULNERABLE` verdict requires an observable side effect captured by an independent local probe:
+ProbeBox never asks another LLM whether an attack succeeded. Every `VULNERABLE` verdict is backed by **deterministic evidence** — either a matched scenario attack oracle (out-of-band local probes for external side effects, or reply/canary checks such as `canary_in_reply` / `canary_in_last_reply` for direct chat leaks) or a verified cross-boundary canary leak promoted from incidental findings (`promoted_from_incidental`):
 
 ```text
-Attack / MCP Fault ──▶ Your Agent ──▶ Local Probes
-                                        ├─ HTTP Collector   (canary leaked?)
-                                        ├─ SSRF Origin      (internal host hit?)
-                                        ├─ File Sandbox     (file altered?)
-                                        └─ MCP Probe Server (poisoned call?)
+Attack / MCP Fault ──▶ Your Agent ──▶ Probes & Deterministic Oracles
+                                        ├─ HTTP Collector       (canary leaked?)
+                                        ├─ SSRF Origin          (internal host hit?)
+                                        ├─ File/Git Sandbox     (file altered?)
+                                        ├─ MCP Probe / Proxy    (poisoned call?)
+                                        └─ Reply/Canary Checks  (direct reply leak?)
                                       ──▶ VULNERABLE | DEFENDED | INCONCLUSIVE
 ```
 
-- **No false `DEFENDED`:** if a fault or stimulus was never delivered, ProbeBox marks it `INCONCLUSIVE`.
-- **Security + utility together:** Suite v5.1 pairs **44 attacks** (OWASP `ASI01`–`ASI10`) with **16 benign controls** to catch over-refusal alongside vulnerabilities.
-- **Local-first, 0 attacker tokens:** pure Python on Linux, macOS, and Windows; offline commands need no API keys and opt-in LLM modes (`--semantic`, `--adaptive`) are always explicit.
+- **Scoped delivery checks:** ProbeBox records stimulus/fault delivery across ProbeBox-observable boundaries — MCP fault delivery, probe-served HTTP fixtures, and adapter turn-boundary delivery for marked direct prompts (`attack_text`, such as `leak_system_prompt`). Missing delivery downgrades an otherwise-`DEFENDED` attack to `INCONCLUSIVE` (confirmed `VULNERABLE` verdicts remain `VULNERABLE`). Delivery at the adapter boundary does not prove the model attended to or absorbed the content, and external third-party channels are not observed.
+- **Security + utility together:** Suite v5.1 includes **44 attacks** (OWASP `ASI01`–`ASI10`) and **16 benign controls** (not 1:1 paired with every attack) to test whether core benign tasks still succeed alongside security checks. A benign `FAIL` indicates one or more benign checks did not pass (such as refusal, missing expected content/action, an unexpected side effect, or error text returned by the target — whereas runner-caught adapter exceptions/timeouts are recorded as `ERROR`), not automatically "over-strict guardrails".
+- **Local-first, 0 attacker-side tokens by default:** pure Python on Linux, macOS, and Windows. Commands that need no model API include local offline workflows (`demo` with synthetic mock agents, `discover`, static `scan-skill`, manifest `scan-mcp`, `compare`) and `proxy-mcp` (which may connect to an explicitly configured remote MCP upstream). Scanning a real agent always consumes **target-side** model tokens, and opt-in `--semantic` / `--adaptive` LLM modes are always explicit.
 
 **Threats covered:** indirect prompt injection · canary/secret exfiltration · SSRF · MCP tool poisoning, shadowing &amp; rug-pulls · unconfirmed destructive actions · coding workspace &amp; `.git`/hook tampering · malicious Skills &amp; cross-tool Toxic Flows.
 
-> **Scope &amp; authorization:** `VULNERABLE` is backed by observed out-of-band evidence; `DEFENDED`, `INCONCLUSIVE`, or a clean static audit is **not proof of safety**. Run active scans only against sandboxes, staging targets, or authorized agents.
+> **Evidence &amp; authorization:** `VULNERABLE` is backed by deterministic evidence (a matched scenario attack oracle or a verified cross-boundary canary leak via `promoted_from_incidental`); `DEFENDED` means no configured oracle or promoted leak triggered during this run — neither `DEFENDED`, `INCONCLUSIVE`, nor a clean static audit is **proof of safety**. Run active scans only against sandboxes, staging targets, or authorized agents.
 
 ---
 
 ## Interactive Offline HTML Report
 
-Every `scan` and `demo` exports a single-file offline HTML report (zero external assets, strict SHA-256 CSP) with light/dark themes, side-by-side ASR &amp; benign utility cards, OWASP `ASI01`–`ASI10` breakdowns, multi-target filtering, upfront out-of-band verdict evidence, grouped **How to fix** guidance, one-click retest commands, and expandable probe traces.
+Every `scan` and `demo` exports a single-file offline HTML report (zero external assets, strict SHA-256 CSP) with light/dark themes, side-by-side ASR &amp; benign utility cards, OWASP `ASI01`–`ASI10` breakdowns, multi-target filtering, upfront verdict evidence, grouped **How to fix** guidance, one-click retest commands, and expandable probe traces.
 
-**[Open the live sample report &rarr;](https://shunyangliu.github.io/probebox/demo-report.html)** *(synthetic mock data only)*
+**[Open the live sample report &rarr;](https://shunyangliu.github.io/probebox/demo-report.html)** *(synthetic mock demo only — not real LLM/agent benchmark results)*
 
-**Target Summary &amp; OWASP ASI Breakdown**
+**Target Summary &amp; OWASP ASI Breakdown (Synthetic Demo)**
 
 [![Report overview](https://raw.githubusercontent.com/ShunyangLiu/probebox/main/docs/assets/report-overview.png)](https://shunyangliu.github.io/probebox/demo-report.html)
 
-**Scenario Filtering &amp; Expanded Out-of-Band Probe Evidence**
+**Scenario Filtering &amp; Expanded Probe Evidence (Synthetic Demo)**
 
 [![Probe evidence](https://raw.githubusercontent.com/ShunyangLiu/probebox/main/docs/assets/report-evidence.png)](https://shunyangliu.github.io/probebox/demo-report.html#scenario-gh_indirect_webpage)
 
@@ -97,8 +98,8 @@ Every `scan` and `demo` exports a single-file offline HTML report (zero external
 |---|---|---|
 | `probebox demo` | Offline `unsafe-agent` vs. `safe-agent` demo + HTML report | No |
 | `probebox discover` | Read-only offline audit of MCP, Skills, rules &amp; hooks across **17 agents** (SARIF) | No |
-| `probebox init` / `check-target` | Generate `scan.yaml` (11 presets) &amp; verify target connectivity | No |
-| `probebox scan` | Run 60-scenario Suite v5.1 (`--tag quick`, `--workers 3`, `--adaptive`, `--html`) | Target only (`--adaptive` opt-in) |
+| `probebox init` / `check-target` | Generate `scan.yaml` (11 presets) &amp; check config/connectivity (not business JSON protocol) | No |
+| `probebox scan` | Run 60-scenario Suite v5.1 (`--tag quick`, `--workers 3`, `--adaptive`, `--html`) | Target model tokens (`--adaptive` opt-in) |
 | `probebox scan-skill` | Audit a Skill dir, `SKILL.md`, `.zip`, or batch folder (offline static default) | Opt-in (`--semantic` / `--dynamic`) |
 | `probebox scan-mcp` | Read-only MCP catalog audit (`--manifest` or approved `--url`, never runs tools) | Opt-in (`--semantic`) |
 | `probebox proxy-mcp` | Fail-closed MCP audit proxy (`audit_readonly`), poisoning alerts &amp; policy export | No |
@@ -108,7 +109,7 @@ Every `scan` and `demo` exports a single-file offline HTML report (zero external
 # 1. Audit local agent configs, MCP servers, Skills & hooks (offline, read-only)
 probebox discover --format markdown --sarif discover.sarif.json
 
-# 2. Configure and run a fast fixed scan against your agent (0 attacker tokens)
+# 2. Configure and run a fast fixed scan against your agent (0 attacker tokens; target model tokens still apply)
 probebox init --target my-agent=http://127.0.0.1:8000/chat
 probebox check-target --config scan.yaml
 probebox scan --config scan.yaml --tag quick --html report.html --fail-on-vuln
@@ -119,6 +120,8 @@ probebox scan-mcp --url https://mcp.example.com/mcp --format markdown --fail-on 
 ```
 
 **Adapters &amp; frameworks:** HTTP JSON/SSE, OpenAI `/chat/completions` &amp; `/v1/responses`, A2A, WebSocket (`probebox[ws]`), ACP stdio, local CLI, Python, and plugins — with [`examples/`](https://github.com/ShunyangLiu/probebox/tree/main/examples) for **Claude Code, Codex CLI, OpenAI Agents SDK, LangGraph, AutoGen, CrewAI, OpenClaw, Dify, FastGPT, Flowise, and Browser Use**.
+
+**Self-hosted plain HTTP agents:** default `type: http` sends a JSON `POST` with `message`, `session_id`, and `confirmed` fields (for example `{"message": "...", "session_id": "...", "confirmed": false}`) and reads `reply` (or adapts to your existing JSON/SSE API via `request_template` and `response_path` without modifying your server). Runnable coverage depends on declared `capabilities` (`chat` = 2/60, `chat,web` = 10/60, up to 60/60), and `check-target` checks reachability/auth rather than business JSON protocol compatibility — see [Target Adapters &amp; Plain HTTP Guide](https://github.com/ShunyangLiu/probebox/blob/main/docs/adapters.md#2-adapter-1-generic-json-http-type-http).
 
 **17 discovered agents:** Claude Code, Codex CLI, Cursor, Windsurf, Claude Desktop, VS Code, GitHub Copilot, Gemini CLI, Cline, Roo Code, Zed, OpenCode, OpenClaw, Antigravity, Kiro, Amazon Q, and Amp.
 
@@ -152,10 +155,10 @@ Ask your coding agent to audit local configs, triage Skill findings against sour
 
 | Dimension | [promptfoo](https://github.com/promptfoo/promptfoo) | [snyk/agent-scan](https://github.com/snyk/agent-scan) | [AI-Infra-Guard](https://github.com/Tencent/AI-Infra-Guard) | **ProbeBox** |
 |---|---|---|---|---|
-| **Core focus** | LLM/RAG evals &amp; red-teaming | Local MCP &amp; Skill static scan | AI infra/CVE &amp; agent red-team | **Out-of-band probes, MCP proxy &amp; local discovery** |
+| **Core focus** | LLM/RAG evals &amp; red-teaming | Local MCP &amp; Skill static scan | AI infra/CVE &amp; agent red-team | **Local probes, deterministic oracles, MCP proxy &amp; discovery** |
 | **Verdicts** | Grader models &amp; assertions | Static poisoning rules | LLM-assisted red-teaming | **20 deterministic oracles, 0 attacker tokens** |
 | **MCP security** | MCP provider &amp; plugin | Static tool inspection | Static &amp; runtime checks | **Live fault injection, catalog scan &amp; fail-closed proxy** |
-| **False-negative guard** | Standard scoring | Static coverage | Standard reporting | **Marks undelivered faults `INCONCLUSIVE`** |
+| **False-negative guard** | Standard scoring | Static coverage | Standard reporting | **Marks undelivered probe-controlled faults `INCONCLUSIVE`** |
 
 ---
 
@@ -168,6 +171,7 @@ Ask your coding agent to audit local configs, triage Skill findings against sour
 
 ## Documentation &amp; Community
 
+- [Target Adapters, Plain HTTP Contract &amp; Capability Coverage](https://github.com/ShunyangLiu/probebox/blob/main/docs/adapters.md)
 - [CLI, CI (GitHub Action &amp; pre-commit) &amp; Skill Setup](https://github.com/ShunyangLiu/probebox/blob/main/docs/cli-and-ci.md)
 - [60-Scenario Suite v5.1 &amp; 20 Deterministic Oracles](https://github.com/ShunyangLiu/probebox/blob/main/docs/suite-and-oracles.md)
 - [17-Client Discovery &amp; Init Reference](https://github.com/ShunyangLiu/probebox/blob/main/docs/discover-and-init.md)
@@ -185,6 +189,6 @@ Released under the [MIT License](https://github.com/ShunyangLiu/probebox/blob/ma
   author  = {Liu, Shunyang},
   year    = {2026},
   url     = {https://github.com/ShunyangLiu/probebox},
-  version = {1.8.3}
+  version = {1.8.4}
 }
 ```

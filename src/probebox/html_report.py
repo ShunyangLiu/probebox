@@ -27,6 +27,7 @@ from probebox._html_overview import (
     hints_html,
 )
 from probebox._html_scenarios import matrix_html, toolbar_html
+from probebox.reporting_render import REPORT_NOTE
 
 # The base policy, with the one place a document's own script directive goes left empty. It carries no
 # `frame-ancestors`: a `<meta>` policy cannot deliver that directive, and a browser reports the attempt.
@@ -135,6 +136,7 @@ def _render_dynamic_scan_html(report: Mapping[str, Any]) -> str:
     if cards:
         risks = {risk["target"]: risk for risk in data.risk_view(report)}
         parts.append(cards_html(cards, risks))
+        parts.append(f'<p class="sec-note report-note">{_esc(REPORT_NOTE)}</p>')
     if hints := data.trust_hints(report):
         parts.append(hints_html(hints))
     if (budget := data.budget_view(report)) is not None:

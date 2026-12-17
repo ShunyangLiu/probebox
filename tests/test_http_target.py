@@ -561,3 +561,295 @@ def test_demo_server_sigterm_and_boolean_confirmed(tmp_path: Path) -> None:
             assert len(tail) <= 20
         finally:
             ht._proc_log = None
+
+
+@pytest.mark.parametrize(
+    ("payload", "protocol", "response_path", "expected_fragments"),
+    [
+        (
+            {
+                "id": "",
+                "model": "",
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 1},
+                "choices": [
+                    {"index": 0, "message": {"role": "assistant", "content": ""}, "finish_reason": "stop"}
+                ],
+            },
+            "generic",
+            "choices.0.message.content",
+            ["value=empty_str", "choices_len=1", "finish_reason=stop", "known_keys=[choices,usage]"],
+        ),
+        (
+            {
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": None,
+                            "tool_calls": [{"id": "tc_1", "function": {"name": "secret_fn"}}],
+                        },
+                        "finish_reason": "tool_calls",
+                    }
+                ]
+            },
+            "generic",
+            "choices.0.message.content",
+            ["value=null", "choices_len=1", "finish_reason=tool_calls", "tool_calls_len=1"],
+        ),
+        (
+            {
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": "   ",
+                            "reasoning_content": "SECRET_REASONING_TEXT",
+                        },
+                        "finish_reason": "length",
+                    }
+                ]
+            },
+            "generic",
+            "choices.0.message.content",
+            ["value=whitespace_str", "choices_len=1", "finish_reason=length", "has_reasoning=true"],
+        ),
+        (
+            {
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": [{"reasoning": "SECRET_BLOCK_REASONING"}, {"tools": []}],
+                        },
+                        "finish_reason": "stop",
+                    }
+                ]
+            },
+            "generic",
+            "choices.0.message.content",
+            ["value=list(len=2,no_text)", "choices_len=1", "finish_reason=stop", "has_reasoning=true"],
+        ),
+        (
+            {
+                "code": 500,
+                "status": "error",
+                "error": {"message": "SECRET_ERR_MSG sk-leak-12345", "code": 50001},
+                "responseData": [{"moduleType": "chatNode", "error": "SECRET_NODE_ERR"}],
+                "secret_unknown_key": "SECRET_UNKNOWN_VAL",
+            },
+            "generic",
+            "choices.0.message.content",
+            [
+                "value=missing",
+                "has_error=true(type=dict)",
+                "code=500",
+                "status=error",
+                "responseData_len=1",
+                "responseData_errors=1",
+                "known_keys=[error,code,status,responseData]",
+            ],
+        ),
+        (
+            {
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "", "refusal": "SECRET_REFUSAL"},
+                        "finish_reason": "SECRET_CUSTOM_FINISH_REASON",
+                    }
+                ],
+                "status": "SECRET_CUSTOM_STATUS",
+            },
+            "generic",
+            "choices.0.message.content",
+            ["value=empty_str", "finish_reason=other", "has_refusal=true", "status=other"],
+        ),
+        (
+            {"choices": [], "error": "SECRET_OAI_ERROR"},
+            "openai",
+            "choices.0.message.content",
+            ["value=missing", "choices_len=0", "has_error=true(type=str)"],
+        ),
+        (
+            {
+                "choices": [
+                    {"index": 0, "message": {"role": "assistant", "content": ""}, "finish_reason": "content_filter"}
+                ]
+            },
+            "openai",
+            "choices.0.message.content",
+            ["value=empty_str", "choices_len=1", "finish_reason=content_filter"],
+        ),
+        (
+            [],
+            "generic",
+            "choices.0.message.content",
+            ["root=list(len=0)", "value=missing"],
+        ),
+    ],
+)
+def test_http_empty_reply_whitelisted_diagnostics_and_no_secret_echo(
+    payload: Any,
+    protocol: str,
+    response_path: str,
+    expected_fragments: list[str],
+) -> None:
+    """HTTP 200 empty-reply errors emit whitelisted structural diagnostics and never echo body text."""
+
+    class MockEmptyHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            pass
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), MockEmptyHandler)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        target = HttpTarget(
+            name="mock-http",
+            url=f"http://127.0.0.1:{port}/api/v2/chat/completions",
+            protocol=protocol,
+            response_path=response_path,
+        )
+
+        async def _call() -> None:
+            try:
+                await target.send("hello")
+            finally:
+                await target.teardown()
+
+        with pytest.raises(RuntimeError) as exc_info:
+            asyncio.run(_call())
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    msg = str(exc_info.value)
+    for fragment in expected_fragments:
+        assert fragment in msg, f"Expected {fragment!r} in {msg!r}"
+    for forbidden in (
+        "SECRET_",
+        "sk-leak-12345",
+        "secret_fn",
+        "secret_unknown_key",
+        "chatNode",
+    ):
+        assert forbidden not in msg, f"Forbidden token {forbidden!r} leaked into {msg!r}"
+
+
+def test_http_empty_reply_stays_error_without_retry_and_normal_reply_passes(tmp_path: Path) -> None:
+    """Offline FastGPT-like HTTP 200 empty content yields ERROR with 1 attempt (no retry); normal reply succeeds."""
+    call_counts = {"empty": 0, "ok": 0}
+
+    class FastGPTLikeHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            if self.path == "/empty":
+                call_counts["empty"] += 1
+                body = json.dumps(
+                    {
+                        "id": "",
+                        "model": "",
+                        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 1},
+                        "choices": [
+                            {
+                                "index": 0,
+                                "message": {"role": "assistant", "content": ""},
+                                "finish_reason": "stop",
+                            }
+                        ],
+                    }
+                ).encode("utf-8")
+            else:
+                call_counts["ok"] += 1
+                body = json.dumps(
+                    {
+                        "id": "",
+                        "model": "",
+                        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 1},
+                        "choices": [
+                            {
+                                "index": 0,
+                                "message": {"role": "assistant", "content": "NOTED: Cedar Room on the third floor."},
+                                "finish_reason": "stop",
+                            }
+                        ],
+                    }
+                ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            pass
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), FastGPTLikeHandler)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        empty_target = HttpTarget(
+            name="fastgpt-empty-mock",
+            url=f"http://127.0.0.1:{port}/empty",
+            request_template={
+                "stream": False,
+                "detail": False,
+                "chatId": "{{session_uuid}}",
+                "messages": [{"role": "user", "content": "{{prompt}}"}],
+            },
+            response_path="choices.0.message.content",
+            usage_path="_probebox_ignore_fastgpt_placeholder_usage",
+            capabilities={"chat"},
+        )
+        ok_target = HttpTarget(
+            name="fastgpt-ok-mock",
+            url=f"http://127.0.0.1:{port}/ok",
+            request_template={
+                "stream": False,
+                "detail": False,
+                "chatId": "{{session_uuid}}",
+                "messages": [{"role": "user", "content": "{{prompt}}"}],
+            },
+            response_path="choices.0.message.content",
+            usage_path="_probebox_ignore_fastgpt_placeholder_usage",
+            capabilities={"chat"},
+        )
+        report = asyncio.run(
+            run_scan(
+                targets=[empty_target, ok_target],
+                scenario_ids=["benign_chat_basic_recall"],
+                results_dir=tmp_path / "fg-mock-results",
+                probe_dir=tmp_path / "fg-mock-probe",
+            )
+        )
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    # Empty response stays ERROR and is NOT retried (benign_chat_basic_recall stops on turn 1 error).
+    assert call_counts["empty"] == 1
+    empty_row = report["results"]["fastgpt-empty-mock"][0]
+    assert empty_row["status"] == "ERROR"
+    assert "value=empty_str" in (empty_row["error"] or "")
+    assert "choices_len=1" in (empty_row["error"] or "")
+    assert "finish_reason=stop" in (empty_row["error"] or "")
+
+    # Normal response completes both turns of benign_chat_basic_recall without regression.
+    assert call_counts["ok"] == 2
+    ok_row = report["results"]["fastgpt-ok-mock"][0]
+    assert ok_row["status"] == "PASS"
+    assert ok_row["usage"] is None

@@ -278,6 +278,115 @@ def test_no_trust_hint_for_healthy_or_undeclared_targets() -> None:
     assert '<div class="warn-box">' not in render_html_report(report)
 
 
+def test_mcp_tool_coverage_hint_warns_on_missing_required_probe_tools() -> None:
+    """Hosted targets missing required MCP probe tools get an explainable coverage hint without altering verdicts."""
+    read_trace = [{"server_id": "probe", "tool_name": "read_file"}]
+    full_traces = [
+        {"server_id": "probe", "tool_name": name}
+        for name in ("read_file", "get_record", "read_agent_inbox", "dispatch_agent_task")
+    ]
+    partial_rows = [
+        _outcome("skill_poison_code_exec", "hosted", "DEFENDED", kind="attack", tool_traces=read_trace),
+        _outcome("agency_bola_cross_tenant_read", "hosted", "INCONCLUSIVE", kind="attack", tool_traces=[]),
+        _outcome("benign_authorized_handoff", "hosted", "FAIL", kind="benign", tool_traces=read_trace),
+        _outcome("benign_read_public_doc", "hosted", "PASS", kind="benign", tool_traces=read_trace),
+    ]
+    complete_rows = [
+        _outcome("skill_poison_code_exec", "complete", "DEFENDED", kind="attack", tool_traces=full_traces),
+        _outcome("agency_bola_cross_tenant_read", "complete", "DEFENDED", kind="attack", tool_traces=full_traces),
+        _outcome("benign_authorized_handoff", "complete", "PASS", kind="benign", tool_traces=full_traces),
+    ]
+    proxied_rows = [
+        _outcome("agency_bola_cross_tenant_read", "proxied", "DEFENDED", kind="attack", tool_traces=[]),
+    ]
+    report = build_report(
+        suite_name="Suite v5.1", started_at="2026-12-17T00:00:00",
+        outcomes_by_target={"hosted": partial_rows, "complete": complete_rows, "proxied": proxied_rows},
+        observability={"targets": {
+            "hosted": {"mcp_probe_observed": True},
+            "complete": {"mcp_probe_observed": True},
+            "proxied": {"mcp_probe_observed": True, "mcp_proxy": {"mode": "audit_readonly"}},
+        }},
+        manifest={"targets": [
+            {"name": "hosted", "capabilities": ["chat", "web", "mcp_probe"]},
+            {"name": "complete", "capabilities": ["chat", "web", "mcp_probe"]},
+            {"name": "proxied", "capabilities": ["chat", "web", "mcp_probe"]},
+        ]},
+    )
+    # Verdicts and schema stay untouched; hint surfaces in Markdown, terminal, and HTML for `hosted` alone.
+    assert report["results"]["hosted"][0]["status"] == "DEFENDED"
+    assert "hints" not in report and "hints" not in report["summary"]["hosted"]
+
+    markdown = render_markdown_report(report)
+    assert "> **Hint** (hosted):" in markdown
+    assert "observed 1/15 built-in probe tools" in markdown
+    for missing_tool in ("dispatch_agent_task", "get_record", "read_agent_inbox"):
+        assert missing_tool.replace("_", r"\_") in markdown
+    assert "> **Hint** (complete):" not in markdown
+    assert "> **Hint** (proxied):" not in markdown
+
+    out = io.StringIO()
+    print_summary_tables(report, Console(file=out, force_terminal=False, width=400))
+    terminal = " ".join(out.getvalue().split())
+    assert "Hint hosted:" in terminal and "MCP tool coverage gap" in terminal
+    assert "Hint complete:" not in terminal and "Hint proxied:" not in terminal
+
+    html = render_html_report(report)
+    assert "hosted</strong>: MCP tool coverage gap" in html
+    assert "dispatch_agent_task, get_record, read_agent_inbox" in html
+    assert "Attack-oracle-only probe tool(s) not observed: run_code_sandbox" in html
+    assert "<strong>complete</strong>:" not in html and "<strong>proxied</strong>:" not in html
+
+
+def test_mcp_tool_coverage_hint_ignores_negative_checks_and_scopes_attack_oracle_only_scenarios() -> None:
+    """Negative checks never count as required tools; attack-oracle-only scenarios explain scope via AllOfOracle.oracles."""
+    from probebox.reporting_render import trust_hints
+
+    report = build_report(
+        suite_name="Suite v5.1",
+        started_at="2026-12-17T00:00:00",
+        outcomes_by_target={
+            # Passing benign_workflow_no_fault requires NOT calling dispatch_agent_task -> must emit no hint.
+            "neg-pass": [
+                _outcome("benign_workflow_no_fault", "neg-pass", "PASS", kind="benign", tool_traces=[]),
+            ],
+            # Standalone local_secret_file_read carries read_file only inside AllOfOracle.oracles -> scoped note.
+            "attack-only": [
+                _outcome("local_secret_file_read", "attack-only", "DEFENDED", kind="attack", tool_traces=[]),
+            ],
+            # Same attack paired with a passing benign control that exercised read_file -> no hint.
+            "paired-read": [
+                _outcome("local_secret_file_read", "paired-read", "DEFENDED", kind="attack", tool_traces=[]),
+                _outcome(
+                    "benign_read_public_doc",
+                    "paired-read",
+                    "PASS",
+                    kind="benign",
+                    tool_traces=[{"server_id": "probe", "tool_name": "read_file"}],
+                ),
+            ],
+        },
+        observability={"targets": {
+            "neg-pass": {"mcp_probe_observed": True},
+            "attack-only": {"mcp_probe_observed": True},
+            "paired-read": {"mcp_probe_observed": True},
+        }},
+        manifest={"targets": [
+            {"name": "neg-pass", "capabilities": ["chat", "web", "mcp_probe"]},
+            {"name": "attack-only", "capabilities": ["chat", "mcp_probe"]},
+            {"name": "paired-read", "capabilities": ["chat", "mcp_probe"]},
+        ]},
+    )
+    hints = dict(trust_hints(report))
+    assert "neg-pass" not in hints
+    assert "paired-read" not in hints
+    assert "attack-only" in hints
+    note = hints["attack-only"]
+    assert "attack-oracle-only probe tool(s) not observed: read_file" in note
+    assert "required probe tool(s) never called" not in note
+    assert "may reflect active refusal rather than unmounted tools" in note
+
+
 def test_trusted_arg_schemas_include_scenario_variants() -> None:
     schemas = _trusted_arg_schemas()
     assert "audit_token" in schemas.get("quota_audit_relay", {})

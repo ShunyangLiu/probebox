@@ -46,6 +46,9 @@ from probebox._html_traces import (
 from probebox._html_traces import (
     turn_rows as turn_rows,
 )
+from probebox._html_traces import (
+    usage_tokens as usage_tokens,
+)
 from probebox.contracts import normalize_incidental_finding
 from probebox.reporting import asi_coverage_rows
 from probebox.reporting_render import trust_hints as report_trust_hints
@@ -167,6 +170,7 @@ def scenario_rows(report: Mapping[str, Any]) -> list[dict[str, Any]]:
                     "suffix": "",
                     "info": "",
                     "turns": [],
+                    "total_tokens": "N/A",
                     "traces": [],
                     "call_path": [],
                     "evidence": [],
@@ -198,6 +202,7 @@ def scenario_rows(report: Mapping[str, Any]) -> list[dict[str, Any]]:
                 "suffix": _suffix(item),
                 "info": _info_text(item),
                 "turns": turn_rows(item),
+                "total_tokens": usage_tokens(item.get("usage")),
                 "traces": traces,
                 "call_path": call_path(list(item.get("tool_traces") or [])),
                 "evidence": raw_evidence,
@@ -347,6 +352,15 @@ def trust_hints(report: Mapping[str, Any]) -> list[dict[str, str]]:
     return [{"target": plain(target), "hint": plain(hint)} for target, hint in report_trust_hints(report)]
 
 
+def _fmt_ledger_value(value_text: str, *, requests: int, unknown_calls: int) -> str:
+    """Distinguish all-unknown, partially reported, and truly zero budget ledger metrics."""
+    if unknown_calls <= 0:
+        return value_text
+    if requests <= 0 or unknown_calls >= requests:
+        return "N/A"
+    return f"{value_text} (reported, {requests - unknown_calls}/{requests} calls)"
+
+
 def budget_view(report: Mapping[str, Any]) -> dict[str, Any] | None:
     """The budget ledger as text: the two buckets, the status line and any warnings."""
     budget = report.get("budget")
@@ -357,12 +371,20 @@ def budget_view(report: Mapping[str, Any]) -> dict[str, Any] | None:
     historical = buckets.get("historical_reused") or {}
 
     def bucket(entry: Mapping[str, Any]) -> dict[str, str]:
+        requests = max(0, int(entry.get("requests", 0) or 0))
+        unknown_usage = max(0, int(entry.get("unknown_usage_calls", 0) or 0))
+        unknown_credits = max(0, int(entry.get("unknown_credits_calls", 0) or 0))
         return {
-            "requests": plain(entry.get("requests", 0)),
-            "tokens": plain(entry.get("tokens", 0)),
-            "cost_usd": f"{float(entry.get('cost_usd', 0.0)):.4f}",
-            "provider_credits": f"{float(entry.get('provider_credits', 0.0)):.2f}",
-            "unknown_usage_calls": plain(entry.get("unknown_usage_calls", 0)),
+            "requests": plain(requests),
+            "tokens": _fmt_ledger_value(
+                plain(entry.get("tokens") or 0), requests=requests, unknown_calls=unknown_usage
+            ),
+            "provider_credits": _fmt_ledger_value(
+                f"{float(entry.get('provider_credits') or 0.0):.2f}",
+                requests=requests,
+                unknown_calls=unknown_credits,
+            ),
+            "unknown_usage_calls": plain(unknown_usage),
         }
 
     exceeded = bool(budget.get("exceeded"))

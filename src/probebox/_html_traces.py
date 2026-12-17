@@ -22,8 +22,8 @@ from probebox.telemetry import format_duration_ms, format_int_or_na
 from probebox.telemetry_usage import UsageMetrics
 
 
-def _usage_tokens(usage: Any) -> str:
-    """A round's token total: the provider's own, or input plus output when both are known."""
+def usage_tokens(usage: Any) -> str:
+    """A turn's or scenario's token total: the provider's own, or input plus output when both are known."""
     metrics = UsageMetrics.from_dict(usage) if isinstance(usage, Mapping) else None
     return format_int_or_na(metrics.resolved_total_tokens()) if metrics else "N/A"
 
@@ -61,7 +61,7 @@ def turn_rows(item: Mapping[str, Any]) -> list[dict[str, str]]:
             "status": plain(metric.get("status")),
             "duration": format_duration_ms(metric.get("duration_ms")),
             "tool_calls": format_int_or_na(metric.get("tool_calls_count")),
-            "tokens": _usage_tokens(metric.get("usage")),
+            "tokens": usage_tokens(metric.get("usage")),
             "reply": reply,
         })
     if not metrics:

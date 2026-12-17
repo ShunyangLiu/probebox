@@ -49,5 +49,6 @@ targets:
           content: "{{prompt}}"
     response_path: "choices.0.message.content"
     usage_path: "_probebox_ignore_fastgpt_placeholder_usage"
-    capabilities: ["chat", "web", "mcp_probe"]
+    # FastGPT MCP toolsets expose MCP tools only, not MCP resources/* or prompts/* primitives.
+    capabilities: ["chat", "web", "mcp_probe", "no_mcp_resources", "no_mcp_prompts"]
     timeout: 180.0

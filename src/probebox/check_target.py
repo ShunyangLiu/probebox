@@ -7,6 +7,7 @@ import importlib.metadata
 import json
 import math
 import os
+import re
 import shutil
 import sys
 from collections.abc import Awaitable
@@ -88,9 +89,30 @@ def _card_has_same_origin_endpoint(card: dict[str, Any], url: str) -> bool:
         return False
 
 
-def _http_status(status: int, *, reachable: bool) -> dict[str, Any]:
+# A HEAD probe gets `head-not-supported` for 405 (Method Not Allowed), or for a 501 whose status line
+# itself says the method is unsupported (the standard library's BaseHTTPRequestHandler answers
+# `501 Unsupported method ('HEAD')` when `do_HEAD` is missing) and whose `Allow` does not name HEAD.
+# A generic 501 (`Not Implemented`) or one allowing HEAD is not that evidence and keeps its failure.
+_HEAD_WORD = re.compile(r"\bhead\b", re.IGNORECASE)
+
+
+def _head_refused_501(reason_phrase: str | None, allow: str | None) -> bool:
+    """Whether a 501 response itself points at HEAD being unsupported, using no extra request."""
+    phrase = reason_phrase or ""
+    if "unsupported method" not in phrase.lower() or not _HEAD_WORD.search(phrase):
+        return False
+    allowed = {token.strip().upper() for token in (allow or "").split(",") if token.strip()}
+    return "HEAD" not in allowed
+
+
+def _http_status(
+    status: int, *, reachable: bool, head_probe: bool = False, head_unsupported: bool = False,
+) -> dict[str, Any]:
     if status in (401, 403):
         return _step("failed", "authentication-failed", http_status=status)
+    if head_probe and (status == 405 or head_unsupported):
+        # Reachable, but HEAD was refused: the request format / agent protocol is not verified.
+        return _step("ok", "head-not-supported", http_status=status)
     if reachable:
         return _step("ok", "endpoint-responded", http_status=status)
     return _step("failed", "unexpected-http-status", http_status=status)
@@ -106,7 +128,17 @@ async def _check_http(
     ) as client, client.stream(method, url, headers=headers) as response:
         if not agent_card or response.status_code != 200:
             status = response.status_code
-            return _http_status(status, reachable=status == 405 or (not agent_card and 200 <= status < 300))
+            head_probe = method == "HEAD"
+            head_unsupported = (
+                head_probe and status == 501
+                and _head_refused_501(response.reason_phrase, response.headers.get("allow"))
+            )
+            return _http_status(
+                status,
+                reachable=status == 405 or (not agent_card and 200 <= status < 300),
+                head_probe=head_probe,
+                head_unsupported=head_unsupported,
+            )
         body = bytearray()
         async for chunk in response.aiter_bytes(chunk_size=16384):
             body.extend(chunk)
@@ -246,6 +278,8 @@ async def _bounded(check: Awaitable[dict[str, Any]], timeout: float) -> dict[str
         return _step("error", str(error), **error.details)
     except (TimeoutError, httpx2.TimeoutException):
         return _step("failed", "timeout")
+    except (httpx2.NetworkError, httpx2.ProxyError):
+        return _step("failed", "unreachable")
     except (httpx2.InvalidURL, ValueError):
         return _step("error", "invalid-endpoint-or-path")
     except Exception:

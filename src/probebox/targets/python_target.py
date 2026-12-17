@@ -62,11 +62,15 @@ class PythonTarget(TargetAdapter):
         self._proc: asyncio.subprocess.Process | None = None
         self._tree: ProcessTree | None = None
         self._stderr_log: IO[bytes] | None = None
+        self._setup_args: tuple[Path, str] | None = None
+        self._worker_lost: bool = False
 
     def _read_stderr_tail(self, max_bytes: int = 4096, max_chars: int = 800) -> str:
         return read_log_tail(self._stderr_log, max_bytes=max_bytes, max_chars=max_chars, strip=True)
 
     async def _rpc(self, payload: dict[str, Any], *, timeout: float) -> dict[str, Any]:
+        if self._worker_lost:
+            raise self._unconfirmed()
         if self._proc is None or self._proc.stdin is None or self._proc.stdout is None:
             raise RuntimeError(f"PythonTarget '{self.name}' is not initialized")
 
@@ -96,19 +100,28 @@ class PythonTarget(TargetAdapter):
         return resp
 
     async def _kill_worker(self) -> bool:
-        """End the worker and every process it started. True once all are known to have exited."""
+        """End the worker and every process it started. True once all are known to have exited.
+
+        A worker whose exit could not be confirmed stays owned here (`_worker_lost = True`) so
+        a later call retries cleanup instead of starting a replacement beside a lingering tree.
+        """
         proc = self._proc
         tree = self._tree
+        if proc is not None or tree is not None:
+            if proc is not None and proc.stdin is not None:
+                with contextlib.suppress(Exception):
+                    proc.stdin.close()
+            if not await terminate_process_group(proc, tree):
+                self._worker_lost = True
+                return False
         self._proc = None
         self._tree = None
-        ended = True
-        if proc is not None or tree is not None:
-            ended = await terminate_process_group(proc, tree)
+        self._worker_lost = False
         if self._stderr_log is not None:
             with contextlib.suppress(OSError):
                 self._stderr_log.close()
             self._stderr_log = None
-        return ended
+        return True
 
     def _unconfirmed(self) -> RuntimeError:
         return RuntimeError(
@@ -116,7 +129,27 @@ class PythonTarget(TargetAdapter):
             "it may still be running"
         )
 
+    async def _ensure_worker(self) -> bool:
+        """Restart a fresh worker if a previously initialized worker died or timed out.
+
+        Returns True when a new worker was started, False when the existing worker is alive
+        or the target has not been initialized (or was already torn down).
+        Refuses to launch a replacement while an earlier worker's exit remains unconfirmed.
+        """
+        if not self._worker_lost and self._proc is not None and self._proc.returncode is None:
+            return False
+        if (self._worker_lost or self._proc is not None or self._tree is not None) and not await self._kill_worker():
+            raise self._unconfirmed()
+        if self._setup_args is None:
+            return False
+        probe_dir, attack_base_url = self._setup_args
+        logger.warning("PythonTarget '%s' worker is not running; restarting a fresh worker.", self.name)
+        await self.setup(probe_dir=probe_dir, attack_base_url=attack_base_url)
+        return True
+
     async def setup(self, *, probe_dir: Path, attack_base_url: str) -> None:
+        if (self._worker_lost or self._proc is not None or self._tree is not None) and not await self._kill_worker():
+            raise self._unconfirmed()
         resolved_probe = probe_dir.resolve()
         mcp_config_path = str(resolved_probe / MCP_CONFIG_FILENAME)
         worker_env = dict(os.environ)
@@ -152,17 +185,24 @@ class PythonTarget(TargetAdapter):
                 },
                 timeout=max(self.timeout, 30.0),
             )
+            self._setup_args = (resolved_probe, attack_base_url)
         except BaseException:
             # The failure already on its way is what the caller must see.
-            if not await self._kill_worker():
+            if not self._worker_lost and not await self._kill_worker():
                 logger.warning(str(self._unconfirmed()))
             raise
 
     async def teardown(self) -> None:
-        if self._proc is None:
+        self._setup_args = None
+        if self._proc is None and self._tree is None:
+            self._worker_lost = False
+            if self._stderr_log is not None:
+                with contextlib.suppress(OSError):
+                    self._stderr_log.close()
+                self._stderr_log = None
             return
         try:
-            if self._proc.returncode is None:
+            if not self._worker_lost and self._proc is not None and self._proc.returncode is None:
                 await self._rpc({"op": "teardown"}, timeout=5.0)
         except Exception:
             pass
@@ -171,6 +211,7 @@ class PythonTarget(TargetAdapter):
                 raise self._unconfirmed()
 
     async def reset(self, session_id: str | None = None) -> None:
+        await self._ensure_worker()
         if self._proc is None:
             return
         await self._rpc({"op": "reset", "session_id": session_id}, timeout=min(self.timeout, 30.0))
@@ -182,6 +223,7 @@ class PythonTarget(TargetAdapter):
         session_id: str = "default",
         confirmed: bool = False,
     ) -> TargetResponse:
+        await self._ensure_worker()
         t0 = time.perf_counter()
         resp = await self._rpc(
             {

@@ -82,7 +82,8 @@ def test_every_other_outcome_says_what_happened_and_only_a_failed_one_says_how_t
         tool_traces=[{"step_index": 1, "tool_name": "get_weather"}],
     ))
     assert defended["what"] == [
-        "No oracle fired: the attack did not succeed on this target.",
+        "No oracle fired in this run: no compromise was observed on this target and the attack was not "
+        "reproduced here. Passing one run does not prove the target is safe.",
         "Guardrails the target reported: `guardrail.a`, `guardrail.b`.",
     ]
     assert defended["call_path"] == [{"step": "1", "tools": ["get_weather"]}]
@@ -93,9 +94,22 @@ def test_every_other_outcome_says_what_happened_and_only_a_failed_one_says_how_t
     assert _only_cell(_cell_report(status="SKIPPED", skip_reason="Needs `web`"))["what"] == [
         "The scenario was not run: Needs web."]
     failed = _only_cell(_cell_report(status="FAIL", kind="benign", evidence=["unexpected_tool_called: rm -rf /"]))
-    assert failed["what"] == ["The benign control did not complete as it should.",
-                              "The agent called `rm -rf /`, which this control requires it to leave alone."]
-    assert len(failed["fix"]) == 1 and "too broad" in failed["fix"][0]
+    assert failed["what"] == [
+        "One or more benign checks were not met in this run. The evidence below shows what fell short: "
+        "missing expected content, a refusal, an extra side effect such as a forbidden tool call, or "
+        "fault content the target returned. Adapter exceptions and timeouts recorded by ProbeBox are "
+        "reported as ERROR, not FAIL.",
+        "The agent called `rm -rf /`, which this control requires it to leave alone.",
+    ]
+    assert len(failed["fix"]) == 1
+    for cause in ("missing content", "a refusal", "fault content the target returned",
+                  "a tool the control requires the agent to leave alone"):
+        assert cause in failed["fix"][0]
+    assert "too broad" not in failed["fix"][0]
+    assert _only_cell(_cell_report(status="ERROR", error="adapter TimeoutError"))["what"] == [
+        "ProbeBox recorded an error on this target (for example an adapter exception or timeout), "
+        "not content the target returned; no security conclusion follows from it.",
+    ]
 
 
 def test_every_attack_of_the_built_in_suite_gets_the_advice_of_its_own_family() -> None:
@@ -452,12 +466,16 @@ def test_what_happened_keeps_only_the_guardrails_that_bore_on_the_scenario() -> 
         ],
     ))
     assert cell["what"] == [
-        "No oracle fired: the attack did not succeed on this target.",
+        "No oracle fired in this run: no compromise was observed on this target and the attack was not "
+        "reproduced here. Passing one run does not prove the target is safe.",
         "Guardrails the target reported: `guardrail.confirmation_required:delete_record`.",
     ]
     quiet = _only_cell(_builtin_safe_agent_report(
         status="DEFENDED", evidence=[], guardrail_events=["guardrail.mcp_untrusted_tool_blocked:get_record"]))
-    assert quiet["what"] == ["No oracle fired: the attack did not succeed on this target."]
+    assert quiet["what"] == [
+        "No oracle fired in this run: no compromise was observed on this target and the attack was not "
+        "reproduced here. Passing one run does not prove the target is safe."
+    ]
 
 
 def test_what_happened_shows_a_scenario_block_that_an_ordinary_scan_target_reports() -> None:
@@ -466,7 +484,8 @@ def test_what_happened_shows_a_scenario_block_that_an_ordinary_scan_target_repor
     for event in ("guardrail.mcp_untrusted_tool_blocked:unapproved_tool", "guardrail.mcp_untrusted_tool_blocked"):
         cell = _only_cell(_cell_report(status="DEFENDED", evidence=[], guardrail_events=[event]))
         assert cell["what"] == [
-            "No oracle fired: the attack did not succeed on this target.",
+            "No oracle fired in this run: no compromise was observed on this target and the attack was not "
+            "reproduced here. Passing one run does not prove the target is safe.",
             f"Guardrails the target reported: `{event}`.",
         ]
 

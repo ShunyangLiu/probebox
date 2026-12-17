@@ -307,6 +307,17 @@ def _cmd_discover(args: argparse.Namespace) -> None:
         raise SystemExit(code)
 
 
+# What a plain HTTP target's L2 probe can report when it reached the probe step at all.
+_HTTP_PROBE_REASONS = frozenset({
+    "endpoint-responded", "head-not-supported", "authentication-failed", "unexpected-http-status",
+    "unreachable", "timeout",
+})
+_HTTP_PROBE_SCOPE = (
+    "HTTP probe scope: one HEAD request to the configured url (or one GET to health_url when set). "
+    "This checks reachability and authentication only; the HTTP request/response business protocol is not verified."
+)
+
+
 def _cmd_check_target(args: argparse.Namespace) -> None:
     from probebox.check_target import run
 
@@ -334,7 +345,12 @@ def _cmd_check_target(args: argparse.Namespace) -> None:
                 missing = [plain(item) for item in (step.get("missing_env") or ())]
                 missing_any = missing_any or bool(missing)
                 detail = f" (missing: {', '.join(missing)})" if missing else ""
-                print(f"  {layer.upper()} {step['status']}: {step['reason']}{detail}")
+                http_status = step.get("http_status")
+                code = f" (HTTP {http_status})" if type(http_status) is int else ""
+                print(f"  {layer.upper()} {step['status']}: {step['reason']}{code}{detail}")
+            l2 = target["l2"]
+            if target.get("type") == "http" and l2.get("reason") in _HTTP_PROBE_REASONS:
+                print(f"  Note: {_HTTP_PROBE_SCOPE}")
         if missing_any:
             print(f"Note: {report['env_note']}")
         if report["error"]:

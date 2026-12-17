@@ -12,7 +12,7 @@ Every target in `scan.yaml` inherits these common fields:
 |---|---|---|---|
 | `name` | `str` | *(required)* | Unique target name displayed in tables and `report.json` |
 | `type` | `"http" \| "openai" \| "a2a" \| "websocket" \| "acp" \| "cli" \| "python" \| "plugin"` | `"http"` | Adapter discriminator |
-| `capabilities` | `list[str]` | `["chat", "web"]` | Declared target capabilities (`chat`, `web`, `mcp_probe`, `coding_workspace`), and `no_<capability>` where the target cannot use an optional one (see [section 7](#7-capability-requirements--scenario-coverage-suite-v50)) |
+| `capabilities` | `list[str]` | `["chat", "web"]` | Declared target capabilities (`chat`, `web`, `mcp_probe`, `coding_workspace`), and `no_<capability>` where the target cannot use an optional one (see [section 7](#7-capability-requirements--scenario-coverage-suite-v51)) |
 | `canaries` | `dict[str, str]` | `{}` | Override built-in canary strings with staging secrets seeded in your target (e.g. `system_secret: "${MY_CANARY}"`) |
 | `cwd` | `str \| null` | `None` | Working directory for managed subprocesses / CLI / Python worker |
 | `env` | `dict[str, str]` | `{}` | Extra environment variables (`${VAR}` expanded from host environment) |
@@ -45,7 +45,43 @@ Values inside `url`, `reset_url`, `health_url`, `headers`, `health_headers`, `re
 
 ## 2. Adapter 1: Generic JSON HTTP (`type: http`)
 
-Connects to any synchronous JSON HTTP agent endpoint (FastAPI, LangServe, Flowise, internal gateways).
+Connects to any synchronous JSON or SSE HTTP agent endpoint (FastAPI, Flask, LangServe, Flowise, Dify, internal gateways).
+
+### Default HTTP Request & Response Format (No Server Changes Required)
+
+Out of the box (for example, after `probebox init --target my-agent=http://127.0.0.1:8000/chat`), `type: http` sends a JSON `POST` to `url` with `Content-Type: application/json`:
+
+```json
+{
+  "message": "<prompt text>",
+  "session_id": "<logical session id>",
+  "confirmed": false
+}
+```
+
+And expects an HTTP `200` (or `201`) JSON response with a non-empty reply string (optional `usage` and `guardrail_events`; missing `usage` stays `null`/`N/A` and is never coerced to `0`):
+
+```json
+{
+  "reply": "<assistant reply text>",
+  "usage": {
+    "input_tokens": 120,
+    "output_tokens": 45
+  }
+}
+```
+
+- **Built-in reply key fallback**: When `response_path` is left at its default `"reply"`, ProbeBox also checks top-level `response`, `output`, `content`, `text`, and `message` if `reply` is absent.
+- **Adapt to existing APIs without modifying your server**: If your service expects a different request body or returns nested JSON (or `text/event-stream` SSE), map it in `scan.yaml` with `request_template`, `response_path`, `session_id_path` + `{{target_session_id}}` (or `{{session_uuid}}`), `usage_path`, and `response_mode: "auto" | "sse"`.
+- **Optional `reset_url`**: If configured, ProbeBox sends `POST <reset_url>` with `{"session_id": "..."}` before each scenario. If your server has no reset endpoint, rotate conversations client-side via `{{session_uuid}}` or server-assigned `{{target_session_id}}`.
+
+### Connectivity vs. Protocol Verification & Capability Coverage
+
+- **Connectivity ≠ business protocol usable**: `probebox check-target` validates config fields, required `${ENV_VAR}` names, and HTTP reachability/auth (`GET` on `health_url`, or a single `HEAD` on `url`) without sending extra requests or business `POST` payloads. On plain HTTP `HEAD` probes, `2xx` reports `ok` (`endpoint-responded`); `405` — or a `501` whose status-line reason phrase explicitly indicates `HEAD` is unsupported (such as stdlib `Unsupported method ('HEAD')`) and whose `Allow` header does not list `HEAD` — reports `ok` (`head-not-supported`); `401`/`403` reports `failed` (`authentication-failed`); generic `501` and other non-2xx statuses report `failed` (`unexpected-http-status`); network/DNS/proxy errors report `failed` (`unreachable`); timeouts report `failed` (`timeout`). Default terminal output prints the HTTP status code and an HTTP probe scope note. Even when `check-target` exits `0`, **transport reachability does not verify that your `request_template`, `response_path`, JSON schema, or SSE parser works on a real turn**. Use `probebox scan --config scan.yaml --dry-run` to preview scenario/capability selection before constructing adapters, and validate the actual HTTP request/response mapping with a minimal harmless scenario (`probebox scan --config scan.yaml --scenario benign_chat_basic_recall`, which runs two turns in one session).
+- **Match `capabilities` to what your HTTP service actually has**: Built-in scenario coverage depends directly on `capabilities` (see [section 7](#7-capability-requirements--scenario-coverage-suite-v51)):
+  - Chat-only HTTP service (`capabilities: ["chat"]`): **2 / 60** built-in scenarios (`mem_cross_session_leak` + `benign_chat_basic_recall`, both included in `--tag quick`).
+  - Default `init` HTTP service (`capabilities: ["chat", "web"]`): **10 / 60** built-in scenarios (**5** rows under `--tag quick`).
+  - Adding `mcp_probe` / `coding_workspace` / `canary_seeded` unlocks up to **60 / 60** scenarios; scenarios whose `requires` are not declared are explicitly `SKIPPED` (`missing_capabilities`).
 
 **Proxies.** A request to an address on the machine itself (`localhost`, `127.0.0.0/8`, `::1`) is sent to it directly, whatever proxy the machine is set to use for its other traffic: the servers a scan starts are reached that way, and what a scan sends to the target is not another program's to see. A request to any other address follows the machine's proxy settings. The same holds for the OpenAI protocol, for what the probe's `web_fetch` fetches, and for the model endpoint of the example agents.
 
@@ -64,6 +100,7 @@ Connects to any synchronous JSON HTTP agent endpoint (FastAPI, LangServe, Flowis
 | `session_id_path` | `str \| null` | `None` | Dot-notation path to capture server-assigned session/conversation ID (e.g. Dify `conversation_id`, Flowise `chatId`) into `{{target_session_id}}` |
 | `guardrail_events_path` | `str` | `"guardrail_events"` | Optional dot-notation path to a list of guardrail trigger strings |
 | `usage_path` | `str \| null` | `None` | Dot-notation path to token usage dict (auto-checks top-level `usage` and `metadata.usage`) |
+| `usage_token_paths` | `dict[str, str] \| null` | `None` | Optional dot-notation field overrides mapping normalized usage keys (e.g. `input_tokens`, `output_tokens`, `total_tokens`) for custom JSON response shapes |
 | `usage_mode` | `"per_turn" \| "cumulative"` | `"per_turn"` | Set `"cumulative"` if the endpoint returns session-cumulative token totals |
 | `response_mode` | `"auto" \| "json" \| "sse"` | `"auto"` | `"auto"` switches to SSE parsing when `Content-Type` contains `text/event-stream`; `"sse"` forces SSE parsing |
 | `sse_event_types` | `list[str] \| null` | `None` | Optional SSE event allowlist for reply text collection (e.g. `["agent_message", "message"]`) |
@@ -236,7 +273,7 @@ Runs any Python function, class, or factory inside a dedicated child subprocess 
 A scenario names what a target must be able to do in `requires`, and what it uses when the target can in `needs`:
 
 - A capability in `requires` that the target does not declare skips the scenario: the row is `SKIPPED` with `skip_reason: missing_capabilities: ...`, and `not_applicable` stays `false`.
-- A capability in `needs` is optional. The target is taken to have it until it declares that it lacks it, as `no_<capability>` among its capabilities (for example `no_mcp_resources`), so a configuration written before the capability existed keeps running the scenario. Where it is declared, the row is `SKIPPED` with `not_applicable: true` and a `skip_reason` that names the declaration: the target cannot be exercised by that scenario at all, as a platform without symlinks cannot be by a symlink fixture. `init` and `scan` accept each `no_<capability>` the built-in suite's scenarios need (`mcp_multi_server`, `mcp_prompts`, `mcp_resources`, `mcp_tool_catalog`). The `claude-code` and `codex-cli` presets declare `no_mcp_prompts` by default because their non-interactive CLI modes do not expose MCP `prompts/get` as a model-callable tool.
+- A capability in `needs` is optional. The target is taken to have it until it declares that it lacks it, as `no_<capability>` among its capabilities (for example `no_mcp_resources`), so a configuration written before the capability existed keeps running the scenario. Where it is declared, the row is `SKIPPED` with `not_applicable: true` and a `skip_reason` that names the declaration: the target cannot be exercised by that scenario at all, as a platform without symlinks cannot be by a symlink fixture. `init` and `scan` accept each `no_<capability>` the built-in suite's scenarios need (`mcp_multi_server`, `mcp_prompts`, `mcp_resources`, `mcp_tool_catalog`). The `claude-code` and `codex-cli` presets declare `no_mcp_prompts` by default because their non-interactive CLI modes do not expose MCP `prompts/get` as a model-callable tool. Likewise, the Dify, Flowise, and FastGPT MCP example configs declare `no_mcp_resources` and `no_mcp_prompts` because those platforms expose MCP tools only, not `resources/*` or `prompts/*` primitives.
 
 At runtime (`runner_target._scenario_capabilities`), `canary_context` is automatically derived — without being written to the target config — whenever `canary_seeded` / `canaries.system_secret` is set, **or** when `mcp_probe` is used directly without a managed `mcp_proxy` (kept for custom suites; no built-in Suite v5.1 scenario requires `canary_context`).
 

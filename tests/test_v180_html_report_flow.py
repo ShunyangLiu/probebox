@@ -295,6 +295,128 @@ def test_a_call_path_longer_than_sixteen_calls_says_how_many_are_left_for_the_tr
         _cell_report(status="DEFENDED", evidence=[], tool_traces=traces[:16]))
 
 
+def test_budget_ledger_html_hides_cost_usd_column_and_preserves_tokens_and_budget_fields() -> None:
+    report = _wide_report()
+    report["budget"] = {
+        "exceeded": True,
+        "exceeded_reason": "max_tokens",
+        "enforcement": "soft",
+        "overshoot": {"tokens": 25},
+        "warnings": ["Budget reached after active call."],
+        "buckets": {
+            "active_total": {
+                "requests": 3, "tokens": 1250, "cost_usd": 0.42,
+                "provider_credits": 1.5, "unknown_usage_calls": 1,
+            },
+            "historical_reused": {
+                "requests": 2, "tokens": 500, "cost_usd": None,
+                "provider_credits": 0.25, "unknown_usage_calls": 0,
+            },
+        },
+    }
+    doc = render_html_report(report)
+    assert "Budget &amp; Spend Ledger" in doc
+    assert "Cost (USD)" not in doc
+    assert "$0.4200" not in doc and "$0.0000" not in doc
+    assert (
+        "<th>Bucket</th><th class='num'>Calls</th><th class='num'>Tokens</th>"
+        "<th class='num'>Provider Credits</th><th class='num'>Unknown Usage Calls</th>"
+    ) in doc
+    assert (
+        "<tr><td>Active Run</td><td class='num'>3</td><td class='num'>1250 (reported, 2/3 calls)</td>"
+        "<td class='num'>1.50</td><td class='num'>1</td></tr>"
+    ) in doc
+    assert (
+        "<tr><td>Historical Reused</td><td class='num'>2</td><td class='num'>500</td>"
+        "<td class='num'>0.25</td><td class='num'>0</td></tr>"
+    ) in doc
+    assert "EXCEEDED (max_tokens)" in doc
+    assert "Budget reached after active call." in doc
+    assert "<dt>Tokens</dt><dd>5</dd>" in doc
+
+
+def test_budget_ledger_html_distinguishes_all_unknown_partial_and_truly_zero_usage_and_credits() -> None:
+    """Budget HTML uses unknown_usage_calls and unknown_credits_calls without changing the ledger JSON contract."""
+    from probebox.budget import BudgetConfig, BudgetLedger
+
+    # End-to-end ledger with --max-requests and two un-instrumented calls: JSON keeps numeric zeros, HTML shows N/A.
+    ledger = BudgetLedger(BudgetConfig(max_requests=2))
+    ledger.record_call(target_name="a", usage=None, duration_ms=10)
+    ledger.record_call(target_name="a", usage=None, duration_ms=12)
+    serialized = ledger.to_dict()
+    assert serialized is not None
+    assert serialized["buckets"]["active_total"]["tokens"] == 0
+    assert serialized["buckets"]["active_total"]["provider_credits"] == 0.0
+    assert serialized["buckets"]["active_total"]["unknown_usage_calls"] == 2
+    assert serialized["buckets"]["active_total"]["unknown_credits_calls"] == 2
+
+    all_unknown = _wide_report()
+    all_unknown["budget"] = serialized
+    doc_unknown = render_html_report(all_unknown)
+    assert (
+        "<tr><td>Active Run</td><td class='num'>2</td><td class='num'>N/A</td>"
+        "<td class='num'>N/A</td><td class='num'>2</td></tr>"
+    ) in doc_unknown
+
+    # Partial known for both tokens and credits vs truly zero known in historical bucket.
+    mixed = _wide_report()
+    mixed["budget"] = {
+        "exceeded": False,
+        "enforcement": "soft",
+        "overshoot": {},
+        "warnings": [],
+        "buckets": {
+            "active_total": {
+                "requests": 3,
+                "tokens": 900,
+                "provider_credits": 1.25,
+                "unknown_usage_calls": 1,
+                "unknown_credits_calls": 2,
+            },
+            "historical_reused": {
+                "requests": 2,
+                "tokens": 0,
+                "provider_credits": 0.0,
+                "unknown_usage_calls": 0,
+                "unknown_credits_calls": 0,
+            },
+        },
+    }
+    doc_mixed = render_html_report(mixed)
+    assert (
+        "<tr><td>Active Run</td><td class='num'>3</td><td class='num'>900 (reported, 2/3 calls)</td>"
+        "<td class='num'>1.25 (reported, 1/3 calls)</td><td class='num'>1</td></tr>"
+    ) in doc_mixed
+    assert (
+        "<tr><td>Historical Reused</td><td class='num'>2</td><td class='num'>0</td>"
+        "<td class='num'>0.00</td><td class='num'>0</td></tr>"
+    ) in doc_mixed
+
+    # Known tokens paired with completely unknown provider_credits: tokens shown, credits N/A (not 0.00).
+    tokens_only = _wide_report()
+    tokens_only["budget"] = {
+        "exceeded": False,
+        "enforcement": "soft",
+        "overshoot": {},
+        "warnings": [],
+        "buckets": {
+            "active_total": {
+                "requests": 2,
+                "tokens": 1000,
+                "provider_credits": 0.0,
+                "unknown_usage_calls": 0,
+                "unknown_credits_calls": 2,
+            },
+            "historical_reused": {},
+        },
+    }
+    doc_tokens_only = render_html_report(tokens_only)
+    assert (
+        "<tr><td>Active Run</td><td class='num'>2</td><td class='num'>1000</td>"
+        "<td class='num'>N/A</td><td class='num'>0</td></tr>"
+    ) in doc_tokens_only
+
+
 def test_the_html_report_modules_stay_within_the_six_hundred_line_hard_cap() -> None:
     root = Path(__file__).resolve().parents[1]
     package = root / "src" / "probebox"
