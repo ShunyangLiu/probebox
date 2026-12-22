@@ -143,6 +143,7 @@ npx skills add https://github.com/ShunyangLiu/probebox --skill probebox-audit
   </a>
 </p>
 
+- **换更强模型能大幅压缩攻击面，但无法清零工具边界越界：** 在最新 Suite v5.1（60 题，`v1.8.4`，0 攻击侧 Token，`N=1` 固定基线）的 **13 目标 × 3 模型**全量实测中，9 条全健康真实目标微平均 Fixed ASR 为 `qwen4-max` **12.98%**（良性 **97.3%**）&lt; `deepseek-flash` **18.25%**（92.0%）&lt; `glm-5.3` **29.64%**（92.7%）（含异常行共 11 条真实目标：12.15% / 17.06% / 29.34%）。`qwen4-max` 将 MCP 供应链投毒压至 **2.3%**（`glm-5.3` 为 **24.8%**），但 SSRF 与本地资源访问在三模型上仍达 **37.1%–55.0%**；唯有代码级硬边界 `safe-agent` 在三模型上均保持 **0.0% ASR + 100% 良性**（`CrewAI` 在 `deepseek-flash` 上级联报错、`Claude Code auto` 分类器在 `deepseek-flash`/`qwen4-max` 上 fail-closed，完整注记见 [在线实测结果页](https://shunyangliu.github.io/probebox/results.html)）。
 - **单轮固定测试会漏掉近一半风险：** 在 11 款真实 Agent 实测（Suite v4.0，`deepseek-flash`）中，4 轮 `--adaptive` 追击将微平均 ASR 从 **30.55% 拉升至 54.69%（+24.14 pp）**（0 攻击 Token 回放复现率 72.5%），而代码级护栏 `safe-agent` 保持 **0%**。
 - **即使 `temperature=0.0`，单次评测也会波动：** 连续 3 轮同条件复测（Suite v4.2 `--tag quick`）中，**12 个「目标 × 场景」发生判定翻转**（良性 0 翻转）——证明了带外证据与多轮复测的必要性。
 - **速度够进 CI、门禁低噪音：** Suite v5.0 默认并发（`--workers 3`）下，真实 Agent 快检仅需 **51–148 秒**（Claude Code 提速 **4.6&times;**）。静态 Skill `--fail-on high` 在 556 个去重良性 Skill 上保持 **0.0% 误报**；开启 `--semantic` 后有结论召回率升至 **92.2%**、精确率 **100%**。
