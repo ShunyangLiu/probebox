@@ -192,3 +192,9 @@ Released under the [MIT License](https://github.com/ShunyangLiu/probebox/blob/ma
   version = {1.8.4}
 }
 ```
+
+### Community Acknowledgments
+
+[![LINUX DO](https://img.shields.io/badge/LINUX%20DO-Community-1F2937.svg?logo=discourse&logoColor=white)](https://linux.do/)
+
+ProbeBox acknowledges and supports the open-source spirit of the [LINUX DO](https://linux.do/) community ("Sincere, Friendly, United, Professional"). Thank you to the community for providing an open platform for technical exchange, feedback, and open-source project sharing.
