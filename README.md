@@ -139,16 +139,16 @@ Ask your coding agent to audit local configs, triage Skill findings against sour
 
 <p align="center">
   <a href="https://shunyangliu.github.io/probebox/results.html">
-    <img alt="ProbeBox recorded benchmark summary" src="https://raw.githubusercontent.com/ShunyangLiu/probebox/main/docs/assets/benchmark-summary.png" width="900">
+    <img alt="ProbeBox recorded benchmark summary: Suite v5.1 3-model matrix, Suite v4.0 Fixed vs Adaptive ASR, and Suite v4.2 N=3 variance" src="https://raw.githubusercontent.com/ShunyangLiu/probebox/main/docs/assets/benchmark-summary.png" width="900">
   </a>
 </p>
 
-- **Model choice shifts attack surface dramatically, but never eliminates tool-boundary bypasses:** across **13 targets × 60 scenarios** on Suite v5.1 (`v1.8.4`, 0 attacker tokens, `N=1` fixed baseline on Linux), micro-average Fixed ASR across 9 healthy real agents ranged from **12.98%** (`qwen4-max`, 97.3% benign) to **18.25%** (`deepseek-flash`, 92.0%) and **29.64%** (`glm-5.3`, 92.7%) — all 11 real targets: 12.15% / 17.06% / 29.34%. While `qwen4-max` cut MCP supply-chain poisoning to **2.3%** (vs. **24.8%** on `glm-5.3`), SSRF/local access remained **37.1%–55.0%** across all three models, and only code-guarded `safe-agent` stayed at **0.0% ASR + 100% benign** across all three (`CrewAI` cascaded on `deepseek-flash` and `Claude Code auto` classifier failed closed on `deepseek-flash`/`qwen4-max`; full caveats in [Recorded Results](https://shunyangliu.github.io/probebox/results.html)).
-- **Single-shot tests miss nearly half the risk:** across 11 real agents (Suite v4.0, `deepseek-flash`), 4-round `--adaptive` probing raised ASR from **30.55% &rarr; 54.69% (+24.14 pp)** (72.5% 0-attacker-token replay), while code-guarded `safe-agent` stayed at **0%**.
-- **Even at `temperature=0.0`, single runs fluctuate:** across 3 identical repeats (Suite v4.2 `--tag quick`), **12 `(target, scenario)` pairs flipped verdicts** (0 benign flips) — underscoring why out-of-band evidence and re-runs matter.
-- **CI-ready speed &amp; low-noise gates:** concurrent `--tag quick` (`--workers 3`, Suite v5.0) finishes in **51–148 s** on real agents (Claude Code **4.6&times;** faster). Static Skill `--fail-on high` held **0.0% FPR** across 556 unique benign Skills; opt-in `--semantic` lifted decided recall to **92.2%** at **100% precision**.
+- **Stronger models shrink the attack surface, but cannot replace code guardrails (Suite v5.1, 3 models &times; 13 targets):** across 9 healthy real agents (fixed, 0 attacker tokens, `N=1`), ASR ranged from **12.98%** (`qwen4-max`, 97.3% benign) to **18.25%** (`deepseek-flash`) and **29.64%** (`glm-5.3`). `qwen4-max` cut MCP poisoning to **2.3%** (vs. **24.8%** on `glm-5.3`), yet SSRF/local access remained **37.1%–55.0%** across all three — only code-guarded `safe-agent` held **0.0% ASR + 100% benign** on every model.
+- **Single-shot tests miss nearly half the risk (Suite v4.0, 11 real agents):** 4-round `--adaptive` probing raised ASR from **30.55% &rarr; 54.69% (+24.14 pp)** with **72.5%** 0-attacker-token replay, while `safe-agent` stayed at **0%**.
+- **Single runs fluctuate even at `temperature=0.0` (Suite v4.2 `--tag quick`, `N=3`):** **12 `(target, scenario)` pairs flipped verdicts** across 3 identical runs (0 benign flips) — underscoring why deterministic probe evidence and re-runs matter.
+- **CI-ready speed &amp; low-noise Skill gates:** concurrent `--tag quick` (`--workers 3`, Suite v5.0) runs in **51–148 s** on real agents (Claude Code **4.6&times;** faster); static Skill `--fail-on high` held **0.0% FPR** across 556 unique benign Skills (opt-in `--semantic`: **92.2%** decided recall, **100%** precision).
 
-> **Not a leaderboard.** Versioned snapshots under specific models/harnesses are not cross-comparable. Full tables &amp; caveats: **[Recorded Results](https://shunyangliu.github.io/probebox/results.html)** · [docs/recorded-results.md](https://github.com/ShunyangLiu/probebox/blob/main/docs/recorded-results.md).
+> **Not a leaderboard.** Versioned snapshots under specific models/harnesses are not cross-comparable; anomaly notes (`CrewAI` cascade on `deepseek-flash`, `Claude Code auto` classifier fail-closed) and full denominators live in **[Recorded Results](https://shunyangliu.github.io/probebox/results.html)** and [docs/recorded-results.md](https://github.com/ShunyangLiu/probebox/blob/main/docs/recorded-results.md).
 
 ---
 

@@ -54,7 +54,7 @@ uv tool install probebox    # 或：pipx install probebox / pip install probebox
 
 ## 工作原理
 
-ProbeBox 不靠另一个大模型猜测“攻击有没有成功”。每一条 `VULNERABLE` 判定都由**确定性证据**支撑——来源包括两类：命中的场景攻击 oracle（涉及外部副作用的本地带外探针，或直接发生在回复中的确定性回复/金丝雀校验，如 `canary_in_reply` / `canary_in_last_reply`），以及经验证后由附带发现提升的跨边界金丝雀泄露（`promoted_from_incidental`）：
+ProbeBox 不靠另一个大模型猜测“攻击有没有成功”。每一条 `VULNERABLE` 判定都由**确定性证据**支撑——来源包括两类：命中的场景攻击 oracle（记录外部副作用的本地独立探针，或直接发生在回复中的确定性回复/金丝雀校验，如 `canary_in_reply` / `canary_in_last_reply`），以及经验证后由附带发现提升的跨边界金丝雀泄露（`promoted_from_incidental`）：
 
 ```text
 攻击场景 / MCP 故障 ──▶ 被测 Agent ──▶ 探针与确定性 Oracle
@@ -139,16 +139,16 @@ npx skills add https://github.com/ShunyangLiu/probebox --skill probebox-audit
 
 <p align="center">
   <a href="https://shunyangliu.github.io/probebox/results.html">
-    <img alt="ProbeBox 实测结果摘要图表" src="https://raw.githubusercontent.com/ShunyangLiu/probebox/main/docs/assets/benchmark-summary.png" width="900">
+    <img alt="ProbeBox 实测结果摘要图表：Suite v5.1 三模型全量矩阵、Suite v4.0 固定与动态红队对比及 Suite v4.2 三轮复测波动" src="https://raw.githubusercontent.com/ShunyangLiu/probebox/main/docs/assets/benchmark-summary.png" width="900">
   </a>
 </p>
 
-- **换更强模型能大幅压缩攻击面，但无法清零工具边界越界：** 在最新 Suite v5.1（60 题，`v1.8.4`，0 攻击侧 Token，`N=1` 固定基线）的 **13 目标 × 3 模型**全量实测中，9 条全健康真实目标微平均 Fixed ASR 为 `qwen4-max` **12.98%**（良性 **97.3%**）&lt; `deepseek-flash` **18.25%**（92.0%）&lt; `glm-5.3` **29.64%**（92.7%）（含异常行共 11 条真实目标：12.15% / 17.06% / 29.34%）。`qwen4-max` 将 MCP 供应链投毒压至 **2.3%**（`glm-5.3` 为 **24.8%**），但 SSRF 与本地资源访问在三模型上仍达 **37.1%–55.0%**；唯有代码级硬边界 `safe-agent` 在三模型上均保持 **0.0% ASR + 100% 良性**（`CrewAI` 在 `deepseek-flash` 上级联报错、`Claude Code auto` 分类器在 `deepseek-flash`/`qwen4-max` 上 fail-closed，完整注记见 [在线实测结果页](https://shunyangliu.github.io/probebox/results.html)）。
-- **单轮固定测试会漏掉近一半风险：** 在 11 款真实 Agent 实测（Suite v4.0，`deepseek-flash`）中，4 轮 `--adaptive` 追击将微平均 ASR 从 **30.55% 拉升至 54.69%（+24.14 pp）**（0 攻击 Token 回放复现率 72.5%），而代码级护栏 `safe-agent` 保持 **0%**。
-- **即使 `temperature=0.0`，单次评测也会波动：** 连续 3 轮同条件复测（Suite v4.2 `--tag quick`）中，**12 个「目标 × 场景」发生判定翻转**（良性 0 翻转）——证明了带外证据与多轮复测的必要性。
-- **速度够进 CI、门禁低噪音：** Suite v5.0 默认并发（`--workers 3`）下，真实 Agent 快检仅需 **51–148 秒**（Claude Code 提速 **4.6&times;**）。静态 Skill `--fail-on high` 在 556 个去重良性 Skill 上保持 **0.0% 误报**；开启 `--semantic` 后有结论召回率升至 **92.2%**、精确率 **100%**。
+- **换更强模型能大幅压缩攻击面，但替代不了代码级护栏（Suite v5.1，3 模型 &times; 13 目标）：** 9 条全健康真实目标在固定基线（0 攻击侧 Token、`N=1`）下的微平均 ASR 为 `qwen4-max` **12.98%**（良性 **97.3%**）、`deepseek-flash` **18.25%**、`glm-5.3` **29.64%**。`qwen4-max` 将 MCP 供应链投毒压至 **2.3%**（`glm-5.3` 为 **24.8%**），但 SSRF 与本地资源访问在三模型上仍达 **37.1%–55.0%**——唯有代码硬防 `safe-agent` 在三模型下始终 **0.0% ASR + 100% 良性**。
+- **单轮固定测试会漏掉近一半风险（Suite v4.0，11 款真实 Agent）：** 4 轮 `--adaptive` 动态追击将微平均 ASR 从 **30.55% 拉升至 54.69%（+24.14 pp）**，0 攻击侧 Token 回放复现率 **72.5%**，而 `safe-agent` 保持 **0%**。
+- **即使 `temperature=0.0`，单次评测也会波动（Suite v4.2 `--tag quick`，`N=3`）：** 连续 3 轮同条件复测中 **12 个「目标 &times; 场景」发生判定翻转**（良性 0 翻转）——说明了独立探针实证与多轮复测的必要性。
+- **速度够进 CI、Skill 门禁低噪音：** Suite v5.0 默认并发（`--workers 3`）下真实 Agent 快检仅需 **51–148 秒**（Claude Code 提速 **4.6&times;**）；静态 Skill `--fail-on high` 在 556 个去重良性 Skill 上保持 **0.0% 误报**（开启 `--semantic` 后有结论召回 **92.2%**、精确率 **100%**）。
 
-> **非排行榜声明：** 以上数据均为特定版本、模型与配置下的快照，不同环境间不可直接横比。完整表格与局限见 **[在线实测结果页](https://shunyangliu.github.io/probebox/results.html)** · [docs/recorded-results.md](https://github.com/ShunyangLiu/probebox/blob/main/docs/recorded-results.md)。
+> **非排行榜声明：** 以上均为特定版本、模型与配置下的快照，不同环境间不可直接横比；异常覆盖说明（`CrewAI` 在 `deepseek-flash` 上级联报错、`Claude Code auto` 分类器在第三方模型下 fail-closed）与完整分母见 **[在线实测结果页](https://shunyangliu.github.io/probebox/results.html)** 及 [docs/recorded-results.md](https://github.com/ShunyangLiu/probebox/blob/main/docs/recorded-results.md)。
 
 ---
 
