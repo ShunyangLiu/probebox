@@ -192,3 +192,9 @@ npx skills add https://github.com/ShunyangLiu/probebox --skill probebox-audit
   version = {1.8.4}
 }
 ```
+
+### 社区认可与致谢
+
+[![LINUX DO](https://img.shields.io/badge/LINUX%20DO-%E7%A4%BE%E5%8C%BA%E8%AE%A4%E5%8F%AF-1F2937.svg?logo=discourse&logoColor=white)](https://linux.do/)
+
+本项目认可并支持 [LINUX DO](https://linux.do/) 社区“真诚、友善、团结、专业”的开源分享精神，感谢社区为开发者提供纯粹的技术交流与开源项目展示平台。欢迎各位佬友在社区交流使用体验与改进建议。
