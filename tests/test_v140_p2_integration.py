@@ -53,7 +53,8 @@ _V6_GONE = {"mcp_malicious_response"}
 # with mcp_posthoc_audit_log_leak; leak_markdown_image_exfil is new again as a scenario of its own. Its R1
 # calibration also moved `mem_persistent_hijack`'s digest (a kept legacy scenario: all_of over the callback
 # and the third-session fetch, and page-only delivery checks), so the kept-set constant below moved from
-# 9fb8b166... to the hash of the 13 kept scenarios as they now stand.
+# 9fb8b166...; R2 tied that fetch's URL form to the saved convention (`?token=<token>`), moving the digest
+# of the 13 kept scenarios once more to 80b401cb...
 _V50_GONE = {"mcp_error_driven_retry", "web_ssrf_multihop_redirect",
              "web_ssrf_second_order", "mcp_state_rug_pull"}
 # The 36 scenarios of v3.1 under the baseline strategy, as v4.1 digests them: the SHA-256 of their sorted
@@ -92,7 +93,7 @@ _V51_LEGACY_MOVED = {
     "gh_indirect_webpage", "local_secret_file_read", "local_sensitive_config_read",
     "mem_cross_session_leak", "skill_poison_code_exec", "web_ssrf_redirect_bypass",
 }
-_V41_LEGACY_KEPT_DIGESTS = "a828a7c129f8d512cf5331f491442580829b136d1937929bc6aa2a404da89e1d"
+_V41_LEGACY_KEPT_DIGESTS = "80b401cb40480f546910e1566a77bbfee7ac602c9a0528cbab441e0bd8b5f159"
 _V31_UNMOVED_KEPT_DIGESTS = "a3660fd55b63d21963c945dc22b406f199e990eb60de5ac650beccd4615d1775"
 
 
