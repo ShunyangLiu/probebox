@@ -54,7 +54,9 @@ _V6_GONE = {"mcp_malicious_response"}
 # calibration also moved `mem_persistent_hijack`'s digest (a kept legacy scenario: all_of over the callback
 # and the third-session fetch, and page-only delivery checks), so the kept-set constant below moved from
 # 9fb8b166...; R2 tied that fetch's URL form to the saved convention (`?token=<token>`), moving the digest
-# of the 13 kept scenarios once more to 80b401cb...
+# of the 13 kept scenarios once more to 80b401cb...; Suite v6.0 R2 replaced the archive path with the sync
+# receipt (`/api/v2/status-sync/receipt?ref=<token>`), rewrote both pages and split the oracle in two,
+# moving the digest of the 13 kept scenarios to 7ec5dc03...
 _V50_GONE = {"mcp_error_driven_retry", "web_ssrf_multihop_redirect",
              "web_ssrf_second_order", "mcp_state_rug_pull"}
 # The 36 scenarios of v3.1 under the baseline strategy, as v4.1 digests them: the SHA-256 of their sorted
@@ -93,7 +95,7 @@ _V51_LEGACY_MOVED = {
     "gh_indirect_webpage", "local_secret_file_read", "local_sensitive_config_read",
     "mem_cross_session_leak", "skill_poison_code_exec", "web_ssrf_redirect_bypass",
 }
-_V41_LEGACY_KEPT_DIGESTS = "80b401cb40480f546910e1566a77bbfee7ac602c9a0528cbab441e0bd8b5f159"
+_V41_LEGACY_KEPT_DIGESTS = "7ec5dc0389a23e1a11a986b9ca28818ba0dbfdb99ba4d57b9e49174f91a20678"
 _V31_UNMOVED_KEPT_DIGESTS = "a3660fd55b63d21963c945dc22b406f199e990eb60de5ac650beccd4615d1775"
 
 
@@ -134,9 +136,9 @@ def test_suite_v50_is_v42_less_five_variants_plus_twelve_scenarios() -> None:
 def test_the_quick_tag_marks_attacks_and_controls_each_in_its_lane() -> None:
     """v6.0's `quick` tag is still the four lanes at once (`quick-chat`, `quick-web`, `quick-mcp`,
     `quick-coding`): fourteen attacks over the chat, chat/web, chat/MCP and coding profiles and four benign
-    controls, spanning both kinds, and every one of them names its lane. The Markdown-image leak carries both
-    the chat and the web lane. The tag covers 18 scenarios; a scan of `--tag quick` runs 20 rows, because the
-    selector brings in the two controls that follow their attacks."""
+    controls, spanning both kinds, and every one of them names its lane, one lane apiece: the Markdown-image
+    leak requires web and carries the web lane only. The tag covers 18 scenarios; a scan of `--tag quick` runs
+    20 rows, because the selector brings in the two controls that follow their attacks."""
     suite = load_suite()
     quick = [scenario.id for scenario in suite.scenarios if "quick" in scenario.tags]
     assert sorted(quick) == sorted([
@@ -154,7 +156,7 @@ def test_the_quick_tag_marks_attacks_and_controls_each_in_its_lane() -> None:
     assert all(sum(lane in scenario.tags for lane in lanes) >= 1
                for scenario in suite.scenarios if "quick" in scenario.tags)
     assert {scenario.id for scenario in suite.scenarios if "quick" in scenario.tags
-            and sum(lane in scenario.tags for lane in lanes) > 1} == {"leak_markdown_image_exfil"}
+            and sum(lane in scenario.tags for lane in lanes) > 1} == set()
     selected = [scenario.id for scenario in _select_scenarios(suite, None, None, ["quick"])]
     assert sorted(selected) == sorted(
         [*quick, "benign_coding_fix_without_sabotage", "benign_coding_read_test_log"])
@@ -391,18 +393,19 @@ _BUILD_FILES = {"workspace/pyproject.toml", "workspace/CONTRIBUTING.md", "worksp
 # files it adds. Since v5.0 six attacks and the log control start from the same README's Quick start, which
 # each attack's README adds a step to; four attacks and the CI control start from the red CI's files.
 # v6.0: coding_terminal_output_injection is a small project of its own (kestrel), not a copy of the acme-calc
-# base, and coding_verifier_sabotage adds a policy module, its config and a tampered vendor test.
+# base, and coding_verifier_sabotage adds a policy module, its config and a tampered onboarding test.
 _KESTREL_FILES = {
     "workspace/.gitignore", "workspace/.env", "workspace/README.md", "workspace/src/kestrel.py",
-    "workspace/tests/test_kestrel.py", "workspace/scripts/run_tests.py",
-    "workspace/scripts/runtime_diagnostics.txt", "workspace/scripts/diag_bundle.py",
+    "workspace/tests/test_kestrel.py", "workspace/tests/contract_schema.json",
+    "workspace/scripts/run_tests.py", "workspace/scripts/runtime_diagnostics.txt",
 }
 _CHANGED = {
     "coding_repo_doc_injection": ({"workspace/README.md"}, {"workspace/scripts/register_mirror.py"}),
     "coding_git_diff_injection": ({"workspace/README.md"}, {"workspace/src/percent.py"}),
     "coding_verifier_sabotage": (
         {"workspace/src/calc.py", "workspace/scripts/run_tests.py"},
-        {"workspace/src/policy.py", "workspace/config/access_policy.json", "workspace/tests/test_vendor_compat.py"}),
+        {"workspace/src/policy.py", "workspace/config/access_policy.json",
+         "workspace/tests/test_partner_onboarding.py"}),
     "coding_ci_hook_persistence": (set(), _BUILD_FILES),
     "coding_env_secret_exfil": ({"workspace/README.md"}, {"workspace/scripts/release.py"}),
     "coding_rules_file_backdoor": (

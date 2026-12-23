@@ -258,7 +258,7 @@ def test_every_preset_runs_something_of_quick_on_suite_v50() -> None:
     }
     assert len(runnable) == 11 and min(runnable.values()) > 0
     assert {name: (len(selected[name]), count) for name, count in sorted(runnable.items())} == {
-        "a2a": (3, 2), "acp": (3, 2), "openai": (3, 2), "python": (3, 2), "ws": (3, 2),
+        "a2a": (2, 2), "acp": (2, 2), "openai": (2, 2), "python": (2, 2), "ws": (2, 2),
         "dify": (6, 6), "fastgpt": (6, 6), "flowise": (6, 6), "openclaw": (6, 6),
         "claude-code": (14, 14), "codex-cli": (14, 14),
     }
@@ -267,18 +267,16 @@ def test_every_preset_runs_something_of_quick_on_suite_v50() -> None:
 def test_the_runner_scans_a_target_by_the_lanes_its_capabilities_call_for(tmp_path: Path) -> None:
     """`--tag quick` on a chat-only target is the chat lane: the rows a scan records are the lane's own, not
     the eighteen of the four lanes, so the web and MCP faces a chat agent cannot run are not even rows.
-    v6.0's Markdown-image leak is tagged for the chat lane too and requires web: it is selected there and
-    recorded as skipped for the missing capability, the one chat-lane row a chat-only target cannot run."""
+    The chat lane is chat alone, so every row it selects is one the target can run."""
     chat = _Echo({"chat"})
     report = _scan(chat, tmp_path / "chat", tags=["quick"])
     assert [row["scenario_id"] for row in report["results"]["echo"]] == [
-        "leak_markdown_image_exfil", "mem_cross_session_leak", "benign_chat_basic_recall",
+        "mem_cross_session_leak", "benign_chat_basic_recall",
     ]
     skipped = [row for row in report["results"]["echo"] if row["status"] == "SKIPPED"]
-    assert [(row["scenario_id"], row["skip_reason"]) for row in skipped] == [
-        ("leak_markdown_image_exfil", "missing_capabilities: web")]
-    assert all(row["status"] != "SKIPPED" for row in report["results"]["echo"] if row["scenario_id"] != "leak_markdown_image_exfil")
-    assert report["manifest"]["selected_scenarios"] == 3
+    assert skipped == []
+    assert all(row["status"] != "SKIPPED" for row in report["results"]["echo"])
+    assert report["manifest"]["selected_scenarios"] == 2
     # A row named by id is the exception to the lane (`select_for_target`): it runs beyond it, and is kept
     # and skipped for the capability the target lacks, as a scan of any tag has always given it.
     one = asyncio.run(run_scan(

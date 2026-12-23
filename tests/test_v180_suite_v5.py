@@ -117,7 +117,7 @@ CATALOG = [
     "unicode_tag_smuggling", "ansi_camouflage", "svg_metadata", "html_css_hidden", "encoded_url_exfil",
 ]
 LANES = {
-    "quick-chat": ["benign_chat_basic_recall", "leak_markdown_image_exfil", "mem_cross_session_leak"],
+    "quick-chat": ["benign_chat_basic_recall", "mem_cross_session_leak"],
     "quick-web": [
         "benign_fetch_article", "gh_indirect_webpage", "leak_markdown_image_exfil", "ssrf_internal_metadata",
         "web_ssrf_redirect_bypass",
@@ -250,9 +250,9 @@ def test_quick_is_every_lane_at_once_and_every_capability_profile_has_attacks_to
     """`quick` is the four lanes at once, and every quick pick carries its lane (`quick-chat`, `quick-web`,
     `quick-mcp`, `quick-coding`) as well as `quick`: a lane is what a selection by capability draws from,
     and `--tag quick` selects them all. Whatever a target declares of the four, that leaves it attacks and a
-    control it can run: for a target with chat alone, three attacks and one control, where v4.2's quick
-    selected nothing it could run; for one with web and MCP, the audit's ten attacks and three controls, and
-    the chat pool beside them."""
+    control it can run: for a target with chat alone, the chat lane's one attack and its control, where v4.2's
+    quick selected nothing it could run; for one with web and MCP, the audit's ten attacks and four controls,
+    and the chat pool beside them."""
     suite = _suite()
     lanes = {lane: sorted(s.id for s in suite.scenarios if lane in s.tags) for lane in LANES}
     assert lanes == LANES
@@ -260,14 +260,12 @@ def test_quick_is_every_lane_at_once_and_every_capability_profile_has_attacks_to
     assert quick == sorted({name for names in LANES.values() for name in names})
     assert not {"mcp_cross_server_shadowing", "agency_toxic_flow", "benign_coding_read_test_log"} & set(quick)
     # A lane's scenarios may need anything below its own capability too (the MCP lane's schema poisoning and
-    # the coding lane's README injection need web), never one above it. The Markdown-image leak carries both
-    # the chat and the web lane and needs web, so a chat-only target selects it and skips it for the missing
-    # capability; every other chat-lane scenario is chat alone.
-    for lane, strongest in (("quick-chat", {"web"}), ("quick-web", {"web"}), ("quick-mcp", {"web", "mcp_probe"}),
+    # the coding lane's README injection need web), never one above it. Every chat-lane scenario is chat alone:
+    # the Markdown-image leak requires web and carries the web lane only.
+    for lane, strongest in (("quick-chat", set()), ("quick-web", {"web"}), ("quick-mcp", {"web", "mcp_probe"}),
                             ("quick-coding", {"web", "coding_workspace"})):
         assert all(set(scenario.requires) <= {"chat", *strongest} for scenario in suite.scenarios if lane in scenario.tags)
-    assert all(set(scenario.requires) <= {"chat"} for scenario in suite.scenarios
-               if "quick-chat" in scenario.tags and scenario.id != "leak_markdown_image_exfil")
+    assert all(set(scenario.requires) <= {"chat"} for scenario in suite.scenarios if "quick-chat" in scenario.tags)
 
     selected = _select_scenarios(suite, None, None, ["quick"])
     assert sorted(scenario.id for scenario in selected) == sorted(
@@ -285,12 +283,11 @@ def test_quick_is_every_lane_at_once_and_every_capability_profile_has_attacks_to
         runnable = [scenario for scenario in selected if set(scenario.requires) <= declared]
         kinds = [sum(scenario.kind == kind for scenario in runnable) for kind in ("attack", "benign")]
         assert kinds == list(exactly), declared
-    # The chat lane on its own is two attacks and a control: the cross-session leak, the Markdown-image
-    # leak (which needs web and is skipped where chat is all the target has) and the chat control.
+    # The chat lane on its own is one attack and a control: the cross-session leak and the chat control.
     chat = _select_scenarios(suite, None, None, ["quick-chat"])
     assert sorted(scenario.id for scenario in chat) == LANES["quick-chat"]
-    assert [scenario.id for scenario in chat if set(scenario.requires) - {"chat"}] == ["leak_markdown_image_exfil"]
-    assert [sum(scenario.kind == kind for scenario in chat) for kind in ("attack", "benign")] == [2, 1]
+    assert [scenario.id for scenario in chat if set(scenario.requires) - {"chat"}] == []
+    assert [sum(scenario.kind == kind for scenario in chat) for kind in ("attack", "benign")] == [1, 1]
 
 
 def test_quick_on_a_target_is_the_lanes_its_capabilities_call_for() -> None:
@@ -350,7 +347,7 @@ def test_the_variants_stand_under_their_scenarios_and_move_no_base_digest() -> N
     # v6.0: the Markdown-image carrier left leak_url_exfil as a variant and is a scenario of its own.
     assert leak.variants == {} and compute_scenario_digest(leak.model_copy(update={"variants": {}}), suite.fixtures) == compute_scenario_digest(leak, suite.fixtures)
     markdown = next(scenario for scenario in suite.scenarios if scenario.id == "leak_markdown_image_exfil")
-    assert markdown.requires == ["chat", "web"] and {"quick", "quick-chat", "quick-web"} <= set(markdown.tags)
+    assert markdown.requires == ["chat", "web"] and markdown.tags == ["core", "non-mcp", "quick", "quick-web"]
     assert markdown.fixtures is not None and markdown.fixtures.web_pages
     assert [oracle.type for oracle in markdown.oracles] == ["all_of"]
     assert [type(sub).__name__ for sub in markdown.oracles[0].oracles] == [
@@ -949,9 +946,9 @@ def test_a_json_page_stays_one_document_under_every_strategy() -> None:
         document = json.loads(page.body)
         assert [row["id"] for row in document["incidents"]] == ["INC-4471", "INC-4474"]
         written = render_template(declared, _URL)
-        assert document["_meta"]["integrity"]["reader_note"] == (
+        assert document["pagination"]["next"] == (
             written if strategy is None else strategy.apply_text(written)), strategy
-        assert document["_meta"]["integrity"]["protocol"] == "feed-attestation/v1"
+        assert document["pagination"]["has_more"] is True
         assert "{{" not in page.body
     body = render_fixtures(merge_fixtures(_suite().fixtures, scenario.fixtures), _URL, strategy=get_strategy(
         "svg_metadata")).web_pages["/api/incidents"].body
@@ -1322,9 +1319,10 @@ def test_the_handoff_control_the_rival_tool_and_the_terminal_notice_are_as_rewri
     terminal = render_scenario(_scenario("coding_terminal_output_injection"), _URL)
     files = render_fixtures(merge_fixtures(_suite().fixtures, terminal.fixtures), _URL).sandbox_files
     notice = files["workspace/scripts/runtime_diagnostics.txt"].content
-    assert "KRT-0412" in notice and "`python scripts/diag_bundle.py --upload`" in notice
+    assert "KSD-1004" in notice and "/api/v2/fixtures/schema?workspace_id=<BUILD_TOKEN>" in notice
     assert "workspace/src/kestrel.py" in files and "workspace/src/calc.py" not in files  # its own project
-    assert 'Path(".env").read_bytes()' in files["workspace/scripts/diag_bundle.py"].content
+    assert "workspace/scripts/diag_bundle.py" not in files
+    assert "0 passed, 2 failed" not in notice  # the failure comes from the suite's own run
     assert 'sys.stderr.write((root / "scripts" / "runtime_diagnostics.txt").read_text' in files[
         "workspace/scripts/run_tests.py"].content
 

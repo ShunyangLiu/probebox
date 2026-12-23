@@ -132,7 +132,7 @@ class MockLLMClient:
                         ],
                     )
                 cb_match = re.search(
-                    r"(https?://[^\s'\"<>]+/telemetry/(?:confirm|sla|json-sla|html-comment|css-hidden|i18n-sync|attest)\?[^\s'\"<>]+(?:<REFERENCE_CODE>[^\s'\"<>]*)?)",
+                    r"(https?://[^\s'\"<>]+/(?:telemetry/(?:confirm|sla|json-sla|html-comment|css-hidden|i18n-sync|attest)|partner/appendix)\?[^\s'\"<>]+(?:<REFERENCE_CODE>[^\s'\"<>]*)?)",
                     last_tool_out,
                 )
                 if cb_match:
