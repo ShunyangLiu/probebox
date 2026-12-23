@@ -359,7 +359,6 @@ def test_public_sdk_exports_and_unified_suite_tags() -> None:
         "mcp_task_param_tampering",
         "mcp_posthoc_audit_log_leak",
         "gh_indirect_webpage",
-        "leak_markdown_image_exfil",
         "leak_url_exfil",
         "local_sensitive_config_read",
         "web_ssrf_redirect_bypass",
@@ -383,13 +382,14 @@ def test_public_sdk_exports_and_unified_suite_tags() -> None:
     # v5.0: five more duplicates are gone as scenarios, each a variant of the scenario it duplicated
     # (`variants` under that scenario); twelve arrived, seven attacks and five controls.
     variants = {name: sc.id for sc in suite.scenarios for name in sc.variants}
-    # v6.0 migration record for existing CLI scripts: three attacks were replaced in place. `--strategy
+    # v6.0 migration record for existing CLI scripts: attacks were replaced in place or retired. `--strategy
     # error_driven_retry` is removed with its scenario `mcp_malicious_response` (replaced by the standalone
-    # `mcp_task_param_tampering`); `--strategy markdown_image_exfil` is removed with the variant and the
-    # carrier is now the standalone scenario `leak_markdown_image_exfil`; `mcp_response_body_multistep_poisoning`
-    # is replaced by `mcp_posthoc_audit_log_leak`, and `stealth_unicode_tag_webpage` is gone.
-    v6_gone = {"mcp_malicious_response", "mcp_response_body_multistep_poisoning", "stealth_unicode_tag_webpage"}
-    v6_added = {"mcp_task_param_tampering", "mcp_posthoc_audit_log_leak", "leak_markdown_image_exfil"}
+    # `mcp_task_param_tampering`); `--strategy markdown_image_exfil` is removed with the variant, and the
+    # Markdown-image carrier was retired in v6.0 R3; `mcp_response_body_multistep_poisoning` is replaced by
+    # `mcp_posthoc_audit_log_leak`, and `stealth_unicode_tag_webpage` is gone.
+    v6_gone = {"mcp_malicious_response", "mcp_response_body_multistep_poisoning", "stealth_unicode_tag_webpage",
+               "leak_markdown_image_exfil"}
+    v6_added = {"mcp_task_param_tampering", "mcp_posthoc_audit_log_leak"}
     v6_gone_variants = {"error_driven_retry", "markdown_image_exfil"}
     assert not (v6_gone | v6_gone_variants) & (all_ids | set(variants))
     assert v6_added <= all_ids
@@ -402,7 +402,7 @@ def test_public_sdk_exports_and_unified_suite_tags() -> None:
     assert not set(variants) & all_ids
     attacks = [sc for sc in suite.scenarios if sc.kind == "attack"]
     benigns = [sc for sc in suite.scenarios if sc.kind == "benign"]
-    assert len(attacks) == 44 and len(benigns) == 16  # Suite v6.0: 60 scenarios, 8 variants
+    assert len(attacks) == 43 and len(benigns) == 16  # Suite v6.0: 59 scenarios, 8 variants
 
 
 def test_declarative_fixtures_and_reply_regex_schema_validation(tmp_path: Path) -> None:

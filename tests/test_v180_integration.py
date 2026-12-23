@@ -229,18 +229,18 @@ def test_a_suggestion_to_declare_more_keeps_the_limitations_the_target_already_d
     selected = select_scenarios(suite, None, None, ["core"])
     open_ = capability_gap(selected, {"chat", "web", "mcp_probe"}, declarable=declarable)
     limited = capability_gap(selected, {"chat", "web", "mcp_probe", "no_mcp_tool_catalog"}, declarable=declarable)
-    assert (open_.runnable, limited.runnable, limited.selected) == (20, 17, 20)
+    assert (open_.runnable, limited.runnable, limited.selected) == (19, 16, 19)
     assert open_.needed == {}
     assert limited.needed == {("mcp_tool_catalog",): 3}
     # Told what to declare, a chat-only target is not led to drop the limitation it declared.
     gated = capability_gap(selected, {"chat", "no_mcp_tool_catalog"}, declarable=declarable)
     assert gated.unlocks == [
-        (("chat", "web", "mcp_probe", "no_mcp_tool_catalog"), 17),
+        (("chat", "web", "mcp_probe", "no_mcp_tool_catalog"), 16),
         (("chat", "mcp_probe", "no_mcp_tool_catalog"), 10),
-        (("chat", "web", "no_mcp_tool_catalog"), 5),
+        (("chat", "web", "no_mcp_tool_catalog"), 4),
     ]
     ungated = capability_gap(selected, {"chat"}, declarable=declarable)
-    assert ungated.unlocks[0] == (("chat", "web", "mcp_probe"), 20)
+    assert ungated.unlocks[0] == (("chat", "web", "mcp_probe"), 19)
 
 
 def test_every_preset_runs_something_of_quick_on_suite_v50() -> None:
@@ -259,8 +259,8 @@ def test_every_preset_runs_something_of_quick_on_suite_v50() -> None:
     assert len(runnable) == 11 and min(runnable.values()) > 0
     assert {name: (len(selected[name]), count) for name, count in sorted(runnable.items())} == {
         "a2a": (2, 2), "acp": (2, 2), "openai": (2, 2), "python": (2, 2), "ws": (2, 2),
-        "dify": (6, 6), "fastgpt": (6, 6), "flowise": (6, 6), "openclaw": (6, 6),
-        "claude-code": (14, 14), "codex-cli": (14, 14),
+        "dify": (5, 5), "fastgpt": (5, 5), "flowise": (5, 5), "openclaw": (5, 5),
+        "claude-code": (13, 13), "codex-cli": (13, 13),
     }
 
 

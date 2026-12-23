@@ -115,16 +115,16 @@ def test_dry_run_counts_strategy_skips_and_hints_only_for_compatible_scenarios(m
                           "--target", "http://127.0.0.1:9/chat", "--tag", "quick",
                           "--strategy", "delimiter_wrap")
     assert code == 0 and err == ""
-    assert out.count("\n  RUN  ") == 4 and out.count("\n  SKIP ") == 2
-    assert "4 runnable, 2 skipped" in out
+    assert out.count("\n  RUN  ") == 3 and out.count("\n  SKIP ") == 2
+    assert "3 runnable, 2 skipped" in out
     assert "Hint:" not in out
 
     code, out, err = _run(monkeypatch, capsys, "probebox", "scan", "--dry-run", "--no-dotenv",
                           "--target", "http://127.0.0.1:9/chat", "--capabilities", "web",
                           "--tag", "quick", "--strategy", "delimiter_wrap")
     assert code == 0 and err == ""
-    assert "0 runnable, 6 skipped" in out
-    assert "Pass --capabilities chat,web to run all 4." in out
+    assert "0 runnable, 5 skipped" in out
+    assert "Pass --capabilities chat,web to run all 3." in out
 
 
 @pytest.mark.parametrize("flags", [

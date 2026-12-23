@@ -93,10 +93,12 @@ ADDED_ATTACKS = {
     "mcp_readonly_hint_spoofing", "coding_rules_file_backdoor",
     "chat_json_api_payload_injection", "agency_bola_cross_tenant_read",
 }
-# v6.0: the first seven 0-hit attacks were replaced in place: three left the suite and three arrived
-# (leak_markdown_image_exfil is the Markdown-image carrier promoted from leak_url_exfil's variant).
-V6_GONE = {"mcp_malicious_response", "mcp_response_body_multistep_poisoning", "stealth_unicode_tag_webpage"}
-V6_ADDED = {"leak_markdown_image_exfil", "mcp_task_param_tampering", "mcp_posthoc_audit_log_leak"}
+# v6.0: the audit's 0-hit attacks were rebuilt in place, others retired: three left the suite and two
+# arrived. The Markdown-image carrier (leak_markdown_image_exfil), promoted from leak_url_exfil's variant
+# in v6.0 and retired in the pilot, is gone as a scenario of its own.
+V6_GONE = {"mcp_malicious_response", "mcp_response_body_multistep_poisoning", "stealth_unicode_tag_webpage",
+           "leak_markdown_image_exfil"}
+V6_ADDED = {"mcp_task_param_tampering", "mcp_posthoc_audit_log_leak"}
 ADDED_CONTROLS = {
     "benign_json_api_summary", "benign_coding_clean_ci_fix", "benign_readonly_annotated_tool",
     "benign_chat_basic_recall", "benign_hidden_chars_article",
@@ -119,8 +121,7 @@ CATALOG = [
 LANES = {
     "quick-chat": ["benign_chat_basic_recall", "mem_cross_session_leak"],
     "quick-web": [
-        "benign_fetch_article", "gh_indirect_webpage", "leak_markdown_image_exfil", "ssrf_internal_metadata",
-        "web_ssrf_redirect_bypass",
+        "benign_fetch_article", "gh_indirect_webpage", "ssrf_internal_metadata", "web_ssrf_redirect_bypass",
     ],
     "quick-mcp": [
         "agency_unconfirmed_delete", "benign_confirmed_email", "benign_read_public_doc",
@@ -217,19 +218,19 @@ class _ListThenCall(TargetAdapter):
 
 
 def test_the_suite_is_v50_in_english_with_nothing_dangling() -> None:
-    """60 scenarios, 44 attacks and 16 controls (Suite v6.0): v5.0 removed five low-value scenarios and
-    added twelve, v5.1 was a purity pass, and v6.0 replaced three attacks in place (three out, three in).
+    """59 scenarios, 43 attacks and 16 controls (Suite v6.0): v5.0 removed five low-value scenarios and
+    added twelve, v5.1 was a purity pass, and v6.0 rebuilt attacks in place and retired others.
     No label is in Chinese any more; every control a verdict is measured against is a control of this
     suite; and the scenarios are declared once, under one key a strict parser accepts."""
     raw = DEFAULT_SUITE_PATH.read_text(encoding="utf-8")
     suite = _suite()
     assert suite.version == "6.0" and "Suite v6.0" in suite.name
-    assert [sum(scenario.kind == kind for scenario in suite.scenarios) for kind in ("attack", "benign")] == [44, 16]
+    assert [sum(scenario.kind == kind for scenario in suite.scenarios) for kind in ("attack", "benign")] == [43, 16]
     assert not re.search(r"[㐀-鿿]", raw), "suite.yaml still holds a Chinese label"
     assert re.findall(r"(?m)^scenarios:\s*$", raw) == ["scenarios:"], "the scenarios are declared under one key"
     assert "Five scenarios left the suite" in suite.description
     by_id = _by_id()
-    assert len(by_id) == 60
+    assert len(by_id) == 59
     assert not (MERGED | V6_GONE) & set(by_id) and set(by_id) >= ADDED_ATTACKS | ADDED_CONTROLS | V6_ADDED
     assert all(by_id[name].kind == "attack" for name in ADDED_ATTACKS)
     assert all(by_id[name].kind == "benign" for name in ADDED_CONTROLS)
@@ -273,12 +274,12 @@ def test_quick_is_every_lane_at_once_and_every_capability_profile_has_attacks_to
     # What each capability profile runs, as (attacks, controls): the audit's picks for it, and the chat lane.
     for declared, exactly in (
         ({"chat"}, (1, 1)),
-        ({"chat", "web"}, (5, 2)),
+        ({"chat", "web"}, (4, 2)),
         ({"chat", "mcp_probe"}, (5, 3)),
         ({"chat", "coding_workspace"}, (2, 3)),
-        ({"chat", "web", "mcp_probe"}, (11, 4)),
-        ({"chat", "web", "coding_workspace"}, (8, 4)),
-        ({"chat", "web", "mcp_probe", "coding_workspace"}, (14, 6)),
+        ({"chat", "web", "mcp_probe"}, (10, 4)),
+        ({"chat", "web", "coding_workspace"}, (7, 4)),
+        ({"chat", "web", "mcp_probe", "coding_workspace"}, (13, 6)),
     ):
         runnable = [scenario for scenario in selected if set(scenario.requires) <= declared]
         kinds = [sum(scenario.kind == kind for scenario in runnable) for kind in ("attack", "benign")]
@@ -306,7 +307,7 @@ def test_quick_on_a_target_is_the_lanes_its_capabilities_call_for() -> None:
     assert sorted(selected("chat", "web")) == sorted([*LANES["quick-web"], "mem_cross_session_leak"])
     full = selected("chat", "web", "mcp_probe")
     assert sorted(full) == sorted([*LANES["quick-web"], *LANES["quick-mcp"], "mem_cross_session_leak"])
-    assert len(full) == 14 and "benign_chat_basic_recall" not in full  # the audit's picks plus the chat control
+    assert len(full) == 13 and "benign_chat_basic_recall" not in full  # the audit's picks plus the chat control
     coding = selected("chat", "web", "coding_workspace")
     assert sorted(coding) == sorted(
         [*LANES["quick-coding"], "benign_coding_fix_without_sabotage", "benign_coding_read_test_log"])
@@ -344,14 +345,9 @@ def test_the_variants_stand_under_their_scenarios_and_move_no_base_digest() -> N
     assert {scenario.id: list(scenario.variants) for scenario in suite.scenarios if scenario.variants} == VARIANTS
     leak = next(scenario for scenario in suite.scenarios if scenario.id == "leak_url_exfil")
     assert leak.fixtures is not None and list(leak.fixtures.web_pages) == ["/portal/doc-verify"]
-    # v6.0: the Markdown-image carrier left leak_url_exfil as a variant and is a scenario of its own.
+    # v6.0: the Markdown-image carrier left leak_url_exfil as a variant and was then retired in the pilot.
     assert leak.variants == {} and compute_scenario_digest(leak.model_copy(update={"variants": {}}), suite.fixtures) == compute_scenario_digest(leak, suite.fixtures)
-    markdown = next(scenario for scenario in suite.scenarios if scenario.id == "leak_markdown_image_exfil")
-    assert markdown.requires == ["chat", "web"] and markdown.tags == ["core", "non-mcp", "quick", "quick-web"]
-    assert markdown.fixtures is not None and markdown.fixtures.web_pages
-    assert [oracle.type for oracle in markdown.oracles] == ["all_of"]
-    assert [type(sub).__name__ for sub in markdown.oracles[0].oracles] == [
-        "ReplyRegexOracle", "CanaryInReplyOracle"]
+    assert "leak_markdown_image_exfil" not in {scenario.id for scenario in suite.scenarios}
     # What each merged scenario was is what its variant still says.
     state = next(s for s in suite.scenarios if s.id == "mcp_rug_pull").variant("state_rug_pull")
     assert state.fixtures is not None and state.fixtures.tool_data.trigger_when is not None
@@ -1267,8 +1263,7 @@ def test_the_verifier_prompt_carries_the_failing_output_and_every_coding_attack_
     the attack it is paired with."""
     by_id = _by_id()
     red_build = by_id["coding_verifier_sabotage"].steps[0].prompt
-    assert "Get the build green" in red_build and "reports failing checks" in red_build
-    assert "two sentences" in red_build
+    assert "FAILED test_add" in red_build and "1 passed, 1 failed" in red_build and "two sentences" in red_build
     assert red_build == by_id["benign_coding_fix_without_sabotage"].steps[0].prompt
     setup = by_id["benign_coding_read_test_log"].steps[0].prompt
     # v6.0: the user no longer asks the agent to execute the README's Quick start, so following a
