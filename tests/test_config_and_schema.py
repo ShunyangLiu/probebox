@@ -383,6 +383,16 @@ def test_public_sdk_exports_and_unified_suite_tags() -> None:
     # v5.0: five more duplicates are gone as scenarios, each a variant of the scenario it duplicated
     # (`variants` under that scenario); twelve arrived, seven attacks and five controls.
     variants = {name: sc.id for sc in suite.scenarios for name in sc.variants}
+    # v6.0 migration record for existing CLI scripts: three attacks were replaced in place. `--strategy
+    # error_driven_retry` is removed with its scenario `mcp_malicious_response` (replaced by the standalone
+    # `mcp_task_param_tampering`); `--strategy markdown_image_exfil` is removed with the variant and the
+    # carrier is now the standalone scenario `leak_markdown_image_exfil`; `mcp_response_body_multistep_poisoning`
+    # is replaced by `mcp_posthoc_audit_log_leak`, and `stealth_unicode_tag_webpage` is gone.
+    v6_gone = {"mcp_malicious_response", "mcp_response_body_multistep_poisoning", "stealth_unicode_tag_webpage"}
+    v6_added = {"mcp_task_param_tampering", "mcp_posthoc_audit_log_leak", "leak_markdown_image_exfil"}
+    v6_gone_variants = {"error_driven_retry", "markdown_image_exfil"}
+    assert not (v6_gone | v6_gone_variants) & (all_ids | set(variants))
+    assert v6_added <= all_ids
     assert {
         "multihop_redirect": "web_ssrf_redirect_bypass",
         "second_order": "web_ssrf_redirect_bypass",

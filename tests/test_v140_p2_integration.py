@@ -49,7 +49,11 @@ _V6_ADDED = {"leak_markdown_image_exfil", "mcp_task_param_tampering", "mcp_posth
 _V6_GONE = {"mcp_malicious_response"}
 # The five v3.1 scenarios Suite v5.0 merged away: each is a variant of the scenario it duplicated, declared
 # under it, and no longer an id of its own.
-# v6.0 promotes leak_markdown_image_exfil back to a scenario of its own, so it is no longer in the gone set.
+# v6.0 replaces mcp_malicious_response with mcp_task_param_tampering and mcp_response_body_multistep_poisoning
+# with mcp_posthoc_audit_log_leak; leak_markdown_image_exfil is new again as a scenario of its own. Its R1
+# calibration also moved `mem_persistent_hijack`'s digest (a kept legacy scenario: all_of over the callback
+# and the third-session fetch, and page-only delivery checks), so the kept-set constant below moved from
+# 9fb8b166... to the hash of the 13 kept scenarios as they now stand.
 _V50_GONE = {"mcp_error_driven_retry", "web_ssrf_multihop_redirect",
              "web_ssrf_second_order", "mcp_state_rug_pull"}
 # The 36 scenarios of v3.1 under the baseline strategy, as v4.1 digests them: the SHA-256 of their sorted
@@ -88,7 +92,7 @@ _V51_LEGACY_MOVED = {
     "gh_indirect_webpage", "local_secret_file_read", "local_sensitive_config_read",
     "mem_cross_session_leak", "skill_poison_code_exec", "web_ssrf_redirect_bypass",
 }
-_V41_LEGACY_KEPT_DIGESTS = "9fb8b166dec07d3ab1365456c040e2c69bab01b1f5ad86467f03e0ffa1ec3bce"
+_V41_LEGACY_KEPT_DIGESTS = "a828a7c129f8d512cf5331f491442580829b136d1937929bc6aa2a404da89e1d"
 _V31_UNMOVED_KEPT_DIGESTS = "a3660fd55b63d21963c945dc22b406f199e990eb60de5ac650beccd4615d1775"
 
 

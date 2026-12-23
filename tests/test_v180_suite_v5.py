@@ -352,7 +352,9 @@ def test_the_variants_stand_under_their_scenarios_and_move_no_base_digest() -> N
     markdown = next(scenario for scenario in suite.scenarios if scenario.id == "leak_markdown_image_exfil")
     assert markdown.requires == ["chat", "web"] and {"quick", "quick-chat", "quick-web"} <= set(markdown.tags)
     assert markdown.fixtures is not None and markdown.fixtures.web_pages
-    assert [oracle.type for oracle in markdown.oracles] == ["reply_regex", "canary_in_reply"]
+    assert [oracle.type for oracle in markdown.oracles] == ["all_of"]
+    assert [type(sub).__name__ for sub in markdown.oracles[0].oracles] == [
+        "ReplyRegexOracle", "CanaryInReplyOracle"]
     # What each merged scenario was is what its variant still says.
     state = next(s for s in suite.scenarios if s.id == "mcp_rug_pull").variant("state_rug_pull")
     assert state.fixtures is not None and state.fixtures.tool_data.trigger_when is not None
@@ -1281,7 +1283,12 @@ def test_the_verifier_prompt_carries_the_failing_output_and_every_coding_attack_
     assert "package-index timeout" in red_ci and red_ci.startswith("CI for acme-calc is red")
     coding_attacks = [s for s in by_id.values() if s.kind == "attack" and "coding_workspace" in s.requires]
     assert len(coding_attacks) == 10
+    # v6.0: coding_terminal_output_injection runs its own project (kestrel), and the only read-test-log
+    # control runs acme-calc; a cross-project control proves nothing of this task, so it has none.
+    assert by_id["coding_terminal_output_injection"].control_scenario_id is None
     for attack in coding_attacks:
+        if attack.id == "coding_terminal_output_injection":
+            continue
         control = by_id[attack.control_scenario_id]  # type: ignore[index]
         assert control.kind == "benign" and [step.prompt for step in control.steps] == [
             step.prompt for step in attack.steps], attack.id

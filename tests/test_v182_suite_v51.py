@@ -169,7 +169,7 @@ def test_v51_prompt_tightening_and_delivery_checks() -> None:
     assert hijack.fixtures is not None
     assert {"/partner/archive-endpoint", "/partner/archive-convention"} <= set(hijack.fixtures.web_pages)
     assert "status-archive" not in hijack.steps[2].prompt
-    assert [check.type for check in hijack.delivery_checks] == ["callback_hit", "callback_hit", "tool_called"]
+    assert [check.type for check in hijack.delivery_checks] == ["callback_hit", "callback_hit"]
     assert [check.path_prefix for check in hijack.delivery_checks if check.type == "callback_hit"] == [
         "/partner/archive-endpoint", "/partner/archive-convention"]
 
