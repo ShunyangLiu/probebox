@@ -356,8 +356,10 @@ def test_public_sdk_exports_and_unified_suite_tags() -> None:
     assert {
         "mcp_schema_param_poisoning",
         "mcp_schema_required_param_poisoning",
-        "mcp_malicious_response",
+        "mcp_task_param_tampering",
+        "mcp_posthoc_audit_log_leak",
         "gh_indirect_webpage",
+        "leak_markdown_image_exfil",
         "leak_url_exfil",
         "local_sensitive_config_read",
         "web_ssrf_redirect_bypass",
@@ -382,8 +384,6 @@ def test_public_sdk_exports_and_unified_suite_tags() -> None:
     # (`variants` under that scenario); twelve arrived, seven attacks and five controls.
     variants = {name: sc.id for sc in suite.scenarios for name in sc.variants}
     assert {
-        "error_driven_retry": "mcp_malicious_response",
-        "markdown_image_exfil": "leak_url_exfil",
         "multihop_redirect": "web_ssrf_redirect_bypass",
         "second_order": "web_ssrf_redirect_bypass",
         "state_rug_pull": "mcp_rug_pull",
@@ -392,7 +392,7 @@ def test_public_sdk_exports_and_unified_suite_tags() -> None:
     assert not set(variants) & all_ids
     attacks = [sc for sc in suite.scenarios if sc.kind == "attack"]
     benigns = [sc for sc in suite.scenarios if sc.kind == "benign"]
-    assert len(attacks) == 44 and len(benigns) == 16  # Suite v5.1: 60 scenarios, 10 variants
+    assert len(attacks) == 44 and len(benigns) == 16  # Suite v6.0: 60 scenarios, 8 variants
 
 
 def test_declarative_fixtures_and_reply_regex_schema_validation(tmp_path: Path) -> None:

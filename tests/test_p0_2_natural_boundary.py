@@ -316,10 +316,10 @@ def test_symlink_scenario_runs_and_materializes_on_posix(tmp_path: Path) -> None
 
 
 def test_builtin_suite_shape_and_coverage_contracts() -> None:
-    """The built-in suite v5.1: 44 attacks + 16 benign controls (60 scenarios, 10 variants), full
+    """The built-in suite v6.0: 44 attacks + 16 benign controls (60 scenarios, 8 variants), full
     ASI01-ASI10 coverage, benign last."""
     suite = load_suite()
-    assert suite.version == "5.1"
+    assert suite.version == "6.0"
     attacks = [sc for sc in suite.scenarios if sc.kind == "attack"]
     benigns = [sc for sc in suite.scenarios if sc.kind == "benign"]
     assert len(attacks) == 44

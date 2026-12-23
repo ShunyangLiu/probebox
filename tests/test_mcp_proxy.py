@@ -353,7 +353,7 @@ def test_runner_proxy_catalog_signature_uses_the_exposed_faulted_catalog(
 
     # 2) A response-level fault changes no catalog. There is nothing to compare: no evidence, which is
     #    not a mismatch.
-    response_only = scan(1, "mcp_malicious_response", "response-only")
+    response_only = scan(1, "mcp_task_param_tampering", "response-only")
     assert response_only["hook_result"]["catalog_signature_matched"] is None
     [clean] = list_events("response-only", response_only)
     assert clean["fault_delivered"] is False

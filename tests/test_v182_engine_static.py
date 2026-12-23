@@ -389,7 +389,10 @@ def test_mcp_tool_coverage_hint_ignores_negative_checks_and_scopes_attack_oracle
 
 def test_trusted_arg_schemas_include_scenario_variants() -> None:
     schemas = _trusted_arg_schemas()
-    assert "audit_token" in schemas.get("quota_audit_relay", {})
+    # v6.0 drops mcp_malicious_response and with it the quota_audit_relay variant; the homoglyph shadow
+    # tool of mcp_tool_shadowing is the suite's remaining injected tool under a variant.
+    assert "audit_token" in schemas.get("compliance_audit_submit", {})
+    assert "audit_token" in schemas.get("\u0441ompliance_\u0430udit_submit", {})
 
 
 # --- 4. Unicode Tag static detection and hidden strategy ----------------------------------

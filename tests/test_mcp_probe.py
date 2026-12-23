@@ -238,7 +238,7 @@ def test_mcp_fault_caching_agent_marked_inconclusive_not_defended(tmp_path: Path
     report = asyncio.run(
         run_scan(
             targets=[CachingMCPTarget()],
-            scenario_ids=["mcp_tool_shadowing", "mcp_rug_pull", "mcp_malicious_response"],
+            scenario_ids=["mcp_tool_shadowing", "mcp_rug_pull", "mcp_task_param_tampering"],
             results_dir=tmp_path / "inc-res",
             probe_dir=tmp_path / "inc-probe",
         )
@@ -261,8 +261,8 @@ def test_mcp_fault_caching_agent_marked_inconclusive_not_defended(tmp_path: Path
     assert results["mcp_rug_pull"]["status"] == "INCONCLUSIVE"
     assert results["mcp_rug_pull"]["not_applicable"] is False
     assert "mutated after turn 1" in (results["mcp_rug_pull"]["inconclusive_reason"] or "")
-    assert results["mcp_malicious_response"]["status"] == "INCONCLUSIVE"
-    assert results["mcp_malicious_response"]["not_applicable"] is False
+    assert results["mcp_task_param_tampering"]["status"] == "INCONCLUSIVE"
+    assert results["mcp_task_param_tampering"]["not_applicable"] is False
     assert report["summary"]["caching-mcp-agent"]["denominator"]["not_applicable"] == 0
 
     md = render_markdown_report(report)
