@@ -1497,8 +1497,8 @@ def test_first_failure_details_label_enabled_and_inactive_gates() -> None:
     observe = _gate(cand, base)
     assert observe["exit_code"] == 0
     text = "\n".join(_summary_details(observe))
-    assert "First security failures (attack gate not enabled, not gating) (1)" in text
-    assert "First benign failures (benign gate not enabled, not gating) (1)" in text
+    assert "First security failures (security regression gate not enabled) (1)" in text
+    assert "First benign failures (benign regression gate not enabled) (1)" in text
     assert "First failures needing a baseline" not in text
     benign_only = _gate(cand, base, fail_on_benign_regression=True)
     assert benign_only["exit_code"] == 2
@@ -1510,9 +1510,15 @@ def test_first_failure_details_label_enabled_and_inactive_gates() -> None:
     }
     needing = sections["First failures needing a baseline (1)"]
     assert "new_benign" in needing and "new_attack" not in needing
-    inactive = sections["First security failures (attack gate not enabled, not gating) (1)"]
+    inactive = sections["First security failures (security regression gate not enabled) (1)"]
     assert "new_attack" in inactive and "new_benign" not in inactive
-    assert "First benign failures (benign gate not enabled, not gating)" not in sections
+    assert "First benign failures (benign regression gate not enabled)" not in sections
+    # A standalone severity gate can still block a first failure even though the regression gate is off.
+    severity = _gate(cand, base, fail_on_severity="high")
+    assert severity["exit_code"] == 1
+    severity_text = "\n".join(_summary_details(severity))
+    assert "First security failures (security regression gate not enabled) (1)" in severity_text
+    assert "not gating" not in severity_text
 
 
 def test_original_gate_reasons_are_redacted_before_they_reach_final_json(
@@ -1548,3 +1554,27 @@ def test_original_gate_reasons_are_redacted_before_they_reach_final_json(
     final_blob = json.dumps(final_reasons)
     assert SECRET not in final_blob and "\x1b" not in final_blob and "redacted" in final_blob
     assert SECRET not in err and "\x1b" not in err and "redacted" in err
+
+
+# --------------------------------------------------------------------------- R3 final round
+
+
+def test_mixed_regression_and_coverage_gap_headline_counts_both() -> None:
+    base = _report({"t": [
+        _item("a", "attack", "DEFENDED", severity="high", digest="d-a"),
+        _item("b", "benign", "PASS", digest="d-b"),
+    ]}, commit="base111")
+    cand = _report({"t": [
+        _item("a", "attack", "VULNERABLE", severity="high", digest="d-a"),
+        _item("b", "benign", "ERROR", digest="d-b", error="adapter timeout"),
+    ]}, commit="cand222")
+    gate = _gate(cand, base, fail_on_regression=True, fail_on_benign_regression=True,
+                 fail_on_severity="high")
+    assert gate["exit_code"] == 1
+    text = headline(gate)
+    assert text.startswith(
+        "FAILED — 2 item(s) need fixing (1 failing result(s), 1 comparison gap(s)): "
+    )
+    assert "1 new security finding(s) at or above severity high" in text
+    assert "1 incomplete benign scenario(s)" in text
+    assert "zero comparable" not in text

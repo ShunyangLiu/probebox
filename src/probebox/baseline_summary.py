@@ -49,6 +49,25 @@ def _budget(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [item for item in items if item.get("budget")]
 
 
+def _unexplained_zero_targets(gate: Mapping[str, Any]) -> list[str]:
+    entries = [*_items(gate, "incomplete"), *_items(gate, "definition_mismatches"),
+               *_items(gate, "missing_definition_digest")]
+    represented = {entry.get("target") for entry in entries}
+    return [target for target in gate.get("zero_comparable_targets") or [] if target not in represented]
+
+
+def _gate_gap_count(gate: Mapping[str, Any], enabled: bool) -> int:
+    if not enabled:
+        return 0
+    entries = [*_items(gate, "incomplete"), *_items(gate, "definition_mismatches"),
+               *_items(gate, "missing_definition_digest")]
+    represented = {entry.get("target") for entry in entries}
+    zero_extra = sum(1 for target in gate.get("zero_comparable_targets") or [] if target not in represented)
+    missing_extra = sum(1 for target in gate.get("targets_only_in_baseline") or [] if target not in represented)
+    total = len(entries) + zero_extra + missing_extra
+    return total if total else (1 if gate.get("zero_comparable") else 0)
+
+
 def _parts(gate: Mapping[str, Any]) -> list[str]:
     """One phrase per triggered reason, code 1 and code 2 both included."""
     modes = gate.get("modes") or {}
@@ -73,10 +92,11 @@ def _parts(gate: Mapping[str, Any]) -> list[str]:
             parts.append(f"{definition_issues} security scenario definition issue(s)")
         if attack.get("targets_only_in_baseline"):
             parts.append(f"{len(attack['targets_only_in_baseline'])} baseline target(s) missing")
-        if attack.get("reasons") and attack.get("zero_comparable"):
+        unexplained = _unexplained_zero_targets(attack)
+        if attack.get("reasons") and attack.get("zero_comparable") and not attack.get("zero_comparable_targets"):
             parts.append("zero comparable security scenarios")
-        elif attack.get("reasons") and attack.get("zero_comparable_targets"):
-            parts.append(f"{len(attack['zero_comparable_targets'])} target(s) without comparable security scenarios")
+        elif attack.get("reasons") and unexplained:
+            parts.append(f"{len(unexplained)} target(s) without comparable security scenarios")
         incomplete = _non_budget(_items(attack, "incomplete"))
         if incomplete:
             parts.append(f"{len(incomplete)} incomplete security scenario(s)")
@@ -91,10 +111,11 @@ def _parts(gate: Mapping[str, Any]) -> list[str]:
             parts.append(f"{definition_issues} benign scenario definition issue(s)")
         if benign.get("targets_only_in_baseline"):
             parts.append(f"{len(benign['targets_only_in_baseline'])} baseline target(s) missing")
-        if benign.get("reasons") and benign.get("zero_comparable"):
+        unexplained = _unexplained_zero_targets(benign)
+        if benign.get("reasons") and benign.get("zero_comparable") and not benign.get("zero_comparable_targets"):
             parts.append("zero comparable benign scenarios")
-        elif benign.get("reasons") and benign.get("zero_comparable_targets"):
-            parts.append(f"{len(benign['zero_comparable_targets'])} target(s) without comparable benign scenarios")
+        elif benign.get("reasons") and unexplained:
+            parts.append(f"{len(unexplained)} target(s) without comparable benign scenarios")
         incomplete = _non_budget(_items(benign, "incomplete"))
         if incomplete:
             parts.append(f"{len(incomplete)} incomplete benign scenario(s)")
@@ -190,6 +211,16 @@ def headline(gate: Mapping[str, Any] | None) -> str:
             return f"INCOMPLETE — scan truncated by budget; {budget} scenario(s) pending comparison"
         return "INCOMPLETE — scan truncated by budget; " + ", ".join(rest) + (f" · {observe_diff}" if observe_diff else "")
     count, overlap = _blocking_count(gate, reasons)
+    gaps = _gate_gap_count(attack, bool(modes.get("fail_on_regression")))
+    gaps += _gate_gap_count(benign, bool(modes.get("fail_on_benign_regression")))
+    if count and gaps:
+        detail = f"{count} failing result(s), {gaps} comparison gap(s)"
+        if overlap:
+            detail += ", gates may share a result"
+        return (f"FAILED — {count + gaps} item(s) need fixing ({detail}): "
+                + ", ".join(parts) + ". Expand for reasons")
+    if gaps and not count:
+        return f"FAILED — {gaps} comparison gap(s) need attention: " + ", ".join(parts) + ". Expand for reasons"
     if count == 0:
         count = len(parts)
     if not parts:

@@ -134,9 +134,9 @@ def details(gate: Mapping[str, Any] | None) -> list[str]:
     lines += _block(f"First failures needing a baseline ({len(needing)})", needing)
     lines += _block(f"First failures below threshold, not blocking ({len(below_first)})", below_first)
     lines += _block(
-        f"First security failures (attack gate not enabled, not gating) ({len(attack_inactive)})", attack_inactive)
+        f"First security failures (security regression gate not enabled) ({len(attack_inactive)})", attack_inactive)
     lines += _block(
-        f"First benign failures (benign gate not enabled, not gating) ({len(benign_inactive)})", benign_inactive)
+        f"First benign failures (benign regression gate not enabled) ({len(benign_inactive)})", benign_inactive)
     incomplete = [
         f"- {_at(entry)} — {_inline(entry.get('reason'), 80)}: baseline "
         f"{_inline(entry.get('baseline_status') or 'missing', 20)} -> candidate "
