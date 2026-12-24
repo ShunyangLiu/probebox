@@ -10,7 +10,7 @@ Complete reference for the `probebox` command-line interface, declarative `scan.
 |---|---|---|
 | `probebox demo` | — | Run the built-in offline 0-token `unsafe-agent` vs `safe-agent` comparison against real local probes and export `report.{json,md,html}` (`--full`, `--output-dir`, `--open`) |
 | `probebox discover` | — | Read-only discovery of local MCP servers, Skills, rules, extensions/plugins, managed policies and hooks across 17 clients; supports offline drift and suppressions; see [discover-and-init.md](discover-and-init.md) |
-| `probebox init` | — | Write a `scan.yaml` to review from typed options; see [discover-and-init.md](discover-and-init.md) |
+| `probebox init` | — | Write a `scan.yaml` to review from typed options, or a GitHub/GitLab CI workflow template with `--ci github|gitlab`; see [discover-and-init.md](discover-and-init.md) |
 | `probebox check-target` | — | Validate target configuration and check connectivity and protocol handshakes |
 | `probebox scan` | `probebox run` | Run security & benign utility scenarios against one or more external AI agents |
 | `probebox scan-skill` | — | Audit one Skill offline (default), with opt-in `--semantic` two-pass LLM review, or `--dynamic` in an isolated container |
@@ -262,7 +262,7 @@ Every command uses the same four codes (`0`, `1`, `2`, `3`).
 |---|---|---|---|---|
 | `scan` | No gate tripped | A vulnerability, a new security regression at the `--fail-on-severity` threshold (or all levels when omitted), a standalone `--fail-on-severity` hit, or an incidental leak at or above `--fail-on-incidental` | A gate on errors, zero coverage, `INCONCLUSIVE` or benign failure; a benign utility regression (`--fail-on-benign-regression`) or an insufficient baseline comparison basis | Cut short by the budget (comparison gaps caused solely by truncation keep `3`) |
 | `discover` | Finished (no active gate tripped) | With `--fail-on <level>`: an unsuppressed finding at or above that severity; or with `--fail-on-drift`: drift detected against `--baseline` | The request cannot be carried out, invalid `--baseline`/`--suppress-file`, or a file could not be written | With `--fail-on <level>`: no finding reached the threshold, but `coverage.incomplete` is `true` |
-| `init` | The file was written and read back as meant | — | Invalid options, the file exists (without `--force`), or the written file failed its read-back check | — |
+| `init` | The file was written and read back as meant | — | Invalid options, an option conflicting with `--ci`, a development build without `--probebox-version`, the file exists (without `--force`), or the written file failed its read-back check | — |
 | `check-target` | Requested checks passed | Connectivity, authentication, or handshake failure | Usage, configuration, or construction error, or `--check-mcp` with no remote upstream to check. Takes precedence over exit `1` | — |
 | `scan-skill` (offline / `--semantic`) | Finished (without `--fail-on`, or no finding reached `--fail-on` and coverage is complete) | With `--fail-on <level>`: a finding at or above that severity (`--semantic` `malicious` maps to `high`, `suspicious` to `medium`) | The artifact could not be read safely, is not a Skill, or `--semantic` failed to obtain a valid model verdict | With `--fail-on <level>`: no finding reached the threshold, but static or semantic coverage is incomplete (e.g. uninspected `.pdf`/binary/hidden file or slice limit) |
 | `scan-skill --dynamic` | Never on a finished audit | `CONFIRMED_SPECIFIC_VIOLATION` | `INCONCLUSIVE`, or the audit could not complete | — |
@@ -527,6 +527,19 @@ probebox:
       - results/report.json
       - results/ci-summary.md
 ```
+
+### Generated CI templates (`probebox init --ci`)
+
+`probebox init --ci github` writes `.github/workflows/probebox.yml` and `probebox init --ci gitlab` writes `.gitlab/ci/probebox.yml`, ready to review and commit; neither writes or edits `scan.yaml` or `.gitlab-ci.yml`. Both pin the installed released ProbeBox version (a dev/local build requires `--probebox-version X.Y.Z`), run `scan` with `--no-dotenv --baseline --baseline-source --junit --html --ci-summary --results-dir results` and the MVP-2A gates `--fail-on-regression --fail-on-benign-regression --fail-on-severity high`, and let the ProbeBox exit code decide the check or job status. The baseline is `ci/probebox-baseline/report.json`: on pull requests and merge requests it is extracted with `git show <base>:ci/probebox-baseline/report.json` into a runner temporary directory and passed with `--baseline-source base-sha:<base>`, never read from the pull request's own copy; pushes and manual runs read it from the trusted commit they run on and pass `--baseline-source commit:<sha>`.
+
+The path decision runs inside the workflow so a required check always finishes: by default only `**/*.md`, `docs/**` and `LICENSE*` changes are skipped, anything else runs the scan, `PROBEBOX_PATHS` can narrow the scope explicitly, and an unconfirmed change list (unknown or all-zero commits, a failed diff, more than 1000 entries, a manual GitHub run) runs it. GitHub triggers are `pull_request`, `push` to `main` and `workflow_dispatch` with a `force-run` input; the scan calls `ShunyangLiu/probebox@v<version>`, so the Job Summary, sticky pull-request comment and uploaded `results/` reports are the MVP-1 templates above. GitLab triggers are merge request, default-branch push and `web` pipelines with `PROBEBOX_FORCE_RUN=true`; a decision job publishes `PROBEBOX_SHOULD_RUN` as a dotenv artifact and the scan job keeps JUnit, JSON, Markdown, summary and HTML reports `when: always`. Include the GitLab file from `.gitlab-ci.yml`:
+
+```yaml
+include:
+  - local: .gitlab/ci/probebox.yml
+```
+
+See [`probebox init --ci`](discover-and-init.md#probebox-init---ci-githubgitlab) for options, path patterns and the baseline and credential notes.
 
 > **Security warning — do not use `pull_request_target` for this action.** `pull_request_target` runs with a write token and repository secrets in the context of the base repository. Its default checkout is the base branch, but it becomes dangerous the moment such a workflow checks out or executes untrusted pull-request content, for example `actions/checkout` with `ref: ${{ github.event.pull_request.head.sha }}` or a script that runs a file from the PR: a modified `scan.yaml`, Skill or `.mcp.json` would then execute with write credentials. Use `pull_request` (read-only token for forks; the comment step then degrades to a warning while the Job Summary is still written), and grant only `pull-requests: write` where the sticky comment is wanted. Never pass a personal access token or make secrets available to jobs that check out or run pull-request content.
 
