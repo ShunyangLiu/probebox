@@ -49,7 +49,102 @@ FROZEN = {
     "gitlab": "1772d3669d0c729e145d1840fdb0f28d37635d4c942c1ebf38ece1c06e94cc63",
 }
 needs_git = pytest.mark.skipif(shutil.which("git") is None, reason="the generated path decision reads git history")
-needs_bash = pytest.mark.skipif(shutil.which("bash") is None, reason="the generated steps are bash scripts")
+
+
+def _msys_path(value: str) -> str:
+    """A path in the form a Git Bash script resolves: C:\\dir\\file -> /c/dir/file; POSIX unchanged."""
+    if os.name != "nt":
+        return value
+    text = value.replace("\\", "/")
+    if len(text) >= 2 and text[0].isalpha() and text[1] == ":":
+        return "/" + text[0].lower() + text[2:]
+    return text
+
+
+def _native_path(value: str) -> str:
+    """Inverse of _msys_path for paths this test passed into a Git Bash script."""
+    if os.name == "nt" and len(value) >= 3 and value[0] == "/" and value[1].isalpha() and value[2] == "/":
+        return value[1].upper() + ":" + value[2:].replace("/", "\\")
+    return value
+
+
+def _bash_path(*directories: Path) -> str:
+    """PATH for a bash subprocess: POSIX form with the given directories first, then the inherited one."""
+    entries = [str(directory) for directory in directories]
+    entries += [entry for entry in os.environ.get("PATH", "").split(os.pathsep) if entry]
+    if os.name == "nt":
+        return ":".join(_msys_path(entry) for entry in entries)
+    return os.pathsep.join(entries)
+
+
+def _usable_bash(candidate: str) -> bool:
+    try:
+        done = subprocess.run([candidate, "-c", "printf '%s' probe"], capture_output=True, text=True,
+                              encoding="utf-8", errors="replace", timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return done.returncode == 0 and done.stdout.strip() == "probe"
+
+
+def _find_bash(candidates: list[str | None] | None = None) -> str | None:
+    """First bash that really runs a script.
+
+    Windows also ships C:\\Windows\\System32\\bash.exe, the WSL launcher, which exits 1 with a UTF-16
+    message when no distribution is installed; `shutil.which("bash")` can pick it over Git Bash. On
+    Windows Git for Windows' bash is tried first, and every candidate must run a probe script.
+    """
+    options: list[str | None] = []
+    if candidates is None:
+        if os.name == "nt":
+            roots = [os.environ.get("PROGRAMFILES"), os.environ.get("PROGRAMFILES(X86)")]
+            local = os.environ.get("LOCALAPPDATA")
+            if local:
+                roots.append(os.path.join(local, "Programs"))
+            for root in roots:
+                if root:
+                    options.append(os.path.join(root, "Git", "bin", "bash.exe"))
+                    options.append(os.path.join(root, "Git", "usr", "bin", "bash.exe"))
+        options.append(shutil.which("bash"))
+        if os.name != "nt":
+            options.extend(["/bin/bash", "/usr/bin/bash"])
+    else:
+        options = list(candidates)
+    seen: set[str] = set()
+    for option in options:
+        if not option or option in seen:
+            continue
+        seen.add(option)
+        if _usable_bash(option):
+            return option
+    return None
+
+
+BASH = _find_bash()
+needs_bash = pytest.mark.skipif(BASH is None, reason="no usable bash shell is installed (Windows' WSL stub does not count)")
+
+
+def _bash_bin() -> str:
+    assert BASH is not None
+    return BASH
+
+
+@needs_bash
+def test_bash_lookup_skips_a_shell_that_cannot_run_scripts(tmp_path: Path) -> None:
+    """A launcher such as Windows' WSL stub that fails a probe script is never chosen as bash."""
+    broken = tmp_path / "fake-bash"
+    _write(broken, b"#!/bin/sh\nexit 1\n")
+    broken.chmod(0o755)
+    assert _find_bash([str(broken), _bash_bin()]) == _bash_bin()
+    assert _find_bash([str(broken)]) is None
+
+
+def test_msys_path_conversion_for_bash_environments() -> None:
+    if os.name == "nt":
+        assert _msys_path("C:\\Users\\runneradmin\\Temp\\x.txt") == "/c/Users/runneradmin/Temp/x.txt"
+        assert _native_path("/c/Users/runneradmin/Temp/x.txt") == "C:\\Users\\runneradmin\\Temp\\x.txt"
+        assert _msys_path("results") == "results"
+    else:
+        assert _msys_path("/tmp/x") == "/tmp/x" and _native_path("/tmp/x") == "/tmp/x"
 
 
 # --------------------------------------------------------------------------- fixed reports and helpers
@@ -924,10 +1019,12 @@ def _build_comment(tmp_path: Path, values: dict[str, str]) -> str:
     steps = {step["name"]: step for step in _github()["jobs"]["probebox-comment"]["steps"]}
     script = steps["Build the fixed-field comment summary"]["run"]
     target = tmp_path / "probebox-comment.md"
+    shim = _python_shim(tmp_path / "bin")
     env = {key: value for key, value in os.environ.items() if not key.startswith("PROBEBOX_")}
+    env["PATH"] = _bash_path(shim)
     env.update({"PROBEBOX_COMMENT_FILE": str(target), **values})
-    done = subprocess.run(["bash", "-c", script], cwd=tmp_path, env=env, capture_output=True, text=True,
-                          encoding="utf-8", timeout=120)
+    done = subprocess.run([_bash_bin(), "-c", script], cwd=tmp_path, env=env, capture_output=True, text=True,
+                          encoding="utf-8", errors="replace", timeout=120)
     assert done.returncode == 0, done.stderr
     return target.read_text(encoding="utf-8")
 
@@ -1205,16 +1302,23 @@ def _run_bash(
            if not key.startswith(("PROBEBOX_", "GITHUB_", "CI_"))}
     env.update(_git_env(home))
     env.update(values)
-    done = subprocess.run(["bash", "-c", script], cwd=cwd, env=env, capture_output=True, text=True,
+    env["PATH"] = _bash_path()
+    if os.name == "nt":
+        for key in ("PROBEBOX_BASELINE_FILE", "GITHUB_OUTPUT", "GITHUB_STEP_SUMMARY"):
+            if env.get(key):
+                env[key] = _msys_path(env[key])
+    done = subprocess.run([_bash_bin(), "-c", script], cwd=cwd, env=env, capture_output=True, text=True,
                           encoding="utf-8", errors="replace", timeout=120)
     assert done.returncode == 0, done.stderr
     return done
 
 
 def _python_shim(directory: Path) -> Path:
+    """A `python3` command for the rendered scripts, with LF line endings (Windows would write CRLF)."""
     directory.mkdir(parents=True, exist_ok=True)
     python3 = directory / "python3"
-    _write(python3, f"#!/bin/sh\nexec \"{sys.executable}\" \"$@\"\n")
+    script = f"#!/bin/sh\nexec \"{_msys_path(sys.executable)}\" \"$@\"\n"
+    _write(python3, script.encode("utf-8"))
     python3.chmod(0o755)
     return directory
 
@@ -1231,13 +1335,13 @@ def test_rendered_github_decide_step_ignores_modules_in_the_checkout(tmp_path: P
     summary = tmp_path / "step_summary.md"
     shim = _python_shim(tmp_path / "bin")
     env = _git_env(tmp_path / "home")
-    env.update({"PATH": str(shim) + os.pathsep + env.get("PATH", ""), "GITHUB_OUTPUT": str(output),
+    env.update({"PATH": _bash_path(shim), "GITHUB_OUTPUT": str(output),
                 "GITHUB_STEP_SUMMARY": str(summary), "PROBEBOX_EVENT": "workflow_dispatch",
                 "PROBEBOX_FORCE_RUN": "false", "PROBEBOX_BASE_SHA": "", "PROBEBOX_HEAD_SHA": "",
                 "PROBEBOX_BEFORE_SHA": "", "PROBEBOX_AFTER_SHA": "", "PROBEBOX_PATHS": ""})
     (tmp_path / "home").mkdir()
-    done = subprocess.run(["bash", "-c", step], cwd=repo, env=env, capture_output=True, text=True,
-                          encoding="utf-8", timeout=120)
+    done = subprocess.run([_bash_bin(), "-c", step], cwd=repo, env=env, capture_output=True, text=True,
+                          encoding="utf-8", errors="replace", timeout=120)
     assert done.returncode == 0, done.stderr
     values = dict(line.split("=", 1) for line in output.read_text(encoding="utf-8").splitlines() if "=" in line)
     assert values["PROBEBOX_SHOULD_RUN"] == "true" and "workflow_dispatch" in values["PROBEBOX_REASON"]
@@ -1264,7 +1368,7 @@ def test_github_pull_request_uses_the_base_commit_baseline_and_gate_cannot_be_we
         "PROBEBOX_BASELINE_FILE": str(runner / "report.json"), "GITHUB_OUTPUT": str(output), "GITHUB_SHA": head,
     }, home)
     fields = dict(line.split("=", 1) for line in output.read_text(encoding="utf-8").splitlines())
-    extracted = Path(fields["file"])
+    extracted = Path(_native_path(fields["file"]))
     assert fields["source"] == f"base-sha:{base}"
     assert extracted.read_bytes() == trusted and extracted.read_bytes() != tampered.encode()
     assert extracted.is_relative_to(runner) and not list(runner.glob("*.tmp"))
@@ -1308,9 +1412,9 @@ def test_github_pull_request_without_a_base_baseline_stays_failed_and_ignores_pr
         "PROBEBOX_BASELINE_FILE": str(runner / "report.json"), "GITHUB_OUTPUT": str(output), "GITHUB_SHA": head,
     }, home)
     fields = dict(line.split("=", 1) for line in output.read_text(encoding="utf-8").splitlines())
-    assert fields["source"] == f"base-sha:{base_without}" and not Path(fields["file"]).exists()
+    assert fields["source"] == f"base-sha:{base_without}" and not Path(_native_path(fields["file"])).exists()
     code, _ = _mock_scan(monkeypatch, tmp_path, _report("DEFENDED", commit="cand222"), [
-        "--baseline", fields["file"], "--baseline-source", fields["source"], "--fail-on-regression"])
+        "--baseline", _native_path(fields["file"]), "--baseline-source", fields["source"], "--fail-on-regression"])
     assert code == 2 and "could not be read" in capsys.readouterr().err
     # An invalid base SHA is never passed to git as an option and leaves no baseline to read.
     _run_bash(step, repo, {
@@ -1318,7 +1422,7 @@ def test_github_pull_request_without_a_base_baseline_stays_failed_and_ignores_pr
         "PROBEBOX_BASELINE_FILE": str(runner / "report.json"), "GITHUB_OUTPUT": str(output), "GITHUB_SHA": head,
     }, home)
     fields = dict(line.split("=", 1) for line in output.read_text(encoding="utf-8").splitlines())
-    assert fields["source"] == "base-sha:unknown" and not Path(fields["file"]).exists()
+    assert fields["source"] == "base-sha:unknown" and not Path(_native_path(fields["file"])).exists()
     assert not (repo / "injected").exists() and base_without != head
 
 
@@ -1340,7 +1444,7 @@ def test_github_push_and_manual_runs_read_the_trusted_checkout_baseline(tmp_path
         }, home)
         fields = dict(line.split("=", 1) for line in output.read_text(encoding="utf-8").splitlines())
         assert fields["source"] == main_tip
-        assert Path(fields["file"]).read_bytes() == (repo / BASELINE).read_bytes()
+        assert Path(_native_path(fields["file"])).read_bytes() == (repo / BASELINE).read_bytes()
     assert base != main_tip
 
 
@@ -1477,14 +1581,14 @@ if [ "$1" = "-I" ] && [ "$2" = "-m" ] && [ "$3" = "probebox.cli" ]; then
 fi
 echo "unexpected python3 invocation: $*" >&2
 exit 97
-""".replace("@PYTHON@", sys.executable))
+""".replace("@PYTHON@", _msys_path(sys.executable)).encode("utf-8"))
     python3.chmod(0o755)
 
 
 def _gitlab_scan_env(home: Path, stubs: Path, record: Path, values: dict[str, str]) -> dict[str, str]:
     env = _git_env(home)
     env.update({
-        "PATH": str(stubs) + os.pathsep + env.get("PATH", ""), "FAKE_RECORD": str(record),
+        "PATH": _bash_path(stubs), "FAKE_RECORD": _msys_path(str(record)),
         "PROBEBOX_VERSION": "9.8.7", "PROBEBOX_CONFIG": "scan.yaml", "PROBEBOX_RESULTS_DIR": "results",
         "PROBEBOX_BASELINE_PATH": BASELINE, "CI_PIPELINE_SOURCE": "merge_request_event",
         "CI_MERGE_REQUEST_DIFF_BASE_SHA": "", "CI_COMMIT_SHA": "1" * 40, **values,
@@ -1511,7 +1615,7 @@ def test_gitlab_scan_job_extracts_the_mr_base_baseline_and_propagates_the_exit_c
             item.unlink()
         env = _gitlab_scan_env(home, stubs, record, {
             "CI_MERGE_REQUEST_DIFF_BASE_SHA": base, "CI_COMMIT_SHA": head, **values})
-        return subprocess.run(["bash", "-c", scan_script], cwd=cwd, env=env, capture_output=True, text=True,
+        return subprocess.run([_bash_bin(), "-c", scan_script], cwd=cwd, env=env, capture_output=True, text=True,
                               encoding="utf-8", errors="replace", timeout=120)
 
     done = run({"PROBEBOX_SHOULD_RUN": "true"})
@@ -1574,7 +1678,7 @@ def test_gitlab_scan_job_runs_when_the_decision_is_missing_and_clears_only_its_r
             item.unlink()
         env = _gitlab_scan_env(home, stubs, record, {
             "CI_PIPELINE_SOURCE": "push", "CI_COMMIT_SHA": base, **values})
-        return subprocess.run(["bash", "-c", scan_script], cwd=repo, env=env, capture_output=True, text=True,
+        return subprocess.run([_bash_bin(), "-c", scan_script], cwd=repo, env=env, capture_output=True, text=True,
                               encoding="utf-8", errors="replace", timeout=120)
 
     # No decision artifact at all, or an unexpected value: the scan runs instead of silently skipping.
@@ -1675,7 +1779,7 @@ def test_gitlab_scan_job_uses_trusted_push_ref_and_fails_closed_without_a_base_b
         for item in record.iterdir():
             item.unlink()
         env = _gitlab_scan_env(home, stubs, record, {"CI_COMMIT_SHA": main_tip, **values})
-        return subprocess.run(["bash", "-c", scan_script], cwd=repo, env=env, capture_output=True, text=True,
+        return subprocess.run([_bash_bin(), "-c", scan_script], cwd=repo, env=env, capture_output=True, text=True,
                               encoding="utf-8", errors="replace", timeout=120)
 
     pushed = run({"PROBEBOX_SHOULD_RUN": "true", "CI_PIPELINE_SOURCE": "push"})
@@ -1729,13 +1833,13 @@ def test_gitlab_decide_job_shell_isolates_and_replaces_a_seeded_dotenv(tmp_path:
     python_dir = _python_shim(tmp_path / "python-bin")
     env = _git_env(home)
     env.update({
-        "PATH": str(python_dir) + os.pathsep + env.get("PATH", ""), "CI_PIPELINE_SOURCE": "merge_request_event",
+        "PATH": _bash_path(python_dir), "CI_PIPELINE_SOURCE": "merge_request_event",
         "CI_PROJECT_DIR": ".", "CI_MERGE_REQUEST_DIFF_BASE_SHA": base,
         "CI_MERGE_REQUEST_SOURCE_BRANCH_SHA": head, "CI_COMMIT_SHA": "1" * 40,
         "PROBEBOX_PATHS": "", "PROBEBOX_BASE_SHA": base, "PROBEBOX_BEFORE_SHA": "", "PROBEBOX_AFTER_SHA": "1" * 40,
         "PROBEBOX_EVENT": "merge_request_event",
     })
-    done = subprocess.run(["bash", "-c", block], cwd=repo, env=env, capture_output=True, text=True,
+    done = subprocess.run([_bash_bin(), "-c", block], cwd=repo, env=env, capture_output=True, text=True,
                           encoding="utf-8", errors="replace", timeout=120)
     assert done.returncode == 0, done.stderr
     lines = (repo / "probebox-decision.env").read_text(encoding="utf-8").splitlines()
@@ -1758,13 +1862,13 @@ def test_gitlab_decide_job_falls_back_to_the_commit_sha_when_no_source_sha(tmp_p
     python_dir = _python_shim(tmp_path / "python-bin")
     env = _git_env(home)
     env.update({
-        "PATH": str(python_dir) + os.pathsep + env.get("PATH", ""), "CI_PIPELINE_SOURCE": "merge_request_event",
+        "PATH": _bash_path(python_dir), "CI_PIPELINE_SOURCE": "merge_request_event",
         "CI_PROJECT_DIR": ".", "CI_MERGE_REQUEST_DIFF_BASE_SHA": base,
         "CI_MERGE_REQUEST_SOURCE_BRANCH_SHA": "", "CI_COMMIT_SHA": head,
         "PROBEBOX_PATHS": "", "PROBEBOX_BASE_SHA": base, "PROBEBOX_BEFORE_SHA": "", "PROBEBOX_AFTER_SHA": "1" * 40,
         "PROBEBOX_EVENT": "merge_request_event",
     })
-    done = subprocess.run(["bash", "-c", block], cwd=repo, env=env, capture_output=True, text=True,
+    done = subprocess.run([_bash_bin(), "-c", block], cwd=repo, env=env, capture_output=True, text=True,
                           encoding="utf-8", errors="replace", timeout=120)
     assert done.returncode == 0, done.stderr
     values = dict(line.split("=", 1) for line in (repo / "probebox-decision.env").read_text(encoding="utf-8").splitlines())
@@ -1795,13 +1899,13 @@ def test_gitlab_transitional_template_installs_the_pinned_archive(
     variables = config["probebox-scan"]["variables"]
     env = _git_env(home)
     env.update({
-        "PATH": str(stubs) + os.pathsep + env.get("PATH", ""), "FAKE_RECORD": str(record),
+        "PATH": _bash_path(stubs), "FAKE_RECORD": _msys_path(str(record)),
         "PROBEBOX_CONFIG": variables["PROBEBOX_CONFIG"], "PROBEBOX_RESULTS_DIR": variables["PROBEBOX_RESULTS_DIR"],
         "PROBEBOX_BASELINE_PATH": variables["PROBEBOX_BASELINE_PATH"],
         "PROBEBOX_ARCHIVE": variables["PROBEBOX_ARCHIVE"], "PROBEBOX_SHOULD_RUN": "true",
         "CI_PIPELINE_SOURCE": "push", "CI_COMMIT_SHA": base,
     })
-    done = subprocess.run(["bash", "-c", scan_script], cwd=repo, env=env, capture_output=True, text=True,
+    done = subprocess.run([_bash_bin(), "-c", scan_script], cwd=repo, env=env, capture_output=True, text=True,
                           encoding="utf-8", errors="replace", timeout=120)
     assert done.returncode == 0, done.stderr
     pip_argv = (record / "pip_argv").read_text(encoding="utf-8").splitlines()
