@@ -30,11 +30,12 @@ inputs:
     default: ""
   github-token:
     description: >-
-      Token used to publish or update the sticky pull-request comment on pull_request events. Left empty or set
-      to `${{ secrets.GITHUB_TOKEN }}`, the workflow's github.token is used and its comments are matched as
-      github-actions[bot]; a custom token updates only comments by the account it confirms through the API,
-      and posts a new comment when that cannot be confirmed. It is passed only to the comment step through
-      env:, never to ProbeBox itself, and is never logged.
+      Token used to publish or update the sticky pull-request comment on pull_request events. Left empty or
+      set to the workflow's `secrets.GITHUB_TOKEN` (which resolves to github.token), the workflow's
+      github.token is used and its comments are matched as github-actions[bot]; a custom token updates only
+      comments by the account it confirms through the API, and posts a new comment when that cannot be
+      confirmed. It is passed only to the comment step through env:, never to ProbeBox itself, and is
+      never logged.
     required: false
     default: ""
   working-directory:

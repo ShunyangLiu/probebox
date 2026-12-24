@@ -14,6 +14,7 @@ import ast
 import importlib
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -215,6 +216,39 @@ def test_action_yml_declares_the_contract_and_never_interpolates_inputs() -> Non
     install = _action_step(action, "Install ProbeBox")["run"]
     assert install.count("python -I -m pip install") == 3
     assert _action_step(action, "Run ProbeBox")["run"].startswith("python -I - <<'PY'\n")
+
+
+def _description_strings(node: Any) -> list[str]:
+    found: list[str] = []
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if key == "description" and isinstance(value, str):
+                found.append(value)
+            else:
+                found.extend(_description_strings(value))
+    elif isinstance(node, list):
+        for item in node:
+            found.extend(_description_strings(item))
+    return found
+
+
+def test_action_yml_descriptions_never_hold_github_expressions_or_secrets() -> None:
+    """GitHub Actions parses `${{ ... }}` inside every description; a composite action has no `secrets` context.
+
+    A `${{ secrets.GITHUB_TOKEN }}` expression written in a description fails workflow validation with
+    "Unrecognized named-value: 'secrets'", so descriptions stay plain text (the token is named as
+    `secrets.GITHUB_TOKEN` only), and no `${{ ... }}` expression in the file uses the secrets context.
+    """
+    action = _yaml(ACTION_PATH)
+    descriptions = _description_strings(action)
+    assert len(descriptions) >= len(action["inputs"]) + len(action["outputs"]) + 1
+    for description in descriptions:
+        assert "${{" not in description, description
+    source = ACTION_PATH.read_text(encoding="utf-8")
+    expressions = re.findall(r"\$\{\{(.*?)\}\}", source, flags=re.DOTALL)
+    assert expressions
+    for expression in expressions:
+        assert not re.search(r"\bsecrets\b", expression), expression
 
 
 def test_action_runner_whitelists_the_command_and_assembles_argv() -> None:
