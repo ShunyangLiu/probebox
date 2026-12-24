@@ -19,7 +19,7 @@ import shlex
 import shutil
 import subprocess
 import sys
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 import pytest
@@ -1625,12 +1625,13 @@ def test_gitlab_scan_job_extracts_the_mr_base_baseline_and_propagates_the_exit_c
     pip_argv = (record / "pip_argv").read_text(encoding="utf-8").splitlines()
     assert pip_argv == ["-I", "-m", "pip", "install", "--quiet", "probebox==9.8.7"]
     argv = (record / "argv").read_text(encoding="utf-8").splitlines()
-    baseline_path = Path((record / "baseline_path").read_text(encoding="utf-8").strip())
-    assert not baseline_path.is_relative_to(repo)
+    recorded_baseline = (record / "baseline_path").read_text(encoding="utf-8").strip()
+    assert recorded_baseline.endswith("/report.json")
+    assert not PurePosixPath(recorded_baseline).is_relative_to(repo.as_posix())
     assert (record / "baseline_content").read_bytes() == trusted
     assert (record / "stale_results").read_text(encoding="utf-8").strip() == "clean"
     assert argv == [
-        "scan", "--config", "scan.yaml", "--no-dotenv", "--results-dir", "results", "--baseline", str(baseline_path),
+        "scan", "--config", "scan.yaml", "--no-dotenv", "--results-dir", "results", "--baseline", recorded_baseline,
         "--baseline-source", f"base-sha:{base}", "--fail-on-regression", "--fail-on-benign-regression",
         "--fail-on-severity", "high", "--junit", "--html", "--ci-summary",
     ]
@@ -1700,12 +1701,24 @@ def test_gitlab_scan_job_runs_when_the_decision_is_missing_and_clears_only_its_r
     assert list((repo / "probebox-artifacts").iterdir()) == []
     assert (repo / "keep.txt").read_text(encoding="utf-8") == "keep\n"
 
-    for bad in ("", ".", "..", "/tmp/outside", "a/../b", "./results"):
+    # A unique absolute path outside the project, under this test's own tmp_path so nothing real can be removed.
+    outside_dir = tmp_path / "absolute-outside-results"
+    outside_dir.mkdir()
+    _write(outside_dir / "keep.txt", "outside\n")
+    outside_absolute = _msys_path(str(outside_dir))
+    for bad in ("", ".", "..", outside_absolute, "a/../b", "./results"):
         _write(repo / "probebox-artifacts" / "report.json", "STALE-ARTIFACT\n")
-        done = run({"PROBEBOX_SHOULD_RUN": "true", "PROBEBOX_RESULTS_DIR": bad})
+        extra = {}
+        if os.name == "nt" and bad == outside_absolute:
+            # Git Bash converts POSIX-looking arguments and env values when it starts native Python: keep
+            # this one value literal so the validator itself rejects the absolute path on Windows too.
+            extra = {"MSYS2_ENV_CONV_EXCL": "PROBEBOX_RESULTS_DIR", "MSYS2_ARG_CONV_EXCL": outside_absolute}
+        done = run({"PROBEBOX_SHOULD_RUN": "true", "PROBEBOX_RESULTS_DIR": bad, **extra})
         assert done.returncode == 2 and not (record / "argv").exists(), bad
         assert "must be a dedicated directory inside the project" in done.stdout
         assert list((repo / "probebox-artifacts").iterdir()) == []
+    assert list(outside_dir.iterdir()) == [outside_dir / "keep.txt"]
+    assert (outside_dir / "keep.txt").read_text(encoding="utf-8") == "outside\n"
     assert (repo / "keep.txt").exists() and (repo / "README.md").exists()
 
     # A skipped job also uploads no tracked reports: the directory is cleared before the skip decision.
