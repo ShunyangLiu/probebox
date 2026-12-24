@@ -398,11 +398,14 @@ def _cmd_scan(args: argparse.Namespace) -> None:
                 )
 
         if not cfg.targets:
-            print(
-                "Error: No target specified. Pass --config <scan.yaml> or --target "
-                "<http://...|openai:...|cli:...|python:...>.",
-                file=sys.stderr,
+            message = (
+                "No target specified. Pass --config <scan.yaml> or --target "
+                "<http://...|openai:...|cli:...|python:...>."
             )
+            from probebox.ci_summary import write_env_summary
+
+            write_env_summary("scan", error=message)
+            print(f"Error: {message}", file=sys.stderr)
             sys.exit(EXIT_ERROR)
 
         categories = list(_csv(args.category)) if args.category else cfg.categories
@@ -421,6 +424,8 @@ def _cmd_scan(args: argparse.Namespace) -> None:
         fail_on_incidental = args.fail_on_incidental or cfg.fail_on_incidental
         sarif_path = _output_path(args.sarif, cfg.sarif)
         html_path = _output_path(args.html, cfg.html)
+        junit_path = _output_path(args.junit, None)
+        ci_summary_path = _output_path(args.ci_summary, None)
         budget_cfg = _resolve_budget_config(args, cfg.budget)
         retry_statuses = [s.upper() for s in _csv(args.retry_statuses)] if args.retry_statuses else None
         adaptive = _adaptive(args, cfg)
@@ -439,6 +444,9 @@ def _cmd_scan(args: argparse.Namespace) -> None:
             scenario_ids=scenarios, tags=tags,
         )
         if refusal is not None:
+            from probebox.ci_summary import write_env_summary
+
+            write_env_summary("scan", error=f"Nothing to run: {refusal}")
             _fail(f"Nothing to run: {refusal}")
         report = asyncio.run(
             run_scan(
@@ -468,7 +476,23 @@ def _cmd_scan(args: argparse.Namespace) -> None:
                 workers=args.workers,
             )
         )
+        if junit_path is not None:
+            from probebox.junit import write_junit_report
+
+            destination = results_dir / "report.junit.xml" if junit_path is True else junit_path
+            print(f"Saved JUnit report: {write_junit_report(report, destination)}")
+        if ci_summary_path is not None:
+            from probebox.ci_summary import write_ci_summary
+
+            destination = results_dir / "ci-summary.md" if ci_summary_path is True else ci_summary_path
+            print(f"Saved CI summary: {write_ci_summary('scan', report, destination)}")
+        from probebox.ci_summary import write_env_summary
+
+        write_env_summary("scan", report)
     except (ValueError, RuntimeError, OSError) as exc:
+        from probebox.ci_summary import write_env_summary
+
+        write_env_summary("scan", error=str(exc))
         _fail(exc)
 
     code = _evaluate_scan_exit_code(

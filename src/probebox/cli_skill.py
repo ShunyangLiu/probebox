@@ -25,7 +25,11 @@ def _reason(error: BaseException) -> str:
 
 
 def _incomplete(kind: str, error: BaseException) -> None:
-    print(f"{kind} audit incomplete: {_reason(error)}", file=sys.stderr)
+    message = f"{kind} audit incomplete: {_reason(error)}"
+    print(message, file=sys.stderr)
+    from probebox.ci_summary import write_env_summary
+
+    write_env_summary("scan-skill", error=message)
     raise SystemExit(EXIT_ERROR) from None
 
 
@@ -112,6 +116,9 @@ def _emit(args: argparse.Namespace, report: dict[str, Any], label: str) -> None:
         render_skill_table(report, label)
     else:
         print(json.dumps(report, indent=2, sort_keys=True))
+    from probebox.ci_summary import write_env_summary
+
+    write_env_summary("scan-skill", report)
 
 
 def _batch_sarif(args: argparse.Namespace, report: dict[str, Any], directories: list[Path]) -> dict[str, Any]:
@@ -170,6 +177,9 @@ def _batch(args: argparse.Namespace, directories: list[Path], ignore: frozenset[
     else:
         print(json.dumps(report, indent=2, sort_keys=True))
 
+    from probebox.ci_summary import write_env_summary
+
+    write_env_summary("scan-skill", report)
     if summary["errors"]:
         raise SystemExit(EXIT_ERROR)  # What it held is printed, but the batch is not established.
     _exit_on_gate(args, [item for skill in report["skills"] for item in skill["findings"]],
@@ -181,7 +191,11 @@ def _cmd_scan_skill(args: argparse.Namespace) -> None:
 
     path = Path(args.path).expanduser()
     if not path.exists():
-        print(f"Error: path not found: {plain(shown_path(str(path)))}", file=sys.stderr)
+        message = f"path not found: {shown_path(str(path))}"
+        print(f"Error: {plain(message)}", file=sys.stderr)
+        from probebox.ci_summary import write_env_summary
+
+        write_env_summary("scan-skill", error=message)
         raise SystemExit(EXIT_ERROR)
     ignore = parse_rules(getattr(args, "ignore_rule", []))
     if args.dynamic:
@@ -246,6 +260,9 @@ def _dynamic(args: argparse.Namespace) -> None:
     if args.sarif:
         _save(_sarif(result, Path(args.path), args), args)
     print(json.dumps(result, indent=2, sort_keys=True))
+    from probebox.ci_summary import write_env_summary
+
+    write_env_summary("scan-skill", result)
     if result.get("verdict") == "CONFIRMED_SPECIFIC_VIOLATION":
         raise SystemExit(EXIT_FINDING)
     raise SystemExit(EXIT_ERROR)

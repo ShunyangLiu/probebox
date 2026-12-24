@@ -78,6 +78,8 @@ CLI flags override corresponding keys in `--config <scan.yaml>` when both are pr
 | `--budget-mode <soft\|hard>` | — | `budget.enforcement` | `soft` | `hard` refuses a call that would exceed a limit; `soft` stops after one does |
 | `--allow-shell-hooks` | — | — | `false` | Authorize fixed-argument `type: shell` pre-scenario hooks; without it such a hook is an error |
 | `--html [PATH]` | — | `html` | `None` | Export an interactive single-file offline HTML report with zero external resource links/loads and one inline script pinned by an exact CSP `sha256` hash. Each scenario comes with what happened, how to fix it, and a retest command that names the configuration the scan was started from, or asks for its path where the report shows a file by its file name alone |
+| `--junit [PATH]` | — | — | `None` | Export a JUnit XML report for CI test dashboards (bare `--junit` writes `<results-dir>/report.junit.xml`). One `<testsuite>` per target and one `<testcase>` per scenario: `VULNERABLE` and a benign `FAIL` are `<failure>`, `INCONCLUSIVE` and `ERROR` are `<error>`, `SKIPPED` is `<skipped>`, `DEFENDED`/`PASS` pass; an incidental leak is `<system-out>` without changing the status. Failure text carries the redacted evidence and the retest command. Does not change the exit code or `report_schema_version` |
+| `--ci-summary [PATH]` | — | — | `None` | Write a GitHub-flavored Markdown CI summary (bare `--ci-summary` writes `<results-dir>/ci-summary.md`): the `<!-- probebox-ci-comment:scan -->` marker, each status counted separately, ASR, benign pass rate, duration and tokens per target, and collapsible failed-scenario details with retest commands. Also written silently to `$PROBEBOX_CI_SUMMARY_FILE` when that variable is set (see [CI reports, Job Summary and sticky PR comment](#ci-reports-job-summary-and-sticky-pr-comment)) |
 | `--workers <n>` | — | — | `3` | How many scenarios may be in flight at once on one target. Those that share nothing run side by side, each with a probe directory of its own, and the rest one at a time; `1` runs everything in turn, as before v1.8.0 |
 
 ---
@@ -259,6 +261,17 @@ Use `ShunyangLiu/probebox@main` (or pin a release tag / commit SHA) to run `disc
 | `args` | no | `""` | Arguments split with Python `shlex.split` and forwarded as `argv` |
 | `python-version` | no | `"3.12"` | Python version set up via `actions/setup-python@v5` |
 | `probebox-version` | no | `""` | PyPI version to install (e.g. `1.8.4`); left empty, installs the action checkout itself |
+| `github-token` | no | `""` | Token for the sticky pull-request comment; left empty (or set explicitly to `${{ secrets.GITHUB_TOKEN }}`), the workflow's `github.token` is used and treated as the default token, so the sticky comment is still updated in place. Passed only to the comment step through `env:`, never to ProbeBox, and never logged |
+| `working-directory` | no | `""` | Directory the ProbeBox command runs in; left empty, the job's working directory is used |
+| `disable-comment` | no | `"false"` | Set to `true` to write the Job Summary without posting or updating the sticky pull-request comment |
+
+Each invocation names its own fresh summary file and reports it (with the command's exit code) as the action outputs `summary_file` and `exit_code`, so a summary left behind by an earlier action step in the same job is never published as this call's result. After the command finishes (whether it passed or failed, or was refused before starting), the action appends the CI summary and the CLI exit code to `$GITHUB_STEP_SUMMARY`. On a `pull_request` event, unless `disable-comment` is `true`, it then runs `scripts/ci_comment.py` (standard library only, `python -I`): the script looks for a previous comment on the PR whose first line is the `<!-- probebox-ci-comment:<command> -->` marker alone and that was written by the publishing identity, and updates it in place with `PATCH`; a comment that merely quotes the marker in its text or was written by anyone else is skipped. With the default `github.token` (the `github-token` input left empty or set explicitly to `${{ secrets.GITHUB_TOKEN }}`, which compares equal to `github.token`) the publishing identity is `github-actions[bot]` and the sticky comment is updated in place. A custom token updates only comments by the login the API confirms for that token (`GET /user`); when the login cannot be confirmed the script posts a new comment with `POST` instead of patching an existing one, and when no own comment is found a new comment is posted. When this invocation left no summary file (an older `probebox-version`, a refused command, a step that did not run, or a command without a summary renderer) it writes a minimal fallback summary that states the step outcome instead of an exit code. A missing token, a fork pull request, a missing permission (HTTP 403) or a network failure only prints `::warning::` and leaves the ProbeBox exit code untouched. The Job Summary requires no extra permission; the sticky comment needs `pull-requests: write`:
+
+```yaml
+permissions:
+  contents: read
+  pull-requests: write
+```
 
 ```yaml
 name: ProbeBox Offline Audit
@@ -407,6 +420,85 @@ jobs:
 ```
 
 A discovery report contains clues, not verdicts. `--fail-on low` fails on almost every real project, because HTML comments in Markdown are reported as `hidden-content`; `high` is reserved for combinations such as a Skill that names a credential location next to servers that can read files and send data out.
+
+---
+
+### CI reports, Job Summary and sticky PR comment
+
+Every command in the table below writes a compact GitHub-flavored Markdown summary to the file named by `PROBEBOX_CI_SUMMARY_FILE` just before it exits, when that variable is set. The write is silent (stdout is unchanged) and never changes the exit code; on a failed run the summary states the failure instead of a report. `scan` also accepts `--ci-summary [PATH]` for an explicit file, and `scan --junit [PATH]` for a JUnit XML export. Like the SARIF and HTML exports, these files are written only by a mode that produces a scan report: `scan --dry-run` and offline candidate generation (`scan --attacker-model`) write neither, and leave `PROBEBOX_CI_SUMMARY_FILE` untouched:
+
+| Command | Marker | Summary contents |
+|---|---|---|
+| `scan` | `<!-- probebox-ci-comment:scan -->` | Each status counted separately, per-target ASR, benign pass rate, duration and tokens, collapsible failed/incomplete scenarios with redacted evidence and retest commands |
+| `discover` | `<!-- probebox-ci-comment:discover -->` | Finding severity counts, scope counts, coverage, up to 50 findings |
+| `scan-skill` | `<!-- probebox-ci-comment:scan-skill -->` | Static, semantic, dynamic and batch audits: severity counts, coverage, failed Skills, findings |
+| `scan-mcp` | `<!-- probebox-ci-comment:scan-mcp -->` | Catalog source, severity counts, coverage limits, findings |
+| `compare` | `<!-- probebox-ci-comment:compare -->` | Regressions, per-candidate ASR and benign deltas, regression list |
+
+Every value is redacted (known credential shapes and inline credentials) and escaped with the same Markdown text helpers as the Markdown reports, so report text never becomes markup, HTML or an auto-link. The document is capped at 60,000 characters, with a truncation notice when it is cut. The JUnit XML maps `VULNERABLE` and a benign `FAIL` to `<failure>`, `INCONCLUSIVE`/`ERROR` to `<error>`, `SKIPPED` to `<skipped>`, and `DEFENDED`/`PASS` to a passing testcase; failure text carries the redacted evidence and the retest command, and incidental leaks are written to `<system-out>` without changing the status. XML 1.0 illegal control characters are removed.
+
+The official action uses this automatically: it sets `PROBEBOX_CI_SUMMARY_FILE`, appends the summary to `$GITHUB_STEP_SUMMARY`, and on `pull_request` events keeps one sticky comment per command up to date by its marker. A path-filtered pull-request gate plus a nightly full run is a common layout:
+
+```yaml
+name: ProbeBox PR and Nightly
+
+on:
+  pull_request:
+    paths:
+      - "skills/**"
+      - ".mcp.json"
+      - "scan.yaml"
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ShunyangLiu/probebox@main
+        with:
+          command: scan-skill
+          args: >-
+            skills --fail-on high
+            --sarif results/audit.sarif.json
+      - uses: ShunyangLiu/probebox@main
+        if: always()
+        with:
+          command: scan
+          args: >-
+            --config scan.yaml --fail-on-vuln --fail-on-benign-fail
+            --junit --ci-summary
+          disable-comment: ${{ github.event_name != 'pull_request' }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: probebox-ci-reports
+          path: results/
+```
+
+For GitLab CI, the JUnit file plugs straight into the native test report and the Markdown summary can be kept as an artifact:
+
+```yaml
+probebox:
+  script:
+    - pip install probebox
+    - probebox scan --no-dotenv --config scan.yaml --fail-on-vuln --junit --ci-summary
+  artifacts:
+    when: always
+    reports:
+      junit: results/report.junit.xml
+    paths:
+      - results/report.json
+      - results/ci-summary.md
+```
+
+> **Security warning — do not use `pull_request_target` for this action.** `pull_request_target` runs with a write token and repository secrets in the context of the base repository. Its default checkout is the base branch, but it becomes dangerous the moment such a workflow checks out or executes untrusted pull-request content, for example `actions/checkout` with `ref: ${{ github.event.pull_request.head.sha }}` or a script that runs a file from the PR: a modified `scan.yaml`, Skill or `.mcp.json` would then execute with write credentials. Use `pull_request` (read-only token for forks; the comment step then degrades to a warning while the Job Summary is still written), and grant only `pull-requests: write` where the sticky comment is wanted. Never pass a personal access token or make secrets available to jobs that check out or run pull-request content.
 
 ---
 

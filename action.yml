@@ -1,6 +1,6 @@
 name: ProbeBox
 description: >-
-  Run one ProbeBox command in CI: read-only discovery, an offline Skill audit, an MCP catalog scan, a scan, a report comparison, or a target check.
+  Run one ProbeBox command in CI: read-only discovery, an offline Skill audit, an MCP catalog scan, a scan, a report comparison, or a target check. Writes a Job Summary and updates a sticky pull-request comment with the CI summary.
 author: Shunyang Liu
 branding:
   icon: shield
@@ -28,6 +28,34 @@ inputs:
       right when it runs from the ProbeBox repository or a fork.
     required: false
     default: ""
+  github-token:
+    description: >-
+      Token used to publish or update the sticky pull-request comment on pull_request events. Left empty or
+      set to the workflow's `secrets.GITHUB_TOKEN` (which resolves to github.token), the workflow's
+      github.token is used and its comments are matched as github-actions[bot]; a custom token updates only
+      comments by the account it confirms through the API, and posts a new comment when that cannot be
+      confirmed. It is passed only to the comment step through env:, never to ProbeBox itself, and is
+      never logged.
+    required: false
+    default: ""
+  working-directory:
+    description: >-
+      Directory the ProbeBox command runs in. Left empty, the job's working directory is used.
+    required: false
+    default: ""
+  disable-comment:
+    description: >-
+      Set to true to write the Job Summary without posting or updating the sticky pull-request comment.
+    required: false
+    default: "false"
+
+outputs:
+  summary_file:
+    description: Path of the CI summary file this invocation's ProbeBox command wrote.
+    value: ${{ steps.probe_box.outputs.summary_file }}
+  exit_code:
+    description: Exit code of the ProbeBox command; empty when the command was refused or did not run.
+    value: ${{ steps.probe_box.outputs.exit_code }}
 
 runs:
   using: composite
@@ -53,35 +81,84 @@ runs:
         fi
 
     # Every input reaches this step through `env:`, never interpolated into the script, and the command
-    # line is assembled as argv: a value can add arguments, but never a command.
+    # line is assembled as argv: a value can add arguments, but never a command. The step names a fresh
+    # PROBEBOX_CI_SUMMARY_FILE path for this invocation (a step output the Publish step reads), so a
+    # summary left behind by an earlier action step in the same job can never be published as this one's.
     - name: Run ProbeBox
+      id: probe_box
       shell: bash
       env:
         PROBEBOX_COMMAND: ${{ inputs.command }}
         PROBEBOX_ARGS: ${{ inputs.args }}
+        PROBEBOX_WORKING_DIRECTORY: ${{ inputs.working-directory }}
       run: |
         python -I - <<'PY'
         import os
         import shlex
         import subprocess
         import sys
+        import tempfile
+        import uuid
 
         ALLOWED_COMMANDS = ("discover", "scan-skill", "scan-mcp", "scan", "compare", "check-target")
+        output_path = os.environ.get("GITHUB_OUTPUT")
+
+        def set_output(name, value):
+            if output_path:
+                with open(output_path, "a", encoding="utf-8") as handle:
+                    handle.write(f"{name}={value}\n")
 
         command = os.environ.get("PROBEBOX_COMMAND", "").strip()
         if command not in ALLOWED_COMMANDS:
             print(f"::error::Unsupported command {command!r}; expected one of: {', '.join(ALLOWED_COMMANDS)}.")
             sys.exit(2)
+        working_directory = os.environ.get("PROBEBOX_WORKING_DIRECTORY", "").strip() or None
+        if working_directory is not None and not os.path.isdir(working_directory):
+            print("::error::working-directory is not an existing directory.")
+            sys.exit(2)
+
+        base = os.environ.get("RUNNER_TEMP") or tempfile.gettempdir()
+        summary_path = os.path.join(base, f"probebox-ci-summary-{uuid.uuid4().hex}.md")
+        set_output("summary_file", summary_path)
 
         # The installed CLI runs through this interpreter (`-m`), never a bare `probebox` resolved from
         # PATH, and `-I` keeps the workspace out of its import path. Only the whitelisted command is
         # logged: the arguments can carry credentials for the target, and stay out of the CI log.
         argv = [sys.executable, "-I", "-m", "probebox.cli", command,
                 *shlex.split(os.environ.get("PROBEBOX_ARGS", ""))]
+        env = dict(os.environ, PROBEBOX_CI_SUMMARY_FILE=summary_path)
         print(f"::group::Running probebox {command}", flush=True)
         try:
-            exit_code = subprocess.run(argv, check=False).returncode
+            exit_code = subprocess.run(argv, check=False, cwd=working_directory, env=env).returncode
         finally:
             print("::endgroup::", flush=True)
+        set_output("exit_code", str(exit_code))
         sys.exit(exit_code)
         PY
+
+    # Runs even when ProbeBox failed or was refused, so the summary and PR comment still show what
+    # happened. It only reads the summary file this invocation's Run step named and the step's own
+    # outcome; with neither it writes a minimal fallback summary saying the command was refused or did
+    # not run. The script writes `$GITHUB_STEP_SUMMARY` and, on pull_request events without
+    # disable-comment, posts or updates the sticky comment. It only warns on any failure and never
+    # changes the exit code.
+    - name: Publish CI summary
+      if: always()
+      continue-on-error: true
+      shell: bash
+      env:
+        PROBEBOX_ACTION_PATH: ${{ github.action_path }}
+        PROBEBOX_COMMAND: ${{ inputs.command }}
+        PROBEBOX_STEP_OUTCOME: ${{ steps.probe_box.outcome }}
+        PROBEBOX_EXIT_CODE: ${{ steps.probe_box.outputs.exit_code }}
+        PROBEBOX_SUMMARY_FILE: ${{ steps.probe_box.outputs.summary_file }}
+        PROBEBOX_DISABLE_COMMENT: ${{ inputs.disable-comment }}
+        PROBEBOX_EVENT_NAME: ${{ github.event_name }}
+        PROBEBOX_PR_NUMBER: ${{ github.event.pull_request.number }}
+        PROBEBOX_PR_FROM_FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+        GITHUB_TOKEN: ${{ inputs.github-token || github.token }}
+        PROBEBOX_DEFAULT_GITHUB_TOKEN: ${{ inputs.github-token == '' || inputs.github-token == github.token }}
+        GITHUB_REPOSITORY: ${{ github.repository }}
+        GITHUB_API_URL: ${{ github.api_url }}
+      run: |
+        python -I "$PROBEBOX_ACTION_PATH/scripts/ci_comment.py"
