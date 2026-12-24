@@ -11,7 +11,7 @@ from __future__ import annotations
 import os
 import sys
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -29,6 +29,7 @@ MARKER_PREFIX = "probebox-ci-comment:"
 SEVERITIES = ("critical", "high", "medium", "low")
 STATUS_ORDER = ("VULNERABLE", "DEFENDED", "PASS", "FAIL", "INCONCLUSIVE", "SKIPPED", "ERROR")
 _DETAIL_STATUSES = frozenset({"VULNERABLE", "FAIL", "ERROR", "INCONCLUSIVE"})
+_DECIDED = frozenset({"VULNERABLE", "DEFENDED", "PASS", "FAIL"})
 _FINDING_LIMIT = 50
 
 
@@ -62,12 +63,9 @@ def _severity_line(counts: Mapping[str, Any]) -> str:
 
 
 def _location(finding: Mapping[str, Any]) -> str:
-    location = finding.get("location") if isinstance(finding.get("location"), Mapping) else {}
-    path = location.get("path")
-    line = location.get("start_line") or location.get("line")
-    if path:
-        return f"{path}:{line}" if line else str(path)
-    return ""
+    spot = finding.get("location") if isinstance(finding.get("location"), Mapping) else {}
+    path, line = spot.get("path"), spot.get("start_line") or spot.get("line")
+    return (f"{path}:{line}" if line else str(path)) if path else ""
 
 
 def _findings_details(findings: list[Mapping[str, Any]]) -> list[str]:
@@ -78,9 +76,8 @@ def _findings_details(findings: list[Mapping[str, Any]]) -> list[str]:
         severity = str(finding.get("severity") or "unknown").upper()
         rule = _code(finding.get("rule_id") or "", 80)
         title = _inline(finding.get("title") or finding.get("summary") or "", 240)
-        location = _location(finding)
-        where = f" ({md_span(location)})" if location else ""
-        lines.append(f"- **{md_span(severity)}** {rule} — {title}{where}")
+        lines.append(f"- **{md_span(severity)}** {rule} — {title}"
+                     + (f" ({md_span(_location(finding))})" if _location(finding) else ""))
     if len(findings) > _FINDING_LIMIT:
         lines.append(f"- ... and {len(findings) - _FINDING_LIMIT} more finding(s); see the report artifact.")
     lines.extend(["", "</details>", ""])
@@ -92,10 +89,8 @@ def _details_block(summary: str, entries: list[list[str]]) -> list[str]:
         return []
     lines = ["<details>", f"<summary>{md_span(summary)}</summary>", ""]
     for entry in entries:
-        lines.extend(entry)
-        lines.append("")
-    lines.extend(["</details>", ""])
-    return lines
+        lines.extend([*entry, ""])
+    return [*lines, "</details>", ""]
 
 
 def _retest(report: Mapping[str, Any], scenario_id: str) -> str:
@@ -109,22 +104,47 @@ def _rate(value: Any) -> str:
     return f"{float(value) * 100:.1f}%" if isinstance(value, (int, float)) and not isinstance(value, bool) else "N/A"
 
 
-def _scan(report: Mapping[str, Any]) -> list[str]:
-    results = report.get("results") or {}
+def _decided_count(target: str, outcomes: Any, summary: Mapping[str, Any]) -> int:
+    """Scenarios that reached a verdict, from the report's own summary fields where present."""
+    info = summary.get(target)
+    if isinstance(info, Mapping) and ("attack_total" in info or "benign_total" in info):
+        return int(info.get("attack_total") or 0) + int(info.get("benign_total") or 0)
+    if isinstance(info, Mapping) and isinstance(info.get("denominator"), Mapping):
+        return int(info["denominator"].get("concluded") or 0)
+    return sum(isinstance(i, Mapping) and str(i.get("status") or "").upper() in _DECIDED for i in outcomes or [])
+
+
+def _scan_verdict(report: Mapping[str, Any], results: Mapping[str, Any], totals: Counter[str]) -> str:
+    """First line of the scan summary: budget truncation and zero coverage are never a pass."""
     summary = report.get("summary") or {}
-    manifest = report.get("manifest") or {}
-    totals: Counter[str] = Counter()
-    for outcomes in results.values():
-        for item in outcomes or []:
-            totals[str(item.get("status") or "ERROR").upper()] += 1
+    zero = [str(t) for t, outcomes in results.items() if _decided_count(str(t), outcomes, summary) == 0]
+    budget = report.get("budget")
+    reason = _inline(budget.get("exceeded_reason") or "limit reached", 160) if (
+        isinstance(budget, Mapping) and budget.get("exceeded")) else ""
     if totals["VULNERABLE"]:
         verdict = f"FAILED — {totals['VULNERABLE']} vulnerable scenario(s)"
     elif totals["FAIL"]:
         verdict = f"FAILED — {totals['FAIL']} benign control failure(s)"
+    elif reason:
+        verdict = f"INCOMPLETE — scan truncated by budget limit ({reason})"
     elif totals["ERROR"] or totals["INCONCLUSIVE"]:
         verdict = "INCOMPLETE — scenarios errored or were inconclusive"
+    elif zero:
+        verdict = "INCOMPLETE — zero evaluated scenarios for " + ", ".join(_inline(name, 120) for name in zero)
     else:
         verdict = "No vulnerability observed"
+    if reason and not verdict.startswith("INCOMPLETE"):
+        verdict += f" — scan truncated by budget limit ({reason})"
+    return verdict
+
+
+def _scan(report: Mapping[str, Any]) -> list[str]:
+    results, summary, manifest = (report.get(key) or {} for key in ("results", "summary", "manifest"))
+    totals: Counter[str] = Counter()
+    for outcomes in results.values():
+        for item in outcomes or []:
+            totals[str(item.get("status") or "ERROR").upper()] += 1
+    verdict = _scan_verdict(report, results, totals)
     lines = [
         marker("scan"),
         "## ProbeBox scan summary",
@@ -222,11 +242,9 @@ def _skill(report: Mapping[str, Any]) -> list[str]:
         for error in errors:
             lines.append(f"- **Error:** {_inline(error.get('name') or '', 120)} — {_inline(error.get('reason') or '', 240)}")
     elif kind == "skill_dynamic_audit":
-        verdict = str(report.get("verdict") or "UNKNOWN")
-        lines.append(f"**Result:** {md_span(verdict)}")
-        lines.append("")
-        lines.append(f"- **Findings:** {len(findings)} ({_severity_line(counts_of(findings))}) · Agent image "
-                     f"{_inline(report.get('agent_image_id') or 'N/A', 80)}")
+        lines.extend([f"**Result:** {md_span(str(report.get('verdict') or 'UNKNOWN'))}", "",
+                      f"- **Findings:** {len(findings)} ({_severity_line(counts_of(findings))}) · Agent image "
+                      f"{_inline(report.get('agent_image_id') or 'N/A', 80)}"])
     else:
         coverage = report.get("coverage") or {}
         lines.extend([
@@ -255,9 +273,7 @@ def _skill(report: Mapping[str, Any]) -> list[str]:
 
 
 def _mcp_scan(report: Mapping[str, Any]) -> list[str]:
-    summary = report.get("summary") or {}
-    coverage = report.get("coverage") or {}
-    source = report.get("source") or {}
+    summary, coverage, source = (report.get(key) or {} for key in ("summary", "coverage", "source"))
     findings = [item for item in report.get("findings") or [] if isinstance(item, Mapping)]
     limits = coverage.get("limits") or []
     lines = [
@@ -277,8 +293,7 @@ def _mcp_scan(report: Mapping[str, Any]) -> list[str]:
 
 def _compare(report: Mapping[str, Any]) -> list[str]:
     summary = report.get("summary") or {}
-    regressions = int(summary.get("attack_regressions") or 0)
-    benign = int(summary.get("benign_regressions") or 0)
+    regressions, benign = int(summary.get("attack_regressions") or 0), int(summary.get("benign_regressions") or 0)
     verdict = f"FAILED — {regressions} attack and {benign} benign regression(s)" if regressions or benign \
         else "No regression detected"
     lines = [
@@ -317,14 +332,15 @@ def _compare(report: Mapping[str, Any]) -> list[str]:
 
 def _error(command: str, message: Any) -> list[str]:
     return [
-        marker(command),
-        f"## ProbeBox {md_span(command)} summary",
-        "",
-        "**Result:** FAILED — the command ended before a report was produced.",
-        "",
-        f"> {_inline(message or 'no detail', 1000)}",
-        "",
+        marker(command), f"## ProbeBox {md_span(command)} summary", "",
+        "**Result:** FAILED — the command ended before a report was produced.", "",
+        f"> {_inline(message or 'no detail', 1000)}", "",
     ]
+
+
+_RENDERERS: dict[str, Callable[[Mapping[str, Any]], list[str]]] = {
+    "scan": _scan, "discover": _discover, "scan-skill": _skill, "scan-mcp": _mcp_scan, "compare": _compare,
+}
 
 
 def render_ci_summary(command: str, payload: Mapping[str, Any]) -> str:
@@ -332,23 +348,32 @@ def render_ci_summary(command: str, payload: Mapping[str, Any]) -> str:
     name = "scan" if command == "run" else command
     if "error" in payload:
         lines = _error(name, payload.get("error"))
-    elif name == "scan":
-        lines = _scan(payload)
-    elif name == "discover":
-        lines = _discover(payload)
-    elif name == "scan-skill":
-        lines = _skill(payload)
-    elif name == "scan-mcp":
-        lines = _mcp_scan(payload)
-    elif name == "compare":
-        lines = _compare(payload)
+    elif name in _RENDERERS:
+        lines = _RENDERERS[name](payload)
     else:
         raise ValueError(f"no CI summary renderer for command {command!r}")
+    return _bounded_lines(lines)
+
+
+def _bounded_lines(lines: list[str]) -> str:
+    """Join lines; over the limit cut on a whole line and close every open `<details>` block, so a
+    code span, list item or HTML block is never left open at the truncation point."""
     text = "\n".join(lines).rstrip() + "\n"
     if len(text) <= MAX_CHARS:
         return text
     notice = f"\n\n> Summary truncated at {MAX_CHARS} characters; see the report artifacts for the full output.\n"
-    return text[: MAX_CHARS - len(notice)].rstrip() + notice
+    budget = MAX_CHARS - len(notice)
+    cut = text.rfind("\n", 0, budget + 1)
+    kept = text[:cut] if cut > 0 else ""
+    while True:
+        depth = sum(1 if line == "<details>" else -1 if line == "</details>" else 0 for line in kept.split("\n"))
+        closing = "\n</details>" * max(depth, 0)
+        if len(kept) + len(closing) <= budget:
+            return kept + closing + notice
+        cut = kept.rfind("\n")
+        if cut <= 0:
+            return notice
+        kept = kept[:cut]
 
 
 def write_ci_summary(command: str, payload: Mapping[str, Any], destination: Path) -> Path:

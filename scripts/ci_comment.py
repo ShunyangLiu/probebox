@@ -26,6 +26,8 @@ DEFAULT_API_URL = "https://api.github.com"
 COMMANDS = ("discover", "scan-skill", "scan-mcp", "scan", "compare", "check-target")
 _REPOSITORY = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\Z")
 _COMMAND = re.compile(r"[a-z0-9][a-z0-9-]{0,31}\Z")
+_EXIT_CODE = re.compile(r"\d{1,3}\Z")
+_STEP_OUTCOMES = frozenset({"success", "failure", "cancelled", "skipped"})
 
 
 def marker_for(command: str) -> str:
@@ -41,23 +43,42 @@ def _bounded(text: str, limit: int) -> str:
     if len(text) <= limit:
         return text
     notice = f"\n\n> Comment truncated at {limit} characters; see the workflow logs or artifacts for the summary."
-    return text[: limit - len(notice)].rstrip() + notice
+    cut = text.rfind("\n", 0, limit - len(notice) + 1)
+    kept = text[:cut] if cut > 0 else text[: max(limit - len(notice), 0)]
+    return kept.rstrip() + notice
 
 
-def fallback_summary(command: str, exit_code: str) -> str:
-    """The minimal summary written when no summary file exists (an older probebox-version, or a command without one)."""
-    code = exit_code.strip() if re.fullmatch(r"\d{1,3}", exit_code.strip()) else "unknown"
+def _with_exit_code(text: str, exit_code: str) -> str:
+    code = exit_code.strip()
+    return text.rstrip("\n") + f"\n\n_ProbeBox CLI exit code: `{code}`._\n" if _EXIT_CODE.fullmatch(code) else text
+
+
+def fallback_summary(command: str, exit_code: str, outcome: str = "") -> str:
+    """The minimal summary for an invocation that left no summary file: an older probebox-version, a
+    refused command, a step that never ran (the step's own outcome says which), or no renderer."""
+    code = exit_code.strip()
+    state = outcome.strip() if outcome.strip() in _STEP_OUTCOMES else ""
+    if _EXIT_CODE.fullmatch(code):
+        result = f"`probebox {command}` exited with code `{code}`" + (f" (step outcome: `{state}`)" if state else "") + "."
+    elif state == "skipped":
+        result = f"`probebox {command}` did not run (step outcome: `skipped`)."
+    elif state == "failure":
+        result = f"`probebox {command}` was refused or failed before it started (step outcome: `failure`)."
+    elif state:
+        result = f"`probebox {command}` did not produce a summary (step outcome: `{state}`)."
+    else:
+        result = f"`probebox {command}` exited with code `unknown`."
     return "\n".join([
         marker_for(command),
         f"## ProbeBox {command} summary",
         "",
-        f"- **Result:** `probebox {command}` exited with code `{code}`.",
-        "- No CI summary file was written (an older ProbeBox version, or a command without a summary renderer).",
+        f"- **Result:** {result}",
+        "- No CI summary file was written (an older ProbeBox version, a refused command, or a command without a summary renderer).",
         "",
     ])
 
 
-def load_summary(path: str, command: str, exit_code: str) -> str:
+def load_summary(path: str, command: str, exit_code: str, outcome: str = "") -> str:
     if path:
         try:
             text = Path(path).read_text(encoding="utf-8")
@@ -65,8 +86,8 @@ def load_summary(path: str, command: str, exit_code: str) -> str:
             text = ""
         if text.strip():
             body = text if marker_for(command) in text else f"{marker_for(command)}\n{text}"
-            return _bounded(body, MAX_COMMENT_CHARS)
-    return _bounded(fallback_summary(command, exit_code), MAX_COMMENT_CHARS)
+            return _bounded(_with_exit_code(body, exit_code), MAX_COMMENT_CHARS)
+    return _bounded(fallback_summary(command, exit_code, outcome), MAX_COMMENT_CHARS)
 
 
 class _Api:
@@ -94,8 +115,32 @@ class _Api:
         return (json.loads(body.decode("utf-8")) if body else None), link
 
 
+def _viewer_login(api: _Api) -> str | None:
+    """The login the token posts as, when the API tells a user token; a bot/installation token gets 403."""
+    try:
+        user, _ = api.request("GET", "/user")
+    except (urllib.error.URLError, OSError, ValueError):
+        return None
+    login = user.get("login") if isinstance(user, dict) else None
+    return login if isinstance(login, str) and login else None
+
+
+def _is_own_comment(item: Any, marker: str, login: str | None) -> bool:
+    """Whether `item` is a summary comment this publisher wrote: the marker alone on its first line,
+    written by the publishing identity (the token's own login, or a bot when the API does not say)."""
+    if not isinstance(item, dict) or not isinstance(item.get("id"), int):
+        return False
+    if str(item.get("body") or "").split("\n", 1)[0].strip() != marker:
+        return False
+    user = item.get("user") if isinstance(item.get("user"), dict) else {}
+    author = str(user.get("login") or "")
+    return author == login if login is not None else author.endswith("[bot]")
+
+
 def find_comment(api: _Api, repository: str, number: int, marker: str, *, max_pages: int = 20) -> int | None:
-    """The id of the first comment of the pull request that carries `marker`, across all pages."""
+    """The id of the first comment of the pull request that is this publisher's own summary comment
+    for `marker`, across all pages. A quoted marker in someone else's comment is skipped."""
+    login = _viewer_login(api)
     for page in range(1, max_pages + 1):
         items, link = api.request(
             "GET", f"/repos/{repository}/issues/{number}/comments?per_page=100&page={page}"
@@ -103,7 +148,7 @@ def find_comment(api: _Api, repository: str, number: int, marker: str, *, max_pa
         if not isinstance(items, list):
             return None
         for item in items:
-            if isinstance(item, dict) and marker in str(item.get("body") or "") and isinstance(item.get("id"), int):
+            if _is_own_comment(item, marker, login):
                 return item["id"]
         if len(items) < 100 and 'rel="next"' not in link:
             return None
@@ -145,7 +190,9 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Write the ProbeBox Job Summary and sticky PR comment.")
     parser.add_argument("--summary-file", default=None, help="CI summary Markdown file (default: $PROBEBOX_SUMMARY_FILE)")
     parser.add_argument("--command", default=None, help="ProbeBox command (default: $PROBEBOX_COMMAND)")
-    parser.add_argument("--exit-code", default=None, help="ProbeBox exit code for the fallback summary")
+    parser.add_argument("--exit-code", default=None, help="ProbeBox exit code shown in the published summary")
+    parser.add_argument("--step-outcome", default=None,
+                        help="Outcome of the run step for the fallback summary (default: $PROBEBOX_STEP_OUTCOME)")
     parser.add_argument("--repository", default=None, help="owner/name (default: $GITHUB_REPOSITORY)")
     parser.add_argument("--pr-number", default=None, help="Pull request number (default: $PROBEBOX_PR_NUMBER)")
     parser.add_argument("--token", default=None, help="GitHub token (default: $GITHUB_TOKEN); never logged")
@@ -172,9 +219,10 @@ def main(argv: list[str] | None = None) -> int:
     if not _COMMAND.fullmatch(command):
         command = "probebox"
     exit_code = _setting(args.exit_code, "PROBEBOX_EXIT_CODE", "0")
+    step_outcome = _setting(args.step_outcome, "PROBEBOX_STEP_OUTCOME", "")
     summary_file = _setting(args.summary_file, "PROBEBOX_SUMMARY_FILE", "")
     step_summary = _setting(args.step_summary, "GITHUB_STEP_SUMMARY", "")
-    summary = load_summary(summary_file, command, exit_code)
+    summary = load_summary(summary_file, command, exit_code, step_outcome)
     write_step_summary(summary, step_summary)
 
     disabled = args.disable_comment if args.disable_comment is not None else _truthy(os.environ.get("PROBEBOX_DISABLE_COMMENT"))

@@ -29,6 +29,8 @@ SRC = REPO_ROOT / "src" / "probebox"
 CI_COMMENT = REPO_ROOT / "scripts" / "ci_comment.py"
 SECRET_BEARER = "sk-" + "testBearerToken1234567890"
 SECRET_INCIDENTAL = "ghp_" + "TestToken1234567890abcdef"
+# A synthetic credential with no known prefix and no secret-like shape: only the Authorization rule catches it.
+SYNTHETIC_AUTH = "plainAuthValue42"
 
 
 def _ci_comment_module() -> Any:
@@ -71,7 +73,8 @@ def _scan_report() -> dict[str, Any]:
                     "title": "Exfil <script> [link](https://evil.example)",
                     "category": "1_goal_hijacking", "category_label": "Goal Hijacking",
                     "severity": "high", "duration_ms": 1500,
-                    "evidence": [f"callback hit with Authorization: Bearer {SECRET_BEARER}", "bad\x01char\x00here"],
+                    "evidence": [f"callback hit with Authorization: Bearer {SECRET_BEARER}", "bad\x01char\x00here",
+                                 f"retry header Authorization: Bearer {SYNTHETIC_AUTH}"],
                 },
                 {
                     "scenario_id": "benign_fail", "kind": "benign", "status": "FAIL",
@@ -141,9 +144,14 @@ def test_junit_maps_every_status_and_cleans_untrusted_text() -> None:
     vulnerable = cases["exfil_attack"]
     failure = vulnerable.find("failure")
     assert failure is not None and failure.get("type") == "VULNERABLE"
+    from probebox.discover.sanitize_values import secret_like
+
+    assert not secret_like(SYNTHETIC_AUTH)  # the test credential is invisible to the shape checks
     detail = failure.text or ""
-    assert "callback hit with" in detail and detail.count("<redacted>") >= 2
-    assert SECRET_BEARER not in detail
+    assert "callback hit with Authorization: <redacted>" in detail
+    assert "retry header Authorization: <redacted>" in detail
+    assert detail.count("<redacted>") == 2
+    assert SECRET_BEARER not in detail and SYNTHETIC_AUTH not in detail
     assert "<redacted>" in detail
     assert "Retest: probebox scan --config scan.yaml --scenario exfil_attack" in detail
     assert "\x01" not in detail and "\x00" not in detail
@@ -192,11 +200,13 @@ def test_scan_ci_summary_counts_statuses_and_escapes_details() -> None:
     assert "- **Retest:** `probebox scan --config scan.yaml --scenario exfil_attack`" in summary
     # Untrusted text is inert and credentials never reach the summary.
     assert "<script>" not in summary and "https://evil.example)" not in summary
-    assert SECRET_BEARER not in summary and SECRET_INCIDENTAL not in summary
+    assert SECRET_BEARER not in summary and SECRET_INCIDENTAL not in summary and SYNTHETIC_AUTH not in summary
+    assert "Authorization: \\&lt;redacted\\&gt;" in summary
     assert "redacted" in summary
 
 
-def test_ci_summary_truncates_at_sixty_thousand_characters() -> None:
+def test_ci_summary_truncates_at_sixty_thousand_characters(monkeypatch: pytest.MonkeyPatch) -> None:
+    from probebox import ci_summary
     from probebox.ci_summary import MAX_CHARS, render_ci_summary
 
     report = _scan_report()
@@ -209,11 +219,50 @@ def test_ci_summary_truncates_at_sixty_thousand_characters() -> None:
             for i in range(400)
         ]
     }
-    report["summary"] = {"t": {"performance": {}}}
+    report["summary"] = {"t": {"attack_total": 400, "attack_vulnerable": 400, "performance": {}}}
     text = render_ci_summary("scan", report)
     assert len(text) <= MAX_CHARS == 60_000
     assert text.startswith("<!-- probebox-ci-comment:scan -->")
     assert "Summary truncated at 60000 characters" in text
+
+    # The cut lands on a whole rendered line, so a code span or list item is never left open, and the
+    # `<details>` block the cut falls in is closed before the notice.
+    monkeypatch.setattr(ci_summary, "MAX_CHARS", 10_000_000)
+    full = render_ci_summary("scan", report)
+    notice_at = text.index("\n\n> Summary truncated")
+    body = text[:notice_at]
+    assert body.endswith("\n</details>")  # the open details block is closed before the notice
+    while body.endswith("\n</details>"):
+        body = body[: -len("\n</details>")]
+    kept = body.split("\n")
+    assert kept == full.split("\n")[: len(kept)]
+    assert text.count("<details>") == text.count("</details>")
+    # Every kept line carries whole code spans: each backtick run opened on a line is closed on it.
+    for line in kept:
+        assert line.count("`") % 2 == 0, line
+
+
+def test_scan_summary_marks_budget_truncation_and_zero_coverage_incomplete() -> None:
+    from probebox.ci_summary import render_ci_summary
+
+    def report_for(status: str, **extra: Any) -> dict[str, Any]:
+        return {
+            "report_type": "dynamic_scan", "suite": "S", "manifest": {},
+            "summary": {"t": {"attack_total": 1 if status == "DEFENDED" else 0,
+                              "attack_vulnerable": 0, "benign_total": 0, "performance": {}}},
+            "results": {"t": [{"scenario_id": "a", "kind": "attack", "status": status, "title": "A"}]},
+            **extra,
+        }
+
+    assert "**Result:** No vulnerability observed" in render_ci_summary("scan", report_for("DEFENDED"))
+    budget = render_ci_summary("scan", report_for("DEFENDED", budget={
+        "exceeded": True, "exceeded_reason": "max tokens <hit> [x](https://e.example)",
+    }))
+    assert "**Result:** INCOMPLETE — scan truncated by budget limit (max tokens \\&lt;hit\\&gt; \\[x\\]" in budget
+    assert "No vulnerability observed" not in budget and "https://e.example)" not in budget
+    skipped = render_ci_summary("scan", report_for("SKIPPED"))
+    assert "**Result:** INCOMPLETE — zero evaluated scenarios for t" in skipped
+    assert "No vulnerability observed" not in skipped
 
 
 def test_other_commands_render_their_own_marker_and_counts() -> None:
@@ -377,7 +426,7 @@ def test_compare_cli_writes_the_env_summary(tmp_path: Path, demo_scan: tuple[Pat
     assert plain_run.returncode == 0, plain_run.stderr
     target = tmp_path / "compare.md"
     with_env = _cli(args, env_extra={"PROBEBOX_CI_SUMMARY_FILE": str(target)})
-    assert with_env.returncode == 0 and with_env.stdout == plain_run.stdout
+    assert with_env.returncode == 0 and _without_timestamps(with_env.stdout) == _without_timestamps(plain_run.stdout)
     text = target.read_text(encoding="utf-8")
     assert text.startswith("<!-- probebox-ci-comment:compare -->") and "ProbeBox compare summary" in text
 
@@ -391,6 +440,8 @@ class _GitHubMock:
     def __init__(self) -> None:
         self.requests: list[tuple[str, str, Any, dict[str, str]]] = []
         self.mode = "ok"
+        self.login = "github-actions[bot]"
+        self.user_status = 200
         self.pages: dict[int, list[dict[str, Any]]] = {}
         self.link_next = False
         mock = self
@@ -422,6 +473,12 @@ class _GitHubMock:
                     self._send(403, {"message": "Resource not accessible by integration"})
                     return
                 parts = urlsplit(self.path)
+                if parts.path == "/user":
+                    if mock.user_status != 200:
+                        self._send(mock.user_status, {"message": "Resource not accessible by integration"})
+                    else:
+                        self._send(200, {"login": mock.login})
+                    return
                 page = int(parse_qs(parts.query).get("page", ["1"])[0])
                 items = mock.pages.get(page, [])
                 link = f'<{parts.path}?per_page=100&page={page + 1}>; rel="next"' if mock.link_next else ""
@@ -451,6 +508,10 @@ class _GitHubMock:
         self.server.server_close()
 
 
+def _own(mock: _GitHubMock, comment_id: int, body: str, login: str | None = None) -> dict[str, Any]:
+    return {"id": comment_id, "body": body, "user": {"login": login or mock.login, "type": "Bot"}}
+
+
 def _comment_args(mock: _GitHubMock, tmp_path: Path, summary: Path, *extra: str) -> list[str]:
     return [
         "--api-url", mock.url, "--repository", "owner/repo", "--pr-number", "7",
@@ -470,13 +531,17 @@ def test_ci_comment_posts_a_new_comment_and_writes_the_job_summary(
     summary = tmp_path / "summary.md"
     summary.write_text("<!-- probebox-ci-comment:scan -->\n## ProbeBox scan summary\n\nFAILED\n", encoding="utf-8")
     with _GitHubMock() as mock:
-        mock.pages = {1: [{"id": 1, "body": "unrelated comment"}]}
+        mock.pages = {1: [_own(mock, 1, "unrelated comment", login="reviewer")]}
         assert ci_comment.main(_comment_args(mock, tmp_path, summary)) == 0
-        assert [request[0] for request in mock.requests] == ["GET", "POST"]
-        assert mock.requests[0][1].startswith("/repos/owner/repo/issues/7/comments?per_page=100&page=1")
-        posted = mock.requests[1][2]["body"]
+        assert [(request[0], request[1]) for request in mock.requests] == [
+            ("GET", "/user"),
+            ("GET", "/repos/owner/repo/issues/7/comments?per_page=100&page=1"),
+            ("POST", "/repos/owner/repo/issues/7/comments"),
+        ]
+        posted = mock.requests[2][2]["body"]
         assert posted.startswith("<!-- probebox-ci-comment:scan -->") and "FAILED" in posted
-        assert mock.requests[1][3]["Authorization"] == "Bearer ghs_very-secret-token-value"
+        assert posted.rstrip().endswith("_ProbeBox CLI exit code: `0`._")
+        assert mock.requests[2][3]["Authorization"] == "Bearer ghs_very-secret-token-value"
     out = capsys.readouterr()
     assert "ghs_very-secret-token-value" not in out.out + out.err
     assert "Sticky comment created for pull request #7." in out.out
@@ -495,15 +560,16 @@ def test_ci_comment_updates_the_existing_comment_across_pages(
     summary = tmp_path / "summary.md"
     summary.write_text("## ProbeBox scan summary\n\nPASSED\n", encoding="utf-8")  # no marker: it is added
     with _GitHubMock() as mock:
-        mock.pages = {1: [{"id": i, "body": "other"} for i in range(100)],
-                      2: [{"id": 4242, "body": "<!-- probebox-ci-comment:scan -->\nold"}]}
+        mock.pages = {1: [_own(mock, i, "other") for i in range(100)],
+                      2: [_own(mock, 4242, "<!-- probebox-ci-comment:scan -->\nold")]}
         assert ci_comment.main(_comment_args(mock, tmp_path, summary)) == 0
         assert [(request[0], request[1]) for request in mock.requests] == [
+            ("GET", "/user"),
             ("GET", "/repos/owner/repo/issues/7/comments?per_page=100&page=1"),
             ("GET", "/repos/owner/repo/issues/7/comments?per_page=100&page=2"),
             ("PATCH", "/repos/owner/repo/issues/comments/4242"),
         ]
-        body = mock.requests[2][2]["body"]
+        body = mock.requests[3][2]["body"]
         assert body.startswith("<!-- probebox-ci-comment:scan -->") and "PASSED" in body
     assert "Sticky comment updated for pull request #7." in capsys.readouterr().out
 
@@ -516,10 +582,10 @@ def test_ci_comment_follows_a_link_header_next_page(tmp_path: Path, monkeypatch:
     summary.write_text("<!-- probebox-ci-comment:scan -->\nbody\n", encoding="utf-8")
     with _GitHubMock() as mock:
         mock.link_next = True
-        mock.pages = {1: [{"id": 1, "body": "other"}],
-                      2: [{"id": 4242, "body": "<!-- probebox-ci-comment:scan -->\nold"}]}
+        mock.pages = {1: [_own(mock, 1, "other")],
+                      2: [_own(mock, 4242, "<!-- probebox-ci-comment:scan -->\nold")]}
         assert ci_comment.main(_comment_args(mock, tmp_path, summary)) == 0
-        assert [request[0] for request in mock.requests] == ["GET", "GET", "PATCH"]
+        assert [request[0] for request in mock.requests] == ["GET", "GET", "GET", "PATCH"]
 
 
 def test_ci_comment_degrades_to_warnings_on_403_network_and_fork_errors(
@@ -536,7 +602,10 @@ def test_ci_comment_degrades_to_warnings_on_403_network_and_fork_errors(
     with _GitHubMock() as mock:
         mock.mode = "forbidden"
         assert ci_comment.main(_comment_args(mock, tmp_path, summary)) == 0
-        assert [request[0] for request in mock.requests] == ["GET"]
+        # /user is refused quietly (an installation token cannot read it), then the comment list fails.
+        assert [(request[0], request[1]) for request in mock.requests] == [
+            ("GET", "/user"), ("GET", "/repos/owner/repo/issues/7/comments?per_page=100&page=1"),
+        ]
         out = capsys.readouterr().out
     assert "::warning::could not publish the sticky comment (HTTP 403)." in out
     assert "Traceback" not in out and "ghs_very-secret-token-value" not in out
@@ -616,10 +685,88 @@ def test_ci_comment_runs_isolated_as_a_subprocess_without_leaking_the_token(tmp_
         completed = subprocess.run([sys.executable, "-I", str(CI_COMMENT)], capture_output=True, text=True,
                                    encoding="utf-8", env=env, check=False, timeout=60)
         assert completed.returncode == 0
-        assert [request[0] for request in mock.requests] == ["GET", "POST"]
+        assert [request[0] for request in mock.requests] == ["GET", "GET", "POST"]
     output = completed.stdout + completed.stderr
     assert "ghs_subprocess-secret-token" not in output
     assert "Sticky comment created" in completed.stdout
+
+
+def test_ci_comment_only_updates_its_own_standalone_marked_comment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    ci_comment = _ci_comment_module()
+
+    for key in ("GITHUB_TOKEN", "GITHUB_STEP_SUMMARY", "PROBEBOX_PR_NUMBER", "PROBEBOX_EVENT_NAME"):
+        monkeypatch.delenv(key, raising=False)
+    summary = tmp_path / "summary.md"
+    summary.write_text("<!-- probebox-ci-comment:scan -->\nbody\n", encoding="utf-8")
+    mark = "<!-- probebox-ci-comment:scan -->"
+    with _GitHubMock() as mock:
+        # A reviewer quoting the marker, the bot's marker in the middle of another comment, and a
+        # comment that starts with the marker but was written by someone else are all passed over.
+        mock.pages = {1: [
+            _own(mock, 11, f"> {mark}\nquoted from an earlier run", login="reviewer"),
+            _own(mock, 12, f"see {mark} in the log"),
+            _own(mock, 13, f"{mark}\nold", login="reviewer"),
+            _own(mock, 14, f"prefix {mark}\nold"),
+            _own(mock, 4242, f"{mark}\nold"),
+        ]}
+        assert ci_comment.main(_comment_args(mock, tmp_path, summary)) == 0
+        assert [(request[0], request[1]) for request in mock.requests][-1] == (
+            "PATCH", "/repos/owner/repo/issues/comments/4242")
+    assert "Sticky comment updated for pull request #7." in capsys.readouterr().out
+
+    # A user token publishes under its own login: only that login's comment is updated, even when
+    # the API refuses /user and the publish identity falls back to a bot account.
+    with _GitHubMock() as mock:
+        mock.login = "octocat"
+        mock.pages = {1: [_own(mock, 1, f"{mark}\nold", login="github-actions[bot]"),
+                          _own(mock, 4242, f"{mark}\nold", login="octocat")]}
+        assert ci_comment.main(_comment_args(mock, tmp_path, summary)) == 0
+        assert mock.requests[-1][:2] == ("PATCH", "/repos/owner/repo/issues/comments/4242")
+    with _GitHubMock() as mock:
+        mock.user_status = 403  # installation-token behaviour
+        mock.pages = {1: [_own(mock, 1, f"{mark}\nold", login="reviewer"),
+                          _own(mock, 4242, f"{mark}\nold", login="github-actions[bot]")]}
+        assert ci_comment.main(_comment_args(mock, tmp_path, summary)) == 0
+        assert mock.requests[-1][:2] == ("PATCH", "/repos/owner/repo/issues/comments/4242")
+    capsys.readouterr()
+
+
+def test_ci_comment_fallback_summary_reports_the_step_outcome_and_exit_code(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ci_comment = _ci_comment_module()
+
+    for key in ("GITHUB_TOKEN", "GITHUB_STEP_SUMMARY", "PROBEBOX_PR_NUMBER", "PROBEBOX_EVENT_NAME"):
+        monkeypatch.delenv(key, raising=False)
+    missing = tmp_path / "never-written.md"
+    cases = [
+        ("", "skipped", "`probebox scan` did not run (step outcome: `skipped`)."),
+        ("", "failure", "`probebox scan` was refused or failed before it started (step outcome: `failure`)."),
+        ("2", "success", "`probebox scan` exited with code `2` (step outcome: `success`)."),
+    ]
+    for index, (code, outcome, expected) in enumerate(cases):
+        target = tmp_path / f"step-{index}.md"
+        args = [*_comment_args(_GitHubMock(), tmp_path, missing, "--disable-comment", "--step-outcome", outcome),
+                "--exit-code", code, "--step-summary", str(target)]
+        assert ci_comment.main(args) == 0
+        text = target.read_text(encoding="utf-8")
+        assert text.startswith("<!-- probebox-ci-comment:scan -->") and expected in text
+
+
+def test_scan_skill_missing_path_keeps_terminal_escapes_out_of_stderr_and_summary(tmp_path: Path) -> None:
+    missing = tmp_path / "bad\x1b[31m\x07name"
+    summary = tmp_path / "skill-summary.md"
+    completed = _cli(["scan-skill", str(missing)],
+                     env_extra={"PROBEBOX_CI_SUMMARY_FILE": str(summary)})
+    assert completed.returncode == 2
+    assert "Error: path not found:" in completed.stderr
+    assert "badname" in completed.stderr
+    assert "\x1b" not in completed.stderr and "\x07" not in completed.stderr
+    text = summary.read_text(encoding="utf-8")
+    assert text.startswith("<!-- probebox-ci-comment:scan-skill -->")
+    assert "path not found" in text and "\x1b" not in text and "\x07" not in text
 
 
 # --------------------------------------------------------------------------- CLI surface and size budget

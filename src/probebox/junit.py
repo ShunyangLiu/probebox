@@ -22,13 +22,20 @@ from probebox.discover.sanitize_values import INLINE_CREDENTIAL, REDACTED, secre
 # Characters XML 1.0 allows: tab, LF, CR, and the printable ranges of Unicode.
 _ILLEGAL_XML = re.compile("[^\t\n\r\x20-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]")
 _TOKEN = re.compile(r"\S+")
+# A complete Authorization value, scheme included: the generic key/value rule in INLINE_CREDENTIAL
+# stops at the scheme word and would leave the token after it to the shape checks alone.
+_AUTHORIZATION = re.compile(
+    r"(\bauthorization[\"']?\s*[:=]\s*[\"']?)(?:(?:bearer|basic|token|digest|negotiate)\s+)?[^\s\"'`|;&<>()]+",
+    re.I,
+)
 _DETAIL_LIMIT = 4000
 _FAILURE_TYPES = frozenset({"VULNERABLE", "FAIL"})
 
 
 def redact_text(value: Any, *, limit: int | None = _DETAIL_LIMIT) -> str:
     """`value` as one line of XML-safe text: credentials masked, illegal characters dropped."""
-    text = INLINE_CREDENTIAL.sub(REDACTED, str(value))
+    text = _AUTHORIZATION.sub(lambda match: match.group(1) + REDACTED, str(value))
+    text = INLINE_CREDENTIAL.sub(REDACTED, text)
     text = _TOKEN.sub(lambda match: REDACTED if secret_like(match.group(0)) else match.group(0), text)
     text = _ILLEGAL_XML.sub("", text).replace("\r\n", "\n").replace("\r", "\n")
     if limit is not None and len(text) > limit:

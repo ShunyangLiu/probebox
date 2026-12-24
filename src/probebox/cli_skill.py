@@ -192,7 +192,7 @@ def _cmd_scan_skill(args: argparse.Namespace) -> None:
     path = Path(args.path).expanduser()
     if not path.exists():
         message = f"path not found: {shown_path(str(path))}"
-        print(f"Error: {message}", file=sys.stderr)
+        print(f"Error: {plain(message)}", file=sys.stderr)
         from probebox.ci_summary import write_env_summary
 
         write_env_summary("scan-skill", error=message)
