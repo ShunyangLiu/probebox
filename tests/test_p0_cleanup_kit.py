@@ -170,9 +170,15 @@ def test_shared_loader_returns_every_server_in_file_order(tmp_path: Path) -> Non
 def test_action_yml_declares_the_contract_and_never_interpolates_inputs() -> None:
     action = _yaml(ACTION_PATH)
     assert action["runs"]["using"] == "composite"
-    assert set(action["inputs"]) == {"command", "args", "python-version", "probebox-version"}
+    assert set(action["inputs"]) == {
+        "command", "args", "python-version", "probebox-version",
+        "github-token", "working-directory", "disable-comment",
+    }
     assert action["inputs"]["python-version"]["default"] == "3.12"
     assert action["inputs"]["probebox-version"]["default"] == ""
+    assert action["inputs"]["github-token"]["default"] == ""
+    assert action["inputs"]["working-directory"]["default"] == ""
+    assert action["inputs"]["disable-comment"]["default"] == "false"
     assert action["inputs"]["command"]["required"] is True
 
     for step in action["runs"]["steps"]:
@@ -181,6 +187,14 @@ def test_action_yml_declares_the_contract_and_never_interpolates_inputs() -> Non
         assert "${{ github." not in script, step.get("name")
     passed = {key for step in action["runs"]["steps"] for key in step.get("env", {})}
     assert {"PROBEBOX_COMMAND", "PROBEBOX_ARGS", "PROBEBOX_ACTION_PATH", "PROBEBOX_VERSION"} <= passed
+    assert {"PROBEBOX_WORKING_DIRECTORY", "PROBEBOX_CI_SUMMARY_FILE"} <= set(_action_step(action, "Run ProbeBox")["env"])
+    publish = _action_step(action, "Publish CI summary")
+    assert publish["if"] == "always()" and publish["continue-on-error"] is True
+    assert {"PROBEBOX_SUMMARY_FILE", "PROBEBOX_EXIT_CODE", "PROBEBOX_DISABLE_COMMENT", "PROBEBOX_PR_NUMBER",
+            "PROBEBOX_PR_FROM_FORK", "GITHUB_TOKEN"} <= set(publish["env"])
+    # The token reaches the comment step alone, never the ProbeBox process.
+    assert "GITHUB_TOKEN" not in _action_step(action, "Run ProbeBox")["env"]
+    assert "scripts/ci_comment.py" in publish["run"]
 
     # The install and the wrapper run isolated (`-I`): the checked-out repository never joins the
     # import path, so a `pip.py`/`probebox/` in the workspace cannot be imported ahead of the real ones.

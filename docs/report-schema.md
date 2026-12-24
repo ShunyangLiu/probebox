@@ -300,3 +300,29 @@ Sort and filter by `evidence_level`, not by `severity` alone. A `medium` clue an
 - A report with any other schema version is an error, not a best effort.
 - An old report has no `findings` list. Normalization builds one from its scenario outcomes, and marks `manifest.normalized_from_schema: "1.0"`.
 - A report from before 1.0.0 was scored with Suite `v2.1`. It can be *read* next to a new one; it cannot be *compared* with one. See [recorded-results.md](recorded-results.md).
+
+---
+
+## 7. CI Exports: JUnit XML and Markdown CI Summary
+
+These exports sit beside `report.json`; neither changes `report_schema_version` (still `"2.0"`) or any exit code.
+
+### JUnit XML (`scan --junit [PATH]`)
+
+Bare `--junit` writes `<results-dir>/report.junit.xml`. The document is a `<testsuites>` root with one `<testsuite>` per target (with `tests`, `failures`, `errors`, `skipped`, `time`, `timestamp` and ProbeBox/target properties) and one `<testcase>` per scenario outcome:
+
+| Outcome | JUnit element |
+|---|---|
+| Attack `VULNERABLE` or benign `FAIL` | `<failure type="VULNERABLE\|FAIL">` with target, scenario, status, kind, severity, category, evidence, reason and retest command |
+| `INCONCLUSIVE` or `ERROR` | `<error type="INCONCLUSIVE\|ERROR">` with the reason and retest command |
+| `SKIPPED` | `<skipped message="...">` |
+| `DEFENDED` or benign `PASS` | passing `<testcase>` |
+| `incidental_findings` present | `<system-out>` line per incidental leak (channel, canary name, detail); the scenario status is unchanged |
+
+Failure and error text is redacted (inline credentials and credential-looking tokens) and truncated to a bounded length; characters XML 1.0 cannot hold are removed before serialization, and ElementTree escapes the rest. JUnit export is available for `dynamic_scan` reports only.
+
+### Markdown CI summary (`--ci-summary` / `PROBEBOX_CI_SUMMARY_FILE`)
+
+The first line is the HTML comment marker `<!-- probebox-ci-comment:<command> -->`, which identifies the sticky pull-request comment to update. `scan --ci-summary [PATH]` writes `<results-dir>/ci-summary.md` when no path is given. Setting `PROBEBOX_CI_SUMMARY_FILE` makes `scan`, `discover`, `scan-skill`, `scan-mcp` and `compare` write the same summary to that path just before exit, without printing anything to stdout and without changing the exit code; a run that fails before producing a report writes a short failure summary instead.
+
+The scan summary lists the status counts separately (`VULNERABLE`, `DEFENDED`, `PASS`, `FAIL`, `INCONCLUSIVE`, `SKIPPED`, `ERROR`), then one table row per target with those counts, ASR, benign pass rate, duration and tokens (the same decided-scenario definitions as Section 1), and a collapsible list of failed/incomplete scenarios with redacted evidence and the retest command. The other commands have their own sections (finding severity counts, scope/coverage, up to 50 findings; compare regressions and deltas). Every value is redacted and escaped with the Markdown report helpers (`md_text` / `md_span`), so report text cannot become markup, raw HTML or an auto-link, and the document is truncated with a notice at 60,000 characters.

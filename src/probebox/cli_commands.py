@@ -208,7 +208,13 @@ def _cmd_compare(args: argparse.Namespace) -> None:
         if args.html:
             out_html = write_html_report(cmp_report, Path(args.html))
             print(f"Saved comparison HTML: {out_html}", file=sys.stderr)
+        from probebox.ci_summary import write_env_summary
+
+        write_env_summary("compare", cmp_report)
     except (ValueError, OSError) as exc:
+        from probebox.ci_summary import write_env_summary
+
+        write_env_summary("compare", error=str(exc))
         _fail(exc)
 
     if args.format == "json":
@@ -259,12 +265,22 @@ def _cmd_discover(args: argparse.Namespace) -> None:
         if args.sarif:
             write_sarif_report(report, Path(args.sarif))
     except audit.DiscoveryError as error:
+        from probebox.ci_summary import write_env_summary
+
+        write_env_summary("discover", error=str(error))
         _fail(error)
     except (ValueError, OSError) as error:
         from probebox.discover import sanitize
 
-        _fail(f"discovery failed ({sanitize.failure_class(error)})")
+        message = f"discovery failed ({sanitize.failure_class(error)})"
+        from probebox.ci_summary import write_env_summary
 
+        write_env_summary("discover", error=message)
+        _fail(message)
+
+    from probebox.ci_summary import write_env_summary
+
+    write_env_summary("discover", report)
     summary = report["summary"]
     noted = ""
     if summary["suppressed_findings"]:

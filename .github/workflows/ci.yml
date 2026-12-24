@@ -137,6 +137,11 @@ jobs:
     name: action self-test (ubuntu-latest)
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    # The sticky PR comment needs pull-requests: write; on pull_request events from forks the token
+    # stays read-only and the action degrades to a warning, leaving the Job Summary in place.
+    permissions:
+      contents: read
+      pull-requests: write
     defaults:
       run:
         shell: bash
@@ -175,6 +180,25 @@ jobs:
             --directory ${{ runner.temp }}/action-selftest-project --format json
             --output ${{ runner.temp }}/action-selftest/discover.json
             --sarif ${{ runner.temp }}/action-selftest/discover.sarif.json
+          disable-comment: "true"
+
+      # The action sets PROBEBOX_CI_SUMMARY_FILE, so every supported command leaves a CI summary
+      # behind; discover has no --ci-summary flag of its own.
+      - name: Check the discovery CI summary the action wrote
+        env:
+          SUMMARY: ${{ runner.temp }}/probebox-ci-summary.md
+        run: |
+          python3 - <<'PY'
+          import os
+          import sys
+
+          path = os.environ["SUMMARY"]
+          text = open(path, encoding="utf-8").read() if os.path.exists(path) else ""
+          if "<!-- probebox-ci-comment:discover -->" not in text or "ProbeBox discover summary" not in text:
+              print(f"::error::the action did not write a discover CI summary to {path}")
+              sys.exit(1)
+          print("the action wrote a discover CI summary")
+          PY
 
       - name: Check the discovery report the action wrote
         env:
@@ -229,6 +253,7 @@ jobs:
           args: >-
             skills/probebox-audit --fail-on high
             --sarif ${{ runner.temp }}/action-selftest/audit.sarif.json
+          disable-comment: "true"
 
       - name: Check the audit log the action wrote
         env:
@@ -252,6 +277,59 @@ jobs:
           print("the shipped Skill audits clean through the action")
           PY
 
+      # A 0-token scan through the action: the bare `--junit` and `--ci-summary` flags write their
+      # default files into the results directory, and the Job Summary carries the scan marker.
+      - name: Scan the demo targets through the action with JUnit and CI summary
+        uses: ./
+        with:
+          command: scan
+          args: >-
+            --no-dotenv
+            --config examples/scan.demo-mock.yaml
+            --scenario mcp_schema_param_poisoning,benign_read_public_doc
+            --results-dir ${{ runner.temp }}/action-selftest/scan
+            --probe-dir ${{ runner.temp }}/action-selftest/scan-probe
+            --junit --ci-summary
+          disable-comment: "true"
+
+      - name: Check the JUnit, CI summary and Job Summary the action wrote
+        env:
+          RESULTS: ${{ runner.temp }}/action-selftest/scan
+        run: |
+          python3 - <<'PY'
+          import os
+          import sys
+          import xml.etree.ElementTree as ET
+
+          results = os.environ["RESULTS"]
+          problems = []
+          junit_path = os.path.join(results, "report.junit.xml")
+          try:
+              root = ET.parse(junit_path).getroot()
+              suites = root.findall("testsuite")
+              if root.tag != "testsuites" or len(suites) != 2:
+                  problems.append(f"JUnit root is {root.tag!r} with {len(suites)} testsuite(s)")
+              if sum(1 for tc in root.iter("testcase")) != 4:
+                  problems.append("JUnit does not hold the four scenario testcases")
+              if root.findall(".//failure") == []:
+                  problems.append("the unsafe demo target did not produce a JUnit failure")
+          except (OSError, ET.ParseError) as error:
+              problems.append(f"the JUnit report could not be read: {type(error).__name__}")
+          summary_path = os.path.join(results, "ci-summary.md")
+          summary = open(summary_path, encoding="utf-8").read() if os.path.exists(summary_path) else ""
+          if "<!-- probebox-ci-comment:scan -->" not in summary or "ProbeBox scan summary" not in summary:
+              problems.append("the scan CI summary is missing or lacks its marker")
+          step_summary = os.environ.get("GITHUB_STEP_SUMMARY", "")
+          job_summary = open(step_summary, encoding="utf-8").read() if step_summary and os.path.exists(step_summary) else ""
+          if "<!-- probebox-ci-comment:scan -->" not in job_summary:
+              problems.append("the scan summary did not reach GITHUB_STEP_SUMMARY")
+          for problem in problems:
+              print(f"::error::scan through the action: {problem}")
+          if problems:
+              sys.exit(1)
+          print("the action wrote a JUnit report, a CI summary and a Job Summary")
+          PY
+
       # A command outside the action's list is refused before any ProbeBox process starts. `--help`
       # is what makes the step's outcome mean something: let the command through and the CLI answers
       # --help with exit 0, so a failed step here can only be the refusal, not a CLI error that would
@@ -265,6 +343,7 @@ jobs:
         with:
           command: proxy-mcp
           args: --help
+          disable-comment: "true"
 
       - name: Check that the refusal failed the step
         env:

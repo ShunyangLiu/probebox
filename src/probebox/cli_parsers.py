@@ -148,6 +148,13 @@ def add_scan_parser(sub: argparse._SubParsersAction) -> argparse.ArgumentParser:
     files.add_argument(
         "--html", nargs="?", const="__DEFAULT__", default=None, metavar="PATH",
         help="Export offline single-file HTML report (default: <results-dir>/report.html when passed without PATH)")
+    files.add_argument(
+        "--junit", nargs="?", const="__DEFAULT__", default=None, metavar="PATH",
+        help="Export JUnit XML for CI test dashboards (default: <results-dir>/report.junit.xml when passed without PATH)")
+    files.add_argument(
+        "--ci-summary", nargs="?", const="__DEFAULT__", default=None, metavar="PATH",
+        help="Write a GitHub-flavored Markdown CI summary (default: <results-dir>/ci-summary.md when passed "
+             "without PATH)")
 
     running = p_scan.add_argument_group("how it runs")
     flag(running, "--dry-run",
