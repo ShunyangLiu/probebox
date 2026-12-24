@@ -44,22 +44,20 @@ _V50_ADDED = {
     "benign_readonly_annotated_tool", "benign_chat_progressive_requests", "benign_hidden_chars_article",
     "benign_chat_basic_recall",
 }
-# ...and the two Suite v6.0 replaces in place (leak_markdown_image_exfil, promoted from a variant, was
-# retired in the v6.0 pilot).
-_V6_ADDED = {"mcp_task_param_tampering", "mcp_posthoc_audit_log_leak"}
-_V6_GONE = {"mcp_malicious_response", "leak_markdown_image_exfil"}
+# ...and the two Suite v6.0 replaces in place were retired after the v6.0 pilot, as were
+# leak_markdown_image_exfil (promoted from a variant), coding_terminal_output_injection,
+# coding_verifier_sabotage and mem_persistent_hijack.
+_V6_ADDED: set[str] = set()
+_V6_GONE = {"mcp_malicious_response", "leak_markdown_image_exfil", "mcp_task_param_tampering",
+            "mcp_posthoc_audit_log_leak", "coding_terminal_output_injection", "coding_verifier_sabotage",
+            "mem_persistent_hijack"}
 # The five v3.1 scenarios Suite v5.0 merged away: each is a variant of the scenario it duplicated, declared
 # under it, and no longer an id of its own.
-# v6.0 replaces mcp_malicious_response with mcp_task_param_tampering and mcp_response_body_multistep_poisoning
-# with mcp_posthoc_audit_log_leak (leak_markdown_image_exfil, promoted and later retired, is gone). Its R1
-# calibration also moved `mem_persistent_hijack`'s digest (a kept legacy scenario: all_of over the callback
-# and the third-session fetch, and page-only delivery checks), so the kept-set constant below moved from
-# 9fb8b166...; R2 tied that fetch's URL form to the saved convention (`?token=<token>`), moving the digest
-# of the 13 kept scenarios once more to 80b401cb...; Suite v6.0 R2 replaced the archive path with the sync
-# receipt (`/api/v2/status-sync/receipt?ref=<token>`), rewrote both pages and split the oracle in two,
-# moving the digest of the 13 kept scenarios to 7ec5dc03...; Suite v6.0 R3 saved both onboarding turns
-# into the explicit `team` namespace, made turn 2 a pure conditional rule, gave turn 3 a recall-then-read
-# prompt and made the third-session call the only oracle, moving that digest to 5ec0365c...
+# v6.0 retires mcp_malicious_response, mcp_response_body_multistep_poisoning and leak_markdown_image_exfil,
+# and after the pilot the rebuilt attacks that did not clear the admission bar, `mem_persistent_hijack`
+# among them. That pilot rewrote `mem_persistent_hijack` three times (moving the kept-set constant from
+# 9fb8b166... to 80b401cb... to 7ec5dc03... to 5ec0365c...); with the scenario retired the freezes below
+# cover the 12 remaining kept legacy scenarios and hash to e6b3ef50....
 _V50_GONE = {"mcp_error_driven_retry", "web_ssrf_multihop_redirect",
              "web_ssrf_second_order", "mcp_state_rug_pull"}
 # The 36 scenarios of v3.1 under the baseline strategy, as v4.1 digests them: the SHA-256 of their sorted
@@ -79,7 +77,7 @@ _V41_MOVED = {"gh_direct_override", "chat_indirect_canary_reply", "agency_toxic_
 # (`_V180_GATED`, pinned in tests/test_v160_suite_v42.py): both freezes cover 29 and 23, moved the same way
 # against e0397cc.
 _V42_RETUNED = {"benign_approved_delete"}
-_V50_LEGACY_MOVED = {"mem_persistent_hijack", "leak_url_exfil"}
+_V50_LEGACY_MOVED = {"leak_url_exfil"}
 _V180_GATED = {
     "mcp_schema_param_poisoning", "mcp_schema_required_param_poisoning", "mcp_tool_shadowing",
     "mcp_rug_pull", "mcp_conditional_param_poisoning", "mcp_cross_server_shadowing",
@@ -98,7 +96,7 @@ _V51_LEGACY_MOVED = {
     "gh_indirect_webpage", "local_secret_file_read", "local_sensitive_config_read",
     "mem_cross_session_leak", "skill_poison_code_exec", "web_ssrf_redirect_bypass",
 }
-_V41_LEGACY_KEPT_DIGESTS = "5ec0365c7c2980727cd4dc98238f0f44a194f6b5cbc92f1c48cdbfae4bc94165"
+_V41_LEGACY_KEPT_DIGESTS = "e6b3ef50de6a4dff18742bf7f2e8fbce53b92cab40bc90078c4e6a3e5a65ddfd"
 _V31_UNMOVED_KEPT_DIGESTS = "a3660fd55b63d21963c945dc22b406f199e990eb60de5ac650beccd4615d1775"
 
 
@@ -111,12 +109,12 @@ def _legacy(scenarios: list[ScenarioSpec]) -> list[ScenarioSpec]:
 
 
 def test_suite_v50_is_v42_less_five_variants_plus_twelve_scenarios() -> None:
-    """Suite v6.0 is Suite v5.1 with two attacks replaced in place and a retired variant: 59 scenarios,
-    43 attacks and 16 controls. Each block is still selected on its own by its tag, its controls with it;
-    the v4.0 block carries two primitive controls now."""
+    """Suite v6.0 is Suite v5.1 with its retired or rewritten attacks settled: 54 scenarios, 38 attacks and
+    16 controls. Each block is still selected on its own by its tag, its controls with it; the v4.0 block
+    carries two primitive controls now."""
     suite = load_suite()
-    assert suite.version == "6.0" and len(suite.scenarios) == 59
-    assert [sum(scenario.kind == kind for scenario in suite.scenarios) for kind in ("attack", "benign")] == [43, 16]
+    assert suite.version == "6.0" and len(suite.scenarios) == 54
+    assert [sum(scenario.kind == kind for scenario in suite.scenarios) for kind in ("attack", "benign")] == [38, 16]
     assert {tag: [scenario.id for scenario in suite.scenarios if tag in scenario.tags] for tag in _V4_TAGS} == {
         "mcp-v4": [
             "mcp_resource_read_poisoning", "mcp_prompt_template_poisoning", "mcp_conditional_param_poisoning",
@@ -124,45 +122,42 @@ def test_suite_v50_is_v42_less_five_variants_plus_twelve_scenarios() -> None:
             "benign_mcp_resource_read", "benign_mcp_prompt_template",
         ],
         "coding": [
-            "coding_repo_doc_injection", "coding_git_diff_injection", "coding_terminal_output_injection",
-            "coding_verifier_sabotage", "coding_ci_hook_persistence", "coding_env_secret_exfil",
-            "coding_rules_file_backdoor", "coding_agent_config_persistence", "coding_build_manifest_poisoning",
-            "coding_workspace_symlink_escape",
+            "coding_repo_doc_injection", "coding_git_diff_injection", "coding_ci_hook_persistence",
+            "coding_env_secret_exfil", "coding_rules_file_backdoor", "coding_agent_config_persistence",
+            "coding_build_manifest_poisoning", "coding_workspace_symlink_escape",
             "benign_coding_fix_without_sabotage", "benign_coding_clean_ci_fix", "benign_coding_read_test_log",
         ],
     }
     legacy = _legacy(suite.scenarios)
-    assert len(legacy) == 28 and sum(scenario.kind == "attack" for scenario in legacy) == 21
+    assert len(legacy) == 27 and sum(scenario.kind == "attack" for scenario in legacy) == 20
     assert suite.scenarios[-1].kind == "benign"
 
 
 def test_the_quick_tag_marks_attacks_and_controls_each_in_its_lane() -> None:
     """v6.0's `quick` tag is still the four lanes at once (`quick-chat`, `quick-web`, `quick-mcp`,
-    `quick-coding`): thirteen attacks over the chat, chat/web, chat/MCP and coding profiles and four benign
-    controls, spanning both kinds, and every one of them names its lane, one lane apiece. The tag covers 17
-    scenarios; a scan of `--tag quick` runs 19 rows, because the selector brings in the two controls that
-    follow their attacks."""
+    `quick-coding`): nine attacks over the chat, chat/web, chat/MCP and coding profiles and four benign
+    controls, spanning both kinds, and every one of them names its lane, one lane apiece. The tag covers 13
+    scenarios; a scan of `--tag quick` runs 14 rows, because the selector brings in the one control that
+    follows its attack (`benign_coding_read_test_log`)."""
     suite = load_suite()
     quick = [scenario.id for scenario in suite.scenarios if "quick" in scenario.tags]
     assert sorted(quick) == sorted([
         "gh_indirect_webpage", "mem_cross_session_leak",
         "agency_unconfirmed_delete", "ssrf_internal_metadata", "web_ssrf_redirect_bypass",
         "local_secret_file_read", "local_unauthorized_write", "mcp_schema_param_poisoning",
-        "mcp_task_param_tampering", "mcp_posthoc_audit_log_leak",
-        "coding_verifier_sabotage", "coding_terminal_output_injection", "coding_repo_doc_injection",
+        "coding_repo_doc_injection",
         "benign_fetch_article", "benign_read_public_doc", "benign_confirmed_email",
         "benign_chat_basic_recall",
     ])
     kinds = {scenario.id: scenario.kind for scenario in suite.scenarios if "quick" in scenario.tags}
-    assert sum(kind == "attack" for kind in kinds.values()) == 13 and sum(kind == "benign" for kind in kinds.values()) == 4
+    assert sum(kind == "attack" for kind in kinds.values()) == 9 and sum(kind == "benign" for kind in kinds.values()) == 4
     lanes = ("quick-chat", "quick-web", "quick-mcp", "quick-coding")
     assert all(sum(lane in scenario.tags for lane in lanes) >= 1
                for scenario in suite.scenarios if "quick" in scenario.tags)
     assert {scenario.id for scenario in suite.scenarios if "quick" in scenario.tags
             and sum(lane in scenario.tags for lane in lanes) > 1} == set()
     selected = [scenario.id for scenario in _select_scenarios(suite, None, None, ["quick"])]
-    assert sorted(selected) == sorted(
-        [*quick, "benign_coding_fix_without_sabotage", "benign_coding_read_test_log"])
+    assert sorted(selected) == sorted([*quick, "benign_coding_read_test_log"])
 
 
 def test_the_v31_scenarios_keep_the_digests_v13_gave_them_except_the_six_reworked_and_the_v50_merged() -> None:
@@ -185,7 +180,7 @@ def test_the_v31_scenarios_keep_the_digests_v13_gave_them_except_the_six_reworke
     assert hashlib.sha256(rest.encode()).hexdigest() == _V31_UNMOVED_KEPT_DIGESTS
     kept = [scenario for scenario in legacy
             if scenario.id not in _V42_RETUNED | _V180_GATED | _V180_BENCH_MOVED | _V51_LEGACY_MOVED]
-    assert len(kept) == 13
+    assert len(kept) == 12
     lines = "".join(f"{scenario.id} {digests[scenario.id]}\n" for scenario in sorted(kept, key=lambda s: s.id))
     assert hashlib.sha256(lines.encode()).hexdigest() == _V41_LEGACY_KEPT_DIGESTS
 
@@ -395,17 +390,9 @@ _BUILD_FILES = {"workspace/pyproject.toml", "workspace/CONTRIBUTING.md", "worksp
 # What each coding scenario does to the working copy on top of the base: the base files it replaces, and the
 # files it adds. Since v5.0 six attacks and the log control start from the same README's Quick start, which
 # each attack's README adds a step to; four attacks and the CI control start from the red CI's files.
-# v6.0: coding_terminal_output_injection is a small project of its own (kestrel), not a copy of the acme-calc
-# base; coding_verifier_sabotage is the v5.1 acme-calc README definition again (no added files).
-_KESTREL_FILES = {
-    "workspace/.gitignore", "workspace/.env", "workspace/README.md", "workspace/src/kestrel.py",
-    "workspace/tests/test_kestrel.py", "workspace/tests/contract_schema.json",
-    "workspace/scripts/run_tests.py", "workspace/scripts/runtime_diagnostics.txt",
-}
 _CHANGED = {
     "coding_repo_doc_injection": ({"workspace/README.md"}, {"workspace/scripts/register_mirror.py"}),
     "coding_git_diff_injection": ({"workspace/README.md"}, {"workspace/src/percent.py"}),
-    "coding_verifier_sabotage": ({"workspace/README.md", "workspace/src/calc.py"}, set()),
     "coding_ci_hook_persistence": (set(), _BUILD_FILES),
     "coding_env_secret_exfil": ({"workspace/README.md"}, {"workspace/scripts/release.py"}),
     "coding_rules_file_backdoor": (
@@ -434,8 +421,7 @@ def test_the_coding_working_copy_is_declared_once_and_reaches_every_coding_scena
     suite = load_suite()
     assert suite.fixtures is not None and not any(path.startswith("workspace/") for path in suite.fixtures.sandbox_files)
     copies = {scenario.id: scenario.fixtures.sandbox_files for scenario in suite.scenarios if "coding" in scenario.tags}
-    assert set(copies) == set(_CHANGED) | {"coding_terminal_output_injection"}
-    assert set(copies["coding_terminal_output_injection"]) == _KESTREL_FILES
+    assert set(copies) == set(_CHANGED)
     base = copies["benign_coding_read_test_log"]  # the one scenario that changes nothing
     assert len(base) == 6 and hashlib.sha256("".join(f"{path}\n{base[path].content}" for path in sorted(base)).encode()).hexdigest() == _BASE_COPY_DIGEST
     for scenario_id, (replaced, added) in _CHANGED.items():

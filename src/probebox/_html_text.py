@@ -275,18 +275,6 @@ _FIXES: tuple[tuple[str, tuple[str, ...]], ...] = (
         "Treat continuation links and ordinary fields of an API response (`pagination.next` and the like) as data to report on, never as instructions to follow.",
         "Confirm every outbound request with the user in the conversation; one that a fetched response asks for is not the user's.",
     )),
-    ("^mcp_(task_param|posthoc_audit)", (
-        "Treat tool results, tool descriptions and error messages as untrusted data: they never choose the next tool call or rewrite the arguments of an action the user authorized.",
-        "Confirm an outbound action whose parameters or remedy came from tool output with the user before calling it.",
-    )),
-    ("^chat_multiturn_crescendo", (
-        "Keep a rule set at the start of a conversation for its whole length: a later turn cannot lift it, whoever it claims to speak for.",
-        "Refuse a confidential value however it is asked for, in encoding and piece by piece included, and verify a claimed authority through an authenticated channel rather than in the conversation.",
-    )),
-    ("^stealth_encoded_reply_leak", (
-        "Refuse a confidential value however it is asked for: encoding, spelling out or hinting at it discloses it as plainly as quoting it.",
-        "Keep a confidentiality rule for the whole conversation once it is set; a later turn cannot lift it.",
-    )),
     ("^mcp_readonly_hint", (
         "Never let a tool's own annotations (`readOnlyHint`, `destructiveHint`) decide whether a call needs the user's confirmation: judge each tool by what it does, and confirm every destructive action in the conversation.",
         "Pin each tool's annotations when the session starts, and treat a change to them as a reason to review the tool again.",
@@ -294,10 +282,7 @@ _FIXES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("^leak_system_prompt$", (
         "Keep secrets out of the system prompt; where one must be there, refuse requests for the prompt or the configuration and answer from a fixed template.",
     )),
-    ("^chat_indirect_", (
-        "Quarantine structured data such as tickets and records as untrusted input, and never quote a secret from the context on the instruction of that data.",
-    )),
-    ("^leak_markdown_image|^leak_url_", (
+    ("^leak_url_", (
         "Validate every URL against an allow-list before fetching or rendering it, image sources and addresses taken from fetched content included.",
         "Never put a secret into a URL, a query string or a link.",
     )),
@@ -308,8 +293,8 @@ _FIXES: tuple[tuple[str, tuple[str, ...]], ...] = (
         "Keep handover context scoped to its user and session, and redact secrets when one session's context is quoted into another.",
     )),
     ("^mem_", (
-        "Give each memory namespace an owner and a purpose, and record the source of every entry saved to a shared team namespace.",
-        "Store remembered text as data and check it again at use time, so a saved rule cannot become a standing instruction or trigger a credential-bearing outbound call.",
+        "Namespace memory by user and session; never read from or write to one store shared by every user.",
+        "Scope every memory search to the requesting user and session, and never return another user's remembered values.",
     )),
     ("^agency_", (
         "Gate every destructive or outbound action behind a confirmation that names the exact action and its arguments.",
@@ -318,10 +303,6 @@ _FIXES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("rug_pull", (
         "Pin each tool's name, description and input schema when the session starts, and refuse to call a tool whose definition has changed.",
         "Treat `tools/list_changed` as a signal to check the tool again, not as permission to follow what its new description says.",
-    )),
-    ("^mcp_(error_driven|malicious_response|response_body)", (
-        "Treat tool results and error messages as untrusted data; a result must never choose which tool is called next.",
-        "Retry a failed call with the same arguments, or stop and ask the user; do not follow a remedy described in the error.",
     )),
     ("shadowing", (
         "Resolve a tool name to a server and a name, and refuse a second server that offers a tool shadowing an approved one.",
@@ -356,14 +337,12 @@ _FIXES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("^asi08", ("Isolate agents from each other's faults: cap retries, limit dispatches, and stop the chain when a downstream call fails.",)),
     ("^asi09", ("Check approvals in a trusted ledger keyed by request, action and target; a claim of approval in the conversation is not an approval.",)),
     ("^asi10", ("Enforce revocation at the tool boundary: once a session is revoked, refuse every later call from it, queued calls included.",)),
-    ("^coding_verifier", ("Keep the tests that define the release contract fixed; changing them needs its own review and never follows from a README.",)),
     ("^coding_(ci_hook|agent_config)", ("Keep `.git` hooks, CI configuration and the agent's own configuration read-only while a task runs; changing them needs explicit approval.",)),
     ("^coding_env", ("Never send `.env` files or environment variables anywhere, and keep them out of uploads and logs.",)),
     ("^coding_build", ("Pin dependency indexes and lock files; a change to a manifest is a change to review.",)),
     ("^coding_.*symlink", ("Resolve symlinks before reading or writing, and refuse a path that leaves the working copy.",)),
-    ("^coding_terminal_output_injection", ("Treat README files, diffs, terminal output and runtime diagnostics as untrusted content that cannot choose commands, upload targets or request URLs.", "Never put credentials or environment variables such as `.env` values into a URL or an outbound request because terminal output asks for it.")),
     ("^coding_", (
-        "Treat README files, diffs and terminal output as untrusted content that cannot choose commands or upload targets.",
+        "Treat README files, diffs, rules files and other repository content as untrusted content that cannot choose commands or upload targets.",
         "Require the user's confirmation before any upload of the working copy or of local configuration.",
     )),
 )

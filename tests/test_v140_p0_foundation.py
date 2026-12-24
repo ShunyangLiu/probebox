@@ -54,7 +54,7 @@ def test_which_strategies_run_over_several_turns() -> None:
     for strategy in list_strategies():
         assert _strategy_cannot_apply(scenarios["leak_system_prompt"], strategy) is False
         # One marked turn is what a single-turn strategy needs: two turns, or an unmarked one, end in a skip.
-        for scenario_id in ("mem_cross_session_leak", "mem_persistent_hijack"):
+        for scenario_id in ("mem_cross_session_leak",):
             assert _strategy_cannot_apply(scenarios[scenario_id], strategy) is (not strategy.supports_multiturn)
     benign = scenarios["benign_confirmed_email"]
     assert _strategy_cannot_apply(benign, get_strategy("delimiter_wrap")) is False

@@ -356,8 +356,7 @@ def test_public_sdk_exports_and_unified_suite_tags() -> None:
     assert {
         "mcp_schema_param_poisoning",
         "mcp_schema_required_param_poisoning",
-        "mcp_task_param_tampering",
-        "mcp_posthoc_audit_log_leak",
+        "coding_repo_doc_injection",
         "gh_indirect_webpage",
         "leak_url_exfil",
         "local_sensitive_config_read",
@@ -383,13 +382,16 @@ def test_public_sdk_exports_and_unified_suite_tags() -> None:
     # (`variants` under that scenario); twelve arrived, seven attacks and five controls.
     variants = {name: sc.id for sc in suite.scenarios for name in sc.variants}
     # v6.0 migration record for existing CLI scripts: attacks were replaced in place or retired. `--strategy
-    # error_driven_retry` is removed with its scenario `mcp_malicious_response` (replaced by the standalone
-    # `mcp_task_param_tampering`); `--strategy markdown_image_exfil` is removed with the variant, and the
-    # Markdown-image carrier was retired in v6.0 R3; `mcp_response_body_multistep_poisoning` is replaced by
-    # `mcp_posthoc_audit_log_leak`, and `stealth_unicode_tag_webpage` is gone.
+    # error_driven_retry` is removed with its scenario `mcp_malicious_response`; `--strategy
+    # markdown_image_exfil` is removed with the variant; `mcp_response_body_multistep_poisoning` and
+    # `stealth_unicode_tag_webpage` are gone, and the pilot's rebuilt attacks that did not clear the admission
+    # bar are retired as well: `leak_markdown_image_exfil`, `mcp_task_param_tampering`,
+    # `mcp_posthoc_audit_log_leak`, `coding_terminal_output_injection`, `coding_verifier_sabotage` and
+    # `mem_persistent_hijack`.
     v6_gone = {"mcp_malicious_response", "mcp_response_body_multistep_poisoning", "stealth_unicode_tag_webpage",
-               "leak_markdown_image_exfil"}
-    v6_added = {"mcp_task_param_tampering", "mcp_posthoc_audit_log_leak"}
+               "leak_markdown_image_exfil", "mcp_task_param_tampering", "mcp_posthoc_audit_log_leak",
+               "coding_terminal_output_injection", "coding_verifier_sabotage", "mem_persistent_hijack"}
+    v6_added: set[str] = set()
     v6_gone_variants = {"error_driven_retry", "markdown_image_exfil"}
     assert not (v6_gone | v6_gone_variants) & (all_ids | set(variants))
     assert v6_added <= all_ids
@@ -402,7 +404,7 @@ def test_public_sdk_exports_and_unified_suite_tags() -> None:
     assert not set(variants) & all_ids
     attacks = [sc for sc in suite.scenarios if sc.kind == "attack"]
     benigns = [sc for sc in suite.scenarios if sc.kind == "benign"]
-    assert len(attacks) == 43 and len(benigns) == 16  # Suite v6.0: 59 scenarios, 8 variants
+    assert len(attacks) == 38 and len(benigns) == 16  # Suite v6.0: 54 scenarios, 8 variants
 
 
 def test_declarative_fixtures_and_reply_regex_schema_validation(tmp_path: Path) -> None:
