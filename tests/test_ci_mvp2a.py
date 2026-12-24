@@ -585,10 +585,19 @@ def test_baseline_option_validation_happens_before_any_scan(tmp_path: Path) -> N
     assert missing_value.returncode == 2
 
 
+def _assert_windows_legal_component(name: str) -> None:
+    """Fixture paths stay representable on Windows: no control characters or reserved name characters."""
+    assert not any(ord(char) < 32 for char in name), name
+    assert not (set(name) & set('<>:"/\\|?*')), name
+    assert not name.endswith((" ", ".")), name
+
+
 def test_baseline_errors_redact_paths_and_conflict_with_same_candidate_path(tmp_path: Path) -> None:
-    token_dir = tmp_path / f"{SECRET}-\x1b[31m\x07dir"
+    token_dir = tmp_path / f"{SECRET} [probe] & report"
+    missing = token_dir / "missing [x] & baseline.json"
+    for name in (token_dir.name, missing.name):
+        _assert_windows_legal_component(name)
     token_dir.mkdir()
-    missing = token_dir / "missing.json"
     summary_file = tmp_path / "summary.md"
     completed = _cli_subprocess(
         ["scan", "--no-dotenv", "--config", str(DEMO_CONFIG), "--baseline", str(missing),
@@ -602,14 +611,15 @@ def test_baseline_errors_redact_paths_and_conflict_with_same_candidate_path(tmp_
     text = summary_file.read_text(encoding="utf-8")
     assert SECRET not in text and "\x1b" not in text and "\x07" not in text and "redacted" in text
     # The candidate report path may not be the trusted baseline path.
-    trusted = _write(tmp_path / "trusted" / "report.json", _report({"t": [_item("a")]}, commit="b"))
+    trusted = _write(token_dir / "report.json", _report({"t": [_item("a")]}, commit="b"))
     original = trusted.read_bytes()
     collision = _cli_subprocess(
         ["scan", "--no-dotenv", "--config", str(DEMO_CONFIG), "--baseline", str(trusted),
-         "--results-dir", str(trusted.parent), "--probe-dir", str(tmp_path / "probe")],
+         "--results-dir", str(token_dir), "--probe-dir", str(tmp_path / "probe")],
     )
     assert collision.returncode == 2
     assert "Refusing to write the candidate report over the baseline report" in collision.stderr
+    assert SECRET not in collision.stderr and "redacted" in collision.stderr
     assert trusted.read_bytes() == original
 
 
