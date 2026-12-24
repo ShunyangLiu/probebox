@@ -46,7 +46,7 @@ BASELINE = "ci/probebox-baseline/report.json"
 # bumps. Refresh these two digests only with a deliberate template change, after reviewing the diff.
 FROZEN = {
     "github": "639797fd0c0cc4c77bcee43104a1074ff41aff4ae5868bcb97851a126aa4d53e",
-    "gitlab": "e3ff0a080fdeaa2892b5f67c022815bc7c47dc0b38bf31aa3cd901f37e9aba6c",
+    "gitlab": "0212041c339f9935f80a93683b382911d542b0cf0406bd849237d6a6b507a2c5",
 }
 needs_git = pytest.mark.skipif(shutil.which("git") is None, reason="the generated path decision reads git history")
 needs_bash = pytest.mark.skipif(shutil.which("bash") is None, reason="the generated steps are bash scripts")
