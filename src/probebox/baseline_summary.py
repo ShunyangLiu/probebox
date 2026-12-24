@@ -5,12 +5,13 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
-from probebox.baseline_report import UNKNOWN_COMMIT
+from probebox.baseline_details import details
+from probebox.baseline_report import UNKNOWN_COMMIT, UNKNOWN_SOURCE
 from probebox.discover.render import md_span
 from probebox.junit import redact_text
 from probebox.reporting_render import md_text
 
-_DETAIL_LIMIT = 50
+__all__ = ["bullets", "details", "headline", "other_reason_parts"]
 
 
 def _bounded(value: Any, limit: int) -> str:
@@ -62,8 +63,10 @@ def _parts(gate: Mapping[str, Any]) -> list[str]:
             parts.append(f"{definition_issues} security scenario definition issue(s)")
         if attack.get("targets_only_in_baseline"):
             parts.append(f"{len(attack['targets_only_in_baseline'])} baseline target(s) missing")
-        if attack.get("zero_comparable") and attack.get("reasons"):
+        if attack.get("reasons") and attack.get("zero_comparable"):
             parts.append("zero comparable security scenarios")
+        elif attack.get("reasons") and attack.get("zero_comparable_targets"):
+            parts.append(f"{len(attack['zero_comparable_targets'])} target(s) without comparable security scenarios")
         incomplete = _non_budget(_items(attack, "incomplete"))
         if incomplete:
             parts.append(f"{len(incomplete)} incomplete security scenario(s)")
@@ -78,8 +81,10 @@ def _parts(gate: Mapping[str, Any]) -> list[str]:
             parts.append(f"{definition_issues} benign scenario definition issue(s)")
         if benign.get("targets_only_in_baseline"):
             parts.append(f"{len(benign['targets_only_in_baseline'])} baseline target(s) missing")
-        if benign.get("zero_comparable") and benign.get("reasons"):
+        if benign.get("reasons") and benign.get("zero_comparable"):
             parts.append("zero comparable benign scenarios")
+        elif benign.get("reasons") and benign.get("zero_comparable_targets"):
+            parts.append(f"{len(benign['zero_comparable_targets'])} target(s) without comparable benign scenarios")
         incomplete = _non_budget(_items(benign, "incomplete"))
         if incomplete:
             parts.append(f"{len(incomplete)} incomplete benign scenario(s)")
@@ -92,24 +97,41 @@ def _parts(gate: Mapping[str, Any]) -> list[str]:
     return parts
 
 
+_BASELINE_CATEGORIES = frozenset({
+    "security_regression", "ungraded_security", "first_failure", "ungraded_first_failure",
+    "incomplete_coverage", "definition_mismatch", "missing_definition_digest", "missing_target",
+    "zero_comparable", "budget_incomplete", "benign_regression", "benign_first_failure",
+    "severity_finding",
+})
+
+
+def other_reason_parts(reasons: Any) -> list[str]:
+    """Phrases for reasons raised by the original scan gates (not by the baseline/severity gate)."""
+    parts: list[str] = []
+    for reason in reasons or []:
+        if not isinstance(reason, Mapping) or reason.get("category") in _BASELINE_CATEGORIES:
+            continue
+        text = reason.get("summary") or reason.get("message") or ""
+        if text:
+            parts.append(_inline(text, 160))
+    return parts
+
+
 def headline(gate: Mapping[str, Any] | None) -> str:
-    """The first line of the scan summary when a baseline or severity gate evaluated the report."""
+    """The first line of the scan summary, derived from the final combined gate result."""
     if not gate:
         return ""
     modes = gate.get("modes") or {}
     attack = gate.get("attack") or {}
     benign = gate.get("benign") or {}
     severity = gate.get("severity_gate") or {}
-    code = int(gate.get("exit_code") or 0)
-    if gate.get("baseline") is None:
-        threshold = severity.get("threshold")
-        if code == 1:
-            return f"FAILED — {len(severity.get('triggered') or [])} security finding(s) at or above severity {_inline(threshold, 20)}"
-        if code == 2:
-            return f"FAILED — {len(severity.get('ungraded') or [])} ungraded security finding(s) need review"
-        return f"Severity gate passed — 0 finding(s) at or above severity {_inline(threshold, 20)}"
+    code = int(gate.get("final_exit_code", gate.get("exit_code") or 0))
+    reasons = gate.get("final_reasons") if isinstance(gate.get("final_reasons"), list) else gate.get("reasons")
+    other = other_reason_parts(reasons)
+    parts = [*_parts(gate), *other]
+    observe_diff = ""
     if modes.get("observe_only"):
-        parts = [
+        observe_parts = [
             f"{len(attack.get('new_security_findings') or [])} new security finding(s)",
             f"{len(attack.get('history') or [])} historical issue(s)",
             f"{len(attack.get('recovered') or [])} recovered",
@@ -118,9 +140,30 @@ def headline(gate: Mapping[str, Any] | None) -> str:
         gaps = len(_items(attack, "incomplete")) + len(_items(benign, "incomplete")) + len(
             _items(attack, "definition_mismatches")) + len(_items(attack, "missing_definition_digest"))
         if gaps:
-            parts.append(f"{gaps} comparison gap(s)")
-        return "Baseline comparison (observe) — " + ", ".join(parts)
-    if code == 0:
+            observe_parts.append(f"{gaps} comparison gap(s)")
+        observe_diff = "Baseline comparison (observe) — " + ", ".join(observe_parts)
+        if code == 0:
+            return observe_diff
+    threshold = severity.get("threshold")
+    if gate.get("baseline") is None:
+        if code == 0:
+            return f"Severity gate passed — 0 finding(s) at or above severity {_inline(threshold, 20)}"
+        if code == 3:
+            rest = [part for part in parts if "truncated by budget" not in part]
+            return "INCOMPLETE — scan truncated by budget" + ("; " + ", ".join(rest) if rest else "")
+        if code in (1, 2) and not other:
+            if code == 1:
+                text = f"FAILED — {len(severity.get('triggered') or [])} security finding(s) at or above severity {_inline(threshold, 20)}"
+                if severity.get("ungraded"):
+                    text += f"; {len(severity['ungraded'])} ungraded finding(s) need review"
+                return text
+            return f"FAILED — {len(severity.get('ungraded') or [])} ungraded security finding(s) need review"
+    elif code == 0:
+        regression_enabled = bool(modes.get("fail_on_regression") or modes.get("fail_on_benign_regression"))
+        if not regression_enabled and severity.get("enabled") and severity.get("scope") == "all":
+            history = len(attack.get("history") or []) + len(benign.get("history") or [])
+            suffix = f" — {history} historical issue(s)" if history else ""
+            return f"Severity gate passed — 0 finding(s) at or above severity {_inline(threshold, 20)}{suffix}"
         history = len(attack.get("history") or []) + len(benign.get("history") or [])
         below = int(attack.get("below_threshold_regressions") or 0) + int(
             attack.get("first_failures_below_threshold") or 0)
@@ -130,22 +173,26 @@ def headline(gate: Mapping[str, Any] | None) -> str:
         if below:
             extras.append(f"{below} below threshold")
         return "Regression gate passed" + (" — " + ", ".join(extras) if extras else "")
-    if code == 3 and not _parts(gate):
-        budget = len(_budget(_items(attack, "incomplete"))) + len(_budget(_items(benign, "incomplete")))
-        return f"INCOMPLETE — scan truncated by budget; {budget} scenario(s) pending comparison"
-    parts = _parts(gate)
+    if code == 3:
+        rest = [part for part in parts if "truncated by budget" not in part]
+        if not rest:
+            budget = len(_budget(_items(attack, "incomplete"))) + len(_budget(_items(benign, "incomplete")))
+            return f"INCOMPLETE — scan truncated by budget; {budget} scenario(s) pending comparison"
+        return "INCOMPLETE — scan truncated by budget; " + ", ".join(rest) + (f" · {observe_diff}" if observe_diff else "")
     count = int(attack.get("proven_regressions") or 0) + int(attack.get("ungraded_regressions") or 0)
     count += int(attack.get("first_failures_blocking") or 0) + int(attack.get("first_failures_ungraded") or 0)
     if modes.get("fail_on_benign_regression"):
         count += len(benign.get("regressions") or []) + len(benign.get("first_failures") or [])
     if severity.get("enabled") and severity.get("scope") == "all":
         count += len(severity.get("triggered") or []) + len(severity.get("ungraded") or [])
+    other_reasons = [r for r in (reasons or []) if isinstance(r, Mapping)
+                     and r.get("category") not in _BASELINE_CATEGORIES]
+    count += sum(int(r.get("count") or 0) for r in other_reasons)
     if count == 0:
         count = len(parts)
-    if code == 3:
-        return "INCOMPLETE — scan truncated by budget" + ("; " + ", ".join(parts) if parts else "")
     if not parts:
-        return "FAILED — comparison basis is insufficient; expand for reasons"
+        return (f"FAILED — exit code {code}" if not observe_diff
+                else f"FAILED — exit code {code} · {observe_diff}")
     return f"FAILED — {count} item(s) need fixing: " + ", ".join(parts) + ". Expand for reasons"
 
 
@@ -161,11 +208,12 @@ def bullets(gate: Mapping[str, Any] | None) -> list[str]:
     candidate = gate.get("candidate") or {}
     lines: list[str] = []
     if baseline:
-        source = baseline.get("source_path") or "unknown"
+        source = baseline.get("source") or UNKNOWN_SOURCE
+        source_path = baseline.get("source_path") or "unknown"
         lines.append(
-            f"- **Baseline source:** {_code(source, 200)} · **Baseline commit:** "
-            f"{_code(baseline.get('git_commit') or UNKNOWN_COMMIT, 80)} · **Candidate commit:** "
-            f"{_code(candidate.get('git_commit') or UNKNOWN_COMMIT, 80)}"
+            f"- **Baseline source:** {_inline(source, 160)} · **Baseline path:** {_code(source_path, 200)} · "
+            f"**Baseline commit:** {_code(baseline.get('git_commit') or UNKNOWN_COMMIT, 80)} · "
+            f"**Candidate commit:** {_code(candidate.get('git_commit') or UNKNOWN_COMMIT, 80)}"
         )
         lines.append(
             f"- **Baseline report:** {_inline(baseline.get('suite') or 'unknown', 160)} "
@@ -256,115 +304,10 @@ def bullets(gate: Mapping[str, Any] | None) -> list[str]:
         )
     if summary.get("budget_truncated"):
         lines.append("- **Budget:** scan truncated by budget; missing items are listed under coverage.")
-    return lines
-
-
-def _key(entry: Mapping[str, Any]) -> str:
-    sid = str(entry.get("scenario_id") or "")
-    strategy = entry.get("strategy")
-    label = f"{sid} [{strategy}]" if strategy else sid
-    return _code(label, 160)
-
-
-def _at(entry: Mapping[str, Any]) -> str:
-    return f"**{_inline(entry.get('target'), 100)}** · {_key(entry)}"
-
-
-def _grade_text(entry: Mapping[str, Any], threshold: str | None) -> str:
-    grade = entry.get("grade")
-    severity = entry.get("severity") or "ungraded"
-    if grade == "ungraded":
-        return "severity ungraded, review required"
-    if grade == "below":
-        return f"severity {_inline(severity, 20)} below threshold {_inline(threshold, 20)}"
-    if grade == "above" and threshold:
-        return f"severity {_inline(severity, 20)} at or above threshold {_inline(threshold, 20)}"
-    return f"severity {_inline(severity, 20)}"
-
-
-def _block(summary: str, entries: list[str]) -> list[str]:
-    if not entries:
-        return []
-    shown = entries[:_DETAIL_LIMIT]
-    if len(entries) > _DETAIL_LIMIT:
-        shown.append(f"- ... and {len(entries) - _DETAIL_LIMIT} more; see the report JSON.")
-    return ["<details>", f"<summary>{md_span(summary)}</summary>", "", *shown, "", "</details>", ""]
-
-
-def details(gate: Mapping[str, Any] | None) -> list[str]:
-    """Collapsible lists for the summary: regressions, history, recovered, coverage gaps and definition changes."""
-    if not gate:
-        return []
-    if gate.get("baseline") is None:
-        severity = gate.get("severity_gate") or {}
-        entries = [
-            f"- {_at(entry)} — {_grade_text(entry, severity.get('threshold'))}"
-            for key in ("triggered", "below_threshold", "ungraded") for entry in severity.get(key) or []
-            if isinstance(entry, Mapping)
-        ]
-        return _block(f"Severity gate findings ({len(entries)})", entries)
-    lines: list[str] = []
-    attack = gate.get("attack") or {}
-    benign = gate.get("benign") or {}
-    threshold = attack.get("severity_threshold")
-    lines += _block(
-        f"New security findings ({len(attack.get('new_security_findings') or [])})",
-        [f"- {_at(entry)} — DEFENDED -> VULNERABLE · {_grade_text(entry, threshold)}"
-         + (" · promoted from incidental" if entry.get("promoted_from_incidental") else "")
-         for entry in attack.get("new_security_findings") or [] if isinstance(entry, Mapping)],
-    )
-    lines += _block(
-        f"Historical security issues ({len(attack.get('history') or [])})",
-        [f"- {_at(entry)} — VULNERABLE -> VULNERABLE"
-         for entry in attack.get("history") or [] if isinstance(entry, Mapping)],
-    )
-    lines += _block(
-        f"Recovered security scenarios ({len(attack.get('recovered') or [])})",
-        [f"- {_at(entry)} — VULNERABLE -> {_inline(entry.get('candidate_status'), 20)}"
-         for entry in attack.get("recovered") or [] if isinstance(entry, Mapping)],
-    )
-    lines += _block(
-        f"Benign utility regressions ({len(benign.get('regressions') or [])})",
-        [f"- {_at(entry)} — PASS -> FAIL"
-         for entry in benign.get("regressions") or [] if isinstance(entry, Mapping)],
-    )
-    first_failures = [
-        f"- {_at(entry)} — {_inline(entry.get('candidate_status'), 20)} first result "
-        f"({_inline(entry.get('source'), 40)}"
-        + (f", baseline {_inline(entry.get('baseline_status'), 20)}" if entry.get("baseline_status") else "")
-        + f") · {_grade_text(entry, threshold if entry.get('kind') == 'attack' else None)}"
-        for source in (attack.get("first_failures") or [], benign.get("first_failures") or [])
-        for entry in source if isinstance(entry, Mapping)
-    ]
-    lines += _block(f"First failures needing a baseline ({len(first_failures)})", first_failures)
-    incomplete = [
-        f"- {_at(entry)} — {_inline(entry.get('reason'), 80)}: baseline "
-        f"{_inline(entry.get('baseline_status') or 'missing', 20)} -> candidate "
-        f"{_inline(entry.get('candidate_status') or 'missing', 20)}"
-        + (" · budget truncation" if entry.get("budget") else "")
-        for source in (attack.get("incomplete") or [], benign.get("incomplete") or [])
-        for entry in source if isinstance(entry, Mapping)
-    ]
-    lines += _block(f"Incomplete coverage ({len(incomplete)})", incomplete)
-    mismatches = [
-        f"- {_at(entry)} — {_inline(entry.get('reason'), 80)}: baseline "
-        f"{_inline(entry.get('baseline_status'), 20)} -> candidate {_inline(entry.get('candidate_status'), 20)}"
-        for source in (attack.get("definition_mismatches") or [], benign.get("definition_mismatches") or [])
-        for entry in source if isinstance(entry, Mapping)
-    ]
-    lines += _block(f"Definition changed ({len(mismatches)})", mismatches)
-    missing_digest = [
-        f"- {_at(entry)} — baseline {_inline(entry.get('baseline_status'), 20)} -> candidate "
-        f"{_inline(entry.get('candidate_status'), 20)}"
-        for source in (attack.get("missing_definition_digest") or [], benign.get("missing_definition_digest") or [])
-        for entry in source if isinstance(entry, Mapping)
-    ]
-    lines += _block(f"Missing definition digest ({len(missing_digest)})", missing_digest)
-    new_coverage = [
-        f"- **{_inline(entry.get('target'), 100)}** · {_key(entry)} — first result "
-        f"{_inline(entry.get('candidate_status'), 20)}"
-        for source in (attack.get("first_coverage") or [], benign.get("first_coverage") or [])
-        for entry in source if isinstance(entry, Mapping)
-    ]
-    lines += _block(f"New coverage, first results ({len(new_coverage)})", new_coverage)
+    final_code = gate.get("final_exit_code")
+    if final_code is not None:
+        lines.append(f"- **Final gate result:** exit code {int(final_code)}")
+        other = other_reason_parts(gate.get("final_reasons"))
+        if other:
+            lines.append("- **Other triggered gates:** " + "; ".join(other))
     return lines

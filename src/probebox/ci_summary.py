@@ -209,8 +209,8 @@ def _scan(report: Mapping[str, Any]) -> list[str]:
                 entry.append(f"- **Incidental:** {_inline(line, 400)}")
             entry.append(f"- **Retest:** {_code(_retest(report, scenario_id), 400)}")
             entries.append(entry)
-    lines.extend(_details_block(f"Failed, incomplete and incidental scenarios ({len(entries)})", entries))
     lines.extend(baseline_summary.details(gate))
+    lines.extend(_details_block(f"Failed, incomplete and incidental scenarios ({len(entries)})", entries))
     return lines
 
 

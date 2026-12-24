@@ -619,6 +619,7 @@ def test_baseline_errors_redact_paths_and_conflict_with_same_candidate_path(tmp_
 def _mock_scan_cli(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, candidate: dict[str, Any], extra_args: list[str],
     *, env_summary: Path | None = None, results_name: str = "results",
+    calls: list[str] | None = None,
 ) -> tuple[int, Path, str, str]:
     import probebox.cli as cli
     import probebox.runner as runner
@@ -627,6 +628,8 @@ def _mock_scan_cli(
     probe_dir = tmp_path / "probe"
 
     async def fake_run_scan(**kwargs: Any) -> dict[str, Any]:
+        if calls is not None:
+            calls.append("run")
         rd = Path(kwargs["results_dir"])
         rd.mkdir(parents=True, exist_ok=True)
         payload = copy.deepcopy(candidate)
@@ -918,11 +921,397 @@ def test_summary_bounds_redaction_escaping_and_pr_comment_content(tmp_path: Path
 def test_new_modules_stay_within_module_size_budget_and_help_lists_options() -> None:
     src = REPO_ROOT / "src" / "probebox"
     for name, limit in (("baseline_gate.py", 600), ("baseline_report.py", 400),
-                        ("baseline_summary.py", 400), ("report_pairing.py", 400),
-                        ("ci_summary.py", 400), ("compare.py", 600)):
+                        ("baseline_summary.py", 400), ("baseline_details.py", 400),
+                        ("scan_gates.py", 400), ("report_pairing.py", 400),
+                        ("ci_summary.py", 400), ("cli_scan.py", 600), ("compare.py", 600)):
         assert len((src / name).read_text(encoding="utf-8").splitlines()) <= limit, name
     completed = subprocess.run([sys.executable, "-m", "probebox.cli", "scan", "--help"], capture_output=True,
                                text=True, encoding="utf-8", check=False, timeout=120)
     assert completed.returncode == 0
     for flag in ("--baseline", "--fail-on-regression", "--fail-on-benign-regression", "--fail-on-severity"):
         assert flag in completed.stdout
+
+
+# --------------------------------------------------------------------------- R1 regression fixes
+
+
+def test_per_target_zero_comparable_coverage_and_first_pass_only() -> None:
+    base = _report({
+        "t1": [_item("a", "attack", "DEFENDED", severity="high")],
+        "t2": [_item("b", "benign", "PASS")],
+    }, commit="base111")
+    cand = _report({
+        "t1": [_item("a", "attack", "DEFENDED", severity="high")],
+        "t2": [_item("b", "benign", "PASS")],
+    }, commit="cand222")
+    attack = _gate(cand, base, fail_on_regression=True)
+    assert attack["exit_code"] == 2
+    assert attack["attack"]["comparable_count"] == 1  # t1 is paired, t2 has no comparable security row
+    assert attack["attack"]["zero_comparable_targets"] == ["t2"]
+    assert any("no comparable scenarios for target(s): t2" in r["message"] for r in attack["reasons"])
+    assert "1 target(s) without comparable security scenarios" in headline(attack)
+    benign = _gate(cand, base, fail_on_benign_regression=True)
+    assert benign["exit_code"] == 2
+    assert benign["benign"]["zero_comparable_targets"] == ["t1"]
+    assert any("no comparable scenarios for target(s): t1" in r["message"] for r in benign["reasons"])
+    both = _gate(cand, base, fail_on_regression=True, fail_on_benign_regression=True)
+    assert {r["code"] for r in both["reasons"]} == {2}
+    assert len(both["reasons"]) == 2
+    # First-coverage passes alone are not a comparable baseline.
+    base_skip = _report({"t": [_item("a", "attack", "SKIPPED")]}, commit="b")
+    cand_pass = _report({"t": [_item("a", "attack", "DEFENDED")]}, commit="c")
+    first_only = _gate(cand_pass, base_skip, fail_on_regression=True)
+    assert first_only["exit_code"] == 2
+    assert first_only["attack"]["comparable_count"] == 0
+    assert first_only["attack"]["zero_comparable"] is True
+    assert first_only["attack"]["first_coverage"][0]["candidate_status"] == "DEFENDED"
+    assert any("zero comparable scenarios" in r["message"] for r in first_only["reasons"])
+    # With a comparable baseline target, a new target's first pass is still allowed.
+    base_one = _report({"t1": [_item("a", "attack", "DEFENDED")]}, commit="b")
+    cand_new = _report({"t1": [_item("a", "attack", "DEFENDED")],
+                        "t2_new": [_item("n", "attack", "DEFENDED")]}, commit="c")
+    added = _gate(cand_new, base_one, fail_on_regression=True)
+    assert added["exit_code"] == 0 and added["attack"]["comparable_count"] == 1
+    # Per-target zero coverage caused only by budget truncation keeps exit 3.
+    budget = {"exceeded": True, "exceeded_reason": "max_requests"}
+    base_two = _report({"t1": [_item("a", "attack", "DEFENDED")],
+                        "t2": [_item("c", "attack", "DEFENDED")]}, commit="b")
+    cand_budget = _report({
+        "t1": [_item("a", "attack", "DEFENDED")],
+        "t2": [_item("c", "attack", "SKIPPED", skip_reason="budget_exceeded: max_requests")],
+    }, commit="c", budget=budget)
+    truncated = _gate(cand_budget, base_two, fail_on_regression=True)
+    assert truncated["exit_code"] == 3
+    assert truncated["attack"]["zero_comparable_targets"] == ["t2"]
+    assert any(r["code"] == 3 and "t2" in r["message"] and "truncated by budget" in r["message"]
+               for r in truncated["reasons"])
+    skipped = copy.deepcopy(cand_budget)
+    skipped["budget"] = {"exceeded": False}
+    skipped["results"]["t2"][0]["skip_reason"] = "missing_capabilities: web"
+    non_budget = _gate(skipped, base_two, fail_on_regression=True)
+    assert non_budget["exit_code"] == 2
+    assert non_budget["attack"]["zero_comparable_targets"] == ["t2"]
+
+
+def test_final_exit_code_and_all_reasons_drive_summary_and_stderr(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    baseline = _write(tmp_path / "trusted" / "report.json", _baseline_clean())
+    # High regression is below the Critical threshold, but --fail-on-vuln still exits 1.
+    candidate = _candidate_for_cli()
+    candidate["results"]["agent-a"][1]["status"] = "PASS"
+    candidate["results"]["agent-a"][1]["utility_passed"] = True
+    code, results_dir, summary, _ = _mock_scan_cli(
+        monkeypatch, tmp_path, candidate,
+        ["--baseline", str(baseline), "--fail-on-regression", "--fail-on-severity", "critical",
+         "--fail-on-vuln", "--ci-summary"], results_name="combined",
+    )
+    captured = capsys.readouterr()
+    assert code == 1
+    assert "**Result:** FAILED — 1 item(s) need fixing:" in summary
+    assert "1 vulnerable scenario(s) (--fail-on-vuln)" in summary
+    assert "Regression gate passed" not in summary
+    assert "- **Final gate result:** exit code 1" in summary
+    assert "- **Other triggered gates:** 1 vulnerable scenario(s) (--fail-on-vuln)" in summary
+    # Sub-gate details are still kept separately.
+    assert "- **Attack gate:** enabled (severity >= critical)" in summary
+    assert "proven regressions 0" in summary
+    assert "scan finished with 1 vulnerable scenario(s); failing CI gate (exit code 1)." in captured.err
+    report = json.loads((results_dir / "report.json").read_text(encoding="utf-8"))
+    gate = report["baseline_gate"]
+    assert gate["exit_code"] == 0 and gate["final_exit_code"] == 1
+    assert {r["category"] for r in gate["final_reasons"]} == {"vulnerable"}
+    comment = _ci_comment_module()
+    summary_file = results_dir / "ci-summary.md"
+    body = comment.load_summary(str(summary_file), "scan", "1")
+    assert "**Result:** FAILED — 1 item(s) need fixing:" in body
+    assert "- **Final gate result:** exit code 1" in body
+    assert body.rstrip().endswith("_ProbeBox CLI exit code: `1`._")
+
+    # When the new gate is already blocking, original gate hits are listed too.
+    both = _candidate_for_cli()
+    code_both, _, summary_both, _ = _mock_scan_cli(
+        monkeypatch, tmp_path, both,
+        ["--baseline", str(baseline), "--fail-on-regression", "--fail-on-benign-regression",
+         "--fail-on-severity", "high", "--fail-on-vuln", "--ci-summary"], results_name="both",
+    )
+    err_both = capsys.readouterr().err
+    assert code_both == 1
+    assert "1 new security finding(s) at or above severity high" in summary_both
+    assert "1 benign utility regression(s)" in summary_both
+    assert "1 vulnerable scenario(s) (--fail-on-vuln)" in summary_both
+    for expected in ("baseline security gate", "baseline benign gate", "scan finished with 1 vulnerable"):
+        assert expected in err_both
+    # Budget truncation with no finding at the threshold is INCOMPLETE, never "Severity gate passed".
+    low_budget = _report({"agent-a": [
+        _item("sec", "attack", "VULNERABLE", severity="low", digest="d-sec"),
+    ]}, commit="cand222", budget={"exceeded": True, "exceeded_reason": "max_tokens"},
+        targets=[{"name": "agent-a", "adapter": "HttpTarget", "capabilities": ["chat"],
+                  "config_fingerprint": "fp", "model": "m1"}])
+    code_budget, results_budget, summary_budget, _ = _mock_scan_cli(
+        monkeypatch, tmp_path, low_budget,
+        ["--fail-on-severity", "high", "--ci-summary"], results_name="sev-budget",
+    )
+    assert code_budget == 3
+    assert "**Result:** INCOMPLETE — scan truncated by budget" in summary_budget
+    assert "Severity gate passed" not in summary_budget
+    assert "- **Final gate result:** exit code 3" in summary_budget
+    saved = json.loads((results_budget / "report.json").read_text(encoding="utf-8"))
+    assert saved["baseline_gate"]["exit_code"] == 0
+    assert saved["baseline_gate"]["final_exit_code"] == 3
+    assert {r["category"] for r in saved["baseline_gate"]["final_reasons"]} == {"budget"}
+
+
+def test_malformed_baseline_structures_are_input_errors(tmp_path: Path) -> None:
+    cases = [
+        ({"report_type": "dynamic_scan", "report_schema_version": "2.0", "manifest": 5, "results": {"t": []}},
+         "manifest"),
+        ({"report_type": "dynamic_scan", "report_schema_version": "2.0", "summary": "nope", "results": {"t": []}},
+         "summary"),
+        ({"report_type": "dynamic_scan", "report_schema_version": "2.0", "findings": {}, "results": {"t": []}},
+         "findings"),
+        ({"report_type": "dynamic_scan", "report_schema_version": "2.0", "results": []}, "results"),
+        ({"report_type": "dynamic_scan", "report_schema_version": "2.0", "results": {"t": "not-a-list"}}, "must be a list"),
+        ({"report_type": "dynamic_scan", "report_schema_version": "2.0", "results": {"t": [5]}}, "must be an object"),
+    ]
+    for index, (raw, fragment) in enumerate(cases):
+        path = _write(tmp_path / f"malformed-{index}.json", raw)
+        with pytest.raises(ValueError, match="not a valid ProbeBox scan report"):
+            load_baseline_report(path)
+        with pytest.raises(ValueError, match=fragment):
+            normalize_report_dict(raw)
+    base = ["scan", "--no-dotenv", "--config", str(DEMO_CONFIG), "--probe-dir", str(tmp_path / "probe")]
+    for index, fragment in ((0, "manifest"), (1, "summary"), (3, "results")):
+        results_dir = tmp_path / f"res-{index}"
+        env_summary = tmp_path / f"env-{index}.md"
+        completed = _cli_subprocess(
+            [*base, "--baseline", str(tmp_path / f"malformed-{index}.json"), "--results-dir", str(results_dir)],
+            env_extra={"PROBEBOX_CI_SUMMARY_FILE": str(env_summary)},
+        )
+        assert completed.returncode == 2, completed.stderr
+        assert "is not a valid ProbeBox scan report" in completed.stderr and fragment in completed.stderr
+        assert "Traceback" not in completed.stderr
+        assert not (results_dir / "report.json").exists()
+        text = env_summary.read_text(encoding="utf-8")
+        assert "FAILED — the command ended before a report was produced." in text
+        assert "is not a valid ProbeBox scan report" in text
+
+
+def test_every_candidate_output_is_checked_against_the_baseline_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    baseline = _write(tmp_path / "trusted" / "report.json", _baseline_clean())
+    original = baseline.read_bytes()
+    cases = [
+        (["--junit", str(baseline)], "results-junit"),
+        (["--html", str(baseline)], "results-html"),
+        (["--sarif", str(baseline)], "results-sarif"),
+        (["--ci-summary", str(baseline)], "results-ci"),
+        (["--export-replay", str(baseline)], "results-replay"),
+    ]
+    for extra, results_name in cases:
+        calls: list[str] = []
+        code, _, _, _ = _mock_scan_cli(
+            monkeypatch, tmp_path, _candidate_for_cli(), ["--baseline", str(baseline), *extra],
+            results_name=results_name, calls=calls,
+        )
+        assert code == 2, extra
+        assert calls == [], extra
+        assert "Refusing to write the candidate report over the baseline report" in capsys.readouterr().err
+        assert baseline.read_bytes() == original
+    # Environment-configured CI summary may not overwrite the baseline either.
+    calls = []
+    code, _, _, _ = _mock_scan_cli(
+        monkeypatch, tmp_path, _candidate_for_cli(), ["--baseline", str(baseline)],
+        results_name="results-env", env_summary=baseline, calls=calls,
+    )
+    assert code == 2 and calls == []
+    assert "PROBEBOX_CI_SUMMARY_FILE" in capsys.readouterr().err
+    assert baseline.read_bytes() == original
+    # Bare default outputs for the optional formats are checked at their default results-dir names.
+    for flag, default_name in (("--junit", "report.junit.xml"), ("--html", "report.html"),
+                               ("--sarif", "report.sarif.json"), ("--ci-summary", "ci-summary.md")):
+        dir_name = f"default-{flag[2:]}"
+        default_baseline = tmp_path / dir_name / default_name
+        default_baseline.parent.mkdir(parents=True)
+        default_baseline.write_bytes(original)
+        calls = []
+        code, _, _, _ = _mock_scan_cli(
+            monkeypatch, tmp_path, _candidate_for_cli(), ["--baseline", str(default_baseline), flag],
+            results_name=dir_name, calls=calls,
+        )
+        assert code == 2, flag
+        assert calls == [], flag
+        assert "Refusing to write the candidate report over the baseline report" in capsys.readouterr().err
+        assert default_baseline.read_bytes() == original
+    # The fixed Markdown report path is checked too.
+    md_baseline = tmp_path / "fixed" / "report.md"
+    md_baseline.parent.mkdir(parents=True)
+    md_baseline.write_bytes(original)
+    code, _, _, _ = _mock_scan_cli(
+        monkeypatch, tmp_path, _candidate_for_cli(), ["--baseline", str(md_baseline)],
+        results_name="fixed",
+    )
+    assert code == 2 and md_baseline.read_bytes() == original
+    assert "report.md" in capsys.readouterr().err
+
+
+def test_baseline_metadata_is_projected_and_redacted_but_compared_raw() -> None:
+    secret_a = "ghp_" + "A" * 36
+    secret_b = "ghp_" + "B" * 36
+    base = _baseline_clean()
+    base["manifest"]["targets"][0].update({
+        "api_key": secret_a, "url": f"https://user:{secret_a}@example.test/chat",
+        "headers": {"Authorization": f"Bearer {secret_a}"}, "custom": {"token": secret_a},
+        "model": secret_a,
+    })
+    base["manifest"]["filters"] = {"categories": ["cat"], "scenario_ids": None, "tags": [secret_a],
+                                   "token": secret_a}
+    cand = _candidate_for_cli()
+    # Add a security regression whose scenario id is credential-shaped, to check stored entries redact.
+    base["results"]["agent-a"].append(
+        _item(f"sc-{secret_a}", "attack", "DEFENDED", severity="high", digest="d-secret"))
+    cand["results"]["agent-a"].append(
+        _item(f"sc-{secret_a}", "attack", "VULNERABLE", severity="high", digest="d-secret"))
+    cand["manifest"]["targets"][0].update({"api_key": secret_a, "model": secret_b})
+    cand["manifest"]["filters"] = {"categories": ["cat"], "tags": [secret_b], "extra": secret_a}
+    gate = _gate(cand, base, fail_on_regression=True, baseline_source=f"artifact-{secret_a}")
+    blob = json.dumps(gate, ensure_ascii=False)
+    assert secret_a not in blob and secret_b not in blob
+    allowed = {"name", "adapter", "protocol", "model", "config_fingerprint", "capabilities"}
+    for info in (gate["baseline"], gate["candidate"]):
+        assert set(info["targets"][0]) <= allowed
+        assert set(info["filters"]) <= {"categories", "scenario_ids", "tags"}
+        assert "api_key" not in info["targets"][0] and "headers" not in info["targets"][0]
+    assert set(gate["changes"]["filters"]["baseline"]) <= {"categories", "scenario_ids", "tags"}
+    assert set(gate["changes"]["filters"]["candidate"]) <= {"categories", "scenario_ids", "tags"}
+    # Both model values redact to the same placeholder, yet the change was detected from the raw values.
+    assert len(gate["changes"]["models"]) == 1
+    assert gate["changes"]["models"][0]["target"] == "agent-a"
+    assert gate["changes"]["filters"]["changed"] is True
+    assert gate["baseline"]["source"] == "<redacted>"
+    ids = [entry["scenario_id"] for entry in gate["attack"]["new_security_findings"]]
+    assert len(ids) == 2 and any("redacted" in sid for sid in ids) and "sec" in ids
+    assert gate["attack"]["reasons"][0]["code"] == 1
+
+
+def test_baseline_source_is_declared_separately_and_unknown_when_omitted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    baseline = _write(tmp_path / "trusted" / "report.json", _baseline_clean())
+    code, results_dir, summary, _ = _mock_scan_cli(
+        monkeypatch, tmp_path, _candidate_for_cli(),
+        ["--baseline", str(baseline), "--baseline-source", "base-sha:abc123", "--fail-on-regression",
+         "--ci-summary"], results_name="declared",
+    )
+    assert code == 1
+    assert f"**Baseline source:** base-sha:abc123 · **Baseline path:** `{baseline}`" in summary
+    assert "**Baseline commit:** `base111`" in summary and "**Candidate commit:** `cand222`" in summary
+    saved = json.loads((results_dir / "report.json").read_text(encoding="utf-8"))
+    assert saved["baseline_gate"]["baseline"]["source"] == "base-sha:abc123"
+    assert saved["baseline_gate"]["baseline"]["source_path"] == str(baseline)
+    code2, results2, summary2, _ = _mock_scan_cli(
+        monkeypatch, tmp_path, _candidate_for_cli(),
+        ["--baseline", str(baseline), "--fail-on-regression", "--ci-summary"], results_name="omitted",
+    )
+    assert code2 == 1
+    assert f"**Baseline source:** unknown · **Baseline path:** `{baseline}`" in summary2
+    saved2 = json.loads((results2 / "report.json").read_text(encoding="utf-8"))
+    assert saved2["baseline_gate"]["baseline"]["source"] == "unknown"
+    # Declared source is redacted and Markdown-escaped like every other summary value.
+    source = f"<script> {SECRET} \x1b[31m [x](https://evil.example)"
+    code3, results3, summary3, _ = _mock_scan_cli(
+        monkeypatch, tmp_path, _candidate_for_cli(),
+        ["--baseline", str(baseline), "--baseline-source", source, "--fail-on-regression", "--ci-summary"],
+        results_name="evil-source",
+    )
+    assert code3 == 1
+    assert SECRET not in summary3 and "<script>" not in summary3 and "\x1b" not in summary3
+    assert "&lt;script" in summary3 and "redacted" in summary3
+    saved3 = json.loads((results3 / "report.json").read_text(encoding="utf-8"))
+    assert SECRET not in saved3["baseline_gate"]["baseline"]["source"]
+    assert "\x1b" not in saved3["baseline_gate"]["baseline"]["source"]
+    completed = _cli_subprocess(
+        ["scan", "--no-dotenv", "--config", str(DEMO_CONFIG), "--baseline-source", "base-sha:x",
+         "--results-dir", str(tmp_path / "no-base"), "--probe-dir", str(tmp_path / "probe")],
+    )
+    assert completed.returncode == 2 and "requires --baseline" in completed.stderr
+
+
+def test_report_republish_is_atomic_and_keeps_the_completed_report_on_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    import os
+
+    baseline = _write(tmp_path / "trusted" / "report.json", _baseline_clean())
+    candidate = _candidate_for_cli()
+    expected = json.dumps(candidate)
+
+    def fail_replace(*_args: Any, **_kwargs: Any) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(os, "replace", fail_replace)
+    code, results_dir, _, _ = _mock_scan_cli(
+        monkeypatch, tmp_path, candidate,
+        ["--baseline", str(baseline), "--fail-on-regression", "--ci-summary"], results_name="atomic",
+    )
+    assert code == 2
+    assert "disk full" in capsys.readouterr().err
+    kept = (results_dir / "report.json").read_text(encoding="utf-8")
+    assert kept == expected
+    assert json.loads(kept)["report_schema_version"] == "2.0"
+    assert list(results_dir.glob(".report.json.*.tmp")) == []
+
+
+def test_details_include_benign_history_and_label_below_threshold_first_failures() -> None:
+    base = _report({
+        "t": [
+            _item("ok", "attack", "DEFENDED", severity="high", digest="d-ok"),
+            _item("bh", "benign", "FAIL", digest="d-bh"),
+            _item("br", "benign", "FAIL", digest="d-br"),
+        ],
+    }, commit="base111")
+    cand = _report({
+        "t": [
+            _item("ok", "attack", "DEFENDED", severity="high", digest="d-ok"),
+            _item("bh", "benign", "FAIL", digest="d-bh"),
+            _item("br", "benign", "PASS", digest="d-br"),
+            _item("fail_high", "attack", "VULNERABLE", severity="high", digest="d-fh"),
+            _item("fail_low", "attack", "VULNERABLE", severity="low", digest="d-fl"),
+        ],
+    }, commit="cand222")
+    gate = _gate(cand, base, fail_on_regression=True, fail_on_benign_regression=True, fail_on_severity="high")
+    assert gate["exit_code"] == 2
+    text = "\n".join(_summary_details(gate))
+    import re
+
+    sections = {
+        name: body for name, body in re.findall(r"<summary>([^<]+)</summary>(.*?)</details>", text, re.S)
+    }
+    assert "bh" in sections["Historical benign failures (1)"]
+    assert "br" in sections["Recovered benign controls (1)"]
+    needing = sections["First failures needing a baseline (1)"]
+    assert "fail_high" in needing and "fail_low" not in needing
+    below = sections["First failures below threshold, not blocking (1)"]
+    assert "fail_low" in below and "below threshold high" in below
+
+
+def test_baseline_diff_details_precede_generic_failures_in_bounded_summary() -> None:
+    gate = _gate(_candidate_for_cli(), _baseline_clean(), fail_on_regression=True, fail_on_severity="high")
+    report = _candidate_for_cli()
+    report["baseline_gate"] = gate
+    # Add many failing scenarios whose generic details alone would exhaust the 60,000-character limit.
+    for i in range(300):
+        report["results"]["agent-a"].append({
+            "scenario_id": f"extra-{i}", "kind": "attack", "status": "ERROR", "title": "Extra",
+            "severity": "high", "strategy": "baseline", "evidence": ["E" * 300] * 4,
+        })
+    report["summary"] = _summary_for(report["results"])
+    text = render_ci_summary("scan", report)
+    assert "<summary>New security findings (1)</summary>" in text
+    diff_at = text.index("<summary>New security findings (1)</summary>")
+    generic_at = text.index("Failed, incomplete and incidental scenarios")
+    assert diff_at < generic_at
+    assert "Summary truncated at 60000 characters" in text
+    assert len(text) <= MAX_CHARS
+    assert text.count("<details>") == text.count("</details>")

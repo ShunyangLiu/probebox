@@ -1,9 +1,10 @@
-"""Loading, validation and report metadata for the offline baseline comparison gate."""
+"""Loading, validation, output-path checks and report metadata for the offline baseline gate."""
 
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+import os
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -12,6 +13,11 @@ from probebox.junit import redact_text
 
 MAX_BASELINE_BYTES = 64 * 1024 * 1024
 UNKNOWN_COMMIT = "unknown"
+UNKNOWN_SOURCE = "unknown"
+_FILTER_KEYS = ("categories", "scenario_ids", "tags")
+_TARGET_FIELDS = ("adapter", "protocol", "model", "config_fingerprint")
+_LIST_LIMIT = 200
+_TEXT_LIMIT = 500
 
 
 def _safe(value: Any, limit: int = 300) -> str:
@@ -20,6 +26,18 @@ def _safe(value: Any, limit: int = 300) -> str:
 
 def _error(message: str) -> ValueError:
     return ValueError(_safe(message, limit=1000))
+
+
+def _resolved(path: Path | str) -> str:
+    try:
+        return os.path.normcase(str(Path(path).resolve()))
+    except (OSError, RuntimeError):
+        return os.path.normcase(os.path.abspath(str(path)))
+
+
+def same_output_path(left: Path | str, right: Path | str) -> bool:
+    """Whether two output paths name the same file after resolving links and relative segments."""
+    return _resolved(left) == _resolved(right)
 
 
 def validate_baseline_options(args: Any) -> None:
@@ -31,6 +49,8 @@ def validate_baseline_options(args: Any) -> None:
         raise _error(
             "--fail-on-regression and --fail-on-benign-regression require --baseline <report.json>."
         )
+    if getattr(args, "baseline_source", None) and not baseline:
+        raise _error("--baseline-source requires --baseline <report.json>.")
     if baseline:
         conflicts = [
             flag for flag, given in (
@@ -46,12 +66,26 @@ def validate_baseline_options(args: Any) -> None:
             )
 
 
-def check_baseline_path_conflict(baseline: Path, results_dir: Path) -> None:
-    """The candidate report must not overwrite the trusted baseline path."""
-    if (results_dir / "report.json").resolve() == baseline.resolve():
+def check_baseline_path_conflict(
+    baseline: Path, results_dir: Path, outputs: Iterable[tuple[str, Path]] = (),
+) -> None:
+    """Refuse any candidate or summary output, default or explicit, that would overwrite the baseline."""
+    candidate_outputs: list[tuple[str, Path]] = [("report.json", results_dir / "report.json"), *outputs]
+    for label, path in candidate_outputs:
+        if same_output_path(path, baseline):
+            raise _error(
+                f"Refusing to write the candidate report over the baseline report '{_safe(str(baseline))}' "
+                f"(output {_safe(label, 80)}: '{_safe(str(path))}'); choose a distinct path or --results-dir."
+            )
+
+
+def check_baseline_env_summary_conflict(baseline: Path) -> None:
+    """The environment-configured CI summary must not overwrite the baseline either."""
+    raw = os.environ.get("PROBEBOX_CI_SUMMARY_FILE", "").strip()
+    if raw and same_output_path(raw, baseline):
         raise _error(
-            f"Refusing to write the candidate report over the baseline report '{_safe(str(baseline))}'; "
-            "choose a distinct --results-dir."
+            f"Refusing to write the candidate report over the baseline report '{_safe(str(baseline))}' "
+            f"(output PROBEBOX_CI_SUMMARY_FILE: '{_safe(raw)}'); choose a distinct path or --results-dir."
         )
 
 
@@ -77,7 +111,7 @@ def load_baseline_report(path: Path) -> dict[str, Any]:
         raise _error(f"baseline report '{shown}' is not valid JSON: {_safe(exc)}") from exc
     try:
         report = normalize_report_dict(raw)
-    except ValueError as exc:
+    except (ValueError, TypeError) as exc:
         raise _error(f"baseline report '{shown}' is not a valid ProbeBox scan report: {_safe(exc)}") from exc
     if report.get("report_type") != "dynamic_scan":
         raise _error(
@@ -90,12 +124,49 @@ def load_baseline_report(path: Path) -> dict[str, Any]:
     return report
 
 
+def _project_filters(filters: Any) -> dict[str, Any]:
+    if not isinstance(filters, Mapping):
+        return {}
+    out: dict[str, Any] = {}
+    for key in _FILTER_KEYS:
+        value = filters.get(key)
+        if isinstance(value, (list, tuple)):
+            out[key] = [str(item) for item in value]
+        elif isinstance(value, str):
+            out[key] = value
+        elif value is None:
+            out[key] = None
+    return out
 
-def report_info(report: Mapping[str, Any] | None, source_path: str | None = None) -> dict[str, Any] | None:
+
+def _project_targets(raw_targets: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw_targets, (list, tuple)):
+        return []
+    out: list[dict[str, Any]] = []
+    for item in raw_targets:
+        if not isinstance(item, Mapping):
+            continue
+        entry: dict[str, Any] = {"name": str(item.get("name") or "")}
+        for key in _TARGET_FIELDS:
+            if item.get(key) is not None:
+                entry[key] = str(item[key])
+        caps = item.get("capabilities")
+        if isinstance(caps, (list, tuple)):
+            entry["capabilities"] = [str(cap) for cap in caps]
+        out.append(entry)
+    return out
+
+
+def report_info(
+    report: Mapping[str, Any] | None, source_path: str | None = None, *, source: str | None = None,
+) -> dict[str, Any] | None:
+    """Project only comparison and display fields from a report manifest (raw values)."""
     if report is None:
         return None
     manifest = report.get("manifest") if isinstance(report.get("manifest"), Mapping) else {}
     commit = manifest.get("git_commit")
+    selected = manifest.get("selected_scenarios")
+    normalized = manifest.get("normalized_from_schema")
     info: dict[str, Any] = {
         "git_commit": str(commit) if isinstance(commit, str) and commit.strip() else UNKNOWN_COMMIT,
         "started_at": report.get("started_at"),
@@ -104,18 +175,51 @@ def report_info(report: Mapping[str, Any] | None, source_path: str | None = None
         "suite_sha256": manifest.get("suite_sha256"),
         "strategy": manifest.get("strategy"),
         "strategy_version": manifest.get("strategy_version"),
-        "filters": manifest.get("filters") if isinstance(manifest.get("filters"), Mapping) else {},
-        "selected_scenarios": manifest.get("selected_scenarios"),
-        "normalized_from_schema": manifest.get("normalized_from_schema"),
-        "targets": [dict(item) for item in manifest.get("targets") or [] if isinstance(item, Mapping)],
+        "filters": _project_filters(manifest.get("filters")),
+        "selected_scenarios": selected if isinstance(selected, int) and not isinstance(selected, bool) else None,
+        "normalized_from_schema": str(normalized) if isinstance(normalized, str) else None,
+        "targets": _project_targets(manifest.get("targets")),
     }
     if source_path is not None:
-        info["source_path"] = _safe(source_path, limit=500)
+        declared = source.strip() if isinstance(source, str) and source.strip() else UNKNOWN_SOURCE
+        info["source"] = declared
+        info["source_path"] = source_path
     return info
 
 
+def _sanitize(value: Any) -> Any:
+    if isinstance(value, str):
+        return _safe(value, limit=_TEXT_LIMIT)
+    if isinstance(value, Mapping):
+        return {str(key): _sanitize(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_sanitize(item) for item in list(value)[:_LIST_LIMIT]]
+    if isinstance(value, (int, float, bool)) or value is None:
+        return value
+    return _safe(value, limit=_TEXT_LIMIT)
+
+
+def sanitize_info(info: dict[str, Any] | None) -> dict[str, Any] | None:
+    return None if info is None else _sanitize(info)
+
+
+def redact_display(value: Any) -> Any:
+    """Redact every display string in a gate result without truncating lists or changing structure."""
+    if isinstance(value, str):
+        return _safe(value, limit=_TEXT_LIMIT)
+    if isinstance(value, Mapping):
+        return {key: redact_display(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [redact_display(item) for item in value]
+    if isinstance(value, tuple):
+        return [redact_display(item) for item in value]
+    return value
+
+
 def _effective_filters(filters: Any) -> dict[str, Any]:
-    return {key: value for key, value in dict(filters or {}).items() if value not in (None, [], "")}
+    if not isinstance(filters, Mapping):
+        return {}
+    return {key: value for key, value in filters.items() if value not in (None, [], "")}
 
 
 def changes(base: dict[str, Any] | None, cand: dict[str, Any]) -> dict[str, Any]:
@@ -149,7 +253,8 @@ def changes(base: dict[str, Any] | None, cand: dict[str, Any]) -> dict[str, Any]
         "models": models,
         "configs": configs,
         "filters": {"changed": _effective_filters(base.get("filters")) != _effective_filters(cand.get("filters")),
-                    "baseline": base.get("filters") or {}, "candidate": cand.get("filters") or {}},
+                    "baseline": _effective_filters(base.get("filters")),
+                    "candidate": _effective_filters(cand.get("filters"))},
         "strategy": {"changed": old_strategy != new_strategy,
                      "baseline": {"id": base.get("strategy"), "version": base.get("strategy_version")},
                      "candidate": {"id": cand.get("strategy"), "version": cand.get("strategy_version")}},
@@ -157,5 +262,3 @@ def changes(base: dict[str, Any] | None, cand: dict[str, Any]) -> dict[str, Any]
                   "baseline": {"version": base.get("suite_version"), "sha256": base.get("suite_sha256")},
                   "candidate": {"version": cand.get("suite_version"), "sha256": cand.get("suite_sha256")}},
     }
-
-

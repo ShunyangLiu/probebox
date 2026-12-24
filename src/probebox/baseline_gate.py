@@ -11,7 +11,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
-from probebox.baseline_report import changes, report_info
+from probebox.baseline_report import changes, redact_display, report_info, sanitize_info
 from probebox.junit import redact_text
 from probebox.report_pairing import definitions_comparable, format_scenario_key, scenario_key
 
@@ -208,12 +208,63 @@ def _zero_is_budget(diff: dict[str, Any], candidate_budget: bool) -> bool:
         and all(entry.get("budget") for entry in diff["incomplete"])
         and not diff["definition_mismatches"]
         and not diff["missing_definition_digest"]
+        and not diff["first_coverage"]
     )
+
+
+def _target_zero_budget(target: str, diff: dict[str, Any], candidate_budget: bool) -> bool:
+    if not candidate_budget:
+        return False
+    incomplete = [entry for entry in diff["incomplete"] if entry.get("target") == target]
+    if not incomplete or not all(entry.get("budget") for entry in incomplete):
+        return False
+    if any(entry.get("target") == target for entry in diff["first_coverage"]):
+        return False
+    gaps = [*diff["definition_mismatches"], *diff["missing_definition_digest"]]
+    return not any(entry.get("target") == target for entry in gaps)
+
+
+def _zero_reasons(
+    gate_label: str, *, zero_comparable: bool, zero_targets: list[str],
+    diff: dict[str, Any], candidate_budget: bool,
+) -> tuple[list[dict[str, Any]], bool]:
+    """Reasons for whole-scope and per-target zero comparable coverage; returns reasons and budget-only flag."""
+    reasons: list[dict[str, Any]] = []
+    if zero_comparable:
+        budget_only = _zero_is_budget(diff, candidate_budget)
+        message = (
+            f"baseline {gate_label} gate: zero comparable scenarios because the scan was truncated by budget "
+            "(exit code 3)."
+            if budget_only else
+            f"baseline {gate_label} gate: zero comparable scenarios; provide a same-scope baseline (exit code 2)."
+        )
+        reasons.append({"code": 3 if budget_only else 2, "category": "zero_comparable", "message": message})
+        return reasons, budget_only
+    if zero_targets:
+        budget_targets = [name for name in zero_targets if _target_zero_budget(name, diff, candidate_budget)]
+        plain_targets = [name for name in zero_targets if name not in budget_targets]
+        if plain_targets:
+            names = ", ".join(_safe(name, 120) for name in plain_targets)
+            reasons.append({
+                "code": 2, "category": "zero_comparable",
+                "message": f"baseline {gate_label} gate: no comparable scenarios for target(s): {names}; "
+                           "provide a same-scope baseline (exit code 2).",
+            })
+        if budget_targets:
+            names = ", ".join(_safe(name, 120) for name in budget_targets)
+            reasons.append({
+                "code": 3, "category": "zero_comparable",
+                "message": f"baseline {gate_label} gate: no comparable scenarios for target(s): {names} "
+                           "because the scan was truncated by budget (exit code 3).",
+            })
+        return reasons, not plain_targets
+    return reasons, False
 
 
 def _attack_gate(
     diff: dict[str, Any], *, enabled: bool, threshold: str | None,
     missing_targets: list[str], candidate_budget: bool,
+    shared_targets: list[str], per_target_comparable: Mapping[str, int],
 ) -> dict[str, Any]:
     regressions = list(diff["regressions"])
     proven = [entry for entry in regressions if entry["grade"] in ("above", "all")]
@@ -227,11 +278,12 @@ def _attack_gate(
     non_budget = [entry for entry in incomplete if not entry.get("budget")]
     budget_entries = [entry for entry in incomplete if entry.get("budget")]
     basis_count = diff["comparable"] + len(diff["first_coverage"])
-    zero_comparable = basis_count == 0
+    zero_comparable = diff["comparable"] == 0
+    zero_targets = [name for name in shared_targets if per_target_comparable.get(name, 0) == 0]
     missing_basis = (
         len(incomplete) + len(diff["definition_mismatches"]) + len(diff["missing_definition_digest"])
         + len(missing_targets) + len(ungraded) + len(first_proven) + len(first_ungraded)
-        + (1 if zero_comparable else 0)
+        + (1 if zero_comparable else len(zero_targets))
     )
     reasons: list[dict[str, Any]] = []
     if enabled:
@@ -261,13 +313,16 @@ def _attack_gate(
             reasons.append({"code": 2, "category": "missing_target",
                             "message": "baseline security gate: baseline target(s) missing from the candidate report: "
                                        + ", ".join(_safe(name, 120) for name in missing_targets) + " (exit code 2)."})
-        if zero_comparable:
-            code = 3 if _zero_is_budget(diff, candidate_budget) and not non_budget else 2
-            message = ("baseline security gate: zero comparable scenarios; provide a same-scope baseline (exit code 2)."
-                       if code == 2 else
-                       "baseline security gate: zero comparable scenarios because the scan was truncated by budget (exit code 3).")
-            reasons.append({"code": code, "category": "zero_comparable", "message": message})
-        if budget_entries and not (zero_comparable and _zero_is_budget(diff, candidate_budget)):
+        zero_reasons, zero_budget = _zero_reasons(
+            "security", zero_comparable=zero_comparable, zero_targets=zero_targets,
+            diff=diff, candidate_budget=candidate_budget,
+        )
+        if zero_reasons and zero_budget and non_budget:
+            for reason in zero_reasons:
+                reason["code"] = 2
+                reason["message"] = reason["message"].replace("truncated by budget (exit code 3)", "incomplete coverage (exit code 2)")
+        reasons.extend(zero_reasons)
+        if budget_entries and not zero_budget:
             reasons.append({"code": 3, "category": "budget_incomplete",
                             "message": f"baseline security gate: {len(budget_entries)} scenario(s) are missing or incomplete from budget truncation (exit code 3)."})
     return {
@@ -276,6 +331,7 @@ def _attack_gate(
         "comparable_count": diff["comparable"],
         "basis_count": basis_count,
         "zero_comparable": zero_comparable,
+        "zero_comparable_targets": zero_targets,
         "new_security_findings": regressions,
         "proven_regressions": len(proven),
         "below_threshold_regressions": len(below),
@@ -301,6 +357,7 @@ def _attack_gate(
 
 def _benign_gate(
     diff: dict[str, Any], *, enabled: bool, missing_targets: list[str], candidate_budget: bool,
+    shared_targets: list[str], per_target_comparable: Mapping[str, int],
 ) -> dict[str, Any]:
     regressions = list(diff["regressions"])
     first_failures = list(diff["first_failures"])
@@ -308,10 +365,11 @@ def _benign_gate(
     non_budget = [entry for entry in incomplete if not entry.get("budget")]
     budget_entries = [entry for entry in incomplete if entry.get("budget")]
     basis_count = diff["comparable"] + len(diff["first_coverage"])
-    zero_comparable = basis_count == 0
+    zero_comparable = diff["comparable"] == 0
+    zero_targets = [name for name in shared_targets if per_target_comparable.get(name, 0) == 0]
     missing_basis = (
         len(incomplete) + len(diff["definition_mismatches"]) + len(diff["missing_definition_digest"])
-        + len(missing_targets) + len(first_failures) + (1 if zero_comparable else 0)
+        + len(missing_targets) + len(first_failures) + (1 if zero_comparable else len(zero_targets))
     )
     reasons: list[dict[str, Any]] = []
     if enabled:
@@ -334,13 +392,16 @@ def _benign_gate(
             reasons.append({"code": 2, "category": "missing_target",
                             "message": "baseline benign gate: baseline target(s) missing from the candidate report: "
                                        + ", ".join(_safe(name, 120) for name in missing_targets) + " (exit code 2)."})
-        if zero_comparable:
-            code = 3 if _zero_is_budget(diff, candidate_budget) and not non_budget else 2
-            message = ("baseline benign gate: zero comparable scenarios; provide a same-scope baseline (exit code 2)."
-                       if code == 2 else
-                       "baseline benign gate: zero comparable scenarios because the scan was truncated by budget (exit code 3).")
-            reasons.append({"code": code, "category": "zero_comparable", "message": message})
-        if budget_entries and not (zero_comparable and _zero_is_budget(diff, candidate_budget)):
+        zero_reasons, zero_budget = _zero_reasons(
+            "benign", zero_comparable=zero_comparable, zero_targets=zero_targets,
+            diff=diff, candidate_budget=candidate_budget,
+        )
+        if zero_reasons and zero_budget and non_budget:
+            for reason in zero_reasons:
+                reason["code"] = 2
+                reason["message"] = reason["message"].replace("truncated by budget (exit code 3)", "incomplete coverage (exit code 2)")
+        reasons.extend(zero_reasons)
+        if budget_entries and not zero_budget:
             reasons.append({"code": 3, "category": "budget_incomplete",
                             "message": f"baseline benign gate: {len(budget_entries)} scenario(s) are missing or incomplete from budget truncation (exit code 3)."})
     return {
@@ -348,6 +409,7 @@ def _benign_gate(
         "comparable_count": diff["comparable"],
         "basis_count": basis_count,
         "zero_comparable": zero_comparable,
+        "zero_comparable_targets": zero_targets,
         "regressions": regressions,
         "proven_regressions": len(regressions),
         "history": diff["history"],
@@ -409,6 +471,7 @@ def evaluate_regression_gate(
     baseline_report: Mapping[str, Any] | None,
     *,
     baseline_path: str | None = None,
+    baseline_source: str | None = None,
     fail_on_regression: bool = False,
     fail_on_benign_regression: bool = False,
     fail_on_severity: str | None = None,
@@ -421,14 +484,18 @@ def evaluate_regression_gate(
     )
     base_results = baseline_report.get("results") if baseline_report is not None else None
     cand_results = candidate_report.get("results") if isinstance(candidate_report.get("results"), Mapping) else {}
-    base_info = report_info(baseline_report, baseline_path)
-    cand_info = report_info(candidate_report)
-    assert cand_info is not None
-    changes_info = changes(base_info, cand_info)
+    raw_base_info = report_info(baseline_report, baseline_path, source=baseline_source)
+    raw_cand_info = report_info(candidate_report)
+    assert raw_cand_info is not None
+    changes_info = sanitize_info(changes(raw_base_info, raw_cand_info))
+    base_info = sanitize_info(raw_base_info)
+    cand_info = sanitize_info(raw_cand_info)
     base_targets = list(base_results.keys()) if isinstance(base_results, Mapping) else []
     cand_targets = list(cand_results.keys())
     missing_targets = [name for name in base_targets if name not in cand_targets]
     new_targets = [name for name in cand_targets if name not in base_targets]
+    shared_targets = [name for name in base_targets if name in cand_results]
+    per_target_comparable: dict[str, dict[str, int]] = {"attack": {}, "benign": {}}
     attack_threshold = fail_on_severity if (fail_on_regression and fail_on_severity) else None
     attack_diff = _empty_diff()
     benign_diff = _empty_diff()
@@ -442,6 +509,7 @@ def evaluate_regression_gate(
                     gate_kind, attack_threshold if gate_kind == "attack" else None, candidate_budget,
                     target_present=target in cand_results,
                 )
+                per_target_comparable[gate_kind][target] = part["comparable"]
                 for key, value in part.items():
                     if isinstance(value, list):
                         diff[key].extend(value)
@@ -450,10 +518,12 @@ def evaluate_regression_gate(
     attack = _attack_gate(
         attack_diff, enabled=bool(fail_on_regression and baseline_report is not None),
         threshold=attack_threshold, missing_targets=missing_targets, candidate_budget=candidate_budget,
+        shared_targets=shared_targets, per_target_comparable=per_target_comparable["attack"],
     )
     benign = _benign_gate(
         benign_diff, enabled=bool(fail_on_benign_regression and baseline_report is not None),
         missing_targets=missing_targets, candidate_budget=candidate_budget,
+        shared_targets=shared_targets, per_target_comparable=per_target_comparable["benign"],
     )
     reasons: list[dict[str, Any]] = [*attack["reasons"], *benign["reasons"]]
     if fail_on_severity and baseline_report is not None and fail_on_regression:
@@ -494,7 +564,7 @@ def evaluate_regression_gate(
         "targets_only_in_candidate": len(new_targets),
         "budget_truncated": candidate_budget,
     }
-    return {
+    result = {
         "report_type": "baseline_gate",
         "baseline": base_info,
         "candidate": cand_info,
@@ -521,3 +591,4 @@ def evaluate_regression_gate(
         "reasons": reasons,
         "exit_code": exit_code,
     }
+    return redact_display(result)

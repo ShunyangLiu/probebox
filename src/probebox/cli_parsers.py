@@ -194,6 +194,10 @@ def add_scan_parser(sub: argparse._SubParsersAction) -> argparse.ArgumentParser:
         help="Compare the finished scan report offline with a trusted local baseline report.json "
              "(missing, corrupt, oversized or conflicting use exits 2); without a gate flag the difference "
              "is shown only (observe mode)")
+    gates.add_argument(
+        "--baseline-source", default=None, metavar="SOURCE",
+        help="With --baseline: caller-declared provenance of the trusted baseline (for example the base SHA "
+             "or artifact name), shown separately from the local path and the report commits; unknown when omitted")
     flag(gates, "--fail-on-regression",
          "With --baseline: exit 1 on a new security finding (DEFENDED -> VULNERABLE), exit 2 when the "
          "comparison basis is insufficient or a first failure has no baseline")
