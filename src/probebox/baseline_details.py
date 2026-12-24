@@ -116,11 +116,27 @@ def details(gate: Mapping[str, Any] | None) -> list[str]:
 
     attack_first = [e for e in attack.get("first_failures") or [] if isinstance(e, Mapping)]
     benign_first = [e for e in benign.get("first_failures") or [] if isinstance(e, Mapping)]
-    needing_attack = [x for x in attack_first if x.get("grade") != "below"]
-    needing = [first_line(e) for e in [*benign_first, *needing_attack]]
-    below_first = [first_line(e) for e in attack_first if e.get("grade") == "below"]
+    attack_enabled = bool((gate.get("modes") or {}).get("fail_on_regression"))
+    benign_enabled = bool((gate.get("modes") or {}).get("fail_on_benign_regression"))
+    needing: list[str] = []
+    below_first: list[str] = []
+    attack_inactive: list[str] = []
+    benign_inactive: list[str] = []
+    if attack_enabled:
+        needing += [first_line(e) for e in attack_first if e.get("grade") != "below"]
+        below_first += [first_line(e) for e in attack_first if e.get("grade") == "below"]
+    else:
+        attack_inactive = [first_line(e) for e in attack_first]
+    if benign_enabled:
+        needing += [first_line(e) for e in benign_first]
+    else:
+        benign_inactive = [first_line(e) for e in benign_first]
     lines += _block(f"First failures needing a baseline ({len(needing)})", needing)
     lines += _block(f"First failures below threshold, not blocking ({len(below_first)})", below_first)
+    lines += _block(
+        f"First security failures (attack gate not enabled, not gating) ({len(attack_inactive)})", attack_inactive)
+    lines += _block(
+        f"First benign failures (benign gate not enabled, not gating) ({len(benign_inactive)})", benign_inactive)
     incomplete = [
         f"- {_at(entry)} — {_inline(entry.get('reason'), 80)}: baseline "
         f"{_inline(entry.get('baseline_status') or 'missing', 20)} -> candidate "

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
@@ -18,6 +19,19 @@ _FILTER_KEYS = ("categories", "scenario_ids", "tags")
 _TARGET_FIELDS = ("adapter", "protocol", "model", "config_fingerprint")
 _LIST_LIMIT = 200
 _TEXT_LIMIT = 500
+_GIT_SHA = re.compile(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})")
+_BASE_SHA = re.compile(r"base-sha:(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})")
+
+
+def protected_git_text(value: Any, field: str | None = None) -> str | None:
+    """A full Git object ID (or explicit `base-sha:<sha>`) kept verbatim in its dedicated field."""
+    if not isinstance(value, str):
+        return None
+    if field == "git_commit" and _GIT_SHA.fullmatch(value):
+        return value
+    if field == "source" and (_GIT_SHA.fullmatch(value) or _BASE_SHA.fullmatch(value)):
+        return value
+    return None
 
 
 def _safe(value: Any, limit: int = 300) -> str:
@@ -36,8 +50,13 @@ def _resolved(path: Path | str) -> str:
 
 
 def same_output_path(left: Path | str, right: Path | str) -> bool:
-    """Whether two output paths name the same file after resolving links and relative segments."""
-    return _resolved(left) == _resolved(right)
+    """Whether two output paths name the same file after resolving links, segments and filesystem aliases."""
+    if _resolved(left) == _resolved(right):
+        return True
+    try:
+        return Path(left).samefile(Path(right))
+    except (OSError, ValueError, RuntimeError):
+        return False
 
 
 def validate_baseline_options(args: Any) -> None:
@@ -187,11 +206,12 @@ def report_info(
     return info
 
 
-def _sanitize(value: Any) -> Any:
+def _sanitize(value: Any, key: str | None = None) -> Any:
     if isinstance(value, str):
-        return _safe(value, limit=_TEXT_LIMIT)
+        kept = protected_git_text(value, key)
+        return kept if kept is not None else _safe(value, limit=_TEXT_LIMIT)
     if isinstance(value, Mapping):
-        return {str(key): _sanitize(item) for key, item in value.items()}
+        return {str(k): _sanitize(item, str(k)) for k, item in value.items()}
     if isinstance(value, (list, tuple)):
         return [_sanitize(item) for item in list(value)[:_LIST_LIMIT]]
     if isinstance(value, (int, float, bool)) or value is None:
@@ -203,12 +223,13 @@ def sanitize_info(info: dict[str, Any] | None) -> dict[str, Any] | None:
     return None if info is None else _sanitize(info)
 
 
-def redact_display(value: Any) -> Any:
+def redact_display(value: Any, key: str | None = None) -> Any:
     """Redact every display string in a gate result without truncating lists or changing structure."""
     if isinstance(value, str):
-        return _safe(value, limit=_TEXT_LIMIT)
+        kept = protected_git_text(value, key)
+        return kept if kept is not None else _safe(value, limit=_TEXT_LIMIT)
     if isinstance(value, Mapping):
-        return {key: redact_display(item) for key, item in value.items()}
+        return {k: redact_display(item, str(k)) for k, item in value.items()}
     if isinstance(value, list):
         return [redact_display(item) for item in value]
     if isinstance(value, tuple):

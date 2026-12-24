@@ -6,7 +6,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from probebox.baseline_details import details
-from probebox.baseline_report import UNKNOWN_COMMIT, UNKNOWN_SOURCE
+from probebox.baseline_report import UNKNOWN_COMMIT, UNKNOWN_SOURCE, protected_git_text
 from probebox.discover.render import md_span
 from probebox.junit import redact_text
 from probebox.reporting_render import md_text
@@ -25,6 +25,16 @@ def _inline(value: Any, limit: int = 400) -> str:
 
 def _code(value: Any, limit: int = 400) -> str:
     return md_text(_bounded(value, limit), code=True, cell=False)
+
+
+def _field_inline(value: Any, field: str, limit: int = 400) -> str:
+    kept = protected_git_text(value, field)
+    return md_span(kept if kept is not None else _bounded(value, limit))
+
+
+def _field_code(value: Any, field: str, limit: int = 400) -> str:
+    kept = protected_git_text(value, field)
+    return md_text(kept if kept is not None else _bounded(value, limit), code=True, cell=False)
 
 
 def _items(mapping: Mapping[str, Any], key: str) -> list[dict[str, Any]]:
@@ -179,21 +189,57 @@ def headline(gate: Mapping[str, Any] | None) -> str:
             budget = len(_budget(_items(attack, "incomplete"))) + len(_budget(_items(benign, "incomplete")))
             return f"INCOMPLETE — scan truncated by budget; {budget} scenario(s) pending comparison"
         return "INCOMPLETE — scan truncated by budget; " + ", ".join(rest) + (f" · {observe_diff}" if observe_diff else "")
-    count = int(attack.get("proven_regressions") or 0) + int(attack.get("ungraded_regressions") or 0)
-    count += int(attack.get("first_failures_blocking") or 0) + int(attack.get("first_failures_ungraded") or 0)
-    if modes.get("fail_on_benign_regression"):
-        count += len(benign.get("regressions") or []) + len(benign.get("first_failures") or [])
-    if severity.get("enabled") and severity.get("scope") == "all":
-        count += len(severity.get("triggered") or []) + len(severity.get("ungraded") or [])
-    other_reasons = [r for r in (reasons or []) if isinstance(r, Mapping)
-                     and r.get("category") not in _BASELINE_CATEGORIES]
-    count += sum(int(r.get("count") or 0) for r in other_reasons)
+    count, overlap = _blocking_count(gate, reasons)
     if count == 0:
         count = len(parts)
     if not parts:
         return (f"FAILED — exit code {code}" if not observe_diff
                 else f"FAILED — exit code {code} · {observe_diff}")
+    if overlap:
+        return (f"FAILED — {count} distinct item(s) need fixing (gates may share a result): "
+                + ", ".join(parts) + ". Expand for reasons")
     return f"FAILED — {count} item(s) need fixing: " + ", ".join(parts) + ". Expand for reasons"
+
+
+def _blocking_count(gate: Mapping[str, Any], reasons: Any) -> tuple[int, bool]:
+    """Count only items actually blocked by enabled gates, avoiding double counts across overlapping gates."""
+    modes = gate.get("modes") or {}
+    attack = gate.get("attack") or {}
+    benign = gate.get("benign") or {}
+    severity = gate.get("severity_gate") or {}
+    attack_items = 0
+    if modes.get("fail_on_regression"):
+        attack_items += int(attack.get("proven_regressions") or 0)
+        attack_items += int(attack.get("ungraded_regressions") or 0)
+        attack_items += int(attack.get("first_failures_blocking") or 0)
+        attack_items += int(attack.get("first_failures_ungraded") or 0)
+    if severity.get("enabled") and severity.get("scope") == "all":
+        attack_items += len(severity.get("triggered") or []) + len(severity.get("ungraded") or [])
+    benign_items = 0
+    if modes.get("fail_on_benign_regression"):
+        benign_items = len(benign.get("regressions") or []) + len(benign.get("first_failures") or [])
+    other_counts: dict[str, int] = {}
+    for reason in reasons or []:
+        if not isinstance(reason, Mapping) or reason.get("category") in _BASELINE_CATEGORIES:
+            continue
+        category = str(reason.get("category") or "")
+        other_counts[category] = other_counts.get(category, 0) + int(reason.get("count") or 0)
+    overlap = False
+    count = 0
+    vulnerable = other_counts.pop("vulnerable", 0)
+    if vulnerable:
+        count += max(vulnerable, attack_items)
+        overlap = overlap or attack_items > 0
+    else:
+        count += attack_items
+    benign_fail = other_counts.pop("benign_fail", 0)
+    if benign_fail:
+        count += max(benign_fail, benign_items)
+        overlap = overlap or benign_items > 0
+    else:
+        count += benign_items
+    count += sum(other_counts.values())
+    return count, overlap
 
 
 def _target_list(values: Any) -> str:
@@ -211,9 +257,10 @@ def bullets(gate: Mapping[str, Any] | None) -> list[str]:
         source = baseline.get("source") or UNKNOWN_SOURCE
         source_path = baseline.get("source_path") or "unknown"
         lines.append(
-            f"- **Baseline source:** {_inline(source, 160)} · **Baseline path:** {_code(source_path, 200)} · "
-            f"**Baseline commit:** {_code(baseline.get('git_commit') or UNKNOWN_COMMIT, 80)} · "
-            f"**Candidate commit:** {_code(candidate.get('git_commit') or UNKNOWN_COMMIT, 80)}"
+            f"- **Baseline source:** {_field_inline(source, 'source', 160)} · "
+            f"**Baseline path:** {_code(source_path, 200)} · "
+            f"**Baseline commit:** {_field_code(baseline.get('git_commit') or UNKNOWN_COMMIT, 'git_commit', 80)} · "
+            f"**Candidate commit:** {_field_code(candidate.get('git_commit') or UNKNOWN_COMMIT, 'git_commit', 80)}"
         )
         lines.append(
             f"- **Baseline report:** {_inline(baseline.get('suite') or 'unknown', 160)} "
@@ -225,7 +272,7 @@ def bullets(gate: Mapping[str, Any] | None) -> list[str]:
         )
     else:
         lines.append(
-            f"- **Candidate commit:** {_code(candidate.get('git_commit') or UNKNOWN_COMMIT, 80)} · "
+            f"- **Candidate commit:** {_field_code(candidate.get('git_commit') or UNKNOWN_COMMIT, 'git_commit', 80)} · "
             f"**Severity gate:** `--fail-on-severity {_inline((gate.get('severity_gate') or {}).get('threshold') or '', 20)}`"
         )
     targets = gate.get("targets") or {}

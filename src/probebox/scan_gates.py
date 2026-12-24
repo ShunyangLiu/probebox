@@ -12,6 +12,7 @@ from probebox.contracts import (
     INCIDENTAL_CHANNEL_RANK,
     normalize_incidental_finding,
 )
+from probebox.junit import redact_text
 
 
 def _incidental_gate_triggered(report: dict[str, Any], threshold: str) -> bool:
@@ -109,6 +110,10 @@ def scan_gate_reasons(
                 entry = dict(reason)
                 entry["code"] = int(code)
                 reasons.append(entry)
+    for reason in reasons:
+        for key, limit in (("message", 1000), ("summary", 300)):
+            if isinstance(reason.get(key), str):
+                reason[key] = redact_text(reason[key], limit=limit)
     return reasons
 
 

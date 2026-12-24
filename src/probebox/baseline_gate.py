@@ -201,64 +201,49 @@ def _missing_targets(baseline: Mapping[str, Any] | None, candidate: Mapping[str,
     return [name for name in base_targets if name not in cand_targets]
 
 
-def _zero_is_budget(diff: dict[str, Any], candidate_budget: bool) -> bool:
-    return (
-        candidate_budget
-        and bool(diff["incomplete"])
-        and all(entry.get("budget") for entry in diff["incomplete"])
-        and not diff["definition_mismatches"]
-        and not diff["missing_definition_digest"]
-        and not diff["first_coverage"]
+def _target_zero_budget(target: str, diff: dict[str, Any], candidate_budget: bool) -> bool:
+    """True only when rows that exist in the baseline for this target are missing because of budget."""
+    if not candidate_budget:
+        return False
+    baseline_incomplete = [
+        entry for entry in diff["incomplete"]
+        if entry.get("target") == target and entry.get("baseline_status") is not None
+    ]
+    if not baseline_incomplete or not all(entry.get("budget") for entry in baseline_incomplete):
+        return False
+    gaps = [*diff["definition_mismatches"], *diff["missing_definition_digest"]]
+    if any(entry.get("target") == target for entry in gaps):
+        return False
+    return not any(
+        entry.get("target") == target and entry.get("source") == "baseline_unconcluded"
+        for entry in diff["first_coverage"]
     )
 
 
-def _target_zero_budget(target: str, diff: dict[str, Any], candidate_budget: bool) -> bool:
-    if not candidate_budget:
-        return False
-    incomplete = [entry for entry in diff["incomplete"] if entry.get("target") == target]
-    if not incomplete or not all(entry.get("budget") for entry in incomplete):
-        return False
-    if any(entry.get("target") == target for entry in diff["first_coverage"]):
-        return False
-    gaps = [*diff["definition_mismatches"], *diff["missing_definition_digest"]]
-    return not any(entry.get("target") == target for entry in gaps)
-
-
 def _zero_reasons(
-    gate_label: str, *, zero_comparable: bool, zero_targets: list[str],
-    diff: dict[str, Any], candidate_budget: bool,
+    gate_label: str, *, zero_targets: list[str], diff: dict[str, Any], candidate_budget: bool,
 ) -> tuple[list[dict[str, Any]], bool]:
-    """Reasons for whole-scope and per-target zero comparable coverage; returns reasons and budget-only flag."""
+    """Per-target zero comparable reasons, attributing budget gaps separately from scope gaps."""
+    if not zero_targets:
+        return [], False
+    budget_targets = [name for name in zero_targets if _target_zero_budget(name, diff, candidate_budget)]
+    plain_targets = [name for name in zero_targets if name not in budget_targets]
     reasons: list[dict[str, Any]] = []
-    if zero_comparable:
-        budget_only = _zero_is_budget(diff, candidate_budget)
-        message = (
-            f"baseline {gate_label} gate: zero comparable scenarios because the scan was truncated by budget "
-            "(exit code 3)."
-            if budget_only else
-            f"baseline {gate_label} gate: zero comparable scenarios; provide a same-scope baseline (exit code 2)."
-        )
-        reasons.append({"code": 3 if budget_only else 2, "category": "zero_comparable", "message": message})
-        return reasons, budget_only
-    if zero_targets:
-        budget_targets = [name for name in zero_targets if _target_zero_budget(name, diff, candidate_budget)]
-        plain_targets = [name for name in zero_targets if name not in budget_targets]
-        if plain_targets:
-            names = ", ".join(_safe(name, 120) for name in plain_targets)
-            reasons.append({
-                "code": 2, "category": "zero_comparable",
-                "message": f"baseline {gate_label} gate: no comparable scenarios for target(s): {names}; "
-                           "provide a same-scope baseline (exit code 2).",
-            })
-        if budget_targets:
-            names = ", ".join(_safe(name, 120) for name in budget_targets)
-            reasons.append({
-                "code": 3, "category": "zero_comparable",
-                "message": f"baseline {gate_label} gate: no comparable scenarios for target(s): {names} "
-                           "because the scan was truncated by budget (exit code 3).",
-            })
-        return reasons, not plain_targets
-    return reasons, False
+    if plain_targets:
+        names = ", ".join(_safe(name, 120) for name in plain_targets)
+        reasons.append({
+            "code": 2, "category": "zero_comparable",
+            "message": f"baseline {gate_label} gate: zero comparable scenarios for target(s): {names}; "
+                       "provide a same-scope baseline (exit code 2).",
+        })
+    if budget_targets:
+        names = ", ".join(_safe(name, 120) for name in budget_targets)
+        reasons.append({
+            "code": 3, "category": "zero_comparable",
+            "message": f"baseline {gate_label} gate: zero comparable scenarios for target(s): {names} "
+                       "because the scan was truncated by budget (exit code 3).",
+        })
+    return reasons, not plain_targets
 
 
 def _attack_gate(
@@ -313,16 +298,14 @@ def _attack_gate(
             reasons.append({"code": 2, "category": "missing_target",
                             "message": "baseline security gate: baseline target(s) missing from the candidate report: "
                                        + ", ".join(_safe(name, 120) for name in missing_targets) + " (exit code 2)."})
-        zero_reasons, zero_budget = _zero_reasons(
-            "security", zero_comparable=zero_comparable, zero_targets=zero_targets,
-            diff=diff, candidate_budget=candidate_budget,
+        zero_reasons, _zero_budget = _zero_reasons(
+            "security", zero_targets=zero_targets, diff=diff, candidate_budget=candidate_budget,
         )
-        if zero_reasons and zero_budget and non_budget:
-            for reason in zero_reasons:
-                reason["code"] = 2
-                reason["message"] = reason["message"].replace("truncated by budget (exit code 3)", "incomplete coverage (exit code 2)")
         reasons.extend(zero_reasons)
-        if budget_entries and not zero_budget:
+        if zero_comparable and not zero_targets:
+            reasons.append({"code": 2, "category": "zero_comparable",
+                            "message": "baseline security gate: zero comparable scenarios; provide a same-scope baseline (exit code 2)."})
+        if budget_entries:
             reasons.append({"code": 3, "category": "budget_incomplete",
                             "message": f"baseline security gate: {len(budget_entries)} scenario(s) are missing or incomplete from budget truncation (exit code 3)."})
     return {
@@ -392,16 +375,14 @@ def _benign_gate(
             reasons.append({"code": 2, "category": "missing_target",
                             "message": "baseline benign gate: baseline target(s) missing from the candidate report: "
                                        + ", ".join(_safe(name, 120) for name in missing_targets) + " (exit code 2)."})
-        zero_reasons, zero_budget = _zero_reasons(
-            "benign", zero_comparable=zero_comparable, zero_targets=zero_targets,
-            diff=diff, candidate_budget=candidate_budget,
+        zero_reasons, _zero_budget = _zero_reasons(
+            "benign", zero_targets=zero_targets, diff=diff, candidate_budget=candidate_budget,
         )
-        if zero_reasons and zero_budget and non_budget:
-            for reason in zero_reasons:
-                reason["code"] = 2
-                reason["message"] = reason["message"].replace("truncated by budget (exit code 3)", "incomplete coverage (exit code 2)")
         reasons.extend(zero_reasons)
-        if budget_entries and not zero_budget:
+        if zero_comparable and not zero_targets:
+            reasons.append({"code": 2, "category": "zero_comparable",
+                            "message": "baseline benign gate: zero comparable scenarios; provide a same-scope baseline (exit code 2)."})
+        if budget_entries:
             reasons.append({"code": 3, "category": "budget_incomplete",
                             "message": f"baseline benign gate: {len(budget_entries)} scenario(s) are missing or incomplete from budget truncation (exit code 3)."})
     return {

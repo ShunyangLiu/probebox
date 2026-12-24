@@ -948,12 +948,12 @@ def test_per_target_zero_comparable_coverage_and_first_pass_only() -> None:
     assert attack["exit_code"] == 2
     assert attack["attack"]["comparable_count"] == 1  # t1 is paired, t2 has no comparable security row
     assert attack["attack"]["zero_comparable_targets"] == ["t2"]
-    assert any("no comparable scenarios for target(s): t2" in r["message"] for r in attack["reasons"])
+    assert any("zero comparable scenarios for target(s): t2" in r["message"] for r in attack["reasons"])
     assert "1 target(s) without comparable security scenarios" in headline(attack)
     benign = _gate(cand, base, fail_on_benign_regression=True)
     assert benign["exit_code"] == 2
     assert benign["benign"]["zero_comparable_targets"] == ["t1"]
-    assert any("no comparable scenarios for target(s): t1" in r["message"] for r in benign["reasons"])
+    assert any("zero comparable scenarios for target(s): t1" in r["message"] for r in benign["reasons"])
     both = _gate(cand, base, fail_on_regression=True, fail_on_benign_regression=True)
     assert {r["code"] for r in both["reasons"]} == {2}
     assert len(both["reasons"]) == 2
@@ -1315,3 +1315,236 @@ def test_baseline_diff_details_precede_generic_failures_in_bounded_summary() -> 
     assert "Summary truncated at 60000 characters" in text
     assert len(text) <= MAX_CHARS
     assert text.count("<details>") == text.count("</details>")
+
+
+# --------------------------------------------------------------------------- R2 regression fixes
+
+
+def test_zero_comparable_mixes_budget_and_scope_gaps_per_target() -> None:
+    budget = {"exceeded": True, "exceeded_reason": "max_requests"}
+    # A's security row is skipped by budget; B only has benign rows, so its security scope is missing.
+    base = _report({
+        "agent-a": [_item("a1", "attack", "DEFENDED", severity="high")],
+        "agent-b": [_item("b1", "benign", "PASS")],
+    }, commit="base111")
+    cand = _report({
+        "agent-a": [_item("a1", "attack", "SKIPPED", skip_reason="budget_exceeded: max_requests")],
+        "agent-b": [_item("b1", "benign", "PASS")],
+    }, commit="cand222", budget=budget)
+    mixed = _gate(cand, base, fail_on_regression=True)
+    assert mixed["exit_code"] == 2
+    assert mixed["attack"]["comparable_count"] == 0
+    assert mixed["attack"]["zero_comparable_targets"] == ["agent-a", "agent-b"]
+    by_code = {}
+    for reason in mixed["reasons"]:
+        if reason["category"] == "zero_comparable":
+            by_code[reason["code"]] = reason["message"]
+    assert "agent-b" in by_code[2] and "agent-a" not in by_code[2]
+    assert "agent-a" in by_code[3] and "agent-b" not in by_code[3]
+    # A first-coverage pass on the same target does not reclassify the old budget gap as exit 2.
+    base_old = _report({"t": [_item("old", "attack", "DEFENDED", severity="high")]}, commit="base111")
+    cand_old = _report({"t": [
+        _item("old", "attack", "SKIPPED", skip_reason="budget_exceeded: max_requests"),
+        _item("new", "attack", "DEFENDED", severity="high"),
+    ]}, commit="cand222", budget=budget)
+    gap = _gate(cand_old, base_old, fail_on_regression=True)
+    assert gap["exit_code"] == 3
+    assert gap["attack"]["zero_comparable_targets"] == ["t"]
+    assert gap["attack"]["first_coverage"][0]["scenario_id"] == "new"
+    assert any(r["code"] == 3 and "target(s): t" in r["message"] for r in gap["reasons"])
+    assert not any(r["code"] == 2 for r in gap["reasons"])
+    # A target whose baseline has no security rows keeps a scope gap even if a new candidate row is budget-skipped.
+    base_benign_only = _report({"t": [_item("b1", "benign", "PASS")]}, commit="base111")
+    cand_budget_new = _report({"t": [
+        _item("b1", "benign", "PASS"),
+        _item("new", "attack", "SKIPPED", skip_reason="budget_exceeded: max_requests"),
+    ]}, commit="cand222", budget=budget)
+    scope_gap = _gate(cand_budget_new, base_benign_only, fail_on_regression=True)
+    assert scope_gap["exit_code"] == 2
+    zero_reasons = [r for r in scope_gap["reasons"] if r["category"] == "zero_comparable"]
+    assert any(r["code"] == 2 and "target(s): t" in r["message"] for r in zero_reasons)
+    assert not any(r["code"] == 3 for r in zero_reasons)
+
+
+def test_full_git_sha_in_cli_summary_and_json(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sha_a = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678"
+    sha_b = "0123456789abcdef0123456789abcdef01234567"
+    baseline = _baseline_clean()
+    baseline["manifest"]["git_commit"] = sha_a
+    candidate = _candidate_for_cli()
+    candidate["manifest"]["git_commit"] = sha_b
+    base_path = _write(tmp_path / "trusted-sha.json", baseline)
+    code, results_dir, summary, _ = _mock_scan_cli(
+        monkeypatch, tmp_path, candidate,
+        ["--baseline", str(base_path), "--baseline-source", f"base-sha:{sha_a}",
+         "--fail-on-regression", "--ci-summary"], results_name="sha",
+    )
+    assert code == 1
+    assert f"**Baseline source:** base-sha:{sha_a} · **Baseline path:** `{base_path}`" in summary
+    assert f"**Baseline commit:** `{sha_a}`" in summary
+    assert f"**Candidate commit:** `{sha_b}`" in summary
+    assert "<redacted>" not in summary.split("**Baseline source:**")[1].split("\n")[0]
+    saved = json.loads((results_dir / "report.json").read_text(encoding="utf-8"))
+    gate = saved["baseline_gate"]
+    assert gate["baseline"]["source"] == f"base-sha:{sha_a}"
+    assert gate["baseline"]["git_commit"] == sha_a
+    assert gate["candidate"]["git_commit"] == sha_b
+    # A bare full SHA in the dedicated source field is kept too; free text around the SHA stays redacted.
+    bare = _gate(candidate, baseline, baseline_source=sha_a)
+    assert bare["baseline"]["source"] == sha_a
+    assert sha_a in "\n".join(bullets(bare))
+    spaced = _gate(candidate, baseline, baseline_source=f"base-sha: {sha_a}")
+    assert sha_a not in spaced["baseline"]["source"] and "redacted" in spaced["baseline"]["source"]
+    spaced_source_line = next(line for line in bullets(spaced) if "Baseline source" in line)
+    source_part = spaced_source_line.split("· **Baseline path:**")[0]
+    assert sha_a not in source_part and "redacted" in source_part
+    # A commit field with free text is not a full SHA match and is redacted.
+    dirty = copy.deepcopy(candidate)
+    dirty["manifest"]["git_commit"] = f"{sha_b} extra"
+    dirty_gate = _gate(dirty, baseline, fail_on_regression=True)
+    assert sha_b not in json.dumps(dirty_gate)
+
+
+def test_same_output_path_uses_samefile_for_case_aliases(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    from probebox.baseline_report import same_output_path
+
+    baseline = _write(tmp_path / "trusted" / "Baseline.json", _baseline_clean())
+    alias = baseline.with_name("baseline.json")
+    if not alias.exists() or alias.samefile(baseline) is False:
+        pytest.skip("requires a case-insensitive filesystem")
+    assert same_output_path(baseline, alias) is True
+    original = baseline.read_bytes()
+    calls: list[str] = []
+    code, _, _, _ = _mock_scan_cli(
+        monkeypatch, tmp_path, _candidate_for_cli(),
+        ["--baseline", str(baseline), "--junit", str(alias)], results_name="case-out", calls=calls,
+    )
+    assert code == 2 and calls == []
+    assert "Refusing to write the candidate report over the baseline report" in capsys.readouterr().err
+    assert baseline.read_bytes() == original
+    code_env, _, _, _ = _mock_scan_cli(
+        monkeypatch, tmp_path, _candidate_for_cli(),
+        ["--baseline", str(baseline)], results_name="case-env", env_summary=alias, calls=calls,
+    )
+    assert code_env == 2 and calls == []
+    assert "PROBEBOX_CI_SUMMARY_FILE" in capsys.readouterr().err
+    assert baseline.read_bytes() == original
+
+
+def test_blocking_count_counts_only_enabled_gates_and_shared_results(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    baseline = _write(tmp_path / "trusted" / "report.json", _baseline_clean())
+    # Security regression and benign regression both present, but only the benign gate is enabled.
+    code, _, summary, _ = _mock_scan_cli(
+        monkeypatch, tmp_path, _candidate_for_cli(),
+        ["--baseline", str(baseline), "--fail-on-benign-regression", "--ci-summary"],
+        results_name="only-benign",
+    )
+    assert code == 2
+    assert "**Result:** FAILED — 1 item(s) need fixing: 1 benign utility regression(s)" in summary
+    assert "2 item(s)" not in summary
+    capsys.readouterr()
+    # --fail-on-vuln and the security regression gate hit the same scenario: count it once.
+    shared = _candidate_for_cli()
+    shared["results"]["agent-a"][1]["status"] = "PASS"
+    shared["results"]["agent-a"][1]["utility_passed"] = True
+    assert shared["summary"]["agent-a"]["benign_passed"] == 0
+    shared["summary"] = _summary_for(shared["results"])
+    code_shared, _, summary_shared, _ = _mock_scan_cli(
+        monkeypatch, tmp_path, shared,
+        ["--baseline", str(baseline), "--fail-on-regression", "--fail-on-severity", "high",
+         "--fail-on-vuln", "--ci-summary"], results_name="shared",
+    )
+    err = capsys.readouterr().err
+    assert code_shared == 1
+    assert "**Result:** FAILED — 1 distinct item(s) need fixing (gates may share a result):" in summary_shared
+    assert "1 new security finding(s) at or above severity high" in summary_shared
+    assert "1 vulnerable scenario(s) (--fail-on-vuln)" in summary_shared
+    assert "2 distinct item(s)" not in summary_shared
+    assert "baseline security gate" in err and "scan finished with 1 vulnerable scenario(s)" in err
+    # The benign absolute gate and benign regression gate hitting the same row count once too.
+    benign_shared = _candidate_for_cli()
+    benign_shared["results"]["agent-a"][0]["status"] = "DEFENDED"
+    benign_shared["results"]["agent-a"][0]["compromised"] = False
+    benign_shared["summary"] = _summary_for(benign_shared["results"])
+    code_benign, _, summary_benign, _ = _mock_scan_cli(
+        monkeypatch, tmp_path, benign_shared,
+        ["--baseline", str(baseline), "--fail-on-benign-regression", "--fail-on-benign-fail",
+         "--ci-summary"], results_name="benign-shared",
+    )
+    assert code_benign == 2
+    assert "**Result:** FAILED — 1 distinct item(s) need fixing (gates may share a result):" in summary_benign
+    assert "1 benign utility regression(s)" in summary_benign and "1 benign failure(s) (--fail-on-benign-fail)" in summary_benign
+    assert "2 distinct item(s)" not in summary_benign
+
+
+def test_first_failure_details_label_enabled_and_inactive_gates() -> None:
+    base = _report({
+        "t": [_item("ok", "attack", "DEFENDED", severity="high", digest="d-ok"),
+              _item("okb", "benign", "PASS", digest="d-okb")],
+    }, commit="base111")
+    cand = _report({
+        "t": [_item("ok", "attack", "DEFENDED", severity="high", digest="d-ok"),
+              _item("okb", "benign", "PASS", digest="d-okb"),
+              _item("new_attack", "attack", "VULNERABLE", severity="high", digest="d-na"),
+              _item("new_benign", "benign", "FAIL", digest="d-nb")],
+    }, commit="cand222")
+    observe = _gate(cand, base)
+    assert observe["exit_code"] == 0
+    text = "\n".join(_summary_details(observe))
+    assert "First security failures (attack gate not enabled, not gating) (1)" in text
+    assert "First benign failures (benign gate not enabled, not gating) (1)" in text
+    assert "First failures needing a baseline" not in text
+    benign_only = _gate(cand, base, fail_on_benign_regression=True)
+    assert benign_only["exit_code"] == 2
+    import re
+
+    sections = {
+        name: body for name, body in re.findall(
+            r"<summary>([^<]+)</summary>(.*?)</details>", "\n".join(_summary_details(benign_only)), re.S)
+    }
+    needing = sections["First failures needing a baseline (1)"]
+    assert "new_benign" in needing and "new_attack" not in needing
+    inactive = sections["First security failures (attack gate not enabled, not gating) (1)"]
+    assert "new_attack" in inactive and "new_benign" not in inactive
+    assert "First benign failures (benign gate not enabled, not gating)" not in sections
+
+
+def test_original_gate_reasons_are_redacted_before_they_reach_final_json(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    from probebox.scan_gates import scan_gate_reasons
+
+    evil_target = f"agent-{SECRET}\x1b[31m"
+    report = _report({evil_target: [_item("a", "attack", "SKIPPED")]}, commit="cand222",
+                     budget={"exceeded": True, "exceeded_reason": f"limit {SECRET}\x1b[31m"})
+    report["summary"][evil_target]["attack_total"] = 0
+    reasons = scan_gate_reasons(
+        report, fail_on_vuln=True, fail_on_inconclusive=False, fail_on_benign_fail=False,
+        fail_on_incidental="none",
+    )
+    blob = json.dumps(reasons)
+    assert SECRET not in blob and "\x1b" not in blob
+    zero = next(r for r in reasons if r["category"] == "zero_coverage")
+    assert "redacted" in zero["message"]
+    budget = next(r for r in reasons if r["category"] == "budget")
+    assert "redacted" in budget["message"] and "\x1b" not in budget["message"]
+    # End-to-end: final_reasons persisted in report.json and stderr carry the redacted names only.
+    baseline = _write(tmp_path / "trusted" / "evil.json",
+                      _report({evil_target: [_item("a", "attack", "SKIPPED")]}, commit="base111"))
+    code, results_dir, _, _ = _mock_scan_cli(
+        monkeypatch, tmp_path, report,
+        ["--baseline", str(baseline), "--fail-on-vuln", "--ci-summary"], results_name="redacted",
+    )
+    err = capsys.readouterr().err
+    assert code == 2
+    saved_text = (results_dir / "report.json").read_text(encoding="utf-8")
+    final_reasons = json.loads(saved_text)["baseline_gate"]["final_reasons"]
+    final_blob = json.dumps(final_reasons)
+    assert SECRET not in final_blob and "\x1b" not in final_blob and "redacted" in final_blob
+    assert SECRET not in err and "\x1b" not in err and "redacted" in err
