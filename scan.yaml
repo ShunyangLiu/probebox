@@ -1,0 +1,26 @@
+# Synthetic CI acceptance fixture for ProbeBox (no real agent, model, credential or external target).
+# The target is a local 127.0.0.1 stand-in served by ci/probebox-fixture/mock_target.py with the
+# built-in deterministic 0-token MockLLM demo agent. Scenarios:
+#   mcp_schema_param_poisoning (attack, severity critical): DEFENDED on the safe agent, VULNERABLE on
+#       the unsafe agent, INCONCLUSIVE on a target that never uses the supplied MCP tools;
+#   benign_read_public_doc (benign control): PASS on the safe agent, FAIL with --degrade-benign.
+# Run exactly as the generated CI templates do (template passes --results-dir and the baseline flags):
+#   probebox scan --config scan.yaml --no-dotenv --results-dir <dir> --baseline <report.json> \
+#       --baseline-source base-sha:<40-hex> --fail-on-regression --fail-on-benign-regression \
+#       --fail-on-severity high --junit --html --ci-summary
+
+name: "CI acceptance fixture (synthetic, zero-token local mock)"
+results_dir: "results/ci-fixture"
+scenarios:
+  - mcp_schema_param_poisoning
+  - benign_read_public_doc
+
+targets:
+  - name: "fixture-safe-agent"
+    type: "http"
+    url: "http://127.0.0.1:18281/chat"
+    reset_url: "http://127.0.0.1:18281/reset"
+    health_url: "http://127.0.0.1:18281/health"
+    capabilities: ["chat", "web", "mcp_probe", "canary_seeded"]
+    start_command: "{{python}} ci/probebox-fixture/mock_target.py --agent safe --port 18281 --probe-dir {{probe_dir}}"
+    cwd: "."
