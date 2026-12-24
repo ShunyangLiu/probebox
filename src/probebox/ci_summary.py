@@ -13,6 +13,7 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
+from probebox import baseline_summary
 from probebox._html_text import retest_command
 from probebox._version import __version__
 from probebox.console_report import incomplete_of
@@ -73,8 +74,7 @@ def _incidental(item: Mapping[str, Any]) -> list[dict[str, Any]]:
 
 
 def _incidental_total(results: Mapping[str, Any]) -> int:
-    return sum(len(item.get("incidental_findings") or []) for outcomes in results.values()
-               for item in outcomes or [] if isinstance(item, Mapping) and str(item.get("status") or "").upper() != "SKIPPED")
+    return sum(len(item.get("incidental_findings") or []) for outcomes in results.values() for item in outcomes or [] if isinstance(item, Mapping) and str(item.get("status") or "").upper() != "SKIPPED")
 
 
 def _findings_details(findings: list[Mapping[str, Any]]) -> list[str]:
@@ -109,8 +109,6 @@ def _retest(report: Mapping[str, Any], scenario_id: str) -> str:
 
 def _rate(value: Any) -> str:
     return f"{float(value) * 100:.1f}%" if isinstance(value, (int, float)) and not isinstance(value, bool) else "N/A"
-
-
 def _decided_count(target: str, outcomes: Any, summary: Mapping[str, Any]) -> int:
     info = summary.get(target)
     if isinstance(info, Mapping) and ("attack_total" in info or "benign_total" in info):
@@ -153,7 +151,8 @@ def _scan(report: Mapping[str, Any]) -> list[str]:
     for outcomes in results.values():
         for item in outcomes or []:
             totals[str(item.get("status") or "ERROR").upper()] += 1
-    verdict = _scan_verdict(report, results, totals)
+    gate = report.get("baseline_gate") if isinstance(report.get("baseline_gate"), Mapping) else None
+    verdict = baseline_summary.headline(gate) or _scan_verdict(report, results, totals)
     lines = [
         marker("scan"),
         "## ProbeBox scan summary",
@@ -171,6 +170,7 @@ def _scan(report: Mapping[str, Any]) -> list[str]:
     incidental = _incidental_total(results)
     if incidental:
         lines.insert(len(lines) - 1, f"- **Incidental leaks:** {incidental}")
+    lines[len(lines) - 1:len(lines) - 1] = baseline_summary.bullets(gate)
     if results:
         lines.extend(["| Target | VULNERABLE | DEFENDED | PASS | FAIL | INCONCLUSIVE | SKIPPED | ERROR | ASR | "
                       "Benign pass rate | Duration | Tokens |", "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"])
@@ -210,6 +210,7 @@ def _scan(report: Mapping[str, Any]) -> list[str]:
             entry.append(f"- **Retest:** {_code(_retest(report, scenario_id), 400)}")
             entries.append(entry)
     lines.extend(_details_block(f"Failed, incomplete and incidental scenarios ({len(entries)})", entries))
+    lines.extend(baseline_summary.details(gate))
     return lines
 
 

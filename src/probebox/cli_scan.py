@@ -99,6 +99,7 @@ def _evaluate_scan_exit_code(
     fail_on_inconclusive: bool,
     fail_on_benign_fail: bool,
     fail_on_incidental: str,
+    baseline_gate: dict[str, Any] | None = None,
 ) -> int:
     """Enforce unified exit-code precedence: Finding (1) > Gate/Infra Error (2) > Budget (3) > OK (0)."""
     summary = report.get("summary") or {}
@@ -110,37 +111,62 @@ def _evaluate_scan_exit_code(
         t for t, v in summary.items() if (v["attack_total"] + v["benign_total"]) == 0
     ]
 
+    reasons: list[tuple[int, str | None]] = []
     # 1. Security finding gates (exit 1 takes precedence so confirmed vulnerabilities are never masked)
     if fail_on_vuln and total_vulns > 0:
-        return EXIT_FINDING
+        reasons.append((EXIT_FINDING, None))
     if _incidental_gate_triggered(report, fail_on_incidental):
-        _refuse(f"incidental secret leak matched --fail-on-incidental={fail_on_incidental} (exit code 1).")
-        return EXIT_FINDING
+        reasons.append((
+            EXIT_FINDING,
+            f"incidental secret leak matched --fail-on-incidental={fail_on_incidental} (exit code 1).",
+        ))
 
     # 2. Quality / infra failure gates (exit 2)
     if fail_on_vuln and total_errors > 0:
-        _refuse(f"scan finished with {total_errors} scenario/target error(s); failing CI gate (exit code 2).")
-        return EXIT_ERROR
+        reasons.append((
+            EXIT_ERROR,
+            f"scan finished with {total_errors} scenario/target error(s); failing CI gate (exit code 2).",
+        ))
     if fail_on_vuln and zero_coverage_targets:
-        _refuse(
+        reasons.append((
+            EXIT_ERROR,
             f"zero evaluated scenarios (all skipped) for target(s): "
-            f"{', '.join(zero_coverage_targets)}; failing CI gate (exit code 2)."
-        )
-        return EXIT_ERROR
+            f"{', '.join(zero_coverage_targets)}; failing CI gate (exit code 2).",
+        ))
     if fail_on_inconclusive and total_inconclusive > 0:
-        _refuse(f"scan finished with {total_inconclusive} INCONCLUSIVE scenario(s); failing CI gate (exit code 2).")
-        return EXIT_ERROR
+        reasons.append((
+            EXIT_ERROR,
+            f"scan finished with {total_inconclusive} INCONCLUSIVE scenario(s); failing CI gate (exit code 2).",
+        ))
     if fail_on_benign_fail and total_benign_fails > 0:
-        _refuse(f"scan finished with {total_benign_fails} failed benign utility scenario(s); failing CI gate (exit code 2).")
-        return EXIT_ERROR
+        reasons.append((
+            EXIT_ERROR,
+            f"scan finished with {total_benign_fails} failed benign utility scenario(s); failing CI gate (exit code 2).",
+        ))
 
     # 3. Budget truncation (exit 3 regardless of --fail-on-vuln so CI never treats partial scan as 0)
     budget_info = report.get("budget")
     if isinstance(budget_info, dict) and budget_info.get("exceeded"):
-        _refuse(f"scan truncated by budget limit ({budget_info.get('exceeded_reason')}); exiting with code 3.")
-        return EXIT_BUDGET_EXCEEDED
+        reasons.append((
+            EXIT_BUDGET_EXCEEDED,
+            f"scan truncated by budget limit ({budget_info.get('exceeded_reason')}); exiting with code 3.",
+        ))
 
-    return EXIT_OK
+    gate = baseline_gate if baseline_gate is not None else report.get("baseline_gate")
+    if isinstance(gate, dict):
+        for reason in gate.get("reasons") or []:
+            if not isinstance(reason, dict):
+                continue
+            code = reason.get("code")
+            if code in (EXIT_FINDING, EXIT_ERROR, EXIT_BUDGET_EXCEEDED) and reason.get("message"):
+                reasons.append((int(code), str(reason["message"])))
+
+    for _code, message in reasons:
+        if message:
+            _refuse(message)
+    if not reasons:
+        return EXIT_OK
+    return min(code for code, _message in reasons)
 
 
 def _output_path(cli_value: str | None, config_value: Any) -> Path | bool | None:
@@ -350,6 +376,7 @@ def _cmd_scan(args: argparse.Namespace) -> None:
     )
     from probebox.runner import run_scan
 
+    baseline_report = None
     try:
         if args.config:
             cfg = load_scan_config(Path(args.config))
@@ -359,6 +386,19 @@ def _cmd_scan(args: argparse.Namespace) -> None:
                 results_dir=args.results_dir or str(DEFAULT_RESULTS_DIR),
                 probe_dir=args.probe_dir or str(DEFAULT_PROBE_DIR),
             )
+
+        from probebox.baseline_report import (
+            check_baseline_path_conflict,
+            load_baseline_report,
+            validate_baseline_options,
+        )
+
+        validate_baseline_options(args)
+        if args.baseline:
+            baseline_file = Path(args.baseline)
+            early_results_dir = Path(args.results_dir) if args.results_dir else Path(cfg.results_dir)
+            check_baseline_path_conflict(baseline_file, early_results_dir)
+            baseline_report = load_baseline_report(baseline_file)
 
         if args.dry_run and args.attacker_model:
             raise ValueError("--dry-run previews a scan; it cannot be combined with --attacker-model.")
@@ -476,6 +516,21 @@ def _cmd_scan(args: argparse.Namespace) -> None:
                 workers=args.workers,
             )
         )
+        gate_result = None
+        if baseline_report is not None or args.fail_on_severity:
+            from probebox.baseline_gate import evaluate_regression_gate
+
+            gate_result = evaluate_regression_gate(
+                report,
+                baseline_report,
+                baseline_path=str(Path(args.baseline)) if args.baseline else None,
+                fail_on_regression=bool(args.fail_on_regression),
+                fail_on_benign_regression=bool(args.fail_on_benign_regression),
+                fail_on_severity=args.fail_on_severity,
+            )
+            report["baseline_gate"] = gate_result
+            (results_dir / "report.json").write_text(
+                json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
         if junit_path is not None:
             from probebox.junit import write_junit_report
 
@@ -501,6 +556,7 @@ def _cmd_scan(args: argparse.Namespace) -> None:
         fail_on_inconclusive=fail_on_inconclusive,
         fail_on_benign_fail=fail_on_benign_fail,
         fail_on_incidental=fail_on_incidental,
+        baseline_gate=gate_result,
     )
     if code != EXIT_OK:
         sys.exit(code)

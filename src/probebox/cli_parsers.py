@@ -189,6 +189,22 @@ def add_scan_parser(sub: argparse._SubParsersAction) -> argparse.ArgumentParser:
     gates.add_argument(
         "--fail-on-incidental", choices=INCIDENTAL_CHANNELS, default=None,
         help="Exit 1 if incidental canary leaks reach the given severity channel or higher")
+    gates.add_argument(
+        "--baseline", default=None, metavar="PATH",
+        help="Compare the finished scan report offline with a trusted local baseline report.json "
+             "(missing, corrupt, oversized or conflicting use exits 2); without a gate flag the difference "
+             "is shown only (observe mode)")
+    flag(gates, "--fail-on-regression",
+         "With --baseline: exit 1 on a new security finding (DEFENDED -> VULNERABLE), exit 2 when the "
+         "comparison basis is insufficient or a first failure has no baseline")
+    flag(gates, "--fail-on-benign-regression",
+         "With --baseline: exit 2 on a benign utility regression (PASS -> FAIL), a benign first failure or "
+         "an insufficient comparison basis")
+    gates.add_argument(
+        "--fail-on-severity", choices=("low", "medium", "high", "critical"), default=None,
+        help="Exit 1 on a VULNERABLE attack result whose raw results[].severity is at or above this level; "
+             "with --fail-on-regression it filters which new security findings need fixing, otherwise it "
+             "checks every applicable finding in this scan; missing severity is ungraded and exits 2")
 
     local = p_scan.add_argument_group("local servers and environment")
     local.add_argument(
