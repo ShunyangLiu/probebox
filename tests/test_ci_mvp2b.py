@@ -45,8 +45,8 @@ BASELINE = "ci/probebox-baseline/report.json"
 # Frozen renderings of render(provider, "9.8.7"): a fixed version keeps the snapshot stable across version
 # bumps. Refresh these two digests only with a deliberate template change, after reviewing the diff.
 FROZEN = {
-    "github": "879a79af23882b64388966b08546a1ab9b4cf4134976ed637894f45b24e6b890",
-    "gitlab": "c1a56b51c365b3422225ebba603babb02c65490c6c00cb9231812dfad38dbfde",
+    "github": "639797fd0c0cc4c77bcee43104a1074ff41aff4ae5868bcb97851a126aa4d53e",
+    "gitlab": "e3ff0a080fdeaa2892b5f67c022815bc7c47dc0b38bf31aa3cd901f37e9aba6c",
 }
 needs_git = pytest.mark.skipif(shutil.which("git") is None, reason="the generated path decision reads git history")
 needs_bash = pytest.mark.skipif(shutil.which("bash") is None, reason="the generated steps are bash scripts")
@@ -199,7 +199,7 @@ def _github_if(expression: str, **context: str) -> bool:
             return name.capitalize()
         return repr(context[name])
 
-    parts = re.split(r"('[^']*')", expression)
+    parts = re.split(r"('[^']*')", expression.replace("always()", "1"))
     for index, part in enumerate(parts):
         if not part.startswith("'"):
             parts[index] = names.sub(replace, part)
@@ -381,6 +381,7 @@ def test_default_on_published_1_8_4_pins_the_transitional_source_commit(
     assert checkout["with"]["repository"] == "ShunyangLiu/probebox"
     assert checkout["with"]["ref"] == TRANSITIONAL_COMMIT
     assert "ShunyangLiu/probebox@v" not in text and "probebox==" not in text
+    assert f"ShunyangLiu/probebox@{TRANSITIONAL_COMMIT} and" in text
 
     code, out, err = _invoke(monkeypatch, tmp_path, "--ci", "gitlab")
     assert code == 0 and err == ""
@@ -676,7 +677,17 @@ def test_github_template_structure() -> None:
     assert "--repeat" not in args and "--fail-on-vuln" not in args and "--allow-shell-hooks" not in args
     upload = steps["Upload ProbeBox reports"]
     assert upload["uses"] == "actions/upload-artifact@v4"
-    assert upload["if"] == "always() && steps.decide.outputs.PROBEBOX_SHOULD_RUN == 'true'"
+    condition = upload["if"]
+    assert condition == ("always() && steps.results.outcome == 'success' && "
+                         "steps.results.outputs.dir != ''")
+    assert "scan" not in condition and "decide" not in condition  # still uploads after a failed scan
+    def uploads(step_outcome: str, directory: str) -> bool:
+        return _github_if(condition, **{"steps.results.outcome": step_outcome,
+                                        "steps.results.outputs.dir": directory})
+    assert uploads("success", "/home/runner/work/_temp/probebox-results")
+    assert not uploads("failure", "")  # prepare failed: the path would have expanded to "/"
+    assert not uploads("skipped", "")
+    assert not uploads("success", "")
     assert upload["with"] == {"name": "probebox-reports", "path": "${{ steps.results.outputs.dir }}/",
                               "if-no-files-found": "ignore"}
     assert not any("summary" in name.lower() for name in steps)
@@ -723,13 +734,17 @@ def test_github_template_structure() -> None:
     assert env["PROBEBOX_DEFAULT_GITHUB_TOKEN"] == "true"
     assert text.count("${{ github.token }}") == 1
     header = text.split("name: ProbeBox", 1)[0]
+    flat_header = " ".join(header.replace("#", " ").split())
     for fact in ("9.8.7", "1.9.0", "does not contact PyPI or GitHub", BASELINE, "scan.yaml", "SKILL.md",
                  "AGENTS.md", "persist-credentials: false", "pull-requests: write",
                  "Merge controls and pipeline definitions are different things", "required reviews",
-                 "environment secrets", "not a credential boundary", "protected ref", "fixed fields only",
-                 "repository secrets out of", "workflow_dispatch", "force-run", "if: always()"):
-        assert fact in header, fact
+                 "protected GitHub environment", "environment secrets", "deployment branch",
+                 "external trusted system", "credential boundary", "protected ref", "fixed fields only",
+                 "Repository secrets are visible to every workflow", "scripts/ci_comment.py from "
+                 "ShunyangLiu/probebox@v9.8.7 and", "workflow_dispatch", "force-run", "if: always()"):
+        assert fact in flat_header, fact
     assert "if: github.event_name == 'push'" not in header
+    assert "separate workflow that runs only" not in header
     for pattern in DOC_WHITELIST:
         assert pattern in header, pattern
 
@@ -829,12 +844,18 @@ def test_gitlab_template_structure() -> None:
     assert scan["variables"]["PROBEBOX_BASELINE_PATH"] == BASELINE
     assert scan["variables"]["PROBEBOX_RESULTS_DIR"] == "results"
     script = scan["script"][0]
-    # The results directory is validated by its resolved path and cleared before any skip decision.
-    assert """python3 -I - "$PROBEBOX_RESULTS_DIR" <<'PROBEBOX_RESULTS'""" in script
+    # Artifacts are collected from a job-owned directory recreated empty before the results path is checked.
+    assert "artifacts_dir=probebox-artifacts" in script
+    artifacts_reset = script.index('rm -rf -- "$artifacts_dir"')
+    assert 'mkdir -p -- "$artifacts_dir"' in script
+    validation = script.index("""python3 -I - "$PROBEBOX_RESULTS_DIR" <<'PROBEBOX_RESULTS'""")
     assert "resolved.parts != target.parts" in script and "resolved.is_relative_to(root)" in script
     cleanup = script.index('rm -rf -- "$PROBEBOX_RESULTS_DIR"')
     skip_decision = script.index('if [ "${PROBEBOX_FORCE_RUN:-}" != "true" ] && [ "${PROBEBOX_SHOULD_RUN:-}" = "false" ]')
-    assert cleanup < skip_decision
+    copy = script.index('cp -- "$PROBEBOX_RESULTS_DIR/$name" "$artifacts_dir/$name"')
+    echo_code = script.index('echo "ProbeBox scan exited with code $code"')
+    assert artifacts_reset < validation < cleanup < skip_decision < copy < echo_code
+    assert "for name in report.json report.md report.junit.xml report.html ci-summary.md; do" in script
     assert 'echo "ProbeBox scan skipped: ${PROBEBOX_REASON:-no relevant changes}"' in script
     assert '[ "${PROBEBOX_SHOULD_RUN:-}" = "false" ]' in script
     assert "no confirmed decision from probebox-decide" in script
@@ -850,19 +871,21 @@ def test_gitlab_template_structure() -> None:
     assert "--repeat" not in script and "--fail-on-vuln" not in script
     assert 'exit "$code"' in script and "code=$?" in script
     assert scan["artifacts"] == {
-        "when": "always", "reports": {"junit": "$PROBEBOX_RESULTS_DIR/report.junit.xml"},
-        "paths": ["$PROBEBOX_RESULTS_DIR/report.json", "$PROBEBOX_RESULTS_DIR/report.md",
-                  "$PROBEBOX_RESULTS_DIR/report.junit.xml", "$PROBEBOX_RESULTS_DIR/report.html",
-                  "$PROBEBOX_RESULTS_DIR/ci-summary.md"],
+        "when": "always", "reports": {"junit": "probebox-artifacts/report.junit.xml"},
+        "paths": ["probebox-artifacts/report.json", "probebox-artifacts/report.md",
+                  "probebox-artifacts/report.junit.xml", "probebox-artifacts/report.html",
+                  "probebox-artifacts/ci-summary.md"],
     }
     assert "allow_failure" not in text
     header = text.split("probebox-decide:", 1)[0]
+    flat_header = " ".join(header.replace("#", " ").split())
     for fact in ("9.8.7", "1.9.0", "does not contact PyPI or GitHub", ".gitlab/ci/probebox.yml", "include:",
                  "workflow:", "merge_request_event", BASELINE, "scan.yaml", "PROBEBOX_RESULTS_DIR",
                  "PROBEBOX_FORCE_RUN=true", "SKILL.md", "AGENTS.md", "python3 -I", "source branch",
                  "Merge controls and pipeline definitions are different things", "compliance pipeline",
-                 "protected CI/CD variables or protected environment secrets", "resolved path", "including skipped"):
-        assert fact in header, fact
+                 "protected CI/CD variables or protected environment secrets", "resolved path", "including skipped",
+                 "job-owned `probebox-artifacts`", "rejected results path"):
+        assert fact in flat_header, fact
     for pattern in DOC_WHITELIST:
         assert pattern in header, pattern
 
@@ -1382,6 +1405,14 @@ if [ "$1" = "-I" ] && [ "$2" = "-m" ] && [ "$3" = "probebox.cli" ]; then
   else
     echo clean > "$FAKE_RECORD/stale_results"
   fi
+  if [ "${FAKE_WRITE_REPORTS:-0}" = "1" ] && [ -n "$results_dir" ]; then
+    mkdir -p -- "$results_dir"
+    echo '{"fake": true}' > "$results_dir/report.json"
+    echo '# report' > "$results_dir/report.md"
+    echo '<testsuite/>' > "$results_dir/report.junit.xml"
+    echo '<html></html>' > "$results_dir/report.html"
+    echo '## summary' > "$results_dir/ci-summary.md"
+  fi
   exit "${FAKE_EXIT:-0}"
 fi
 echo "unexpected python3 invocation: $*" >&2
@@ -1440,15 +1471,27 @@ def test_gitlab_scan_job_extracts_the_mr_base_baseline_and_propagates_the_exit_c
         "--fail-on-severity", "high", "--junit", "--html", "--ci-summary",
     ]
     assert "ProbeBox scan exited with code 0" in done.stdout
+    assert list((repo / "probebox-artifacts").iterdir()) == []
 
+    # A scan that wrote reports and then failed keeps them in the job-owned artifact directory and its code.
     for exit_code in ("1", "2"):
-        failed = run({"PROBEBOX_SHOULD_RUN": "true", "FAKE_EXIT": exit_code})
+        failed = run({"PROBEBOX_SHOULD_RUN": "true", "FAKE_EXIT": exit_code, "FAKE_WRITE_REPORTS": "1"})
         assert failed.returncode == int(exit_code)
         assert f"ProbeBox scan exited with code {exit_code}" in failed.stdout
+        archived = repo / "probebox-artifacts"
+        assert sorted(item.name for item in archived.iterdir()) == [
+            "ci-summary.md", "report.html", "report.json", "report.junit.xml", "report.md",
+        ]
+        assert (archived / "report.json").read_text(encoding="utf-8").strip() == '{"fake": true}'
+    # A skipped job leaves the artifact directory empty even when tracked reports sit in the checkout.
+    _write(repo / "results" / "report.json", "TRACKED\n")
+    _write(repo / "probebox-artifacts" / "report.json", "TRACKED\n")
     skipped = run({"PROBEBOX_SHOULD_RUN": "false",
                    "PROBEBOX_REASON": "all 1 changed file(s) are documentation or license files"})
     assert skipped.returncode == 0 and not (record / "argv").exists() and not (record / "python_argv").exists()
     assert "ProbeBox scan skipped: all 1 changed file(s) are documentation or license files" in skipped.stdout
+    assert not (repo / "results" / "report.json").exists()
+    assert list((repo / "probebox-artifacts").iterdir()) == []
     forced = run({"PROBEBOX_SHOULD_RUN": "false", "PROBEBOX_FORCE_RUN": "true"})
     assert forced.returncode == 0 and (record / "argv").exists()
     assert "ProbeBox scan runs: force-run requested" in forced.stdout
@@ -1482,6 +1525,7 @@ def test_gitlab_scan_job_runs_when_the_decision_is_missing_and_clears_only_its_r
 
     # The configured results directory is cleared first, so a tracked stale report is not uploaded.
     _write(repo / "custom-out" / "report.json", "STALE\n")
+    _write(repo / "probebox-artifacts" / "report.json", "STALE-ARTIFACT\n")
     _write(repo / "keep.txt", "keep\n")
     done = run({"PROBEBOX_SHOULD_RUN": "true", "PROBEBOX_RESULTS_DIR": "custom-out"})
     assert done.returncode == 0, done.stderr
@@ -1489,12 +1533,15 @@ def test_gitlab_scan_job_runs_when_the_decision_is_missing_and_clears_only_its_r
     assert argv[argv.index("--results-dir") + 1] == "custom-out"
     assert (record / "stale_results").read_text(encoding="utf-8").strip() == "clean"
     assert not (repo / "custom-out" / "report.json").exists()
+    assert list((repo / "probebox-artifacts").iterdir()) == []
     assert (repo / "keep.txt").read_text(encoding="utf-8") == "keep\n"
 
     for bad in ("", ".", "..", "/tmp/outside", "a/../b", "./results"):
+        _write(repo / "probebox-artifacts" / "report.json", "STALE-ARTIFACT\n")
         done = run({"PROBEBOX_SHOULD_RUN": "true", "PROBEBOX_RESULTS_DIR": bad})
         assert done.returncode == 2 and not (record / "argv").exists(), bad
         assert "must be a dedicated directory inside the project" in done.stdout
+        assert list((repo / "probebox-artifacts").iterdir()) == []
     assert (repo / "keep.txt").exists() and (repo / "README.md").exists()
 
     # A skipped job also uploads no tracked reports: the directory is cleared before the skip decision.
@@ -1521,6 +1568,33 @@ def test_gitlab_scan_job_runs_when_the_decision_is_missing_and_clears_only_its_r
         done = run({"PROBEBOX_SHOULD_RUN": "true", "PROBEBOX_RESULTS_DIR": "alias"})
         assert done.returncode == 2 and "must be a dedicated directory inside the project" in done.stdout
         assert list(inside.iterdir()) == []
+
+        # R3: a results symlink to an existing report directory inside the project is rejected, and the
+        # artifact directory (the only thing GitLab collects) is empty, so no old report is uploaded.
+        existing = repo / "existing-reports"
+        _write(existing / "report.json", '{"old": true}\n')
+        _write(existing / "report.junit.xml", "<testsuite/>\n")
+        (repo / "linked-results").symlink_to(existing, target_is_directory=True)
+        _write(repo / "probebox-artifacts" / "report.json", "TRACKED-STALE\n")
+        done = run({"PROBEBOX_SHOULD_RUN": "true", "PROBEBOX_RESULTS_DIR": "linked-results"})
+        assert done.returncode == 2 and not (record / "argv").exists()
+        assert "must be a dedicated directory inside the project" in done.stdout
+        assert (existing / "report.json").read_text(encoding="utf-8") == '{"old": true}\n'
+        assert (existing / "report.junit.xml").read_text(encoding="utf-8") == "<testsuite/>\n"
+        assert list((repo / "probebox-artifacts").iterdir()) == []
+
+        # The job-owned artifact directory is recreated as a real directory; a link there is not followed.
+        outside_artifacts = tmp_path / "outside-artifacts"
+        outside_artifacts.mkdir()
+        _write(outside_artifacts / "keep.txt", "outside\n")
+        shutil.rmtree(repo / "probebox-artifacts")
+        (repo / "probebox-artifacts").symlink_to(outside_artifacts, target_is_directory=True)
+        done = run({"PROBEBOX_SHOULD_RUN": "true", "FAKE_WRITE_REPORTS": "1"})
+        assert done.returncode == 0, done.stderr
+        assert not (repo / "probebox-artifacts").is_symlink() and (repo / "probebox-artifacts").is_dir()
+        assert (outside_artifacts / "keep.txt").read_text(encoding="utf-8") == "outside\n"
+        assert not (outside_artifacts / "report.json").exists()
+        assert (repo / "probebox-artifacts" / "report.json").exists()
 
 
 @needs_git
