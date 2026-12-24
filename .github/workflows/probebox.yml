@@ -356,7 +356,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      pull-requests: write
+      pull-requests: read
     steps:
       - name: Check out the trusted comment script
         uses: actions/checkout@v4
