@@ -400,14 +400,16 @@ def _cmd_init(args: argparse.Namespace) -> None:
         from probebox.ci_templates import generate_ci
 
         try:
-            written = generate_ci(
+            written, pin = generate_ci(
                 provider=args.ci, output=Path(args.output) if args.output is not None else None,
                 probebox_version=args.probebox_version, force=args.force)
         except (ValueError, OSError) as error:
             _fail(error)
-        print(f"Wrote {written}. REVIEW BEFORE COMMITTING: review the paths, the pinned ProbeBox version and "
-              "the baseline source before pushing. No other file was written, and no .env or credential "
+        print(f"Wrote {written}. REVIEW BEFORE COMMITTING: review the paths, the pinned source and the "
+              "baseline source before pushing. No other file was written, and no .env or credential "
               "was read.")
+        if pin.note:
+            print(pin.note)
         return
     if args.probebox_version is not None:
         _fail("--probebox-version is only used with --ci github or --ci gitlab.")
