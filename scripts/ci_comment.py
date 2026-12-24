@@ -115,6 +115,9 @@ class _Api:
         return (json.loads(body.decode("utf-8")) if body else None), link
 
 
+DEFAULT_TOKEN_LOGIN = "github-actions[bot]"
+
+
 def _viewer_login(api: _Api) -> str | None:
     """The login the token posts as, when the API tells a user token; a bot/installation token gets 403."""
     try:
@@ -125,22 +128,27 @@ def _viewer_login(api: _Api) -> str | None:
     return login if isinstance(login, str) and login else None
 
 
-def _is_own_comment(item: Any, marker: str, login: str | None) -> bool:
+def _publisher_login(api: _Api, default_token: bool) -> str | None:
+    """The login this run publishes as. The workflow's default github.token is an installation token
+    that posts as `github-actions[bot]` and cannot read `/user`; a custom token is never assumed to be
+    that bot, so without a confirmed login from `/user` there is no identity to update comments with."""
+    return DEFAULT_TOKEN_LOGIN if default_token else _viewer_login(api)
+
+
+def _is_own_comment(item: Any, marker: str, login: str) -> bool:
     """Whether `item` is a summary comment this publisher wrote: the marker alone on its first line,
-    written by the publishing identity (the token's own login, or a bot when the API does not say)."""
+    written by the confirmed publishing login."""
     if not isinstance(item, dict) or not isinstance(item.get("id"), int):
         return False
     if str(item.get("body") or "").split("\n", 1)[0].strip() != marker:
         return False
     user = item.get("user") if isinstance(item.get("user"), dict) else {}
-    author = str(user.get("login") or "")
-    return author == login if login is not None else author.endswith("[bot]")
+    return str(user.get("login") or "") == login
 
 
-def find_comment(api: _Api, repository: str, number: int, marker: str, *, max_pages: int = 20) -> int | None:
+def find_comment(api: _Api, repository: str, number: int, marker: str, login: str, *, max_pages: int = 20) -> int | None:
     """The id of the first comment of the pull request that is this publisher's own summary comment
-    for `marker`, across all pages. A quoted marker in someone else's comment is skipped."""
-    login = _viewer_login(api)
+    for `marker`, across all pages. A quoted marker or another author's comment is skipped."""
     for page in range(1, max_pages + 1):
         items, link = api.request(
             "GET", f"/repos/{repository}/issues/{number}/comments?per_page=100&page={page}"
@@ -155,13 +163,21 @@ def find_comment(api: _Api, repository: str, number: int, marker: str, *, max_pa
     return None
 
 
-def upsert_comment(api: _Api, repository: str, number: int, command: str, body: str) -> str:
-    """Create or update the sticky comment; returns `created` or `updated`."""
+def upsert_comment(api: _Api, repository: str, number: int, command: str, body: str, *,
+                   default_token: bool = False) -> str:
+    """Create or update the sticky comment; returns `created` or `updated`. A custom token whose
+    publishing identity cannot be confirmed only creates a comment: it never patches someone else's."""
     marker = marker_for(command)
     if marker not in body:
         body = f"{marker}\n{body}"
     body = _bounded(body, MAX_COMMENT_CHARS)
-    comment_id = find_comment(api, repository, number, marker)
+    login = _publisher_login(api, default_token)
+    if login is None:
+        warning("could not confirm which account the custom token posts as; posting a new sticky comment"
+                " instead of updating an existing one.")
+        comment_id = None
+    else:
+        comment_id = find_comment(api, repository, number, marker, login)
     if comment_id is None:
         api.request("POST", f"/repos/{repository}/issues/{number}/comments", {"body": body})
         return "created"
@@ -196,6 +212,9 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--repository", default=None, help="owner/name (default: $GITHUB_REPOSITORY)")
     parser.add_argument("--pr-number", default=None, help="Pull request number (default: $PROBEBOX_PR_NUMBER)")
     parser.add_argument("--token", default=None, help="GitHub token (default: $GITHUB_TOKEN); never logged")
+    parser.add_argument("--default-token", action="store_true", default=None,
+                        help="The token is the workflow's github.token, which posts as github-actions[bot]"
+                             " (default: $PROBEBOX_DEFAULT_GITHUB_TOKEN)")
     parser.add_argument("--api-url", default=None, help="GitHub API base URL (default: $GITHUB_API_URL)")
     parser.add_argument("--event-name", default=None, help="Workflow event name (default: $GITHUB_EVENT_NAME)")
     parser.add_argument("--step-summary", default=None, help="Job summary file (default: $GITHUB_STEP_SUMMARY)")
@@ -251,9 +270,11 @@ def main(argv: list[str] | None = None) -> int:
         warning("no valid repository (owner/name) is available; the sticky comment is skipped.")
         return 0
     api_url = _setting(args.api_url, "GITHUB_API_URL", DEFAULT_API_URL)
+    default_token = (args.default_token if args.default_token is not None
+                     else _truthy(os.environ.get("PROBEBOX_DEFAULT_GITHUB_TOKEN")))
     try:
         api = _Api(api_url, token, timeout=args.timeout)
-        action = upsert_comment(api, repository, int(number_text), command, summary)
+        action = upsert_comment(api, repository, int(number_text), command, summary, default_token=default_token)
     except urllib.error.HTTPError as error:
         warning(f"could not publish the sticky comment (HTTP {error.code}).")
     except (urllib.error.URLError, OSError, ValueError, TimeoutError) as error:

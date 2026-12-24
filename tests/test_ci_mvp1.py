@@ -469,15 +469,15 @@ class _GitHubMock:
 
             def do_GET(self) -> None:
                 self._record("GET")
-                if mock.mode == "forbidden":
-                    self._send(403, {"message": "Resource not accessible by integration"})
-                    return
                 parts = urlsplit(self.path)
                 if parts.path == "/user":
                     if mock.user_status != 200:
                         self._send(mock.user_status, {"message": "Resource not accessible by integration"})
                     else:
                         self._send(200, {"login": mock.login})
+                    return
+                if mock.mode == "forbidden":
+                    self._send(403, {"message": "Resource not accessible by integration"})
                     return
                 page = int(parse_qs(parts.query).get("page", ["1"])[0])
                 items = mock.pages.get(page, [])
@@ -602,7 +602,7 @@ def test_ci_comment_degrades_to_warnings_on_403_network_and_fork_errors(
     with _GitHubMock() as mock:
         mock.mode = "forbidden"
         assert ci_comment.main(_comment_args(mock, tmp_path, summary)) == 0
-        # /user is refused quietly (an installation token cannot read it), then the comment list fails.
+        # The token's login is confirmed, then listing the comments is refused.
         assert [(request[0], request[1]) for request in mock.requests] == [
             ("GET", "/user"), ("GET", "/repos/owner/repo/issues/7/comments?per_page=100&page=1"),
         ]
@@ -696,7 +696,8 @@ def test_ci_comment_only_updates_its_own_standalone_marked_comment(
 ) -> None:
     ci_comment = _ci_comment_module()
 
-    for key in ("GITHUB_TOKEN", "GITHUB_STEP_SUMMARY", "PROBEBOX_PR_NUMBER", "PROBEBOX_EVENT_NAME"):
+    for key in ("GITHUB_TOKEN", "GITHUB_STEP_SUMMARY", "PROBEBOX_PR_NUMBER", "PROBEBOX_EVENT_NAME",
+                "PROBEBOX_DEFAULT_GITHUB_TOKEN"):
         monkeypatch.delenv(key, raising=False)
     summary = tmp_path / "summary.md"
     summary.write_text("<!-- probebox-ci-comment:scan -->\nbody\n", encoding="utf-8")
@@ -716,20 +717,45 @@ def test_ci_comment_only_updates_its_own_standalone_marked_comment(
             "PATCH", "/repos/owner/repo/issues/comments/4242")
     assert "Sticky comment updated for pull request #7." in capsys.readouterr().out
 
-    # A user token publishes under its own login: only that login's comment is updated, even when
-    # the API refuses /user and the publish identity falls back to a bot account.
+    # A custom user token publishes under its own confirmed login: only that login's comment is
+    # updated, never github-actions[bot]'s.
     with _GitHubMock() as mock:
         mock.login = "octocat"
         mock.pages = {1: [_own(mock, 1, f"{mark}\nold", login="github-actions[bot]"),
                           _own(mock, 4242, f"{mark}\nold", login="octocat")]}
         assert ci_comment.main(_comment_args(mock, tmp_path, summary)) == 0
         assert mock.requests[-1][:2] == ("PATCH", "/repos/owner/repo/issues/comments/4242")
+
+    # A custom token whose identity cannot be confirmed (an installation token gets 403 on /user)
+    # never patches any existing comment, not even one of another bot with the same first line.
     with _GitHubMock() as mock:
-        mock.user_status = 403  # installation-token behaviour
-        mock.pages = {1: [_own(mock, 1, f"{mark}\nold", login="reviewer"),
-                          _own(mock, 4242, f"{mark}\nold", login="github-actions[bot]")]}
+        mock.user_status = 403
+        mock.pages = {1: [_own(mock, 1, f"{mark}\nold", login="github-actions[bot]")]}
         assert ci_comment.main(_comment_args(mock, tmp_path, summary)) == 0
-        assert mock.requests[-1][:2] == ("PATCH", "/repos/owner/repo/issues/comments/4242")
+        assert [(request[0], request[1]) for request in mock.requests] == [
+            ("GET", "/user"), ("POST", "/repos/owner/repo/issues/7/comments")]
+    assert "could not confirm which account the custom token posts as" in capsys.readouterr().out
+
+    # The default github.token posts as github-actions[bot]: the comment is matched without /user,
+    # and another bot's comment with the same marker first on its list is skipped.
+    with _GitHubMock() as mock:
+        mock.user_status = 403
+        mock.pages = {1: [_own(mock, 1, f"{mark}\nold", login="other-probebox-app[bot]"),
+                          _own(mock, 4242, f"{mark}\nold", login="github-actions[bot]")]}
+        assert ci_comment.main(_comment_args(mock, tmp_path, summary, "--default-token")) == 0
+        assert [(request[0], request[1]) for request in mock.requests] == [
+            ("GET", "/repos/owner/repo/issues/7/comments?per_page=100&page=1"),
+            ("PATCH", "/repos/owner/repo/issues/comments/4242")]
+    assert "Sticky comment updated for pull request #7." in capsys.readouterr().out
+
+    # The same default-token behaviour through the env var action.yml sets, with no own comment yet.
+    monkeypatch.setenv("PROBEBOX_DEFAULT_GITHUB_TOKEN", "true")
+    with _GitHubMock() as mock:
+        mock.pages = {1: [_own(mock, 1, f"{mark}\nold", login="other-probebox-app[bot]")]}
+        assert ci_comment.main(_comment_args(mock, tmp_path, summary)) == 0
+        assert [(request[0], request[1]) for request in mock.requests] == [
+            ("GET", "/repos/owner/repo/issues/7/comments?per_page=100&page=1"),
+            ("POST", "/repos/owner/repo/issues/7/comments")]
     capsys.readouterr()
 
 
