@@ -166,7 +166,7 @@ probebox-scan:
 @@GITLAB_INSTALL@@
       baseline_dir="$(mktemp -d)"
       baseline="$baseline_dir/report.json"
-      source="commit:${CI_COMMIT_SHA}"
+      source="${CI_COMMIT_SHA}"
       if [ "${CI_PIPELINE_SOURCE:-}" = "merge_request_event" ]; then
         # A merge request's own copy of the baseline file is never read: the file comes from the
         # merge request diff base commit of the target branch.

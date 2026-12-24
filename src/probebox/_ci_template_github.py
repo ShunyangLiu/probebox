@@ -124,7 +124,7 @@ jobs:
           baseline="$PROBEBOX_BASELINE_FILE"
           mkdir -p "$(dirname "$baseline")"
           rm -f "$baseline" "$baseline.tmp"
-          source="commit:${GITHUB_SHA}"
+          source="${GITHUB_SHA}"
           if [ "$PROBEBOX_EVENT" = "pull_request" ]; then
             # A pull request's own copy of the baseline file is never read: the file comes from the
             # base commit of the trusted target branch.

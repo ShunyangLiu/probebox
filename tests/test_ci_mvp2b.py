@@ -45,8 +45,8 @@ BASELINE = "ci/probebox-baseline/report.json"
 # Frozen renderings of render(provider, "9.8.7"): a fixed version keeps the snapshot stable across version
 # bumps. Refresh these two digests only with a deliberate template change, after reviewing the diff.
 FROZEN = {
-    "github": "639797fd0c0cc4c77bcee43104a1074ff41aff4ae5868bcb97851a126aa4d53e",
-    "gitlab": "0212041c339f9935f80a93683b382911d542b0cf0406bd849237d6a6b507a2c5",
+    "github": "af786a56f4d145a31c9e23caf724aadc8480f64b685365385642849532000907",
+    "gitlab": "1772d3669d0c729e145d1840fdb0f28d37635d4c942c1ebf38ece1c06e94cc63",
 }
 needs_git = pytest.mark.skipif(shutil.which("git") is None, reason="the generated path decision reads git history")
 needs_bash = pytest.mark.skipif(shutil.which("bash") is None, reason="the generated steps are bash scripts")
@@ -651,6 +651,7 @@ def test_github_template_structure() -> None:
     assert baseline["env"]["PROBEBOX_BASELINE_FILE"] == "${{ runner.temp }}/probebox-baseline/report.json"
     assert 'git show "${base}:ci/probebox-baseline/report.json"' in baseline["run"]
     assert 'source="base-sha:${base}"' in baseline["run"]
+    assert 'source="${GITHUB_SHA}"' in baseline["run"] and "commit:${GITHUB_SHA}" not in baseline["run"]
     assert 'elif [ -f ci/probebox-baseline/report.json ]; then' in baseline["run"]
     results = steps["results"]
     assert results["name"] == "Prepare the results directory"
@@ -864,7 +865,8 @@ def test_gitlab_template_structure() -> None:
     assert 'python3 -I -m pip install --quiet "probebox==${PROBEBOX_VERSION}"' in script
     assert 'git show "${base}:${PROBEBOX_BASELINE_PATH}"' in script
     assert 'source="base-sha:${base}"' in script
-    assert 'source="commit:${CI_COMMIT_SHA}"' in script
+    assert 'source="${CI_COMMIT_SHA}"' in script
+    assert "commit:${CI_COMMIT_SHA}" not in script
     assert "CI_MERGE_REQUEST_DIFF_BASE_SHA" in script
     for flag in ("--config", "--no-dotenv", "--results-dir", "--baseline", "--baseline-source",
                  "--fail-on-regression", "--fail-on-benign-regression", "--fail-on-severity high", "--junit", "--html",
@@ -1337,10 +1339,66 @@ def test_github_push_and_manual_runs_read_the_trusted_checkout_baseline(tmp_path
             "GITHUB_SHA": main_tip,
         }, home)
         fields = dict(line.split("=", 1) for line in output.read_text(encoding="utf-8").splitlines())
-        assert fields["source"] == f"commit:{main_tip}"
+        assert fields["source"] == main_tip
         assert Path(fields["file"]).read_bytes() == (repo / BASELINE).read_bytes()
     assert base != main_tip
 
+
+@needs_bash
+def test_non_pr_baseline_runner_steps_inject_the_bare_full_sha(tmp_path: Path) -> None:
+    """Push and manual runs pass the checkout's bare full SHA; pull requests keep base-sha:<base>."""
+    sha40 = "41567a7a3be2801edf6cf09bb1016a8190e4253b"
+    sha64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    step = _github_step(_github(), "baseline")["run"]
+    home = tmp_path / "home"
+    home.mkdir()
+    for event in ("push", "workflow_dispatch"):
+        for sha in (sha40, sha64):
+            output = tmp_path / f"github-{event}-{len(sha)}.out"
+            _run_bash(step, tmp_path, {
+                "PROBEBOX_EVENT": event, "PROBEBOX_PR_BASE_SHA": "",
+                "PROBEBOX_BASELINE_FILE": str(tmp_path / "runner" / "report.json"),
+                "GITHUB_OUTPUT": str(output), "GITHUB_SHA": sha,
+            }, home)
+            fields = dict(line.split("=", 1) for line in output.read_text(encoding="utf-8").splitlines())
+            assert fields["source"] == sha
+    output = tmp_path / "github-pr.out"
+    _run_bash(step, tmp_path, {
+        "PROBEBOX_EVENT": "pull_request", "PROBEBOX_PR_BASE_SHA": sha40,
+        "PROBEBOX_BASELINE_FILE": str(tmp_path / "runner" / "report.json"),
+        "GITHUB_OUTPUT": str(output), "GITHUB_SHA": sha64,
+    }, home)
+    fields = dict(line.split("=", 1) for line in output.read_text(encoding="utf-8").splitlines())
+    assert fields["source"] == f"base-sha:{sha40}"
+
+
+def test_full_sha_baseline_source_is_visible_in_report_json_and_summary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The CLI keeps a bare full 40/64-hex SHA as given; commit:<sha> and other free text stay redacted."""
+    sha40 = "41567a7a3be2801edf6cf09bb1016a8190e4253b"
+    sha64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    baseline = tmp_path / "trusted.json"
+    _write(baseline, json.dumps(_report("DEFENDED", commit="base111")))
+    candidate = _report("DEFENDED", commit="cand222")
+    for sha in (sha40, sha64):
+        name = f"visible-{len(sha)}"
+        code, summary = _mock_scan(monkeypatch, tmp_path, candidate, [
+            "--baseline", str(baseline), "--baseline-source", sha, "--fail-on-regression",
+            "--fail-on-benign-regression", "--fail-on-severity", "high", "--ci-summary",
+        ], name=name)
+        assert code == 0
+        report = json.loads((tmp_path / name / "report.json").read_text(encoding="utf-8"))
+        assert report["baseline_gate"]["baseline"]["source"] == sha
+        assert f"**Baseline source:** {sha} ·" in summary
+        assert "<redacted>" not in summary and "&lt;redacted&gt;" not in summary
+    # The previous commit:<sha> spelling and other free text stay redacted; no arbitrary string is exempt.
+    code, summary = _mock_scan(monkeypatch, tmp_path, candidate, [
+        "--baseline", str(baseline), "--baseline-source", f"commit:{sha40}", "--fail-on-regression", "--ci-summary",
+    ], name="control-commit")
+    report = json.loads((tmp_path / "control-commit" / "report.json").read_text(encoding="utf-8"))
+    assert report["baseline_gate"]["baseline"]["source"] == "<redacted>"
+    assert f"**Baseline source:** {sha40}" not in summary
 
 def _mock_scan(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, candidate: dict[str, Any], extra_args: list[str],
@@ -1623,10 +1681,17 @@ def test_gitlab_scan_job_uses_trusted_push_ref_and_fails_closed_without_a_base_b
     pushed = run({"PROBEBOX_SHOULD_RUN": "true", "CI_PIPELINE_SOURCE": "push"})
     assert pushed.returncode == 0, pushed.stderr
     argv = (record / "argv").read_text(encoding="utf-8").splitlines()
-    assert argv[argv.index("--baseline-source") + 1] == f"commit:{main_tip}"
+    assert argv[argv.index("--baseline-source") + 1] == main_tip
     assert (record / "baseline_content").read_bytes() == trusted
     manual = run({"PROBEBOX_SHOULD_RUN": "false", "PROBEBOX_FORCE_RUN": "true", "CI_PIPELINE_SOURCE": "web"})
     assert manual.returncode == 0 and (record / "baseline_content").read_bytes() == trusted
+    manual_argv = (record / "argv").read_text(encoding="utf-8").splitlines()
+    assert manual_argv[manual_argv.index("--baseline-source") + 1] == main_tip
+    sha64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    long_sha = run({"PROBEBOX_SHOULD_RUN": "true", "CI_PIPELINE_SOURCE": "push", "CI_COMMIT_SHA": sha64})
+    assert long_sha.returncode == 0, long_sha.stderr
+    long_argv = (record / "argv").read_text(encoding="utf-8").splitlines()
+    assert long_argv[long_argv.index("--baseline-source") + 1] == sha64
 
     # Merge request whose base has no baseline, while the source branch adds one: the added file is ignored.
     _git(repo, home, "rm", "-q", BASELINE)
