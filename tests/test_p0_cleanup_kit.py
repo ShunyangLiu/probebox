@@ -202,7 +202,9 @@ def test_action_yml_declares_the_contract_and_never_interpolates_inputs() -> Non
             "PROBEBOX_PR_NUMBER", "PROBEBOX_PR_FROM_FORK", "GITHUB_TOKEN"} <= set(publish["env"])
     assert publish["env"]["PROBEBOX_SUMMARY_FILE"] == "${{ steps.probe_box.outputs.summary_file }}"
     assert publish["env"]["PROBEBOX_STEP_OUTCOME"] == "${{ steps.probe_box.outcome }}"
-    assert publish["env"]["PROBEBOX_DEFAULT_GITHUB_TOKEN"] == "${{ inputs.github-token == '' }}"
+    assert publish["env"]["PROBEBOX_DEFAULT_GITHUB_TOKEN"] == (
+        "${{ inputs.github-token == '' || inputs.github-token == github.token }}"
+    )
     assert action["outputs"]["summary_file"]["value"] == "${{ steps.probe_box.outputs.summary_file }}"
     # The token reaches the comment step alone, never the ProbeBox process.
     assert "GITHUB_TOKEN" not in run_env

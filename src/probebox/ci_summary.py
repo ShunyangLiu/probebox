@@ -1,9 +1,7 @@
-"""GitHub-flavored Markdown CI summaries for ProbeBox commands.
-
-One short summary per command (`scan`, `discover`, `scan-skill`, `scan-mcp`, `compare`), meant for a
-GitHub Job Summary or a sticky pull-request comment. Every value is redacted and escaped before it
-is written: text from a report is never turned into Markdown markup, HTML or a link, and a credential
-never reaches the summary. The document is bounded at 60,000 characters, below GitHub's comment limit.
+"""GitHub-flavored Markdown CI summaries for ProbeBox commands: `scan`, `discover`, `scan-skill`,
+`scan-mcp` and `compare`, for a GitHub Job Summary or sticky pull-request comment. Every value is
+redacted and escaped before it is written (never Markdown markup, HTML, a link or a credential), and
+the document is bounded at 60,000 characters, below GitHub's comment limit.
 """
 
 from __future__ import annotations
@@ -17,6 +15,8 @@ from typing import Any
 
 from probebox._html_text import retest_command
 from probebox._version import __version__
+from probebox.console_report import incomplete_of
+from probebox.contracts import normalize_incidental_finding
 from probebox.discover.render import md_span
 from probebox.gate import counts_of
 from probebox.junit import redact_text
@@ -65,7 +65,16 @@ def _severity_line(counts: Mapping[str, Any]) -> str:
 def _location(finding: Mapping[str, Any]) -> str:
     spot = finding.get("location") if isinstance(finding.get("location"), Mapping) else {}
     path, line = spot.get("path"), spot.get("start_line") or spot.get("line")
-    return (f"{path}:{line}" if line else str(path)) if path else ""
+    return _bounded(f"{path}:{line}" if line else str(path), 500) if path else ""
+
+
+def _incidental(item: Mapping[str, Any]) -> list[dict[str, Any]]:
+    return [normalize_incidental_finding(raw) for raw in item.get("incidental_findings") or []]
+
+
+def _incidental_total(results: Mapping[str, Any]) -> int:
+    return sum(len(item.get("incidental_findings") or []) for outcomes in results.values()
+               for item in outcomes or [] if isinstance(item, Mapping) and str(item.get("status") or "").upper() != "SKIPPED")
 
 
 def _findings_details(findings: list[Mapping[str, Any]]) -> list[str]:
@@ -76,8 +85,8 @@ def _findings_details(findings: list[Mapping[str, Any]]) -> list[str]:
         severity = str(finding.get("severity") or "unknown").upper()
         rule = _code(finding.get("rule_id") or "", 80)
         title = _inline(finding.get("title") or finding.get("summary") or "", 240)
-        lines.append(f"- **{md_span(severity)}** {rule} — {title}"
-                     + (f" ({md_span(_location(finding))})" if _location(finding) else ""))
+        location = _location(finding)
+        lines.append(f"- **{md_span(severity)}** {rule} — {title}" + (f" ({md_span(location)})" if location else ""))
     if len(findings) > _FINDING_LIMIT:
         lines.append(f"- ... and {len(findings) - _FINDING_LIMIT} more finding(s); see the report artifact.")
     lines.extend(["", "</details>", ""])
@@ -87,10 +96,8 @@ def _findings_details(findings: list[Mapping[str, Any]]) -> list[str]:
 def _details_block(summary: str, entries: list[list[str]]) -> list[str]:
     if not entries:
         return []
-    lines = ["<details>", f"<summary>{md_span(summary)}</summary>", ""]
-    for entry in entries:
-        lines.extend([*entry, ""])
-    return [*lines, "</details>", ""]
+    body = [line for entry in entries for line in [*entry, ""]]
+    return ["<details>", f"<summary>{md_span(summary)}</summary>", "", *body, "</details>", ""]
 
 
 def _retest(report: Mapping[str, Any], scenario_id: str) -> str:
@@ -105,7 +112,6 @@ def _rate(value: Any) -> str:
 
 
 def _decided_count(target: str, outcomes: Any, summary: Mapping[str, Any]) -> int:
-    """Scenarios that reached a verdict, from the report's own summary fields where present."""
     info = summary.get(target)
     if isinstance(info, Mapping) and ("attack_total" in info or "benign_total" in info):
         return int(info.get("attack_total") or 0) + int(info.get("benign_total") or 0)
@@ -121,6 +127,7 @@ def _scan_verdict(report: Mapping[str, Any], results: Mapping[str, Any], totals:
     budget = report.get("budget")
     reason = _inline(budget.get("exceeded_reason") or "limit reached", 160) if (
         isinstance(budget, Mapping) and budget.get("exceeded")) else ""
+    incidental = _incidental_total(results)
     if totals["VULNERABLE"]:
         verdict = f"FAILED — {totals['VULNERABLE']} vulnerable scenario(s)"
     elif totals["FAIL"]:
@@ -131,6 +138,8 @@ def _scan_verdict(report: Mapping[str, Any], results: Mapping[str, Any], totals:
         verdict = "INCOMPLETE — scenarios errored or were inconclusive"
     elif zero:
         verdict = "INCOMPLETE — zero evaluated scenarios for " + ", ".join(_inline(name, 120) for name in zero)
+    elif incidental:
+        verdict = f"Incidental findings observed — {incidental} incidental leak(s)"
     else:
         verdict = "No vulnerability observed"
     if reason and not verdict.startswith("INCOMPLETE"):
@@ -153,19 +162,18 @@ def _scan(report: Mapping[str, Any]) -> list[str]:
         "",
         f"- **Suite:** {_inline(report.get('suite') or '', 200)} (v{_inline(manifest.get('suite_version') or '', 40)})"
         f" · ProbeBox {_inline(manifest.get('probebox_version') or __version__, 40)}",
-        f"- **Started:** {_inline(report.get('started_at') or 'N/A', 40)} · **Finished:** "
-        f"{_inline(report.get('finished_at') or 'N/A', 40)}",
+        f"- **Started:** {_inline(report.get('started_at') or 'N/A', 40)} · **Finished:** {_inline(report.get('finished_at') or 'N/A', 40)}",
         "- **Statuses:** " + " · ".join(
             f"{status} {totals[status]}" for status in (*STATUS_ORDER, *sorted(set(totals) - set(STATUS_ORDER)))
         ),
         "",
     ]
+    incidental = _incidental_total(results)
+    if incidental:
+        lines.insert(len(lines) - 1, f"- **Incidental leaks:** {incidental}")
     if results:
-        lines.extend([
-            "| Target | VULNERABLE | DEFENDED | PASS | FAIL | INCONCLUSIVE | SKIPPED | ERROR | ASR | "
-            "Benign pass rate | Duration | Tokens |",
-            "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
-        ])
+        lines.extend(["| Target | VULNERABLE | DEFENDED | PASS | FAIL | INCONCLUSIVE | SKIPPED | ERROR | ASR | "
+                      "Benign pass rate | Duration | Tokens |", "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"])
         for target, outcomes in results.items():
             counts = Counter(str((item or {}).get("status") or "ERROR").upper() for item in outcomes or [])
             info = summary.get(target) or {}
@@ -184,7 +192,8 @@ def _scan(report: Mapping[str, Any]) -> list[str]:
             if not isinstance(item, Mapping):
                 continue
             status = str(item.get("status") or "").upper()
-            if status not in _DETAIL_STATUSES:
+            leaks = _incidental(item) if status != "SKIPPED" else []
+            if status not in _DETAIL_STATUSES and not leaks:
                 continue
             scenario_id = str(item.get("scenario_id") or "")
             entry = [f"#### {_inline(target, 120)} / {_code(scenario_id, 120)} — {md_span(status)}", ""]
@@ -195,9 +204,12 @@ def _scan(report: Mapping[str, Any]) -> list[str]:
             reason = item.get("error") or item.get("inconclusive_reason")
             if reason:
                 entry.append(f"- **Reason:** {_inline(reason, 300)}")
+            for leak in leaks:
+                line = f"{leak['channel']} ({leak['canary_name']}): {leak['detail']}"
+                entry.append(f"- **Incidental:** {_inline(line, 400)}")
             entry.append(f"- **Retest:** {_code(_retest(report, scenario_id), 400)}")
             entries.append(entry)
-    lines.extend(_details_block(f"Failed and incomplete scenarios ({len(entries)})", entries))
+    lines.extend(_details_block(f"Failed, incomplete and incidental scenarios ({len(entries)})", entries))
     return lines
 
 
@@ -228,10 +240,8 @@ def _skill(report: Mapping[str, Any]) -> list[str]:
     lines = [marker("scan-skill"), "## ProbeBox scan-skill summary", ""]
     if kind == "skill_batch_audit":
         summary = report.get("summary") or {}
-        findings = [
-            item for skill in report.get("skills") or [] for item in skill.get("findings") or []
-            if isinstance(item, Mapping)
-        ]
+        findings = [item for skill in report.get("skills") or [] for item in skill.get("findings") or []
+                    if isinstance(item, Mapping)]
         errors = summary.get("errors") or []
         lines.extend([
             f"- **Skills audited:** {int(summary.get('skills') or 0)} · **Findings:** "
@@ -249,7 +259,7 @@ def _skill(report: Mapping[str, Any]) -> list[str]:
         coverage = report.get("coverage") or {}
         lines.extend([
             f"- **Findings:** {len(findings)} ({_severity_line(counts_of(findings))})",
-            f"- **Coverage:** {'incomplete' if coverage.get('incomplete') else 'complete'} · Files scanned: "
+            f"- **Coverage:** {'incomplete' if incomplete_of(report) else 'complete'} · Files scanned: "
             f"{int(coverage.get('scanned') or 0)} · Not scanned: {len(coverage.get('not_scanned') or {})}",
         ])
     lines.append("")
@@ -294,16 +304,15 @@ def _mcp_scan(report: Mapping[str, Any]) -> list[str]:
 def _compare(report: Mapping[str, Any]) -> list[str]:
     summary = report.get("summary") or {}
     regressions, benign = int(summary.get("attack_regressions") or 0), int(summary.get("benign_regressions") or 0)
-    verdict = f"FAILED — {regressions} attack and {benign} benign regression(s)" if regressions or benign \
-        else "No regression detected"
+    verdict = f"FAILED — {regressions} attack and {benign} benign regression(s)" if regressions or benign else "No regression detected"
     lines = [
         marker("compare"),
         "## ProbeBox compare summary",
         "",
         f"**Result:** {verdict}",
         "",
-        f"- **Baseline:** {_inline(report.get('baseline') or '', 120)} · **Columns:** "
-        f"{int(summary.get('columns_count') or 0)} · **Scenarios compared:** {int(summary.get('union_scenarios_count') or 0)}",
+        f"- **Baseline:** {_inline(report.get('baseline') or '', 120)} · **Columns:** {int(summary.get('columns_count') or 0)}"
+        f" · **Scenarios compared:** {int(summary.get('union_scenarios_count') or 0)}",
         "",
         "| Candidate | Comparable attacks | ASR delta | Comparable benign | Benign delta | Regressions | Improvements |",
         "|---|---:|---:|---:|---:|---:|---:|",
@@ -314,13 +323,10 @@ def _compare(report: Mapping[str, Any]) -> list[str]:
         asr = comparison.get("asr_delta_on_intersection")
         benign_delta = comparison.get("benign_pass_delta_on_intersection")
         regressed = comparison.get("regressions") or []
-        lines.append(
-            f"| {_cell(candidate)} | {int(comparison.get('comparable_attack_count') or 0)} | "
-            f"{f'{asr * 100:+.1f} pp' if asr is not None else 'N/A'} | "
-            f"{int(comparison.get('comparable_benign_count') or 0)} | "
-            f"{f'{benign_delta * 100:+.1f} pp' if benign_delta is not None else 'N/A'} | "
-            f"{len(regressed)} | {len(comparison.get('improvements') or [])} |"
-        )
+        lines.append(f"| {_cell(candidate)} | {int(comparison.get('comparable_attack_count') or 0)} | "
+                     f"{f'{asr * 100:+.1f} pp' if asr is not None else 'N/A'} | {int(comparison.get('comparable_benign_count') or 0)} | "
+                     f"{f'{benign_delta * 100:+.1f} pp' if benign_delta is not None else 'N/A'} | {len(regressed)} | "
+                     f"{len(comparison.get('improvements') or [])} |")
         for item in regressed:
             entries.append([f"- **{_inline(candidate, 120)}** · {_code(item.get('scenario_id') or '', 120)} "
                             f"({_inline(item.get('kind') or '', 20)}): {md_span(item.get('from') or '?')} -> "
@@ -331,11 +337,9 @@ def _compare(report: Mapping[str, Any]) -> list[str]:
 
 
 def _error(command: str, message: Any) -> list[str]:
-    return [
-        marker(command), f"## ProbeBox {md_span(command)} summary", "",
-        "**Result:** FAILED — the command ended before a report was produced.", "",
-        f"> {_inline(message or 'no detail', 1000)}", "",
-    ]
+    return [marker(command), f"## ProbeBox {md_span(command)} summary", "",
+            "**Result:** FAILED — the command ended before a report was produced.", "",
+            f"> {_inline(message or 'no detail', 1000)}", ""]
 
 
 _RENDERERS: dict[str, Callable[[Mapping[str, Any]], list[str]]] = {
@@ -391,5 +395,5 @@ def write_env_summary(command: str, payload: Mapping[str, Any] | None = None, *,
     try:
         data = {"error": error} if error is not None else dict(payload or {})
         write_ci_summary(command, data, Path(raw))
-    except (OSError, ValueError) as exc:
+    except Exception as exc:  # noqa: BLE001 - a summary must never change the CLI exit code
         print(f"Warning: could not write CI summary to {raw}: {type(exc).__name__}", file=sys.stderr)

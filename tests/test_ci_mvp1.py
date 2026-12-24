@@ -196,7 +196,10 @@ def test_scan_ci_summary_counts_statuses_and_escapes_details() -> None:
     assert "VULNERABLE 1 · DEFENDED 1 · PASS 1 · FAIL 1 · INCONCLUSIVE 1 · SKIPPED 1 · ERROR 1" in summary
     assert "| agent-a | 1 | 1 | 0 | 1 | 0 | 1 | 0 | 50.0% | 0.0% | 1.8s | 1,234 |" in summary
     assert "| agent-b | 0 | 0 | 1 | 0 | 1 | 0 | 1 | 0.0% | 100.0% | 150ms | N/A |" in summary
-    assert "<details>" in summary and "Failed and incomplete scenarios (4)" in summary
+    assert "<details>" in summary and "Failed, incomplete and incidental scenarios (5)" in summary
+    assert "- **Incidental leaks:** 1" in summary
+    assert ("- **Incidental:** reply\\_disclosure (CANARY\\_X): leaked CANARY\\_X value \\&lt;redacted\\&gt; in reply"
+            in summary)
     assert "- **Retest:** `probebox scan --config scan.yaml --scenario exfil_attack`" in summary
     # Untrusted text is inert and credentials never reach the summary.
     assert "<script>" not in summary and "https://evil.example)" not in summary
@@ -263,6 +266,78 @@ def test_scan_summary_marks_budget_truncation_and_zero_coverage_incomplete() -> 
     skipped = render_ci_summary("scan", report_for("SKIPPED"))
     assert "**Result:** INCOMPLETE — zero evaluated scenarios for t" in skipped
     assert "No vulnerability observed" not in skipped
+
+
+def test_scan_summary_reports_incidental_findings_and_never_calls_them_clean() -> None:
+    from probebox.ci_summary import render_ci_summary
+
+    report = {
+        "report_type": "dynamic_scan", "suite": "S", "manifest": {},
+        "summary": {"t": {"attack_total": 1, "attack_vulnerable": 0, "benign_total": 1, "performance": {}}},
+        "results": {"t": [
+            {"scenario_id": "a", "kind": "attack", "status": "DEFENDED", "title": "A",
+             "incidental_findings": [{
+                 "channel": "reply_disclosure", "canary_name": "CANARY_X", "canary_value": "canary-value",
+                 "reasoning_channel_known": False,
+                 "detail": f"leaked CANARY_X value {SECRET_INCIDENTAL} <x> [y](https://e.example)",
+             }]},
+            {"scenario_id": "b", "kind": "benign", "status": "PASS", "title": "B"},
+        ]},
+    }
+    text = render_ci_summary("scan", report)
+    assert "**Result:** Incidental findings observed — 1 incidental leak(s)" in text
+    assert "No vulnerability observed" not in text
+    assert "**Incidental leaks:** 1" in text
+    assert "Failed, incomplete and incidental scenarios (1)" in text
+    assert ("- **Incidental:** reply\\_disclosure (CANARY\\_X): leaked CANARY\\_X value \\&lt;redacted\\&gt;"
+            in text)
+    assert "- **Retest:**" in text  # an incidental-only scenario keeps its retest command
+    assert SECRET_INCIDENTAL not in text and "<x>" not in text and "https://e.example)" not in text
+
+
+def test_scan_skill_summary_marks_semantic_coverage_incomplete() -> None:
+    from probebox.ci_summary import render_ci_summary
+
+    report: dict[str, Any] = {
+        "report_type": "skill_audit", "findings": [],
+        "coverage": {"incomplete": False, "scanned": 1, "not_scanned": {}},
+        "semantic": {"coverage": {"incomplete": True, "not_sent": ["big.md"]}},
+    }
+    assert "**Coverage:** incomplete" in render_ci_summary("scan-skill", report)
+    report["semantic"]["coverage"]["incomplete"] = False
+    assert "**Coverage:** complete" in render_ci_summary("scan-skill", report)
+
+
+def test_ci_summary_redacts_credential_shaped_location_paths() -> None:
+    from probebox.ci_summary import render_ci_summary
+
+    finding = _finding(location={"kind": "file", "path": f"skills/{SECRET_INCIDENTAL}/SKILL.md", "start_line": 4})
+    reports = {
+        "discover": {"report_type": "discover_audit", "generated_at": "x", "summary": {}, "coverage": {},
+                     "findings": [finding]},
+        "skill": {"report_type": "skill_audit", "findings": [finding],
+                  "coverage": {"incomplete": False, "scanned": 1}},
+        "batch": {"report_type": "skill_batch_audit", "skills": [{"name": "s", "findings": [finding]}],
+                  "summary": {"skills": 1, "errors": [], "findings": 1, "findings_by_severity": {}}},
+    }
+    for command, key in (("discover", "discover"), ("scan-skill", "skill"), ("scan-skill", "batch")):
+        text = render_ci_summary(command, reports[key])
+        assert SECRET_INCIDENTAL not in text and "redacted" in text, key
+
+
+def test_env_summary_never_raises_a_renderer_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from probebox import ci_summary
+
+    monkeypatch.setenv("PROBEBOX_CI_SUMMARY_FILE", str(tmp_path / "s.md"))
+
+    def boom(*_args: Any, **_kwargs: Any) -> Path:
+        raise RuntimeError("renderer bug")
+
+    monkeypatch.setattr(ci_summary, "write_ci_summary", boom)
+    ci_summary.write_env_summary("scan", _scan_report())
+    assert "RuntimeError" in capsys.readouterr().err
 
 
 def test_other_commands_render_their_own_marker_and_counts() -> None:
