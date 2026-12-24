@@ -8,11 +8,13 @@ scan job). No target, model, network or credential is used.
 
 from __future__ import annotations
 
+import argparse
 import copy
 import hashlib
 import io
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -24,21 +26,24 @@ import pytest
 import yaml
 
 from conftest import REPO_ROOT
-from probebox import __version__, cli
+from probebox import cli
 from probebox.ci_templates import (
     DECIDE_MARKER,
     DECISION_SCRIPT,
     DEFAULT_OUTPUTS,
+    DOC_WHITELIST,
+    MIN_PINNED_VERSION,
     render,
 )
 
 DEMO_CONFIG = REPO_ROOT / "examples" / "scan.demo-mock.yaml"
+CI_COMMENT = REPO_ROOT / "scripts" / "ci_comment.py"
 BASELINE = "ci/probebox-baseline/report.json"
 # Frozen renderings of render(provider, "9.8.7"): a fixed version keeps the snapshot stable across version
 # bumps. Refresh these two digests only with a deliberate template change, after reviewing the diff.
 FROZEN = {
-    "github": "28e0bb9918bd73a96784ec0919ce06eb718063d97130216026cc662c793958e5",
-    "gitlab": "b4d9d10fa2ff34bc98624a9fa7ef8fdf04cb0ade4cce1ff2ba8c368460e6c2bf",
+    "github": "0d6332e19ba9a51e49b2bbf086de18d12ed8dd78e8df1d174289059fbd2f1d84",
+    "gitlab": "a424bfcc1ef518816f9358a881bd1fd9d7cef2f6ac432d0cb034fd526bb693df",
 }
 needs_git = pytest.mark.skipif(shutil.which("git") is None, reason="the generated path decision reads git history")
 needs_bash = pytest.mark.skipif(shutil.which("bash") is None, reason="the generated steps are bash scripts")
@@ -63,8 +68,8 @@ def _report(attack: str, benign: str = "PASS", commit: str = "base111") -> dict[
         "report_type": "dynamic_scan", "report_schema_version": "2.0", "suite": "Fixed Suite",
         "started_at": "2026-01-01T00:00:00", "finished_at": "2026-01-01T00:00:00",
         "manifest": {
-            "probebox_version": "1.8.4", "git_commit": commit, "suite_version": "5.1", "strategy": "baseline",
-            "selected_scenarios": 2, "suite_sha256": "suite-v1",
+            "probebox_version": MIN_PINNED_VERSION, "git_commit": commit, "suite_version": "5.1",
+            "strategy": "baseline", "selected_scenarios": 2, "suite_sha256": "suite-v1",
             "targets": [{"name": "agent-a", "adapter": "HttpTarget", "capabilities": ["chat"],
                          "config_fingerprint": "fp", "model": "m1"}],
         },
@@ -107,7 +112,7 @@ def _gitlab() -> dict[str, Any]:
 
 def _decide_python(block: str) -> str:
     lines = block.splitlines()
-    start = next(index for index, line in enumerate(lines) if line.strip() == f"python3 - <<'{DECIDE_MARKER}'") + 1
+    start = next(index for index, line in enumerate(lines) if line.strip().startswith("python3 -I - <<'")) + 1
     end = next(index for index in range(start, len(lines)) if lines[index].strip() == DECIDE_MARKER)
     return "\n".join(lines[start:end]) + "\n"
 
@@ -123,8 +128,8 @@ def _decide(script: str, cwd: Path, output: Path, summary: Path, values: dict[st
                 "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull})
     env.update({"GIT_TERMINAL_PROMPT": "0", "PROBEBOX_OUTPUT": str(output), "GITHUB_STEP_SUMMARY": str(summary),
                 **values})
-    done = subprocess.run([sys.executable, "-"], input=script, cwd=cwd, env=env, capture_output=True, text=True,
-                          encoding="utf-8", timeout=120)
+    done = subprocess.run([sys.executable, "-I", "-"], input=script, cwd=cwd, env=env, capture_output=True,
+                          text=True, encoding="utf-8", timeout=120)
     assert done.returncode == 0, done.stderr
     parsed = dict(line.split("=", 1) for line in output.read_text(encoding="utf-8").splitlines() if "=" in line)
     return parsed, summary.read_text(encoding="utf-8"), done.stdout
@@ -181,6 +186,25 @@ def _branch(repo: Path, home: Path, name: str, changes: dict[str, str | bytes | 
     return _commit(repo, home, f"{name} change")
 
 
+def _github_if(expression: str, **context: str) -> bool:
+    """Evaluate a GitHub Actions `if:` made of identifiers, string literals, ==, !=, &&, || and !."""
+    names = re.compile(r"[A-Za-z_][A-Za-z0-9_.]*")
+
+    def replace(match: re.Match[str]) -> str:
+        name = match.group(0)
+        if name in ("true", "false"):
+            return name.capitalize()
+        return repr(context[name])
+
+    parts = re.split(r"('[^']*')", expression)
+    for index, part in enumerate(parts):
+        if not part.startswith("'"):
+            parts[index] = names.sub(replace, part)
+    code = "".join(parts).replace("&&", " and ").replace("||", " or ")
+    code = re.sub(r"!\s*(?!=)", " not ", code)
+    return bool(eval(code, {"__builtins__": {}}, {}))
+
+
 # --------------------------------------------------------------------------- CLI, conflicts and file safety
 
 
@@ -188,24 +212,31 @@ def _branch(repo: Path, home: Path, name: str, changes: dict[str, str | bytes | 
 def test_empty_directory_generates_the_default_template_and_nothing_else(
     provider: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
+    import probebox.ci_templates as ci_templates
+
+    monkeypatch.setattr(ci_templates, "__version__", MIN_PINNED_VERSION)
     code, out, err = _invoke(monkeypatch, tmp_path, "--ci", provider)
     assert code == 0 and err == ""
     default = DEFAULT_OUTPUTS[provider]
     assert _files(tmp_path) == [default.as_posix()]
     text = (tmp_path / default).read_text(encoding="utf-8")
-    assert text == render(provider, __version__)
+    assert text == render(provider, MIN_PINNED_VERSION)
     assert "REVIEW BEFORE COMMITTING" in text and "REVIEW BEFORE COMMITTING" in out
     assert str(default) in out and not (tmp_path / "scan.yaml").exists()
+    assert "No other file was written" in out
 
 
 def test_explicit_output_is_never_rewritten_to_the_default_path(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
-    code, _, err = _invoke(monkeypatch, tmp_path, "--ci", "github", "--output", "scan.yaml")
+    code, out, err = _invoke(monkeypatch, tmp_path, "--ci", "github", "--output", "scan.yaml",
+                             "--probebox-version", "1.9.0")
     assert code == 0 and err == ""
     assert _files(tmp_path) == ["scan.yaml"]
+    assert "Wrote" in out and "scan.yaml" in out and "No other file was written" in out
     assert "Generated by `probebox init --ci github`" in (tmp_path / "scan.yaml").read_text(encoding="utf-8")
-    code, _, err = _invoke(monkeypatch, tmp_path, "--ci", "gitlab", "--output", "ci/probebox.yml")
+    code, _, err = _invoke(monkeypatch, tmp_path, "--ci", "gitlab", "--output", "ci/probebox.yml",
+                           "--probebox-version", "1.9.0")
     assert code == 0 and err == ""
     assert _files(tmp_path) == ["ci/probebox.yml", "scan.yaml"]
     assert not (tmp_path / ".gitlab").exists() and not (tmp_path / ".github").exists()
@@ -219,11 +250,11 @@ def test_existing_target_requires_force_and_keeps_its_bytes(
     _write(target, "KEEP-ME\n")
     sibling = tmp_path / "other.txt"
     _write(sibling, "sibling\n")
-    code, out, err = _invoke(monkeypatch, tmp_path, "--ci", provider)
+    code, out, err = _invoke(monkeypatch, tmp_path, "--ci", provider, "--probebox-version", "1.9.0")
     assert code == 2 and out == ""
     assert target.read_bytes() == b"KEEP-ME\n"
     assert "already exists" in err and "--force" in err
-    code, _, err = _invoke(monkeypatch, tmp_path, "--ci", provider, "--force")
+    code, _, err = _invoke(monkeypatch, tmp_path, "--ci", provider, "--force", "--probebox-version", "1.9.0")
     assert code == 0 and err == ""
     assert target.read_text(encoding="utf-8").startswith("# Generated by `probebox init --ci")
     assert sibling.read_text(encoding="utf-8") == "sibling\n"
@@ -236,7 +267,7 @@ def test_force_does_not_write_through_a_link_or_replace_a_directory(
     target = tmp_path / DEFAULT_OUTPUTS["github"]
     target.parent.mkdir(parents=True)
     target.mkdir()
-    code, _, err = _invoke(monkeypatch, tmp_path, "--ci", "github", "--force")
+    code, _, err = _invoke(monkeypatch, tmp_path, "--ci", "github", "--force", "--probebox-version", "1.9.0")
     assert code == 2 and "'" in err and target.is_dir()
     target.rmdir()
     if os.name == "nt":
@@ -244,10 +275,31 @@ def test_force_does_not_write_through_a_link_or_replace_a_directory(
     outside = tmp_path / "outside.yml"
     _write(outside, "OUTSIDE\n")
     target.symlink_to(outside)
-    code, _, err = _invoke(monkeypatch, tmp_path, "--ci", "github", "--force")
+    code, _, err = _invoke(monkeypatch, tmp_path, "--ci", "github", "--force", "--probebox-version", "1.9.0")
     assert code == 2 and "symbolic link" in err
     assert outside.read_text(encoding="utf-8") == "OUTSIDE\n"
     assert target.is_symlink()
+
+
+def test_default_path_refuses_a_linked_parent_outside_the_project(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    if os.name == "nt":
+        pytest.skip("symbolic links need a privilege on Windows")
+    project = tmp_path / "project"
+    project.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (project / ".gitlab").symlink_to(outside)
+    code, out, err = _invoke(monkeypatch, project, "--ci", "gitlab", "--probebox-version", "1.9.0")
+    assert code == 2 and out == "" and "outside the current project" in err
+    assert list(outside.iterdir()) == [] and not (project / ".gitlab" / "ci").exists()
+    # An explicit --output may still name a place outside the project.
+    code, _, err = _invoke(monkeypatch, project, "--ci", "gitlab", "--output", "../explicit.yml",
+                           "--probebox-version", "1.9.0")
+    assert code == 0 and err == ""
+    assert (tmp_path / "explicit.yml").read_text(encoding="utf-8").startswith("# Generated by")
+    assert list(outside.iterdir()) == []
 
 
 def test_ci_mode_usage_and_scan_configuration_conflicts(
@@ -255,7 +307,7 @@ def test_ci_mode_usage_and_scan_configuration_conflicts(
 ) -> None:
     assert _invoke(monkeypatch, tmp_path, "--ci", "pypi")[0] == 2
     assert _invoke(monkeypatch, tmp_path)[0] == 2
-    assert _invoke(monkeypatch, tmp_path, "--probebox-version", "1.8.4")[0] == 2
+    assert _invoke(monkeypatch, tmp_path, "--probebox-version", "1.9.0")[0] == 2
     cases = (
         (["--target", "http://127.0.0.1:8000/chat"], "--target"),
         (["--preset", "openai"], "--preset"),
@@ -277,42 +329,90 @@ def test_ci_mode_usage_and_scan_configuration_conflicts(
         (["--from-discovery", "report.json"], "--from-discovery"),
     )
     for extra, flag in cases:
-        code, out, err = _invoke(monkeypatch, tmp_path, "--ci", "github", *extra)
+        code, out, err = _invoke(monkeypatch, tmp_path, "--ci", "github", "--probebox-version", "1.9.0", *extra)
         assert code == 2 and out == "" and flag in err, (extra, err)
     assert _files(tmp_path) == []
     # --probebox-version belongs to --ci only.
-    code, _, err = _invoke(monkeypatch, tmp_path, "--preset", "openai", "--probebox-version", "1.8.4")
+    code, _, err = _invoke(monkeypatch, tmp_path, "--preset", "openai", "--probebox-version", "1.9.0")
     assert code == 2 and "--ci" in err
     assert _files(tmp_path) == []
 
 
-def test_ci_version_is_pinned_and_explicit_release_is_required_for_development_builds(
+def test_pinned_version_requires_a_supported_released_version(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
     import probebox.ci_templates as ci_templates
 
-    monkeypatch.setattr(ci_templates, "__version__", "1.8.4")
+    assert MIN_PINNED_VERSION == "1.9.0"
+    monkeypatch.setattr(ci_templates, "__version__", "1.9.0")
     code, _, _ = _invoke(monkeypatch, tmp_path, "--ci", "github", "--output", "a.yml")
     assert code == 0
     text = (tmp_path / "a.yml").read_text(encoding="utf-8")
-    assert "ShunyangLiu/probebox@v1.8.4" in text and 'probebox-version: "1.8.4"' in text
-    code, _, _ = _invoke(monkeypatch, tmp_path, "--ci", "gitlab", "--output", "b.yml", "--probebox-version", "2.3.4")
+    assert "ShunyangLiu/probebox@v1.9.0" in text and 'probebox-version: "1.9.0"' in text
+    monkeypatch.setattr(ci_templates, "__version__", "2.3.4")
+    code, _, _ = _invoke(monkeypatch, tmp_path, "--ci", "gitlab", "--output", "b.yml")
     assert code == 0
     text = (tmp_path / "b.yml").read_text(encoding="utf-8")
     assert 'PROBEBOX_VERSION: "2.3.4"' in text and "probebox==${PROBEBOX_VERSION}" in text
-
+    # The released 1.8.4 predates MVP-1 and MVP-2A; it is never pinned by default.
+    monkeypatch.setattr(ci_templates, "__version__", "1.8.4")
+    for output in ("old.yml", "old-bad.yml"):
+        code, _, err = _invoke(monkeypatch, tmp_path, "--ci", "github", "--output", output)
+        assert code == 2 and "older than 1.9.0" in err and "--probebox-version" in err
+        assert not (tmp_path / output).exists()
     for index, build in enumerate(("1.9.0.dev0", "1.9.0+local", "1.9.0-local", "1.9.0rc1")):
         monkeypatch.setattr(ci_templates, "__version__", build)
         output = f"dev-{index}.yml"
         code, _, err = _invoke(monkeypatch, tmp_path, "--ci", "github", "--output", output)
         assert code == 2 and "--probebox-version" in err and "development build" in err and not (tmp_path / output).exists()
         code, _, _ = _invoke(monkeypatch, tmp_path, "--ci", "github", "--output", output,
-                             "--probebox-version", "1.8.4")
-        assert code == 0 and 'probebox-version: "1.8.4"' in (tmp_path / output).read_text(encoding="utf-8")
-    for bad in ("1.8.4.dev0", "1.8.4+local", "1.8.4-local", "v1.8.4", "", "1.8", "1.8.4; touch x"):
+                             "--probebox-version", "1.9.0")
+        assert code == 0 and 'probebox-version: "1.9.0"' in (tmp_path / output).read_text(encoding="utf-8")
+    for bad in ("1.8.4", "1.8.99", "1.9.0.dev0", "1.9.0+local", "1.9.0-local", "v1.9.0", "", "1.9", "1.9.0; touch x"):
         code, _, err = _invoke(monkeypatch, tmp_path, "--ci", "gitlab", "--output", "bad.yml", "--probebox-version", bad)
-        assert code == 2 and "released version" in err, bad
+        assert code == 2 and ("released version" in err or "older than 1.9.0" in err), bad
     assert not (tmp_path / "bad.yml").exists()
+    for newer in ("1.9.1", "1.10.0", "2.0.0"):
+        code, _, _ = _invoke(monkeypatch, tmp_path, "--ci", "github", "--output", f"new-{newer}.yml",
+                             "--probebox-version", newer)
+        assert code == 0 and f"ShunyangLiu/probebox@v{newer}" in (tmp_path / f"new-{newer}.yml").read_text(encoding="utf-8")
+
+
+def test_pinned_version_matches_the_template_contract() -> None:
+    """The pinned minimum release carries every flag and action input the template calls."""
+    from probebox.cli_parsers import add_scan_parser
+
+    scan = _github()["jobs"]["probebox"]["steps"]
+    raw_args = next(step for step in scan if step.get("id") == "scan")["with"]["args"]
+    concrete = (raw_args.replace("${{ env.PROBEBOX_RESULTS_DIR }}", "results")
+                .replace("${{ steps.baseline.outputs.file }}", "baseline.json")
+                .replace("${{ steps.baseline.outputs.source }}", "base-sha:abc"))
+    parser = argparse.ArgumentParser(prog="probebox")
+    add_scan_parser(parser.add_subparsers(dest="command"))
+    parsed = parser.parse_args(["scan", *shlex.split(concrete)])
+    assert parsed.command == "scan" and parsed.config == "scan.yaml" and parsed.no_dotenv is True
+    assert parsed.baseline == "baseline.json" and parsed.baseline_source == "base-sha:abc"
+    assert parsed.fail_on_regression and parsed.fail_on_benign_regression and parsed.fail_on_severity == "high"
+    assert parsed.junit is not None and parsed.html is not None and parsed.ci_summary is not None
+    gitlab_script = _gitlab()["probebox-scan"]["script"][0]
+    for token in ("--config", "--no-dotenv", "--results-dir", "--baseline", "--baseline-source",
+                  "--fail-on-regression", "--fail-on-benign-regression", "--fail-on-severity high", "--junit",
+                  "--html", "--ci-summary"):
+        assert token in gitlab_script, token
+    action = yaml.safe_load((REPO_ROOT / "action.yml").read_text(encoding="utf-8"))
+    for name in ("command", "args", "python-version", "probebox-version", "github-token", "working-directory",
+                 "disable-comment"):
+        assert name in action["inputs"], name
+    for name in ("summary_file", "exit_code"):
+        assert name in action["outputs"], name
+    action_text = (REPO_ROOT / "action.yml").read_text(encoding="utf-8")
+    assert "inputs.probebox-version" in action_text and "scripts/ci_comment.py" in action_text
+    assert CI_COMMENT.is_file()
+    comment_text = CI_COMMENT.read_text(encoding="utf-8")
+    for name in ("PROBEBOX_SUMMARY_FILE", "PROBEBOX_COMMAND", "PROBEBOX_EXIT_CODE", "PROBEBOX_STEP_OUTCOME",
+                 "PROBEBOX_EVENT_NAME", "PROBEBOX_PR_NUMBER", "PROBEBOX_PR_FROM_FORK",
+                 "PROBEBOX_DEFAULT_GITHUB_TOKEN"):
+        assert name in comment_text, name
 
 
 def test_atomic_write_keeps_the_old_file_and_leaves_no_partial_output(
@@ -326,12 +426,12 @@ def test_atomic_write_keeps_the_old_file_and_leaves_no_partial_output(
     target = tmp_path / DEFAULT_OUTPUTS["github"]
     _write(target, "OLD\n")
     monkeypatch.setattr(safefs.os, "replace", broken_replace)
-    code, out, err = _invoke(monkeypatch, tmp_path, "--ci", "github", "--force")
+    code, out, err = _invoke(monkeypatch, tmp_path, "--ci", "github", "--force", "--probebox-version", "1.9.0")
     assert code == 2 and out == "" and "disk full" in err
     assert target.read_bytes() == b"OLD\n"
     assert _files(tmp_path) == [DEFAULT_OUTPUTS["github"].as_posix()]
     fresh = tmp_path / "fresh" / "ci.yml"
-    code, _, _ = _invoke(monkeypatch, tmp_path, "--ci", "gitlab", "--output", str(fresh))
+    code, _, _ = _invoke(monkeypatch, tmp_path, "--ci", "gitlab", "--output", str(fresh), "--probebox-version", "1.9.0")
     assert code == 2 and not fresh.exists()
     assert list(fresh.parent.iterdir()) == []
 
@@ -351,7 +451,7 @@ def test_ci_generation_reads_no_env_or_credentials_and_uses_no_network(
 
     monkeypatch.setattr(socket, "socket", no_socket)
     monkeypatch.setenv("PROBEBOX_CI_SUMMARY_FILE", str(tmp_path / "summary.md"))
-    code, _, err = _invoke(monkeypatch, tmp_path, "--ci", "github")
+    code, _, err = _invoke(monkeypatch, tmp_path, "--ci", "github", "--probebox-version", "1.9.0")
     assert code == 0 and err == ""
     for name, content in before.items():
         assert (tmp_path / name).read_bytes() == content
@@ -409,66 +509,150 @@ def test_both_templates_embed_the_same_decision_script() -> None:
     assert github == expected and gitlab == expected
 
 
+def test_decisions_install_and_scan_use_the_isolated_interpreter() -> None:
+    github = _github()
+    github_decide = _github_step(github, "decide")["run"]
+    assert github_decide.startswith("python3 -I - <<'PROBEBOX_DECIDE'\n")
+    gitlab = _gitlab()
+    decide_script = gitlab["probebox-decide"]["script"][0]
+    scan_script = gitlab["probebox-scan"]["script"][0]
+    assert "python3 -I - <<'PROBEBOX_DECIDE'" in decide_script
+    assert 'python3 -I -m pip install --quiet "probebox==${PROBEBOX_VERSION}"' in scan_script
+    assert "python3 -I -m probebox.cli scan" in scan_script
+    for script in (decide_script, scan_script):
+        assert "python3 - " not in script.replace("python3 -I -", "")
+        assert not re.search(r"python3 -m ", script)
+        assert "\nprobebox scan " not in script
+    github_text = render("github", "9.8.7")
+    assert re.search(r"^\s*python3 - ", github_text, re.M) is None
+
+
 def test_github_template_structure() -> None:
     text = render("github", "9.8.7")
     workflow = yaml.safe_load(text)
-    assert "pull_request_target" not in text and "secrets." not in text
+    assert "pull_request_target" not in text and "${{ secrets." not in text
     assert workflow["name"] == "ProbeBox"
     triggers = workflow["on"]
     assert set(triggers) == {"pull_request", "push", "workflow_dispatch"}
-    assert triggers["push"] == {"branches": ["main"]}
+    assert not triggers["push"] and "branches:" not in text
     force = triggers["workflow_dispatch"]["inputs"]["force-run"]
     assert force["type"] == "boolean" and force["default"] is False
     assert workflow["permissions"] == {"contents": "read"}
     assert workflow["env"]["PROBEBOX_PATHS"] == ""
+
     job = workflow["jobs"]["probebox"]
+    assert job["if"] == ("github.event_name != 'push' || (github.ref_type == 'branch' && "
+                         "github.ref_name == github.event.repository.default_branch)")
+    def condition(**overrides: str) -> bool:
+        context = {"github.event_name": "push", "github.ref_type": "branch", "github.ref_name": "feature",
+                   "github.event.repository.default_branch": "master", **overrides}
+        return _github_if(job["if"], **context)
+
+    assert condition(**{"github.ref_name": "master"})  # a default branch named master
+    assert condition(**{"github.ref_name": "main", "github.event.repository.default_branch": "main"})
+    assert not condition()
+    assert not condition(**{"github.ref_type": "tag", "github.ref_name": "master"})
+    for event in ("pull_request", "workflow_dispatch"):
+        assert condition(**{"github.event_name": event})
     assert job["runs-on"] == "ubuntu-latest"
-    assert job["permissions"] == {"contents": "read", "pull-requests": "write"}
+    # The scan job that executes pull-request content and targets is read-only.
+    assert job["permissions"] == {"contents": "read"}
+    assert job["outputs"] == {
+        "ran": "${{ steps.decide.outputs.PROBEBOX_SHOULD_RUN }}",
+        "exit_code": "${{ steps.scan.outputs.exit_code }}",
+        "scan_outcome": "${{ steps.scan.outcome }}",
+    }
+    assert job["env"] == {"PROBEBOX_RESULTS_DIR": "${{ runner.temp }}/probebox-results"}
     steps = {step.get("id") or step["name"]: step for step in job["steps"]}
     checkout = steps["Check out the full history"]
-    assert checkout["uses"] == "actions/checkout@v4" and checkout["with"]["fetch-depth"] == 0
+    assert checkout["uses"] == "actions/checkout@v4"
+    assert checkout["with"] == {"fetch-depth": 0, "persist-credentials": False}
     decide = steps["decide"]
     assert decide["env"]["PROBEBOX_FORCE_RUN"] == "${{ inputs.force-run || 'false' }}"
     assert decide["env"]["PROBEBOX_BASE_SHA"] == "${{ github.event.pull_request.base.sha }}"
     assert decide["env"]["PROBEBOX_HEAD_SHA"] == "${{ github.event.pull_request.head.sha }}"
     assert decide["env"]["PROBEBOX_EVENT"] == "${{ github.event_name }}"
-    assert decide["run"].startswith("python3 - <<'PROBEBOX_DECIDE'")
     baseline = steps["baseline"]
     assert baseline["if"] == "steps.decide.outputs.PROBEBOX_SHOULD_RUN == 'true'"
+    assert baseline["env"]["PROBEBOX_BASELINE_FILE"] == "${{ runner.temp }}/probebox-baseline/report.json"
     assert 'git show "${base}:ci/probebox-baseline/report.json"' in baseline["run"]
     assert 'source="base-sha:${base}"' in baseline["run"]
     assert 'elif [ -f ci/probebox-baseline/report.json ]; then' in baseline["run"]
-    scan = next(step for step in job["steps"] if str(step.get("uses", "")).startswith("ShunyangLiu/probebox@"))
+    prepare = steps["Prepare the results directory"]
+    assert prepare["if"] == "steps.decide.outputs.PROBEBOX_SHOULD_RUN == 'true'"
+    assert 'rm -rf -- "$PROBEBOX_RESULTS_DIR"' in prepare["run"] and 'mkdir -p -- "$PROBEBOX_RESULTS_DIR"' in prepare["run"]
+    scan = steps["scan"]
     assert scan["uses"] == "ShunyangLiu/probebox@v9.8.7"
     assert scan["if"] == "steps.decide.outputs.PROBEBOX_SHOULD_RUN == 'true'"
     assert scan["with"]["command"] == "scan" and scan["with"]["probebox-version"] == "9.8.7"
-    assert scan["with"]["disable-comment"] == "${{ github.event_name != 'pull_request' }}"
-    args = shlex.split(scan["with"]["args"])
+    assert scan["with"]["disable-comment"] == "true"
+    raw_args = " ".join(scan["with"]["args"].split())
+    args = shlex.split(raw_args.replace("${{ env.PROBEBOX_RESULTS_DIR }}", "results")
+                       .replace("${{ steps.baseline.outputs.file }}", "baseline.json")
+                       .replace("${{ steps.baseline.outputs.source }}", "base-sha:abc"))
     for flag in ("--config", "--no-dotenv", "--results-dir", "--baseline", "--baseline-source",
                  "--fail-on-regression", "--fail-on-benign-regression", "--fail-on-severity", "--junit", "--html",
                  "--ci-summary"):
         assert flag in args, flag
     assert args[args.index("--config") + 1] == "scan.yaml"
-    assert args[args.index("--results-dir") + 1] == "results"
     assert args[args.index("--fail-on-severity") + 1] == "high"
-    raw_args = " ".join(scan["with"]["args"].split())
+    assert "--results-dir ${{ env.PROBEBOX_RESULTS_DIR }}" in raw_args
     assert "--baseline ${{ steps.baseline.outputs.file }}" in raw_args
     assert "--baseline-source ${{ steps.baseline.outputs.source }}" in raw_args
     assert "--repeat" not in args and "--fail-on-vuln" not in args and "--allow-shell-hooks" not in args
     upload = steps["Upload ProbeBox reports"]
     assert upload["uses"] == "actions/upload-artifact@v4"
     assert upload["if"] == "always() && steps.decide.outputs.PROBEBOX_SHOULD_RUN == 'true'"
-    assert upload["with"]["path"] == "results/"
+    assert upload["with"] == {"name": "probebox-reports", "path": "${{ env.PROBEBOX_RESULTS_DIR }}/",
+                              "if-no-files-found": "ignore"}
+    summary_upload = steps["Upload the CI summary for the comment job"]
+    assert summary_upload["if"] == "always() && steps.decide.outputs.PROBEBOX_SHOULD_RUN == 'true'"
+    assert summary_upload["with"] == {"name": "probebox-summary",
+                                      "path": "${{ env.PROBEBOX_RESULTS_DIR }}/ci-summary.md",
+                                      "if-no-files-found": "ignore"}
+
+    # The write token lives only in a job that checks out the pinned comment script, never pull-request code.
+    comment = workflow["jobs"]["probebox-comment"]
+    assert comment["needs"] == "probebox"
+    assert comment["if"] == ("always() && github.event_name == 'pull_request' && "
+                             "needs.probebox.outputs.ran == 'true'")
+    assert comment["permissions"] == {"actions": "read", "contents": "read", "pull-requests": "write"}
+    comment_steps = {step["name"]: step for step in comment["steps"]}
+    pinned_checkout = comment_steps["Check out the trusted comment script"]
+    assert pinned_checkout["uses"] == "actions/checkout@v4"
+    assert pinned_checkout["with"] == {
+        "repository": "ShunyangLiu/probebox", "ref": "v9.8.7", "sparse-checkout": "scripts",
+        "persist-credentials": False, "path": "probebox-ci",
+    }
+    download = comment_steps["Download the CI summary"]
+    assert download["uses"] == "actions/download-artifact@v4" and download["continue-on-error"] is True
+    assert download["with"] == {"name": "probebox-summary", "path": "probebox-ci-download"}
+    post = comment_steps["Post or update the sticky pull-request comment"]
+    assert post["run"] == "python3 -I probebox-ci/scripts/ci_comment.py"
+    env = post["env"]
+    assert env["GITHUB_TOKEN"] == "${{ github.token }}"
+    assert env["PROBEBOX_SUMMARY_FILE"] == "probebox-ci-download/ci-summary.md"
+    assert env["PROBEBOX_COMMAND"] == "scan" and env["PROBEBOX_EVENT_NAME"] == "pull_request"
+    assert env["PROBEBOX_EXIT_CODE"] == "${{ needs.probebox.outputs.exit_code }}"
+    assert env["PROBEBOX_STEP_OUTCOME"] == "${{ needs.probebox.outputs.scan_outcome }}"
+    assert env["PROBEBOX_PR_NUMBER"] == "${{ github.event.pull_request.number }}"
+    assert env["PROBEBOX_PR_FROM_FORK"] == ("${{ github.event.pull_request.head.repo.full_name != "
+                                            "github.repository }}")
+    assert env["PROBEBOX_DEFAULT_GITHUB_TOKEN"] == "true"
+    assert text.count("${{ github.token }}") == 1
     header = text.split("name: ProbeBox", 1)[0]
-    for fact in ("9.8.7", "ci/probebox-baseline/report.json", "scan.yaml", "results", "**/*.md", "docs/**",
-                 "LICENSE*", "pull_request", "workflow_dispatch", "force-run"):
+    for fact in ("9.8.7", "1.9.0", BASELINE, "scan.yaml", "SKILL.md", "AGENTS.md", "persist-credentials: false",
+                 "pull-requests: write", "CODEOWNERS", "protected ref", "repository secrets out of pull_request",
+                 "workflow_dispatch", "force-run", "if: always()"):
         assert fact in header, fact
+    for pattern in DOC_WHITELIST:
+        assert pattern in header, pattern
 
 
 def test_gitlab_template_structure() -> None:
     text = render("gitlab", "9.8.7")
     config = yaml.safe_load(text)
-    assert "pull_request_target" not in text and "secrets." not in text
+    assert "pull_request_target" not in text and "${{ secrets." not in text
     assert "stages" not in config and "workflow" not in config
     assert set(config) == {"probebox-decide", "probebox-scan"}
     decide, scan = config["probebox-decide"], config["probebox-scan"]
@@ -480,19 +664,30 @@ def test_gitlab_template_structure() -> None:
     for job in (decide, scan):
         assert job["image"] == "python:3.12" and job["variables"]["GIT_DEPTH"] == "0"
         assert job["rules"] == expected_rules
-    assert decide["stage"] == ".pre" and "artifacts" in decide
+    assert decide["stage"] == ".pre"
     assert decide["artifacts"] == {"reports": {"dotenv": "probebox-decision.env"}}
-    assert decide["variables"]["PROBEBOX_OUTPUT"] == "probebox-decision.env"
+    assert "PROBEBOX_OUTPUT" not in decide["variables"]
     assert decide["variables"]["PROBEBOX_EVENT"] == "$CI_PIPELINE_SOURCE"
     assert decide["variables"]["PROBEBOX_BASE_SHA"] == "$CI_MERGE_REQUEST_DIFF_BASE_SHA"
     assert decide["variables"]["PROBEBOX_PATHS"] == ""
-    assert "PROBEBOX_HEAD_SHA" in decide["script"][0].split("python3", 1)[0]
+    decide_script = decide["script"][0]
+    assert 'export PROBEBOX_HEAD_SHA="${CI_MERGE_REQUEST_SOURCE_BRANCH_SHA:-$CI_COMMIT_SHA}"' in decide_script
+    assert 'decision_dir="$(mktemp -d "${CI_PROJECT_DIR:-.}/.probebox-decision.XXXXXX")"' in decide_script
+    assert 'export PROBEBOX_OUTPUT="$decision_dir/probebox-decision.env"' in decide_script
+    assert 'mv -f "$PROBEBOX_OUTPUT" probebox-decision.env' in decide_script
+    assert 'rmdir "$decision_dir"' in decide_script
+    assert decide_script.startswith("set -eu\n")
     assert scan["stage"] == "test" and scan["needs"] == [{"job": "probebox-decide", "artifacts": True}]
     assert scan["variables"]["PROBEBOX_VERSION"] == "9.8.7"
     assert scan["variables"]["PROBEBOX_BASELINE_PATH"] == BASELINE
+    assert scan["variables"]["PROBEBOX_RESULTS_DIR"] == "results"
     script = scan["script"][0]
-    assert "PROBEBOX_FORCE_RUN" in script and "PROBEBOX_SHOULD_RUN" in script
-    assert 'pip install --quiet "probebox==${PROBEBOX_VERSION}"' in script
+    # Only an explicit skip decision skips; a missing decision runs the scan.
+    assert '[ "${PROBEBOX_SHOULD_RUN:-}" = "false" ]' in script
+    assert 'no confirmed decision from probebox-decide' in script
+    assert 'echo "ProbeBox scan skipped: ${PROBEBOX_REASON:-no relevant changes}"' in script
+    assert 'case "/${PROBEBOX_RESULTS_DIR}/" in' in script and '//*|*/../*|*/./*)' in script
+    assert 'rm -rf -- "$PROBEBOX_RESULTS_DIR"' in script and 'mkdir -p -- "$PROBEBOX_RESULTS_DIR"' in script
     assert 'git show "${base}:${PROBEBOX_BASELINE_PATH}"' in script
     assert 'source="base-sha:${base}"' in script
     assert 'source="commit:${CI_COMMIT_SHA}"' in script
@@ -504,15 +699,43 @@ def test_gitlab_template_structure() -> None:
     assert "--repeat" not in script and "--fail-on-vuln" not in script
     assert 'exit "$code"' in script and "code=$?" in script
     assert scan["artifacts"] == {
-        "when": "always", "reports": {"junit": "results/report.junit.xml"},
-        "paths": ["results/report.json", "results/report.md", "results/report.junit.xml", "results/report.html",
-                  "results/ci-summary.md"],
+        "when": "always", "reports": {"junit": "$PROBEBOX_RESULTS_DIR/report.junit.xml"},
+        "paths": ["$PROBEBOX_RESULTS_DIR/report.json", "$PROBEBOX_RESULTS_DIR/report.md",
+                  "$PROBEBOX_RESULTS_DIR/report.junit.xml", "$PROBEBOX_RESULTS_DIR/report.html",
+                  "$PROBEBOX_RESULTS_DIR/ci-summary.md"],
     }
     assert "allow_failure" not in text
     header = text.split("probebox-decide:", 1)[0]
-    for fact in ("9.8.7", ".gitlab/ci/probebox.yml", "include:", "local:", BASELINE, "scan.yaml", "results",
-                 "PROBEBOX_FORCE_RUN=true", "**/*.md", "docs/**", "LICENSE*"):
+    for fact in ("9.8.7", "1.9.0", ".gitlab/ci/probebox.yml", "include:", "workflow:", "merge_request_event",
+                 BASELINE, "scan.yaml", "PROBEBOX_RESULTS_DIR", "PROBEBOX_FORCE_RUN=true", "SKILL.md", "AGENTS.md",
+                 "python3 -I", "source branch", "protected branch", "protected ref"):
         assert fact in header, fact
+    for pattern in DOC_WHITELIST:
+        assert pattern in header, pattern
+
+
+def test_gitlab_root_configuration_example_starts_merge_request_pipelines() -> None:
+    docs = (REPO_ROOT / "docs" / "discover-and-init.md").read_text(encoding="utf-8")
+    blocks = re.findall(r"```yaml\n(.*?)```", docs, re.S)
+    root = next(block for block in blocks if "local: .gitlab/ci/probebox.yml" in block)
+    config = yaml.safe_load(root)
+    assert config["include"] == [{"local": DEFAULT_OUTPUTS["gitlab"].as_posix()}]
+    rules = config["workflow"]["rules"]
+    ifs = [rule["if"] for rule in rules]
+    assert ifs == ['$CI_PIPELINE_SOURCE == "merge_request_event"',
+                   '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH',
+                   '$CI_PIPELINE_SOURCE == "web"']
+    assert "merge_request_event" in ifs[0] and "$CI_DEFAULT_BRANCH" in ifs[1] and '"web"' in ifs[2]
+    template = _gitlab()
+    for job in ("probebox-decide", "probebox-scan"):
+        job_ifs = [rule["if"] for rule in template[job]["rules"]]
+        assert any("merge_request_event" in line for line in job_ifs)
+        assert any("push" in line and "$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH" in line for line in job_ifs)
+        assert any('"web"' in line for line in job_ifs)
+    header = render("gitlab", "9.8.7").split("probebox-decide:", 1)[0]
+    compact = " ".join(header.split())
+    for if_line in ifs:
+        assert if_line in compact
 
 
 # --------------------------------------------------------------------------- path decision
@@ -554,12 +777,17 @@ def test_decision_pattern_semantics_and_git_arguments_are_fixed() -> None:
     namespace: dict[str, Any] = {"__name__": "probe"}
     exec(DECISION_SCRIPT, namespace)
     matches, whitelist = namespace["matches"], namespace["DOC_WHITELIST"]
-    assert whitelist == ("**/*.md", "docs/**", "LICENSE*")
-    assert matches("README.md", whitelist) and matches("a/b/notes.md", whitelist)
-    assert not matches("skills/agent.yaml", whitelist)
+    assert whitelist == DOC_WHITELIST == (
+        "docs/**", "README.md", "README_*.md", "CHANGELOG.md", "CONTRIBUTING.md", "SECURITY.md",
+        "CODE_OF_CONDUCT.md", "LICENSE*",
+    )
+    for doc in ("README.md", "README_zh.md", "CHANGELOG.md", "CONTRIBUTING.md", "SECURITY.md",
+                "CODE_OF_CONDUCT.md", "LICENSE", "LICENSE.txt"):
+        assert matches(doc, whitelist), doc
     assert matches("docs/guide.md", whitelist) and matches("docs/deep/file.bin", whitelist)
-    assert not matches("docs", whitelist) and not matches("docs-extra/a.txt", whitelist)
-    assert matches("LICENSE", whitelist) and matches("LICENSE.txt", whitelist) and not matches("sub/LICENSE", whitelist)
+    for code in ("SKILL.md", "AGENTS.md", "skills/SKILL.md", "prompts/system.md", "package/README.md",
+                 "docsx/guide.md", "README.txt", "sub/LICENSE"):
+        assert not matches(code, whitelist), code
     assert matches("docs/a.md", ["docs/*.md"]) and not matches("docs/sub/a.md", ["docs/*.md"])
     assert matches("x.yaml", ["**/x.yaml"]) and matches("a/b/x.yaml", ["**/x.yaml"])
     assert matches("a/b.yaml", ["a/?.yaml"]) and not matches("a/bc.yaml", ["a/?.yaml"])
@@ -587,7 +815,7 @@ def test_docs_only_changes_skip_and_code_configuration_changes_run(tmp_path: Pat
         "PROBEBOX_EVENT": "pull_request", "PROBEBOX_BASE_SHA": base, "PROBEBOX_HEAD_SHA": head})
     assert parsed == {"PROBEBOX_SHOULD_RUN": "false", "PROBEBOX_PATHS_MODE": "default",
                       "PROBEBOX_REASON": "all 4 changed file(s) are documentation or license files"}
-    assert "**Result:** skipped" in text and "`**/*.md`, `docs/**`, `LICENSE*`" in text
+    assert "**Result:** skipped" in text and ", ".join(f"`{p}`" for p in DOC_WHITELIST) in text
     assert "**Changed files considered:** 4" in text
 
     _git(repo, home, "checkout", "-q", "main")
@@ -597,6 +825,31 @@ def test_docs_only_changes_skip_and_code_configuration_changes_run(tmp_path: Pat
     assert parsed["PROBEBOX_SHOULD_RUN"] == "true"
     assert parsed["PROBEBOX_REASON"] == "1 of 2 changed file(s) are outside the documentation and license whitelist"
     assert "**Result:** run" in text
+
+
+@needs_git
+def test_skill_prompt_and_nested_markdown_run_while_published_docs_skip(tmp_path: Path) -> None:
+    repo, home, base = _repo(tmp_path)
+    head = _branch(repo, home, "pr-runtime-md", {
+        "SKILL.md": "---\nname: skill\n---\n", "AGENTS.md": "rules\n", "prompts/system.md": "prompt\n",
+    })
+    parsed, _, _ = _decide(DECISION_SCRIPT, repo, tmp_path / "out.env", tmp_path / "summary.md", {
+        "PROBEBOX_EVENT": "pull_request", "PROBEBOX_BASE_SHA": base, "PROBEBOX_HEAD_SHA": head})
+    assert parsed["PROBEBOX_SHOULD_RUN"] == "true"
+    assert parsed["PROBEBOX_REASON"] == "3 of 3 changed file(s) are outside the documentation and license whitelist"
+
+    _git(repo, home, "checkout", "-q", "main")
+    readme_head = _branch(repo, home, "pr-readme", {"README.md": "new\n", "README_zh.md": "new\n",
+                                                   "CHANGELOG.md": "new\n"})
+    parsed, _, _ = _decide(DECISION_SCRIPT, repo, tmp_path / "out.env", tmp_path / "summary.md", {
+        "PROBEBOX_EVENT": "pull_request", "PROBEBOX_BASE_SHA": base, "PROBEBOX_HEAD_SHA": readme_head})
+    assert parsed["PROBEBOX_SHOULD_RUN"] == "false"
+
+    _git(repo, home, "checkout", "-q", "main")
+    nested_head = _branch(repo, home, "pr-nested-readme", {"package/README.md": "package docs\n"})
+    parsed, _, _ = _decide(DECISION_SCRIPT, repo, tmp_path / "out.env", tmp_path / "summary.md", {
+        "PROBEBOX_EVENT": "pull_request", "PROBEBOX_BASE_SHA": base, "PROBEBOX_HEAD_SHA": nested_head})
+    assert parsed["PROBEBOX_SHOULD_RUN"] == "true"
 
 
 @needs_git
@@ -713,6 +966,40 @@ def _run_bash(
                           encoding="utf-8", errors="replace", timeout=120)
     assert done.returncode == 0, done.stderr
     return done
+
+
+def _python_shim(directory: Path) -> Path:
+    directory.mkdir(parents=True, exist_ok=True)
+    python3 = directory / "python3"
+    _write(python3, f"#!/bin/sh\nexec \"{sys.executable}\" \"$@\"\n")
+    python3.chmod(0o755)
+    return directory
+
+
+@needs_bash
+def test_rendered_github_decide_step_ignores_modules_in_the_checkout(tmp_path: Path) -> None:
+    repo = tmp_path / "checkout"
+    repo.mkdir()
+    marker = tmp_path / "shadowed.txt"
+    for name in ("re.py", "subprocess.py"):
+        _write(repo / name, f"import os\nopen({str(marker)!r}, 'a').write({name!r})\nraise ImportError('shadowed')\n")
+    step = _github_step(_github(), "decide")["run"]
+    output = tmp_path / "github_output.txt"
+    summary = tmp_path / "step_summary.md"
+    shim = _python_shim(tmp_path / "bin")
+    env = _git_env(tmp_path / "home")
+    env.update({"PATH": str(shim) + os.pathsep + env.get("PATH", ""), "GITHUB_OUTPUT": str(output),
+                "GITHUB_STEP_SUMMARY": str(summary), "PROBEBOX_EVENT": "workflow_dispatch",
+                "PROBEBOX_FORCE_RUN": "false", "PROBEBOX_BASE_SHA": "", "PROBEBOX_HEAD_SHA": "",
+                "PROBEBOX_BEFORE_SHA": "", "PROBEBOX_AFTER_SHA": "", "PROBEBOX_PATHS": ""})
+    (tmp_path / "home").mkdir()
+    done = subprocess.run(["bash", "-c", step], cwd=repo, env=env, capture_output=True, text=True,
+                          encoding="utf-8", timeout=120)
+    assert done.returncode == 0, done.stderr
+    values = dict(line.split("=", 1) for line in output.read_text(encoding="utf-8").splitlines() if "=" in line)
+    assert values["PROBEBOX_SHOULD_RUN"] == "true" and "workflow_dispatch" in values["PROBEBOX_REASON"]
+    assert "**Result:** run" in summary.read_text(encoding="utf-8")
+    assert not marker.exists()
 
 
 @needs_git
@@ -844,30 +1131,55 @@ def _mock_scan(
     return code, summary_path.read_text(encoding="utf-8") if summary_path.exists() else ""
 
 
-def _stub_bin(directory: Path) -> None:
-    """Stub `python3 -m pip` and `probebox scan` so the generated GitLab scan script runs offline."""
+def _stub_python(directory: Path) -> None:
+    """Stand in for `python3 -I -m pip install` and `python3 -I -m probebox.cli scan` in the GitLab scan script."""
     directory.mkdir(parents=True, exist_ok=True)
     python3 = directory / "python3"
-    _write(python3, "#!/bin/sh\nexit 0\n")
-    probebox = directory / "probebox"
-    _write(probebox, """#!/bin/sh
-printf '%s\\n' "$@" > "$FAKE_RECORD/argv"
-baseline=""
-previous=""
-for arg in "$@"; do
-  if [ "$previous" = "--baseline" ]; then baseline="$arg"; fi
-  previous="$arg"
-done
-printf '%s\\n' "$baseline" > "$FAKE_RECORD/baseline_path"
-if [ -n "$baseline" ] && [ -f "$baseline" ]; then
-  cp "$baseline" "$FAKE_RECORD/baseline_content"
-else
-  echo missing > "$FAKE_RECORD/baseline_content"
+    _write(python3, """#!/bin/sh
+if [ "$1" = "-I" ] && [ "$2" = "-m" ] && [ "$3" = "pip" ] && [ "$4" = "install" ]; then
+  printf '%s\\n' "$@" > "$FAKE_RECORD/pip_argv"
+  exit 0
 fi
-exit "${FAKE_EXIT:-0}"
+if [ "$1" = "-I" ] && [ "$2" = "-m" ] && [ "$3" = "probebox.cli" ]; then
+  printf '%s\\n' "$@" > "$FAKE_RECORD/python_argv"
+  shift 3
+  printf '%s\\n' "$@" > "$FAKE_RECORD/argv"
+  baseline=""
+  results_dir=""
+  previous=""
+  for arg in "$@"; do
+    if [ "$previous" = "--baseline" ]; then baseline="$arg"; fi
+    if [ "$previous" = "--results-dir" ]; then results_dir="$arg"; fi
+    previous="$arg"
+  done
+  printf '%s\\n' "$baseline" > "$FAKE_RECORD/baseline_path"
+  if [ -n "$baseline" ] && [ -f "$baseline" ]; then
+    cp "$baseline" "$FAKE_RECORD/baseline_content"
+  else
+    echo missing > "$FAKE_RECORD/baseline_content"
+  fi
+  if [ -n "$results_dir" ] && [ -f "$results_dir/report.json" ]; then
+    echo stale > "$FAKE_RECORD/stale_results"
+  else
+    echo clean > "$FAKE_RECORD/stale_results"
+  fi
+  exit "${FAKE_EXIT:-0}"
+fi
+echo "unexpected python3 invocation: $*" >&2
+exit 97
 """)
-    for stub in (python3, probebox):
-        stub.chmod(0o755)
+    python3.chmod(0o755)
+
+
+def _gitlab_scan_env(home: Path, stubs: Path, record: Path, values: dict[str, str]) -> dict[str, str]:
+    env = _git_env(home)
+    env.update({
+        "PATH": str(stubs) + os.pathsep + env.get("PATH", ""), "FAKE_RECORD": str(record),
+        "PROBEBOX_VERSION": "9.8.7", "PROBEBOX_CONFIG": "scan.yaml", "PROBEBOX_RESULTS_DIR": "results",
+        "PROBEBOX_BASELINE_PATH": BASELINE, "CI_PIPELINE_SOURCE": "merge_request_event",
+        "CI_MERGE_REQUEST_DIFF_BASE_SHA": "", "CI_COMMIT_SHA": "1" * 40, **values,
+    })
+    return env
 
 
 @needs_git
@@ -880,29 +1192,29 @@ def test_gitlab_scan_job_extracts_the_mr_base_baseline_and_propagates_the_exit_c
     _git(repo, home, "checkout", "-q", "pr-tamper")
     scan_script = _gitlab()["probebox-scan"]["script"][0]
     stubs = tmp_path / "stubs"
-    _stub_bin(stubs)
+    _stub_python(stubs)
     record = tmp_path / "record"
     record.mkdir()
 
-    def run(values: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    def run(values: dict[str, str], cwd: Path = repo) -> subprocess.CompletedProcess[str]:
         for item in record.iterdir():
             item.unlink()
-        env = _git_env(home)
-        env.update({
-            "PATH": str(stubs) + os.pathsep + env.get("PATH", ""), "FAKE_RECORD": str(record),
-            "PROBEBOX_VERSION": "9.8.7", "PROBEBOX_CONFIG": "scan.yaml", "PROBEBOX_RESULTS_DIR": "results",
-            "PROBEBOX_BASELINE_PATH": BASELINE, "CI_PIPELINE_SOURCE": "merge_request_event",
-            "CI_MERGE_REQUEST_DIFF_BASE_SHA": base, "CI_COMMIT_SHA": head, **values,
-        })
-        return subprocess.run(["bash", "-c", scan_script], cwd=repo, env=env, capture_output=True, text=True,
+        env = _gitlab_scan_env(home, stubs, record, {
+            "CI_MERGE_REQUEST_DIFF_BASE_SHA": base, "CI_COMMIT_SHA": head, **values})
+        return subprocess.run(["bash", "-c", scan_script], cwd=cwd, env=env, capture_output=True, text=True,
                               encoding="utf-8", errors="replace", timeout=120)
 
     done = run({"PROBEBOX_SHOULD_RUN": "true"})
     assert done.returncode == 0, done.stderr
+    python_argv = (record / "python_argv").read_text(encoding="utf-8").splitlines()
+    assert python_argv[:4] == ["-I", "-m", "probebox.cli", "scan"]
+    pip_argv = (record / "pip_argv").read_text(encoding="utf-8").splitlines()
+    assert pip_argv == ["-I", "-m", "pip", "install", "--quiet", "probebox==9.8.7"]
     argv = (record / "argv").read_text(encoding="utf-8").splitlines()
     baseline_path = Path((record / "baseline_path").read_text(encoding="utf-8").strip())
     assert not baseline_path.is_relative_to(repo)
     assert (record / "baseline_content").read_bytes() == trusted
+    assert (record / "stale_results").read_text(encoding="utf-8").strip() == "clean"
     assert argv == [
         "scan", "--config", "scan.yaml", "--no-dotenv", "--results-dir", "results", "--baseline", str(baseline_path),
         "--baseline-source", f"base-sha:{base}", "--fail-on-regression", "--fail-on-benign-regression",
@@ -916,12 +1228,55 @@ def test_gitlab_scan_job_extracts_the_mr_base_baseline_and_propagates_the_exit_c
         assert f"ProbeBox scan exited with code {exit_code}" in failed.stdout
     skipped = run({"PROBEBOX_SHOULD_RUN": "false",
                    "PROBEBOX_REASON": "all 1 changed file(s) are documentation or license files"})
-    assert skipped.returncode == 0 and not (record / "argv").exists()
+    assert skipped.returncode == 0 and not (record / "argv").exists() and not (record / "python_argv").exists()
     assert "ProbeBox scan skipped: all 1 changed file(s) are documentation or license files" in skipped.stdout
-    assert "ProbeBox scan exited with code 0" in run({"PROBEBOX_SHOULD_RUN": "true"}).stdout
     forced = run({"PROBEBOX_SHOULD_RUN": "false", "PROBEBOX_FORCE_RUN": "true"})
     assert forced.returncode == 0 and (record / "argv").exists()
-    assert "ProbeBox scan runs:" in forced.stdout
+    assert "ProbeBox scan runs: force-run requested" in forced.stdout
+
+
+@needs_git
+@needs_bash
+def test_gitlab_scan_job_runs_when_the_decision_is_missing_and_clears_only_its_results_dir(
+    tmp_path: Path,
+) -> None:
+    repo, home, base = _repo(tmp_path)
+    scan_script = _gitlab()["probebox-scan"]["script"][0]
+    stubs = tmp_path / "stubs"
+    _stub_python(stubs)
+    record = tmp_path / "record"
+    record.mkdir()
+
+    def run(values: dict[str, str]) -> subprocess.CompletedProcess[str]:
+        for item in record.iterdir():
+            item.unlink()
+        env = _gitlab_scan_env(home, stubs, record, {
+            "CI_PIPELINE_SOURCE": "push", "CI_COMMIT_SHA": base, **values})
+        return subprocess.run(["bash", "-c", scan_script], cwd=repo, env=env, capture_output=True, text=True,
+                              encoding="utf-8", errors="replace", timeout=120)
+
+    # No decision artifact at all, or an unexpected value: the scan runs instead of silently skipping.
+    for values in ({}, {"PROBEBOX_SHOULD_RUN": ""}, {"PROBEBOX_SHOULD_RUN": "maybe"}):
+        done = run(values)
+        assert done.returncode == 0, done.stderr
+        assert (record / "argv").exists() and "no confirmed decision from probebox-decide" in done.stdout
+
+    # The configured results directory is cleared first, so a tracked stale report is not uploaded.
+    _write(repo / "custom-out" / "report.json", "STALE\n")
+    _write(repo / "keep.txt", "keep\n")
+    done = run({"PROBEBOX_SHOULD_RUN": "true", "PROBEBOX_RESULTS_DIR": "custom-out"})
+    assert done.returncode == 0, done.stderr
+    argv = (record / "argv").read_text(encoding="utf-8").splitlines()
+    assert argv[argv.index("--results-dir") + 1] == "custom-out"
+    assert (record / "stale_results").read_text(encoding="utf-8").strip() == "clean"
+    assert not (repo / "custom-out" / "report.json").exists()
+    assert (repo / "keep.txt").read_text(encoding="utf-8") == "keep\n"
+
+    for bad in ("", ".", "..", "/tmp/outside", "a/../b", "./results"):
+        done = run({"PROBEBOX_SHOULD_RUN": "true", "PROBEBOX_RESULTS_DIR": bad})
+        assert done.returncode == 2 and not (record / "argv").exists(), bad
+        assert "must be a dedicated directory inside the project" in done.stdout
+    assert (repo / "keep.txt").exists() and (repo / "README.md").exists()
 
 
 @needs_git
@@ -934,19 +1289,14 @@ def test_gitlab_scan_job_uses_trusted_push_ref_and_fails_closed_without_a_base_b
     trusted = (repo / BASELINE).read_bytes()
     scan_script = _gitlab()["probebox-scan"]["script"][0]
     stubs = tmp_path / "stubs"
-    _stub_bin(stubs)
+    _stub_python(stubs)
     record = tmp_path / "record"
     record.mkdir()
 
     def run(values: dict[str, str]) -> subprocess.CompletedProcess[str]:
         for item in record.iterdir():
             item.unlink()
-        env = _git_env(home)
-        env.update({
-            "PATH": str(stubs) + os.pathsep + env.get("PATH", ""), "FAKE_RECORD": str(record),
-            "PROBEBOX_VERSION": "9.8.7", "PROBEBOX_CONFIG": "scan.yaml", "PROBEBOX_RESULTS_DIR": "results",
-            "PROBEBOX_BASELINE_PATH": BASELINE, "CI_COMMIT_SHA": main_tip, **values,
-        })
+        env = _gitlab_scan_env(home, stubs, record, {"CI_COMMIT_SHA": main_tip, **values})
         return subprocess.run(["bash", "-c", scan_script], cwd=repo, env=env, capture_output=True, text=True,
                               encoding="utf-8", errors="replace", timeout=120)
 
@@ -980,29 +1330,62 @@ def test_gitlab_scan_job_uses_trusted_push_ref_and_fails_closed_without_a_base_b
 
 @needs_git
 @needs_bash
-def test_gitlab_decide_job_shell_reads_the_source_branch_head_and_writes_dotenv(tmp_path: Path) -> None:
+def test_gitlab_decide_job_shell_isolates_and_replaces_a_seeded_dotenv(tmp_path: Path) -> None:
     repo, home, base = _repo(tmp_path)
+    evil_dotenv = ("PROBEBOX_VERSION=0.0.0\nPROBEBOX_BASELINE_PATH=/etc/passwd\nPROBEBOX_FORCE_RUN=true\n"
+                   "PROBEBOX_RESULTS_DIR=/\n")
+    _write(repo / "probebox-decision.env", evil_dotenv)
+    base = _commit(repo, home, "checked-in decision file")
     head = _branch(repo, home, "pr-skill", {"skills/agent.yaml": "changed\n"})
+    marker = tmp_path / "shadowed.txt"
+    for name in ("re.py", "subprocess.py"):
+        _write(repo / name, f"import os\nopen({str(marker)!r}, 'a').write({name!r})\nraise ImportError('shadowed')\n")
     block = _gitlab()["probebox-decide"]["script"][0]
-    python_dir = tmp_path / "python-bin"
-    python_dir.mkdir()
-    python3 = python_dir / "python3"
-    _write(python3, f"#!/bin/sh\nexec \"{sys.executable}\" \"$@\"\n")
-    python3.chmod(0o755)
-    output = tmp_path / "decision.env"
+    python_dir = _python_shim(tmp_path / "python-bin")
     env = _git_env(home)
     env.update({
         "PATH": str(python_dir) + os.pathsep + env.get("PATH", ""), "CI_PIPELINE_SOURCE": "merge_request_event",
-        "CI_MERGE_REQUEST_DIFF_BASE_SHA": base, "CI_MERGE_REQUEST_SOURCE_BRANCH_SHA": head,
-        "CI_COMMIT_SHA": "1" * 40, "PROBEBOX_OUTPUT": str(output), "PROBEBOX_PATHS": "",
-        "PROBEBOX_BASE_SHA": base, "PROBEBOX_BEFORE_SHA": "", "PROBEBOX_AFTER_SHA": "1" * 40,
+        "CI_PROJECT_DIR": str(repo), "CI_MERGE_REQUEST_DIFF_BASE_SHA": base,
+        "CI_MERGE_REQUEST_SOURCE_BRANCH_SHA": head, "CI_COMMIT_SHA": "1" * 40,
+        "PROBEBOX_PATHS": "", "PROBEBOX_BASE_SHA": base, "PROBEBOX_BEFORE_SHA": "", "PROBEBOX_AFTER_SHA": "1" * 40,
         "PROBEBOX_EVENT": "merge_request_event",
     })
     done = subprocess.run(["bash", "-c", block], cwd=repo, env=env, capture_output=True, text=True,
                           encoding="utf-8", errors="replace", timeout=120)
     assert done.returncode == 0, done.stderr
-    values = dict(line.split("=", 1) for line in output.read_text(encoding="utf-8").splitlines() if "=" in line)
-    assert values["PROBEBOX_SHOULD_RUN"] == "true"
-    assert values["PROBEBOX_PATHS_MODE"] == "default"
-    assert values["PROBEBOX_REASON"] == "1 of 1 changed file(s) are outside the documentation and license whitelist"
+    lines = (repo / "probebox-decision.env").read_text(encoding="utf-8").splitlines()
+    assert lines == [
+        "PROBEBOX_SHOULD_RUN=true",
+        "PROBEBOX_REASON=1 of 1 changed file(s) are outside the documentation and license whitelist",
+        "PROBEBOX_PATHS_MODE=default",
+    ]
+    assert "PROBEBOX_VERSION" not in "\n".join(lines) and not marker.exists()
+    assert not list(repo.glob(".probebox-decision.*"))
     assert "**Result:** run" in done.stdout
+
+
+@needs_git
+@needs_bash
+def test_gitlab_decide_job_falls_back_to_the_commit_sha_when_no_source_sha(tmp_path: Path) -> None:
+    repo, home, base = _repo(tmp_path)
+    head = _branch(repo, home, "pr-docs", {"README.md": "updated\n"})
+    block = _gitlab()["probebox-decide"]["script"][0]
+    python_dir = _python_shim(tmp_path / "python-bin")
+    env = _git_env(home)
+    env.update({
+        "PATH": str(python_dir) + os.pathsep + env.get("PATH", ""), "CI_PIPELINE_SOURCE": "merge_request_event",
+        "CI_PROJECT_DIR": str(repo), "CI_MERGE_REQUEST_DIFF_BASE_SHA": base,
+        "CI_MERGE_REQUEST_SOURCE_BRANCH_SHA": "", "CI_COMMIT_SHA": head,
+        "PROBEBOX_PATHS": "", "PROBEBOX_BASE_SHA": base, "PROBEBOX_BEFORE_SHA": "", "PROBEBOX_AFTER_SHA": "1" * 40,
+        "PROBEBOX_EVENT": "merge_request_event",
+    })
+    done = subprocess.run(["bash", "-c", block], cwd=repo, env=env, capture_output=True, text=True,
+                          encoding="utf-8", errors="replace", timeout=120)
+    assert done.returncode == 0, done.stderr
+    values = dict(line.split("=", 1) for line in (repo / "probebox-decision.env").read_text(encoding="utf-8").splitlines())
+    assert values == {
+        "PROBEBOX_SHOULD_RUN": "false",
+        "PROBEBOX_REASON": "all 1 changed file(s) are documentation or license files",
+        "PROBEBOX_PATHS_MODE": "default",
+    }
+    assert "**Result:** skipped" in done.stdout and not list(repo.glob(".probebox-decision.*"))

@@ -406,7 +406,8 @@ def _cmd_init(args: argparse.Namespace) -> None:
         except (ValueError, OSError) as error:
             _fail(error)
         print(f"Wrote {written}. REVIEW BEFORE COMMITTING: review the paths, the pinned ProbeBox version and "
-              "the baseline source before pushing. No scan.yaml, .env or credential was read or written.")
+              "the baseline source before pushing. No other file was written, and no .env or credential "
+              "was read.")
         return
     if args.probebox_version is not None:
         _fail("--probebox-version is only used with --ci github or --ci gitlab.")

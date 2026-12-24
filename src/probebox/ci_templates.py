@@ -25,26 +25,55 @@ BASELINE_PATH = "ci/probebox-baseline/report.json"
 SCAN_CONFIG = "scan.yaml"
 RESULTS_DIR = "results"
 DECIDE_MARKER = "PROBEBOX_DECIDE"
-_RELEASED_VERSION = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+$")
+# The first release that carries what these templates call: MVP-1 (`--junit`, `--ci-summary`, the action's
+# `probebox-version`/`disable-comment` inputs and the sticky-comment script) and MVP-2A (`--baseline`,
+# `--baseline-source`, `--fail-on-regression`, `--fail-on-benign-regression`, `--fail-on-severity`). The
+# last release before them, 1.8.4, rejects those arguments, so a template pinned to it cannot run.
+MIN_PINNED_VERSION = "1.9.0"
+_RELEASED_VERSION = re.compile(r"^([0-9]+)\.([0-9]+)\.([0-9]+)$")
+# Root documentation files and the docs directory are documentation; any other Markdown (SKILL.md,
+# AGENTS.md, prompts) runs the scan. Keeping the list here keeps both templates and their summary in step.
+DOC_WHITELIST = (
+    "docs/**", "README.md", "README_*.md", "CHANGELOG.md", "CONTRIBUTING.md", "SECURITY.md",
+    "CODE_OF_CONDUCT.md", "LICENSE*",
+)
 
 
 class CiInitError(ValueError):
     """The CI template cannot be generated as asked."""
 
 
+def _released_version(text: str) -> tuple[int, int, int] | None:
+    match = _RELEASED_VERSION.fullmatch(text)
+    return (int(match[1]), int(match[2]), int(match[3])) if match else None
+
+
 def resolve_version(requested: str | None) -> str:
-    """The released ProbeBox version pinned in the template; a development build must name one."""
+    """The released ProbeBox version pinned in the template; at least MIN_PINNED_VERSION."""
+    minimum = _released_version(MIN_PINNED_VERSION)
     if requested is not None:
         candidate = requested.strip()
-        if not _RELEASED_VERSION.fullmatch(candidate):
+        parsed = _released_version(candidate)
+        if parsed is None:
             raise CiInitError(
-                "--probebox-version must be a released version such as 1.8.4: digits separated by dots, "
-                "with no dev, local or pre-release suffix.")
+                f"--probebox-version must be a released version such as {MIN_PINNED_VERSION}: digits separated "
+                "by dots, with no dev, local or pre-release suffix.")
+        if parsed < minimum:
+            raise CiInitError(
+                f"--probebox-version {candidate} is older than {MIN_PINNED_VERSION}, the first release with the "
+                "CI summary, JUnit, sticky comment and baseline regression gates these templates use.")
         return candidate
-    if not _RELEASED_VERSION.fullmatch(__version__):
+    installed = _released_version(__version__)
+    if installed is None:
         raise CiInitError(
             f"the installed ProbeBox version '{__version__}' is a development build, so no released version "
-            "can be pinned; pass --probebox-version with the released version to pin, such as 1.8.4.")
+            f"can be pinned; pass --probebox-version with a released version {MIN_PINNED_VERSION} or newer, "
+            f"such as --probebox-version {MIN_PINNED_VERSION}.")
+    if installed < minimum:
+        raise CiInitError(
+            f"the installed ProbeBox version {__version__} is older than {MIN_PINNED_VERSION}, the first release "
+            "with the CI summary, JUnit, sticky comment and baseline regression gates these templates use; "
+            f"pass --probebox-version {MIN_PINNED_VERSION} or newer.")
     return __version__
 
 
@@ -58,7 +87,10 @@ import re
 import subprocess
 
 MAX_CHANGED_FILES = 1000
-DOC_WHITELIST = ("**/*.md", "docs/**", "LICENSE*")
+DOC_WHITELIST = (
+    "docs/**", "README.md", "README_*.md", "CHANGELOG.md", "CONTRIBUTING.md", "SECURITY.md",
+    "CODE_OF_CONDUCT.md", "LICENSE*",
+)
 SHA_PATTERN = re.compile(r"[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?")
 
 
@@ -190,12 +222,18 @@ def summary_markdown(should_run, reason, patterns, count):
 
 def main():
     should_run, reason, patterns, count = decide()
-    output = setting("PROBEBOX_OUTPUT") or raw("GITHUB_OUTPUT").strip()
+    lines = ("PROBEBOX_SHOULD_RUN=%s\n" % ("true" if should_run else "false"),
+             "PROBEBOX_REASON=%s\n" % one_line(reason),
+             "PROBEBOX_PATHS_MODE=%s\n" % ("narrowed" if patterns else "default"))
+    output = setting("PROBEBOX_OUTPUT")
     if output:
-        with open(output, "a", encoding="utf-8") as handle:
-            handle.write("PROBEBOX_SHOULD_RUN=%s\n" % ("true" if should_run else "false"))
-            handle.write("PROBEBOX_REASON=%s\n" % one_line(reason))
-            handle.write("PROBEBOX_PATHS_MODE=%s\n" % ("narrowed" if patterns else "default"))
+        # A fresh decision file holds only these three lines, never what a checkout left at that path.
+        with open(output, "w", encoding="utf-8") as handle:
+            handle.write("".join(lines))
+    github_output = raw("GITHUB_OUTPUT").strip()
+    if github_output:
+        with open(github_output, "a", encoding="utf-8") as handle:
+            handle.write("".join(lines))
     summary = summary_markdown(should_run, reason, patterns, count)
     print(summary, end="")
     summary_file = raw("GITHUB_STEP_SUMMARY").strip()
@@ -222,6 +260,8 @@ def render(provider: str, version: str) -> str:
     text = template.replace("@@DECIDE@@", _indent(DECISION_SCRIPT, script_indent))
     for placeholder, value in (
         ("@@VERSION@@", version),
+        ("@@MIN_VERSION@@", MIN_PINNED_VERSION),
+        ("@@WHITELIST@@", ", ".join(DOC_WHITELIST)),
         ("@@BASELINE@@", BASELINE_PATH),
         ("@@CONFIG@@", SCAN_CONFIG),
         ("@@RESULTS@@", RESULTS_DIR),
@@ -241,6 +281,12 @@ def generate_ci(
     target = output if output is not None else DEFAULT_OUTPUTS[provider]
     if not target.name or target.name in (".", ".."):
         raise CiInitError("--output needs a file name.")
+    if output is None and not target.resolve().is_relative_to(Path.cwd().resolve()):
+        # A default path whose parent directory is a link can land outside the project; only an explicit
+        # --output may name a place outside it.
+        raise CiInitError(
+            f"the default template path '{target}' resolves outside the current project; refusing to write "
+            "through a linked directory. Pass --output to choose a path explicitly.")
     if is_link(target):
         raise CiInitError(f"'{target}' is a symbolic link; init does not write through links.")
     if target.exists() and (not force or not target.is_file()):
