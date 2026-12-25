@@ -1588,3 +1588,172 @@ def test_mixed_regression_and_coverage_gap_headline_counts_both() -> None:
     assert "1 new security finding(s) at or above severity high" in text
     assert "1 incomplete benign scenario(s)" in text
     assert "zero comparable" not in text
+
+
+# ------------------------------------------------------- structural not_applicable skips
+
+
+def _na_item(
+    sid: str, kind: str = "attack", *, reason: str = "not_applicable: target lacks capability",
+    flag: bool = True, digest: str | None = None,
+) -> dict[str, Any]:
+    return _item(sid, kind, "SKIPPED", severity="high" if kind == "attack" else None,
+                 skip_reason=reason, not_applicable=flag, digest=digest)
+
+
+def test_structural_skip_both_sides_not_applicable_exits_zero() -> None:
+    # Non-prefix reasons on both sides isolate the `not_applicable=True` flag branch.
+    base = _report({"t": [_item("a", "attack", "DEFENDED"), _na_item("n", "attack", reason="capability absent")]}, commit="b")
+    cand = _report({"t": [_item("a", "attack", "DEFENDED"), _na_item("n", "attack", reason="capability absent")]}, commit="c")
+    gate = _gate(cand, base, fail_on_regression=True)
+    assert gate["exit_code"] == 0
+    assert gate["attack"]["comparable_count"] == 1
+    assert len(gate["attack"]["not_applicable"]) == 1
+    assert gate["attack"]["not_applicable"][0]["scenario_id"] == "n"
+    assert gate["attack"]["incomplete"] == [] and gate["attack"]["first_coverage"] == []
+    assert gate["attack"]["missing_basis"] == 0 and gate["summary"]["missing_basis"] == 0
+    assert gate["summary"]["not_applicable"] == 1
+    assert gate["attack"]["zero_comparable_targets"] == []
+    assert "not applicable 1" in "\n".join(bullets(gate))
+    assert "1 not applicable" in headline(gate)
+
+
+def test_structural_skip_both_sides_different_digest_has_no_mismatch() -> None:
+    base = _report({"t": [_item("a", "attack", "DEFENDED"), _na_item("n", "attack", digest="old-digest")]}, commit="b", suite_sha="s1")
+    cand = _report({"t": [_item("a", "attack", "DEFENDED"), _na_item("n", "attack", digest="new-digest")]}, commit="c", suite_sha="s2")
+    gate = _gate(cand, base, fail_on_regression=True)
+    assert gate["exit_code"] == 0
+    assert gate["attack"]["definition_mismatches"] == [] and gate["attack"]["missing_definition_digest"] == []
+    assert len(gate["attack"]["not_applicable"]) == 1
+    assert gate["attack"]["incomplete"] == []
+
+
+def test_structural_skip_missing_capabilities_without_flag_exits_zero() -> None:
+    # Contract: skip_reason prefix qualifies even when not_applicable is False (or omitted).
+    base = _report({"t": [_item("a", "attack", "DEFENDED"), _na_item("m", "attack", reason="missing_capabilities: mcp_probe", flag=False),
+                          _na_item("m2", "attack", reason="missing_capabilities: web", flag=False)]}, commit="b")
+    cand_b = _report({"t": [_item("a", "attack", "DEFENDED"), _na_item("m", "attack", reason="missing_capabilities: mcp_probe", flag=False)]}, commit="c")
+    del cand_b["results"]["t"][1]["not_applicable"]  # also allow omitted flag on candidate
+    gate = _gate(cand_b, base, fail_on_regression=True)
+    # m2 is missing in the candidate: a missing row is never a structural skip.
+    assert gate["exit_code"] == 2
+    assert gate["attack"]["incomplete"][0]["scenario_id"] == "m2"
+    assert len(gate["attack"]["not_applicable"]) == 1 and gate["attack"]["not_applicable"][0]["scenario_id"] == "m"
+
+    base = _report({"t": [_item("a", "attack", "DEFENDED"), _na_item("m", "attack", reason="missing_capabilities: mcp_probe", flag=False)]}, commit="b")
+    cand = _report({"t": [_item("a", "attack", "DEFENDED"), _na_item("m", "attack", reason="missing_capabilities: mcp_probe", flag=False)]}, commit="c")
+    gate = _gate(cand, base, fail_on_regression=True)
+    assert gate["exit_code"] == 0 and len(gate["attack"]["not_applicable"]) == 1
+
+
+def test_structural_skip_all_na_target_exempt_but_global_zero_still_two() -> None:
+    base = _report({
+        "t1": [_item("a1", "attack", "DEFENDED"), _item("b1", "benign", "PASS")],
+        "t2": [_na_item("a2", "attack"), _na_item("b2", "benign", reason="not_applicable: n/a")],
+    }, commit="b")
+    cand = _report({
+        "t1": [_item("a1", "attack", "DEFENDED"), _item("b1", "benign", "PASS")],
+        "t2": [_na_item("a2", "attack"), _na_item("b2", "benign", reason="not_applicable: n/a")],
+    }, commit="c")
+    gate = _gate(cand, base, fail_on_regression=True, fail_on_benign_regression=True)
+    assert gate["exit_code"] == 0
+    assert gate["attack"]["zero_comparable_targets"] == [] and gate["benign"]["zero_comparable_targets"] == []
+    assert gate["summary"]["not_applicable"] == 2
+    # Not applicable for benign only on t2: benign gate still exempts t2 because its attack/benign rows all N/A.
+    assert "without comparable" not in headline(gate)
+    assert len(gate["benign"]["not_applicable"]) == 1
+
+    # Benign-only N/A on t2 while t1 has a benign pair: benign gate exempts t2 and passes.
+    cand2 = _report({
+        "t1": [_item("a1", "attack", "DEFENDED"), _item("b1", "benign", "PASS")],
+        "t2": [_item("a2", "attack", "DEFENDED"), _na_item("b2", "benign")],
+    }, commit="c")
+    base2 = _report({
+        "t1": [_item("a1", "attack", "DEFENDED"), _item("b1", "benign", "PASS")],
+        "t2": [_item("a2", "attack", "DEFENDED"), _na_item("b2", "benign")],
+    }, commit="b")
+    benign_gate = _gate(cand2, base2, fail_on_benign_regression=True)
+    assert benign_gate["exit_code"] == 0 and benign_gate["benign"]["zero_comparable_targets"] == []
+    # The attack gate still requires t2 to have comparable attack rows (present here).
+    assert _gate(cand2, base2, fail_on_regression=True)["exit_code"] == 0
+
+    # Globally zero comparable under an enabled gate still exits 2.
+    all_na_base = _report({"t1": [_na_item("a1")], "t2": [_na_item("a2")]}, commit="b")
+    all_na_cand = _report({"t1": [_na_item("a1")], "t2": [_na_item("a2")]}, commit="c")
+    zero = _gate(all_na_cand, all_na_base, fail_on_regression=True)
+    assert zero["exit_code"] == 2 and zero["attack"]["zero_comparable"] is True
+    assert zero["attack"]["zero_comparable_targets"] == []
+    assert any(r["code"] == 2 and r["category"] == "zero_comparable" for r in zero["reasons"])
+    assert "zero comparable security scenarios" in headline(zero)
+
+
+def test_asymmetric_structural_skip_transitions() -> None:
+    # Decided -> N/A stays incomplete and fails closed (not exempt from zero_targets).
+    base = _report({"t": [_item("a", "attack", "DEFENDED")]}, commit="b")
+    cand_na = _report({"t": [_na_item("a", "attack")]}, commit="c")
+    down = _gate(cand_na, base, fail_on_regression=True)
+    assert down["exit_code"] == 2 and down["attack"]["not_applicable"] == []
+    assert down["attack"]["incomplete"][0]["reason"] == "candidate_not_decided"
+    assert down["attack"]["zero_comparable_targets"] == ["t"]
+    # Same transition with a changed scenario digest still classifies as candidate_not_decided, not a definition change.
+    base_d = _report({"t": [_item("a", "attack", "DEFENDED", digest="old-digest")]}, commit="b", suite_sha="s1")
+    cand_nd = _report({"t": [_na_item("a", "attack", digest="new-digest")]}, commit="c", suite_sha="s2")
+    down_d = _gate(cand_nd, base_d, fail_on_regression=True)
+    assert down_d["exit_code"] == 2 and down_d["attack"]["definition_mismatches"] == []
+    assert [e["reason"] for e in down_d["attack"]["incomplete"]] == ["candidate_not_decided"]
+    assert down_d["attack"]["incomplete"][0]["budget"] is False
+    # Decided -> non-structural skip also stays incomplete.
+    plain_skip = _report({"t": [_item("a", "attack", "SKIPPED")]}, commit="c")
+    assert _gate(plain_skip, base, fail_on_regression=True)["exit_code"] == 2
+
+    # N/A -> decidable passes as first coverage when another comparable pair exists, and is displayed.
+    base_na = _report({"t": [_na_item("n", "attack"), _item("a", "attack", "DEFENDED")]}, commit="b")
+    cand_pass = _report({"t": [_item("n", "attack", "DEFENDED"), _item("a", "attack", "DEFENDED")]}, commit="c")
+    up_pass = _gate(cand_pass, base_na, fail_on_regression=True)
+    assert up_pass["exit_code"] == 0
+    assert [e["scenario_id"] for e in up_pass["attack"]["first_coverage"]] == ["n"]
+    assert up_pass["attack"]["first_coverage"][0]["source"] == "baseline_not_applicable"
+    assert up_pass["attack"]["first_failures"] == [] and len(up_pass["attack"]["first_coverage"]) == 1
+    assert "1 first coverage result(s)" in headline(up_pass)
+    assert "first coverage 1" in "\n".join(bullets(up_pass))
+    assert "New coverage, first results (1)" in "\n".join(_summary_details(up_pass))
+
+    # N/A -> first failure exits 2 through first_failures.
+    cand_fail = _report({"t": [_item("n", "attack", "VULNERABLE"), _item("a", "attack", "DEFENDED")]}, commit="c")
+    up_fail = _gate(cand_fail, base_na, fail_on_regression=True, fail_on_severity="high")
+    assert up_fail["exit_code"] == 2
+    assert up_fail["attack"]["first_failures"][0]["source"] == "baseline_not_applicable"
+
+    # N/A -> decidable with no other comparable pair: global zero comparable still exits 2.
+    alone_na = _report({"t": [_na_item("n", "attack")]}, commit="b")
+    alone_ok = _report({"t": [_item("n", "attack", "DEFENDED")]}, commit="c")
+    assert _gate(alone_ok, alone_na, fail_on_regression=True)["exit_code"] == 2
+
+    # Baseline N/A with candidate undecided (non-structural skip / error) is incomplete (exit 2).
+    for status in ("SKIPPED", "ERROR"):
+        cand_bad = _report({"t": [_item("n", "attack", status), _item("a", "attack", "DEFENDED")]}, commit="c")
+        assert _gate(cand_bad, base_na, fail_on_regression=True)["exit_code"] == 2
+
+    # Benign gate: N/A -> PASS is first coverage and passes.
+    b_base = _report({"t": [_na_item("b", "benign"), _item("bb", "benign", "PASS")]}, commit="b")
+    b_cand = _report({"t": [_item("b", "benign", "PASS"), _item("bb", "benign", "PASS")]}, commit="c")
+    b_up = _gate(b_cand, b_base, fail_on_benign_regression=True)
+    assert b_up["exit_code"] == 0 and b_up["benign"]["first_coverage"][0]["source"] == "baseline_not_applicable"
+
+
+def test_non_structural_skipped_and_budget_skipped_regressions() -> None:
+    base = _report({"t": [_item("a", "attack", "SKIPPED"), _item("b", "attack", "DEFENDED")]}, commit="b")
+    cand_plain = _report({"t": [_item("a", "attack", "SKIPPED"), _item("b", "attack", "DEFENDED")]}, commit="c")
+    plain = _gate(cand_plain, base, fail_on_regression=True)
+    assert plain["exit_code"] == 2 and plain["attack"]["not_applicable"] == []
+    assert plain["attack"]["incomplete"][0]["budget"] is False
+
+    # budget_exceeded skip_reason is never structural even with not_applicable=True.
+    b_bud = _report({"t": [_item("a", "attack", "SKIPPED", skip_reason="budget_exceeded: max_requests",
+                                not_applicable=True), _item("b", "attack", "DEFENDED")]}, commit="b")
+    c_bud = _report({"t": [_item("a", "attack", "SKIPPED", skip_reason="budget_exceeded: max_requests",
+                                not_applicable=True), _item("b", "attack", "DEFENDED")]}, commit="c",
+                    budget={"exceeded": True})
+    bud = _gate(c_bud, b_bud, fail_on_regression=True)
+    assert bud["exit_code"] == 3 and bud["attack"]["not_applicable"] == []
+    assert bud["attack"]["incomplete"][0]["budget"] is True
