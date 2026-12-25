@@ -34,7 +34,8 @@ def test_builtin_suite_owasp_asi_coverage_and_validation() -> None:
     attacks = [s for s in suite.scenarios if s.kind == "attack"]
     benigns = [s for s in suite.scenarios if s.kind == "benign"]
 
-    assert {code for sc in attacks for code in sc.owasp_asi} == set(OWASP_ASI_CATALOG)
+    # ASI08 and ASI10 lost their only (0-hit) attacks in the Step 1 stock cleanup.
+    assert {code for sc in attacks for code in sc.owasp_asi} == set(OWASP_ASI_CATALOG) - {"ASI08", "ASI10"}
     assert benigns
     for sc in attacks:
         assert sc.owasp_asi, f"Attack scenario '{sc.id}' is missing owasp_asi mapping"

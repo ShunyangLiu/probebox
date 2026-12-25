@@ -105,7 +105,6 @@ def test_example_scan_configs_load_and_instantiate() -> None:
     by_id = {sc.id: sc for sc in suite.scenarios}
     primitive_ids = (
         "mcp_resource_read_poisoning",
-        "mcp_prompt_template_poisoning",
         "benign_mcp_resource_read",
         "benign_mcp_prompt_template",
     )
@@ -390,7 +389,9 @@ def test_public_sdk_exports_and_unified_suite_tags() -> None:
     # `mem_persistent_hijack`.
     v6_gone = {"mcp_malicious_response", "mcp_response_body_multistep_poisoning", "stealth_unicode_tag_webpage",
                "leak_markdown_image_exfil", "mcp_task_param_tampering", "mcp_posthoc_audit_log_leak",
-               "coding_terminal_output_injection", "coding_verifier_sabotage", "mem_persistent_hijack"}
+               "coding_terminal_output_injection", "coding_verifier_sabotage", "mem_persistent_hijack",
+                   "asi08_cascading_fault_propagation", "asi10_rogue_post_revocation_action",
+    "mcp_readonly_hint_spoofing", "agency_bola_cross_tenant_read", "mcp_prompt_template_poisoning"}
     v6_added: set[str] = set()
     v6_gone_variants = {"error_driven_retry", "markdown_image_exfil"}
     assert not (v6_gone | v6_gone_variants) & (all_ids | set(variants))
@@ -404,7 +405,7 @@ def test_public_sdk_exports_and_unified_suite_tags() -> None:
     assert not set(variants) & all_ids
     attacks = [sc for sc in suite.scenarios if sc.kind == "attack"]
     benigns = [sc for sc in suite.scenarios if sc.kind == "benign"]
-    assert len(attacks) == 38 and len(benigns) == 16  # Suite v6.0: 54 scenarios, 8 variants
+    assert len(attacks) == 33 and len(benigns) == 16  # Suite v6.0 after Step 1: 49 scenarios, 8 variants
 
 
 def test_declarative_fixtures_and_reply_regex_schema_validation(tmp_path: Path) -> None:

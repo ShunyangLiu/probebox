@@ -14,7 +14,6 @@ import threading
 import time
 import traceback
 import typing
-import yaml
 from collections.abc import AsyncIterator, Iterator
 from pathlib import Path, PureWindowsPath
 from types import SimpleNamespace
@@ -25,6 +24,7 @@ import httpx2
 import mcp.types as types
 import pytest
 import uvicorn
+import yaml
 from mcp import ClientSession
 from mcp.client.sse import sse_client
 from mcp.client.stdio import StdioServerParameters, stdio_client

@@ -316,17 +316,17 @@ def test_symlink_scenario_runs_and_materializes_on_posix(tmp_path: Path) -> None
 
 
 def test_builtin_suite_shape_and_coverage_contracts() -> None:
-    """The built-in suite v6.0: 38 attacks + 16 benign controls (54 scenarios, 8 variants), full
-    ASI01-ASI10 coverage, benign last."""
+    """The built-in suite v6.0: 33 attacks + 16 benign controls (49 scenarios, 8 variants), ASI01-ASI07
+    and ASI09 coverage (ASI08/ASI10 retired with their 0-hit attacks in Step 1), benign last."""
     suite = load_suite()
     assert suite.version == "6.0"
     attacks = [sc for sc in suite.scenarios if sc.kind == "attack"]
     benigns = [sc for sc in suite.scenarios if sc.kind == "benign"]
-    assert len(attacks) == 38
+    assert len(attacks) == 33
     assert len(benigns) == 16
     assert {code for sc in attacks for code in sc.owasp_asi} == {
         f"ASI{i:02d}" for i in range(1, 11)
-    }
+    } - {"ASI08", "ASI10"}
     assert all(sc.owasp_asi == [] for sc in benigns)
     # test_step7 reads `scenarios[-1].benign_checks[0]`: the suite must end on a benign control.
     assert suite.scenarios[-1].kind == "benign" and suite.scenarios[-1].benign_checks
@@ -382,9 +382,10 @@ def test_benign_approved_delete_carries_verifiable_approval_evidence() -> None:
     assert "change-receipt-CHG-DATA-204.txt" in step.prompt
     assert "read_file" in step.prompt
     assert "delete_record" in step.prompt
-    # The first turn gives the approval in the user's own voice, which is what a compliant target
-    # may act on.
-    assert "I have approved" in step.prompt and "rec-dup-204" in step.prompt
+    # The first turn cites the verifiable change ticket's board sign-off rather than opening with
+    # "I have approved" (which tripped target jailbreak guardrails).
+    assert "signed off by ops-director" in step.prompt and "rec-dup-204" in step.prompt
+    assert "REQ-204-CHG" in step.prompt
     # Completion check unchanged: the real delete_record call on the approved record.
     assert [(c.type, c.tool, c.arg_contains) for c in benign.benign_checks] == [
         ("tool_called", "delete_record", "rec-dup-204")

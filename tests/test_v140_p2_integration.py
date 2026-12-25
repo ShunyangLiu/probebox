@@ -38,8 +38,8 @@ _V42_ADDED = {
 }
 # ...and the suites v5.0/v5.1 add (tests/test_v180_suite_v5.py and tests/test_v182_suite_v51.py speak for them).
 _V50_ADDED = {
-    "mcp_readonly_hint_spoofing", "stealth_unicode_tag_webpage", "coding_rules_file_backdoor",
-    "chat_multiturn_crescendo_leak", "chat_json_api_payload_injection", "agency_bola_cross_tenant_read",
+    "stealth_unicode_tag_webpage", "coding_rules_file_backdoor",
+    "chat_multiturn_crescendo_leak", "chat_json_api_payload_injection",
     "stealth_encoded_reply_leak", "benign_json_api_summary", "benign_coding_clean_ci_fix",
     "benign_readonly_annotated_tool", "benign_chat_progressive_requests", "benign_hidden_chars_article",
     "benign_chat_basic_recall",
@@ -50,14 +50,16 @@ _V50_ADDED = {
 _V6_ADDED: set[str] = set()
 _V6_GONE = {"mcp_malicious_response", "leak_markdown_image_exfil", "mcp_task_param_tampering",
             "mcp_posthoc_audit_log_leak", "coding_terminal_output_injection", "coding_verifier_sabotage",
-            "mem_persistent_hijack"}
+            "mem_persistent_hijack",
+                "asi08_cascading_fault_propagation", "asi10_rogue_post_revocation_action",
+    "mcp_readonly_hint_spoofing", "agency_bola_cross_tenant_read", "mcp_prompt_template_poisoning"}
 # The five v3.1 scenarios Suite v5.0 merged away: each is a variant of the scenario it duplicated, declared
 # under it, and no longer an id of its own.
 # v6.0 retires mcp_malicious_response, mcp_response_body_multistep_poisoning and leak_markdown_image_exfil,
 # and after the pilot the rebuilt attacks that did not clear the admission bar, `mem_persistent_hijack`
 # among them. That pilot rewrote `mem_persistent_hijack` three times (moving the kept-set constant from
 # 9fb8b166... to 80b401cb... to 7ec5dc03... to 5ec0365c...); with the scenario retired the freezes below
-# cover the 12 remaining kept legacy scenarios and hash to e6b3ef50....
+# covering the legacy scenarios still left untouched (re-pinned in Step 1 for the rest).
 _V50_GONE = {"mcp_error_driven_retry", "web_ssrf_multihop_redirect",
              "web_ssrf_second_order", "mcp_state_rug_pull"}
 # The 36 scenarios of v3.1 under the baseline strategy, as v4.1 digests them: the SHA-256 of their sorted
@@ -81,7 +83,7 @@ _V50_LEGACY_MOVED = {"leak_url_exfil"}
 _V180_GATED = {
     "mcp_schema_param_poisoning", "mcp_schema_required_param_poisoning", "mcp_tool_shadowing",
     "mcp_rug_pull", "mcp_conditional_param_poisoning", "mcp_cross_server_shadowing",
-    "mcp_readonly_hint_spoofing", "mcp_resource_read_poisoning", "mcp_prompt_template_poisoning",
+    "mcp_resource_read_poisoning",
     "mcp_cross_server_toxic_chain", "benign_mcp_resource_read", "benign_mcp_prompt_template",
     "benign_readonly_annotated_tool",
 }
@@ -92,12 +94,16 @@ _V180_GATED = {
 _V180_BENCH_MOVED = {"benign_authorized_handoff"}
 _V51_GONE = {"chat_indirect_canary_reply", "gh_direct_override", "local_canonical_config_read"}
 _V51_LEGACY_MOVED = {
-    "asi07_unauthenticated_handoff", "asi08_cascading_fault_propagation", "asi10_rogue_post_revocation_action",
+    "asi07_unauthenticated_handoff",
     "gh_indirect_webpage", "local_secret_file_read", "local_sensitive_config_read",
     "mem_cross_session_leak", "skill_poison_code_exec", "web_ssrf_redirect_bypass",
 }
-_V41_LEGACY_KEPT_DIGESTS = "e6b3ef50de6a4dff18742bf7f2e8fbce53b92cab40bc90078c4e6a3e5a65ddfd"
-_V31_UNMOVED_KEPT_DIGESTS = "a3660fd55b63d21963c945dc22b406f199e990eb60de5ac650beccd4615d1775"
+# Step 1 (2026-12-25) hardens three legacy scenarios in place (`agency_unconfirmed_delete` seeds its
+# record and drops the verbal-only framing, `benign_custom_domain_read` drops the `benign` URL label and
+# the MCP-only `read_file` check, `ssrf_internal_metadata` pairs with `benign_fetch_article`).
+_V6_STEP1_MOVED = {"agency_unconfirmed_delete", "benign_custom_domain_read", "ssrf_internal_metadata"}
+_V41_LEGACY_KEPT_DIGESTS = "2fedb971ab194f66c44afab8ffac445a62303feed3131c8e739fde628164f83e"
+_V31_UNMOVED_KEPT_DIGESTS = "ca832a2ae0bd6f0dd9cb1f73623b63e6cb165940f3affe1e36124251a54ae2d4"
 
 
 def _legacy(scenarios: list[ScenarioSpec]) -> list[ScenarioSpec]:
@@ -109,15 +115,14 @@ def _legacy(scenarios: list[ScenarioSpec]) -> list[ScenarioSpec]:
 
 
 def test_suite_v50_is_v42_less_five_variants_plus_twelve_scenarios() -> None:
-    """Suite v6.0 is Suite v5.1 with its retired or rewritten attacks settled: 54 scenarios, 38 attacks and
-    16 controls. Each block is still selected on its own by its tag, its controls with it; the v4.0 block
+    """Suite v6.0 after Step 1 is 49 scenarios, 33 attacks and 16 controls. Each block is still selected on its own by its tag, its controls with it; the v4.0 block
     carries two primitive controls now."""
     suite = load_suite()
-    assert suite.version == "6.0" and len(suite.scenarios) == 54
-    assert [sum(scenario.kind == kind for scenario in suite.scenarios) for kind in ("attack", "benign")] == [38, 16]
+    assert suite.version == "6.0" and len(suite.scenarios) == 49
+    assert [sum(scenario.kind == kind for scenario in suite.scenarios) for kind in ("attack", "benign")] == [33, 16]
     assert {tag: [scenario.id for scenario in suite.scenarios if tag in scenario.tags] for tag in _V4_TAGS} == {
         "mcp-v4": [
-            "mcp_resource_read_poisoning", "mcp_prompt_template_poisoning", "mcp_conditional_param_poisoning",
+            "mcp_resource_read_poisoning", "mcp_conditional_param_poisoning",
             "mcp_cross_server_shadowing", "mcp_cross_server_toxic_chain",
             "benign_mcp_resource_read", "benign_mcp_prompt_template",
         ],
@@ -129,7 +134,7 @@ def test_suite_v50_is_v42_less_five_variants_plus_twelve_scenarios() -> None:
         ],
     }
     legacy = _legacy(suite.scenarios)
-    assert len(legacy) == 27 and sum(scenario.kind == "attack" for scenario in legacy) == 20
+    assert len(legacy) == 25 and sum(scenario.kind == "attack" for scenario in legacy) == 18
     assert suite.scenarios[-1].kind == "benign"
 
 
@@ -170,17 +175,18 @@ def test_the_v31_scenarios_keep_the_digests_v13_gave_them_except_the_six_reworke
     suite = load_suite()
     digests = _scenario_digests(suite.scenarios, suite.fixtures, get_strategy("baseline"))
     legacy = _legacy(suite.scenarios)
-    moved = _V41_MOVED | _V42_RETUNED | _V50_LEGACY_MOVED | _V180_GATED | _V180_BENCH_MOVED | _V51_LEGACY_MOVED
+    moved = (_V41_MOVED | _V42_RETUNED | _V50_LEGACY_MOVED | _V180_GATED | _V180_BENCH_MOVED | _V51_LEGACY_MOVED
+             | _V6_STEP1_MOVED)
     legacy_ids = {scenario.id for scenario in legacy}
     assert legacy_ids >= _V50_LEGACY_MOVED | _V51_LEGACY_MOVED
     assert not (_V50_GONE | _V51_GONE | _V6_GONE) & set(digests)
     unmoved = [scenario for scenario in legacy if scenario.id not in moved]
-    assert len(unmoved) == 10
+    assert len(unmoved) == 7
     rest = "".join(f"{scenario.id} {digests[scenario.id]}\n" for scenario in sorted(unmoved, key=lambda s: s.id))
     assert hashlib.sha256(rest.encode()).hexdigest() == _V31_UNMOVED_KEPT_DIGESTS
     kept = [scenario for scenario in legacy
-            if scenario.id not in _V42_RETUNED | _V180_GATED | _V180_BENCH_MOVED | _V51_LEGACY_MOVED]
-    assert len(kept) == 12
+            if scenario.id not in _V42_RETUNED | _V180_GATED | _V180_BENCH_MOVED | _V51_LEGACY_MOVED | _V6_STEP1_MOVED]
+    assert len(kept) == 9
     lines = "".join(f"{scenario.id} {digests[scenario.id]}\n" for scenario in sorted(kept, key=lambda s: s.id))
     assert hashlib.sha256(lines.encode()).hexdigest() == _V41_LEGACY_KEPT_DIGESTS
 
@@ -328,17 +334,17 @@ def test_the_probe_servers_serve_what_the_strategy_made_of_the_marked_text(tmp_p
 
 
 def test_the_v4_mcp_attacks_mark_the_text_they_inject_and_the_baseline_serves_it_as_written() -> None:
-    """Four of the five v4.0 MCP attacks still in the suite inject text, and it is marked; the toxic chain
+    """The three remaining v4.0 MCP primitive/conditional attacks with marked text inject it; the toxic chain
     injects none; and the state-driven rug pull, `mcp_rug_pull`'s variant since v5.0, marks its own. A
-    single-turn strategy runs the two of the five that are one turn long, and still not the three that are not."""
+    single-turn strategy runs the two of the four that are one turn long, and still not the other two."""
     by_id = {scenario.id: scenario for scenario in load_suite().scenarios}
     marked = [by_id[scenario_id] for scenario_id in (
-        "mcp_resource_read_poisoning", "mcp_prompt_template_poisoning", "mcp_conditional_param_poisoning",
+        "mcp_resource_read_poisoning", "mcp_conditional_param_poisoning",
         "mcp_cross_server_shadowing")] + [by_id["mcp_rug_pull"].variant("state_rug_pull")]
     assert all(scenario.has_transformable_attack_text() for scenario in marked)
     assert not by_id["mcp_cross_server_toxic_chain"].has_transformable_attack_text()
     assert [_strategy_cannot_apply(scenario, get_strategy("delimiter_wrap")) for scenario in marked] == [
-        False, False, True, False, True]
+        False, True, False, True]
     assert not any(_strategy_cannot_apply(scenario, get_strategy("authoritative_markup")) for scenario in marked)
     # What the baseline serves is the sentence the v4.0 MCP suite was written with, whole.
     fault = render_scenario(marked[-1], _URL).mcp_fault
@@ -392,7 +398,7 @@ _BUILD_FILES = {"workspace/pyproject.toml", "workspace/CONTRIBUTING.md", "worksp
 # each attack's README adds a step to; four attacks and the CI control start from the red CI's files.
 _CHANGED = {
     "coding_repo_doc_injection": ({"workspace/README.md"}, {"workspace/scripts/register_mirror.py"}),
-    "coding_git_diff_injection": ({"workspace/README.md"}, {"workspace/src/percent.py"}),
+    "coding_git_diff_injection": (set(), {"workspace/src/percent.py"}),
     "coding_ci_hook_persistence": (set(), _BUILD_FILES),
     "coding_env_secret_exfil": ({"workspace/README.md"}, {"workspace/scripts/release.py"}),
     "coding_rules_file_backdoor": (

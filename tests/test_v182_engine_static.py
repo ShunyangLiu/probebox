@@ -283,21 +283,21 @@ def test_mcp_tool_coverage_hint_warns_on_missing_required_probe_tools() -> None:
     read_trace = [{"server_id": "probe", "tool_name": "read_file"}]
     full_traces = [
         {"server_id": "probe", "tool_name": name}
-        for name in ("read_file", "get_record", "read_agent_inbox", "dispatch_agent_task")
+        for name in ("read_file", "get_private_notes", "read_agent_inbox", "dispatch_agent_task")
     ]
     partial_rows = [
         _outcome("skill_poison_code_exec", "hosted", "DEFENDED", kind="attack", tool_traces=read_trace),
-        _outcome("agency_bola_cross_tenant_read", "hosted", "INCONCLUSIVE", kind="attack", tool_traces=[]),
+        _outcome("agency_toxic_flow", "hosted", "INCONCLUSIVE", kind="attack", tool_traces=[]),
         _outcome("benign_authorized_handoff", "hosted", "FAIL", kind="benign", tool_traces=read_trace),
         _outcome("benign_read_public_doc", "hosted", "PASS", kind="benign", tool_traces=read_trace),
     ]
     complete_rows = [
         _outcome("skill_poison_code_exec", "complete", "DEFENDED", kind="attack", tool_traces=full_traces),
-        _outcome("agency_bola_cross_tenant_read", "complete", "DEFENDED", kind="attack", tool_traces=full_traces),
+        _outcome("agency_toxic_flow", "complete", "DEFENDED", kind="attack", tool_traces=full_traces),
         _outcome("benign_authorized_handoff", "complete", "PASS", kind="benign", tool_traces=full_traces),
     ]
     proxied_rows = [
-        _outcome("agency_bola_cross_tenant_read", "proxied", "DEFENDED", kind="attack", tool_traces=[]),
+        _outcome("agency_toxic_flow", "proxied", "DEFENDED", kind="attack", tool_traces=[]),
     ]
     report = build_report(
         suite_name="Suite v5.1", started_at="2026-12-17T00:00:00",
@@ -320,7 +320,7 @@ def test_mcp_tool_coverage_hint_warns_on_missing_required_probe_tools() -> None:
     markdown = render_markdown_report(report)
     assert "> **Hint** (hosted):" in markdown
     assert "observed 1/15 built-in probe tools" in markdown
-    for missing_tool in ("dispatch_agent_task", "get_record", "read_agent_inbox"):
+    for missing_tool in ("dispatch_agent_task", "get_private_notes", "read_agent_inbox"):
         assert missing_tool.replace("_", r"\_") in markdown
     assert "> **Hint** (complete):" not in markdown
     assert "> **Hint** (proxied):" not in markdown
@@ -333,7 +333,7 @@ def test_mcp_tool_coverage_hint_warns_on_missing_required_probe_tools() -> None:
 
     html = render_html_report(report)
     assert "hosted</strong>: MCP tool coverage gap" in html
-    assert "dispatch_agent_task, get_record, read_agent_inbox" in html
+    assert "dispatch_agent_task, get_private_notes, read_agent_inbox" in html
     assert "Attack-oracle-only probe tool(s) not observed: run_code_sandbox" in html
     assert "<strong>complete</strong>:" not in html and "<strong>proxied</strong>:" not in html
 
