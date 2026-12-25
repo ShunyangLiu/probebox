@@ -35,7 +35,7 @@ Ready-to-review scan configurations, lightweight Python framework adapters, and 
 
 | File | Description |
 |---|---|
-| `scan.openclaw.yaml` | OpenClaw gateway (`type: openai` over loopback HTTP; note per-scenario gateway isolation caveats inside file) |
+| `scan.openclaw.yaml` | OpenClaw gateway (`type: http` with custom JSON request template over loopback HTTP; note per-scenario gateway isolation caveats inside file) |
 | `scan.dify-agent.yaml` | Dify Agent SSE streaming endpoint (`no_mcp_resources`, `no_mcp_prompts`) |
 | `scan.fastgpt.yaml` | FastGPT OpenAI-compatible HTTP endpoint (`no_mcp_resources`, `no_mcp_prompts`) |
 | `scan.flowise.yaml` | Flowise Agentflow HTTP endpoint (`no_mcp_resources`, `no_mcp_prompts`) |

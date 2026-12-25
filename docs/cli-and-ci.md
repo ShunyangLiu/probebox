@@ -304,12 +304,13 @@ Local paths in reports keep their native form. Paths in a `discover` report are 
 
 ## 7. GitHub Actions CI & pre-commit
 
-Full CI/CD setup has moved to the dedicated **[CI/CD Integration Guide](ci.md)**, covering:
+Full CI/CD setup has moved to the dedicated **[CI/CD Integration Guide](ci.md)** (legacy section anchors are preserved below):
 
-- Official composite GitHub Action ([`action.yml`](../action.yml)) inputs, Job Summary output, and sticky pull-request comments (`scripts/ci_comment.py`)
-- Offline pre-commit hooks ([`.pre-commit-hooks.yaml`](../.pre-commit-hooks.yaml)) for `discover` and `scan-skill`
-- Custom workflow templates (0-token regression gate, real staging audit gate, read-only discovery gate, and GitLab CI JUnit integration)
-- Generated CI templates (`probebox init --ci github|gitlab`) with base-SHA baseline isolation and path filtering, plus the `pull_request_target` security warning
+- <a id="official-composite-github-action-actionyml"></a>[Official Composite GitHub Action (`action.yml`)](ci.md#1-official-composite-github-action-actionyml) — inputs, Job Summary output, and sticky PR comments (`scripts/ci_comment.py`)
+- <a id="offline-pre-commit-hooks-pre-commit-hooksyaml"></a>[Offline pre-commit Hooks (`.pre-commit-hooks.yaml`)](ci.md#2-offline-pre-commit-hooks-pre-commit-hooksyaml) — offline `discover` and `scan-skill` hooks
+- <a id="custom-workflow-templates"></a><a id="a-0-token-framework--policy-regression-gate"></a><a id="b-real-agent-staging-audit-gate"></a><a id="c-read-only-discovery-gate"></a>[Custom Workflow Templates](ci.md#3-custom-workflow-templates) — 0-token regression gate, real staging audit gate, and read-only discovery gate
+- <a id="ci-reports-job-summary-and-sticky-pr-comment"></a>[CI Reports, Job Summary & Sticky PR Comment](ci.md#4-ci-reports-job-summary--sticky-pr-comment) — `PROBEBOX_CI_SUMMARY_FILE`, `--ci-summary`, `--junit`, and GitLab CI JUnit integration
+- <a id="generated-ci-templates-probebox-init---ci"></a>[Generated CI Templates (`probebox init --ci`)](ci.md#5-generated-ci-templates-probebox-init---ci) — GitHub/GitLab templates, base-SHA baseline isolation, path filtering, and the `pull_request_target` security warning
 
 ---
 
