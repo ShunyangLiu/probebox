@@ -158,7 +158,8 @@ def _collect(
                 target, key, kind, baseline_status=b_status, candidate_status=c_status, skip_reason=_safe(c_item.get("skip_reason") or b_item.get("skip_reason") or "", 160),
             ))
             continue
-        if not b_structural:
+        # Decided -> structural skip is always an incomplete candidate, regardless of digest changes.
+        if not b_structural and not (b_status in decided and c_structural):
             comparable, reason = definitions_comparable(b_item, base_manifest, c_item, cand_manifest)
             if not comparable:
                 mismatch = _entry(target, key, kind, reason=reason, baseline_status=b_status or None, candidate_status=c_status or None)

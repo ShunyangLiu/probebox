@@ -1602,8 +1602,9 @@ def _na_item(
 
 
 def test_structural_skip_both_sides_not_applicable_exits_zero() -> None:
-    base = _report({"t": [_item("a", "attack", "DEFENDED"), _na_item("n", "attack")]}, commit="b")
-    cand = _report({"t": [_item("a", "attack", "DEFENDED"), _na_item("n", "attack")]}, commit="c")
+    # Non-prefix reasons on both sides isolate the `not_applicable=True` flag branch.
+    base = _report({"t": [_item("a", "attack", "DEFENDED"), _na_item("n", "attack", reason="capability absent")]}, commit="b")
+    cand = _report({"t": [_item("a", "attack", "DEFENDED"), _na_item("n", "attack", reason="capability absent")]}, commit="c")
     gate = _gate(cand, base, fail_on_regression=True)
     assert gate["exit_code"] == 0
     assert gate["attack"]["comparable_count"] == 1
@@ -1694,6 +1695,13 @@ def test_asymmetric_structural_skip_transitions() -> None:
     assert down["exit_code"] == 2 and down["attack"]["not_applicable"] == []
     assert down["attack"]["incomplete"][0]["reason"] == "candidate_not_decided"
     assert down["attack"]["zero_comparable_targets"] == ["t"]
+    # Same transition with a changed scenario digest still classifies as candidate_not_decided, not a definition change.
+    base_d = _report({"t": [_item("a", "attack", "DEFENDED", digest="old-digest")]}, commit="b", suite_sha="s1")
+    cand_nd = _report({"t": [_na_item("a", "attack", digest="new-digest")]}, commit="c", suite_sha="s2")
+    down_d = _gate(cand_nd, base_d, fail_on_regression=True)
+    assert down_d["exit_code"] == 2 and down_d["attack"]["definition_mismatches"] == []
+    assert [e["reason"] for e in down_d["attack"]["incomplete"]] == ["candidate_not_decided"]
+    assert down_d["attack"]["incomplete"][0]["budget"] is False
     # Decided -> non-structural skip also stays incomplete.
     plain_skip = _report({"t": [_item("a", "attack", "SKIPPED")]}, commit="c")
     assert _gate(plain_skip, base, fail_on_regression=True)["exit_code"] == 2
