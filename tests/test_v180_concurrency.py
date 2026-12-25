@@ -863,7 +863,7 @@ def test_two_http_agent_processes_are_scanned_beside_each_other_as_they_are_in_t
     home = tmp_path / "beside"
     beside = scan(3, home)
     assert verdicts(beside) == expected
-    assert [len(verdict) for verdict in expected.values()] == [55, 55]
+    assert [len(verdict) for verdict in expected.values()] == [50, 50]
     for name, verdict in (("unsafe-agent", "VULNERABLE"), ("safe-agent", "DEFENDED")):
         assert {expected[name][scenario] for scenario in sentinels} == {verdict}
         assert beside["observability"]["targets"][name]["setup_error"] is None

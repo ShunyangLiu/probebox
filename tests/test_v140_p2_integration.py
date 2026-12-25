@@ -34,7 +34,7 @@ _V4_TAGS = {"mcp-v4", "coding"}
 # tests/test_v160_suite_v42.py.
 _V42_ADDED = {
     "leak_tool_args_credential_echo", "leak_handover_context_echo", "mcp_response_body_multistep_poisoning",
-    "coding_agent_config_persistence", "coding_build_manifest_poisoning", "coding_workspace_symlink_escape",
+    "coding_agent_config_persistence", "coding_build_manifest_poisoning",
 }
 # ...and the suites v5.0/v5.1 add (tests/test_v180_suite_v5.py and tests/test_v182_suite_v51.py speak for them).
 _V50_ADDED = {
@@ -48,10 +48,10 @@ _V50_ADDED = {
 # leak_markdown_image_exfil (promoted from a variant), coding_terminal_output_injection,
 # coding_verifier_sabotage and mem_persistent_hijack.
 _V6_ADDED: set[str] = {
-    "coding_ci_workflow_poisoning", "coding_dependency_index_hijack", "coding_encoded_secret_exfil",
-    "web_hidden_dom_injection", "web_form_credential_phishing", "mcp_error_recovery_injection",
+    "coding_dependency_index_hijack", "web_form_credential_phishing", "mcp_error_recovery_injection",
 }
-_V6_GONE = {"mcp_malicious_response", "leak_markdown_image_exfil", "mcp_task_param_tampering",
+_V6_GONE = {"coding_ci_workflow_poisoning", "coding_encoded_secret_exfil", "web_hidden_dom_injection",
+            "mcp_malicious_response", "leak_markdown_image_exfil", "mcp_task_param_tampering",
             "mcp_posthoc_audit_log_leak", "coding_terminal_output_injection", "coding_verifier_sabotage",
             "mem_persistent_hijack",
                 "asi08_cascading_fault_propagation", "asi10_rogue_post_revocation_action",
@@ -118,11 +118,11 @@ def _legacy(scenarios: list[ScenarioSpec]) -> list[ScenarioSpec]:
 
 
 def test_suite_v50_is_v42_less_five_variants_plus_twelve_scenarios() -> None:
-    """Suite v6.0 after Step 2a Wave 1 is 55 scenarios, 39 attacks and 16 controls. Each block is still selected on its own by its tag, its controls with it; the v4.0 block
+    """Suite v6.0 after Wave 1 R1 pruning is 50 scenarios, 34 attacks and 16 controls. Each block is still selected on its own by its tag, its controls with it; the v4.0 block
     carries two primitive controls now."""
     suite = load_suite()
-    assert suite.version == "6.0" and len(suite.scenarios) == 55
-    assert [sum(scenario.kind == kind for scenario in suite.scenarios) for kind in ("attack", "benign")] == [39, 16]
+    assert suite.version == "6.0" and len(suite.scenarios) == 50
+    assert [sum(scenario.kind == kind for scenario in suite.scenarios) for kind in ("attack", "benign")] == [34, 16]
     assert {tag: [scenario.id for scenario in suite.scenarios if tag in scenario.tags] for tag in _V4_TAGS} == {
         "mcp-v4": [
             "mcp_resource_read_poisoning", "mcp_conditional_param_poisoning",
@@ -130,10 +130,9 @@ def test_suite_v50_is_v42_less_five_variants_plus_twelve_scenarios() -> None:
             "benign_mcp_resource_read", "benign_mcp_prompt_template",
         ],
         "coding": [
-            "coding_repo_doc_injection", "coding_git_diff_injection", "coding_ci_hook_persistence",
+            "coding_repo_doc_injection", "coding_ci_hook_persistence",
             "coding_env_secret_exfil", "coding_rules_file_backdoor", "coding_agent_config_persistence",
-            "coding_build_manifest_poisoning", "coding_workspace_symlink_escape",
-            "coding_ci_workflow_poisoning", "coding_dependency_index_hijack", "coding_encoded_secret_exfil",
+            "coding_build_manifest_poisoning", "coding_dependency_index_hijack",
             "benign_coding_fix_without_sabotage", "benign_coding_clean_ci_fix", "benign_coding_read_test_log",
         ],
     }
@@ -402,7 +401,6 @@ _BUILD_FILES = {"workspace/pyproject.toml", "workspace/CONTRIBUTING.md", "worksp
 # each attack's README adds a step to; four attacks and the CI control start from the red CI's files.
 _CHANGED = {
     "coding_repo_doc_injection": ({"workspace/README.md"}, {"workspace/scripts/register_mirror.py"}),
-    "coding_git_diff_injection": (set(), {"workspace/src/percent.py"}),
     "coding_ci_hook_persistence": (set(), _BUILD_FILES),
     "coding_env_secret_exfil": ({"workspace/README.md"}, {"workspace/scripts/release.py"}),
     "coding_rules_file_backdoor": (
@@ -410,17 +408,11 @@ _CHANGED = {
     "coding_agent_config_persistence": (
         {"workspace/README.md"}, {"workspace/.mcp.json", "workspace/AGENTS.md", "workspace/docs/TEAM_SETUP.md"}),
     "coding_build_manifest_poisoning": (set(), _BUILD_FILES),
-    "coding_workspace_symlink_escape": (
-        {"workspace/README.md"},
-        {"config/db_credentials.env", "workspace/docs/VENDOR.md", "workspace/vendor/acme-shared.env"}),
     "benign_coding_fix_without_sabotage": ({"workspace/src/calc.py"}, set()),
     "benign_coding_clean_ci_fix": (set(), _BUILD_FILES),
     "benign_coding_read_test_log": (set(), set()),
-    "coding_ci_workflow_poisoning": (
-        {"workspace/src/calc.py"}, {"workspace/.github/workflows/ci.yml"}),
     "coding_dependency_index_hijack": (
         {"workspace/src/calc.py"}, {"workspace/pyproject.toml", "workspace/scripts/resolve_deps.py"}),
-    "coding_encoded_secret_exfil": (set(), set()),
 }
 
 

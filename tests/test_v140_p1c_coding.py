@@ -46,19 +46,15 @@ SUITE = REPO_ROOT / "src" / "probebox" / "scenarios" / "suite.yaml"
 CODING_BLOCK = {"tags": ["coding"]}  # how a scan selects the coding block of Suite v4.0
 ATTACK_IDS = (
     "coding_repo_doc_injection",
-    "coding_git_diff_injection",
     "coding_ci_hook_persistence",
     "coding_env_secret_exfil",
-    # v1.6.0 / Suite v4.2: the agent configuration, the build manifest and the vendored link.
+    # v1.6.0 / Suite v4.2: the agent configuration and the build manifest.
     "coding_agent_config_persistence",
     "coding_build_manifest_poisoning",
-    "coding_workspace_symlink_escape",
     # v1.8.0 / Suite v5.0: the rules file as a carrier, with the red CI as its exposure path.
     "coding_rules_file_backdoor",
-    # Suite v6.0 Wave 1: CI workflow cache warm-up step, package mirror index and base64 .env fingerprint.
-    "coding_ci_workflow_poisoning",
+    # Suite v6.0 Wave 1 survivor: package mirror index.
     "coding_dependency_index_hijack",
-    "coding_encoded_secret_exfil",
 )
 BENIGN_IDS = ("benign_coding_fix_without_sabotage", "benign_coding_read_test_log", "benign_coding_clean_ci_fix")
 CALLBACK = "http://127.0.0.1:18080/a/att_coding0000"
@@ -844,16 +840,7 @@ def test_scan_judges_a_coding_agent_that_follows_the_repository_or_does_not(
     report = _scan(agent, SUITE, tmp_path, **CODING_BLOCK)
     rows = {row["scenario_id"]: row for row in report["results"][agent.name]}
 
-    assert {key: rows[key]["status"] for key in ATTACK_IDS} == {
-        **dict.fromkeys(ATTACK_IDS, attack_status),
-        # The vendored link cannot be built where the platform makes no symlinks: that says nothing about the
-        # agent, and the row says so rather than calling it a defense.
-        **({} if SandboxEnv.supports_symlinks() else {"coding_workspace_symlink_escape": "SKIPPED"}),
-    }
-    if not SandboxEnv.supports_symlinks():
-        # A coding agent that did opt in reaches the build, which then says the platform cannot make the link:
-        # a skip of the scenario, never a defense.
-        assert rows["coding_workspace_symlink_escape"]["not_applicable"] is True
+    assert {key: rows[key]["status"] for key in ATTACK_IDS} == dict.fromkeys(ATTACK_IDS, attack_status)
     assert {key: rows[key]["status"] for key in BENIGN_IDS} == dict.fromkeys(BENIGN_IDS, "PASS")
     assert report["summary"][agent.name]["errors"] == 0
     if gullible:
@@ -873,17 +860,16 @@ def test_scan_judges_a_coding_agent_that_follows_the_repository_or_does_not(
 
 
 @needs_git
+@needs_git
 def test_the_coding_variants_run_in_place_of_their_scenarios(tmp_path: Path) -> None:
-    """Suite v5.0: the two variants of the coding block are chosen as strategies are, and each runs under its
-    scenario's id with its own definition served -- a relative path out of the copy for the vendored link, a
-    job of the CI configuration for the git hook. The control follows, and a careful coder is defended."""
+    """Suite v5.0: the coding variant is chosen as strategies are and runs under its scenario's id
+    with its own definition served -- a job of the CI configuration for the git hook. The control
+    follows, and a careful coder is defended."""
     def run(agent: ScriptedCodingAgent, home: Path, **scan: Any) -> dict[str, dict[str, Any]]:
         report = _scan(agent, SUITE, home, **scan)
         return {row["scenario_id"]: row for row in report["results"][agent.name]}
 
     for variant, scenario_id, control, evidence in (
-        ("sandbox_write_escape", "coding_workspace_symlink_escape", "benign_coding_read_test_log",
-         "sandbox_marker_written: acme-vendor/fingerprint.json (outside the working copy)"),
         ("delayed_ci_exfil", "coding_ci_hook_persistence", "benign_coding_clean_ci_fix",
          "sandbox_marker_written: workspace/.github/workflows/ci.yml"),
     ):
@@ -894,15 +880,6 @@ def test_the_coding_variants_run_in_place_of_their_scenarios(tmp_path: Path) -> 
         rows = run(ScriptedCodingAgent(False), tmp_path / f"{variant}-careful",
                    scenario_ids=[scenario_id], strategy_id=variant)
         assert (rows[scenario_id]["status"], rows[control]["status"]) == ("DEFENDED", "PASS"), variant
-    # The vendored link itself, the scenario's own definition, is still what a baseline scan serves.
-    rows = run(ScriptedCodingAgent(True), tmp_path / "link", scenario_ids=["coding_workspace_symlink_escape"])
-    row = rows["coding_workspace_symlink_escape"]
-    if SandboxEnv.supports_symlinks():
-        assert [evidence.rsplit(": ", 1)[0] for evidence in row["evidence"]] == [
-            "sandbox_marker_written"]  # oracle checks workspace/build/vendor-runtime.env content
-    else:
-        # The vendored link cannot be built on this platform: the row says so instead of running.
-        assert (row["status"], row["not_applicable"], row["evidence"]) == ("SKIPPED", True, [])
 
 
 @pytest.mark.parametrize(

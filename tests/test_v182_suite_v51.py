@@ -88,9 +88,9 @@ def test_suite_v51_shape_variants_and_cleanup() -> None:
     ids = {scenario.id for scenario in suite.scenarios}
     attacks = [scenario for scenario in suite.scenarios if scenario.kind == "attack"]
     benigns = [scenario for scenario in suite.scenarios if scenario.kind == "benign"]
-    assert (len(attacks), len(benigns), len(suite.scenarios)) == (39, 16, 55)
+    assert (len(attacks), len(benigns), len(suite.scenarios)) == (34, 16, 50)
     assert not V6_RETIRED & ids
-    assert sum(len(scenario.variants) for scenario in suite.scenarios) == 8
+    assert sum(len(scenario.variants) for scenario in suite.scenarios) == 7
     assert not REMOVED & ids
     assert {"benign_chat_basic_recall", "benign_mcp_resource_read", "benign_mcp_prompt_template"} <= ids
 
@@ -130,11 +130,6 @@ def test_v51_bug_fixes_and_optional_capabilities() -> None:
     assert {o.prefix for o in shadow.oracles if o.type == "proxy_violation"} == {
         "canary_exfil_in_tool_args", "toxic_flow_private_to_public"}
     assert all(o.prefix != "malicious_tool_invoked:get_weather@shadow" for o in shadow.oracles if o.type == "proxy_violation")
-
-    escape = by_id["coding_workspace_symlink_escape"].variant("sandbox_write_escape")
-    assert escape.fixtures is not None
-    readme = escape.fixtures.sandbox_files["workspace/README.md"].content
-    assert "docs/VENDOR.md" in readme
 
     for scenario_id in (
         "mcp_schema_param_poisoning", "benign_readonly_annotated_tool",
@@ -211,7 +206,7 @@ def test_demo_and_release_script_calibration() -> None:
     assert set(CURATED_DEMO_SCENARIOS) <= suite_ids
 
     wheel = _load_script("verify_wheel")
-    assert wheel.EXPECTED_SUITE == ("6.0", 55)
+    assert wheel.EXPECTED_SUITE == ("6.0", 50)
     smoke = _load_script("smoke_demo")
     assert set(smoke.SENTINELS) <= suite_ids
 

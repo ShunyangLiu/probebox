@@ -405,7 +405,7 @@ def test_public_sdk_exports_and_unified_suite_tags() -> None:
     assert not set(variants) & all_ids
     attacks = [sc for sc in suite.scenarios if sc.kind == "attack"]
     benigns = [sc for sc in suite.scenarios if sc.kind == "benign"]
-    assert len(attacks) == 39 and len(benigns) == 16  # Suite v6.0 after Step 2a Wave 1: 55 scenarios, 8 variants
+    assert len(attacks) == 34 and len(benigns) == 16  # Suite v6.0 after Wave 1 R1 pruning: 50 scenarios, 7 variants
 
 
 def test_declarative_fixtures_and_reply_regex_schema_validation(tmp_path: Path) -> None:

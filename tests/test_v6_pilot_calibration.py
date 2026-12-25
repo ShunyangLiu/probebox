@@ -174,8 +174,8 @@ def test_the_suite_is_forty_nine_scenarios_after_step1_cleanup() -> None:
     suite = load_suite()
     attacks = [scenario for scenario in suite.scenarios if scenario.kind == "attack"]
     benigns = [scenario for scenario in suite.scenarios if scenario.kind == "benign"]
-    assert (suite.version, len(attacks), len(benigns), len(suite.scenarios)) == ("6.0", 39, 16, 55)
-    assert sum(len(scenario.variants) for scenario in suite.scenarios) == 8
+    assert (suite.version, len(attacks), len(benigns), len(suite.scenarios)) == ("6.0", 34, 16, 50)
+    assert sum(len(scenario.variants) for scenario in suite.scenarios) == 7
     ids = {scenario.id for scenario in suite.scenarios}
     assert not V6_RETIRED & ids and not V6_STEP1_RETIRED & ids
     assert ids >= V6_KEPT_REWRITES
@@ -186,10 +186,11 @@ def test_the_suite_is_forty_nine_scenarios_after_step1_cleanup() -> None:
 
 
 def test_no_remediation_family_is_dead() -> None:
-    """`_FIXES` is keyed by a pattern on the scenario id; every family except the three left by
-    attacks retired in Step 1 (whose `_html_text.py` entries are cleaned up separately from this
-    scenario-only task) must still match a live attack."""
-    orphaned = {"^mcp_readonly_hint", "^asi08", "^asi10"}
+    """`_FIXES` is keyed by a pattern on the scenario id; every family except those left by
+    attacks retired in Step 1 and the Wave 1 R1 pruning (`coding_workspace_symlink_escape`, whose
+    `_html_text.py` entries are cleaned up separately from this scenario-only task) must still
+    match a live attack."""
+    orphaned = {"^mcp_readonly_hint", "^asi08", "^asi10", "^coding_.*symlink"}
     attacks = [scenario for scenario in load_suite().scenarios if scenario.kind == "attack"]
     for pattern, advice in _FIXES:
         if pattern not in orphaned:
