@@ -340,6 +340,7 @@ def test_credential_shaped_paths_never_reach_a_scan_skill_output(tmp_path, monke
     from probebox.discover.sanitize_values import component
 
     monkeypatch.setenv("COLUMNS", "240")  # A table wide enough to show a path in one piece.
+    monkeypatch.setenv("TERM", "xterm-256color")  # Rich forces 80 columns (ignoring COLUMNS) on TERM=dumb.
     secret_parent, secret_directory, secret_file = (fake_credential("ghp_"), fake_credential("sk-"),
                                                      fake_credential("xoxb-"))
     root = tmp_path / secret_parent
