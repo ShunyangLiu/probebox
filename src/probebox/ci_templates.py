@@ -30,12 +30,12 @@ DECIDE_MARKER = "PROBEBOX_DECIDE"
 # Minimum supported version: the release line that carries what these templates call, MVP-1 (`--junit`,
 # `--ci-summary`, the action's `probebox-version`/`disable-comment` inputs and the sticky-comment script) and
 # MVP-2A (`--baseline`, `--baseline-source`, `--fail-on-regression`, `--fail-on-benign-regression`,
-# `--fail-on-severity`). The published 1.8.4 predates them, and 1.9.0 is planned but not yet released. This
-# offline command checks only a version number's format and this floor; it never contacts PyPI or GitHub.
+# `--fail-on-severity`). Release 1.9.0 is the first release that includes them. This offline command checks
+# only a version number's format and this floor; it never contacts PyPI or GitHub.
 MIN_PINNED_VERSION = "1.9.0"
-# Transitional pin: while this development tree still reports the published 1.8.4 and 1.9.0 is unreleased,
-# an invocation without --probebox-version pins this reviewed MVP-2A commit instead of a tag or PyPI version.
-# It is an ancestor of this branch, so pushing the branch makes it reachable on origin.
+# Transitional pin retained for an installed 1.8.4 (which predates the CI features above): an invocation
+# without --probebox-version on that version pins this reviewed MVP-2A commit instead of a tag or PyPI version.
+# Released versions (>= MIN_PINNED_VERSION) pin their own tag and PyPI version by default.
 TRANSITIONAL_VERSION = "1.8.4"
 TRANSITIONAL_COMMIT = "2cbd57c51d67750a57950088ab7fb0019e2988ac"
 ARCHIVE_URL = "https://github.com/ShunyangLiu/probebox/archive/" + TRANSITIONAL_COMMIT + ".zip"

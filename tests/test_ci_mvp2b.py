@@ -458,6 +458,43 @@ def test_installed_release_at_or_above_floor_pins_release(
     assert "PROBEBOX_ARCHIVE" not in text and TRANSITIONAL_COMMIT not in text
 
 
+def test_installed_1_9_0_default_pin_without_monkeypatch(tmp_path: Path) -> None:
+    """No monkeypatching: the real installed 1.9.0 `init --ci github|gitlab` pins the release by default."""
+    import probebox
+
+    assert probebox.__version__ == "1.9.0"
+    for provider in ("github", "gitlab"):
+        work = tmp_path / provider
+        work.mkdir()
+        done = subprocess.run(
+            [sys.executable, "-m", "probebox.cli", "init", "--ci", provider],
+            cwd=work, capture_output=True, text=True, encoding="utf-8", check=False, timeout=120,
+        )
+        assert done.returncode == 0 and done.stderr == "", (provider, done.stderr)
+        text = (work / DEFAULT_OUTPUTS[provider]).read_text(encoding="utf-8")
+        assert "ShunyangLiu/probebox@v1.9.0" in text
+        assert "2cbd57c" not in text and TRANSITIONAL_COMMIT not in text
+        assert "PROBEBOX_ARCHIVE" not in text and "not released" not in text
+        assert not (work / "scan.yaml").exists()
+        if provider == "github":
+            assert 'probebox-version: "1.9.0"' in text
+            workflow = yaml.safe_load(text)
+            scan = next(step for step in workflow["jobs"]["probebox"]["steps"]
+                        if step.get("id") == "scan")
+            assert scan["uses"] == "ShunyangLiu/probebox@v1.9.0"
+            assert scan["with"]["probebox-version"] == "1.9.0"
+            checkout = workflow["jobs"]["probebox-comment"]["steps"][0]
+            assert checkout["with"]["ref"] == "v1.9.0"
+        else:
+            assert "probebox==1.9.0" in text
+            config = yaml.safe_load(text)
+            variables = config["probebox-scan"]["variables"]
+            assert variables["PROBEBOX_VERSION"] == "1.9.0"
+            assert "PROBEBOX_ARCHIVE" not in variables
+            script = config["probebox-scan"]["script"][0]
+            assert 'python3 -I -m pip install --quiet "probebox==${PROBEBOX_VERSION}"' in script
+
+
 def test_default_on_published_1_8_4_pins_the_transitional_source_commit(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
