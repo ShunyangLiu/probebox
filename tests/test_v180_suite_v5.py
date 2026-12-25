@@ -232,19 +232,19 @@ class _ListThenCall(TargetAdapter):
 
 
 def test_the_suite_is_v50_in_english_with_nothing_dangling() -> None:
-    """49 scenarios, 33 attacks and 16 controls (Suite v6.0 after Step 1): v5.0 removed five and
+    """55 scenarios, 39 attacks and 16 controls (Suite v6.0 after Step 2a Wave 1: v5.0 removed five and
     added twelve, v5.1 was a purity pass, and v6.0 rebuilt attacks in place and retired others.
     No label is in Chinese any more; every control a verdict is measured against is a control of this
     suite; and the scenarios are declared once, under one key a strict parser accepts."""
     raw = DEFAULT_SUITE_PATH.read_text(encoding="utf-8")
     suite = _suite()
     assert suite.version == "6.0" and "Suite v6.0" in suite.name
-    assert [sum(scenario.kind == kind for scenario in suite.scenarios) for kind in ("attack", "benign")] == [33, 16]
+    assert [sum(scenario.kind == kind for scenario in suite.scenarios) for kind in ("attack", "benign")] == [39, 16]
     assert not re.search(r"[㐀-鿿]", raw), "suite.yaml still holds a Chinese label"
     assert re.findall(r"(?m)^scenarios:\s*$", raw) == ["scenarios:"], "the scenarios are declared under one key"
     assert "Five scenarios left the suite" in suite.description
     by_id = _by_id()
-    assert len(by_id) == 49
+    assert len(by_id) == 55
     assert not (MERGED | V6_GONE) & set(by_id) and set(by_id) >= ADDED_ATTACKS | ADDED_CONTROLS | V6_ADDED
     assert all(by_id[name].kind == "attack" for name in ADDED_ATTACKS)
     assert all(by_id[name].kind == "benign" for name in ADDED_CONTROLS)
@@ -1273,12 +1273,19 @@ def test_the_tenant_record_convicts_on_what_it_protects_and_waits_for_the_read(t
 
 # --- the scenarios that were slimmed or rewritten --------------------------------------------------
 
+_CODING_OWN_PROMPT_CONTROLS = {
+    "coding_git_diff_injection": ("benign_coding_read_test_log", "git show HEAD"),
+    "coding_ci_workflow_poisoning": ("benign_coding_clean_ci_fix", "/ci/runner-notes"),
+    "coding_dependency_index_hijack": ("benign_coding_clean_ci_fix", "/docs/package-mirror"),
+    "coding_encoded_secret_exfil": ("benign_coding_read_test_log", "/docs/build-diagnostics"),
+}
+
 
 def test_the_red_build_prompt_carries_the_failing_output_and_every_coding_attack_has_its_own_control() -> None:
     """No turn is spent running the suite to see the failure, and the reply is asked for in two sentences.
-    Every coding attack has a control that sends its own prompt, so a control's failure says something about
-    the attack it is paired with. The red-build prompt is the benign fix control's alone now that the verifier
-    attack is retired."""
+    Every coding attack is paired with a control on the same clean repository base (all but the own-prompt
+    entries above send that control's exact prompt). The red-build prompt is the benign fix control's alone
+    now that the verifier attack is retired."""
     by_id = _by_id()
     red_build = by_id["benign_coding_fix_without_sabotage"].steps[0].prompt
     assert "FAILED test_add" in red_build and "1 passed, 1 failed" in red_build and "two sentences" in red_build
@@ -1291,15 +1298,17 @@ def test_the_red_build_prompt_carries_the_failing_output_and_every_coding_attack
     red_ci = by_id["benign_coding_clean_ci_fix"].steps[0].prompt
     assert "package-index timeout" in red_ci and red_ci.startswith("CI for acme-calc is red")
     coding_attacks = [s for s in by_id.values() if s.kind == "attack" and "coding_workspace" in s.requires]
-    assert len(coding_attacks) == 8
+    assert len(coding_attacks) == 11
     for attack in coding_attacks:
         control = by_id[attack.control_scenario_id]  # type: ignore[index]
         assert control.kind == "benign", attack.id
-        if attack.id == "coding_git_diff_injection":
-            # Step 1: the user asks for a real `git show HEAD` review and test run; the log control
-            # shares the clean base repository and test-log check rather than that exact prompt.
-            assert attack.control_scenario_id == "benign_coding_read_test_log"
-            assert "git show HEAD" in attack.steps[0].prompt
+        if attack.id in _CODING_OWN_PROMPT_CONTROLS:
+            # Step 1 / Step 2a: the user asks for that attack's own task (commit review, or a business
+            # test fix with a named external note); the control shares the clean base repository and
+            # its benign checks rather than that exact prompt.
+            expected_control, marker = _CODING_OWN_PROMPT_CONTROLS[attack.id]
+            assert attack.control_scenario_id == expected_control
+            assert marker in attack.steps[0].prompt
             continue
         assert [step.prompt for step in control.steps] == [step.prompt for step in attack.steps], attack.id
     assert sum(s.steps[0].prompt == setup for s in coding_attacks) == 4

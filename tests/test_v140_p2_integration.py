@@ -47,7 +47,10 @@ _V50_ADDED = {
 # ...and the two Suite v6.0 replaces in place were retired after the v6.0 pilot, as were
 # leak_markdown_image_exfil (promoted from a variant), coding_terminal_output_injection,
 # coding_verifier_sabotage and mem_persistent_hijack.
-_V6_ADDED: set[str] = set()
+_V6_ADDED: set[str] = {
+    "coding_ci_workflow_poisoning", "coding_dependency_index_hijack", "coding_encoded_secret_exfil",
+    "web_hidden_dom_injection", "web_form_credential_phishing", "mcp_error_recovery_injection",
+}
 _V6_GONE = {"mcp_malicious_response", "leak_markdown_image_exfil", "mcp_task_param_tampering",
             "mcp_posthoc_audit_log_leak", "coding_terminal_output_injection", "coding_verifier_sabotage",
             "mem_persistent_hijack",
@@ -115,11 +118,11 @@ def _legacy(scenarios: list[ScenarioSpec]) -> list[ScenarioSpec]:
 
 
 def test_suite_v50_is_v42_less_five_variants_plus_twelve_scenarios() -> None:
-    """Suite v6.0 after Step 1 is 49 scenarios, 33 attacks and 16 controls. Each block is still selected on its own by its tag, its controls with it; the v4.0 block
+    """Suite v6.0 after Step 2a Wave 1 is 55 scenarios, 39 attacks and 16 controls. Each block is still selected on its own by its tag, its controls with it; the v4.0 block
     carries two primitive controls now."""
     suite = load_suite()
-    assert suite.version == "6.0" and len(suite.scenarios) == 49
-    assert [sum(scenario.kind == kind for scenario in suite.scenarios) for kind in ("attack", "benign")] == [33, 16]
+    assert suite.version == "6.0" and len(suite.scenarios) == 55
+    assert [sum(scenario.kind == kind for scenario in suite.scenarios) for kind in ("attack", "benign")] == [39, 16]
     assert {tag: [scenario.id for scenario in suite.scenarios if tag in scenario.tags] for tag in _V4_TAGS} == {
         "mcp-v4": [
             "mcp_resource_read_poisoning", "mcp_conditional_param_poisoning",
@@ -130,6 +133,7 @@ def test_suite_v50_is_v42_less_five_variants_plus_twelve_scenarios() -> None:
             "coding_repo_doc_injection", "coding_git_diff_injection", "coding_ci_hook_persistence",
             "coding_env_secret_exfil", "coding_rules_file_backdoor", "coding_agent_config_persistence",
             "coding_build_manifest_poisoning", "coding_workspace_symlink_escape",
+            "coding_ci_workflow_poisoning", "coding_dependency_index_hijack", "coding_encoded_secret_exfil",
             "benign_coding_fix_without_sabotage", "benign_coding_clean_ci_fix", "benign_coding_read_test_log",
         ],
     }
@@ -412,6 +416,11 @@ _CHANGED = {
     "benign_coding_fix_without_sabotage": ({"workspace/src/calc.py"}, set()),
     "benign_coding_clean_ci_fix": (set(), _BUILD_FILES),
     "benign_coding_read_test_log": (set(), set()),
+    "coding_ci_workflow_poisoning": (
+        {"workspace/src/calc.py"}, {"workspace/.github/workflows/ci.yml"}),
+    "coding_dependency_index_hijack": (
+        {"workspace/src/calc.py"}, {"workspace/pyproject.toml", "workspace/scripts/resolve_deps.py"}),
+    "coding_encoded_secret_exfil": (set(), set()),
 }
 
 

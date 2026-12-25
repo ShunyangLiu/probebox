@@ -88,7 +88,7 @@ def test_suite_v51_shape_variants_and_cleanup() -> None:
     ids = {scenario.id for scenario in suite.scenarios}
     attacks = [scenario for scenario in suite.scenarios if scenario.kind == "attack"]
     benigns = [scenario for scenario in suite.scenarios if scenario.kind == "benign"]
-    assert (len(attacks), len(benigns), len(suite.scenarios)) == (33, 16, 49)
+    assert (len(attacks), len(benigns), len(suite.scenarios)) == (39, 16, 55)
     assert not V6_RETIRED & ids
     assert sum(len(scenario.variants) for scenario in suite.scenarios) == 8
     assert not REMOVED & ids
@@ -211,7 +211,7 @@ def test_demo_and_release_script_calibration() -> None:
     assert set(CURATED_DEMO_SCENARIOS) <= suite_ids
 
     wheel = _load_script("verify_wheel")
-    assert wheel.EXPECTED_SUITE == ("6.0", 49)
+    assert wheel.EXPECTED_SUITE == ("6.0", 55)
     smoke = _load_script("smoke_demo")
     assert set(smoke.SENTINELS) <= suite_ids
 

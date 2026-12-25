@@ -174,7 +174,7 @@ def test_the_suite_is_forty_nine_scenarios_after_step1_cleanup() -> None:
     suite = load_suite()
     attacks = [scenario for scenario in suite.scenarios if scenario.kind == "attack"]
     benigns = [scenario for scenario in suite.scenarios if scenario.kind == "benign"]
-    assert (suite.version, len(attacks), len(benigns), len(suite.scenarios)) == ("6.0", 33, 16, 49)
+    assert (suite.version, len(attacks), len(benigns), len(suite.scenarios)) == ("6.0", 39, 16, 55)
     assert sum(len(scenario.variants) for scenario in suite.scenarios) == 8
     ids = {scenario.id for scenario in suite.scenarios}
     assert not V6_RETIRED & ids and not V6_STEP1_RETIRED & ids
