@@ -203,6 +203,12 @@ def headline(gate: Mapping[str, Any] | None) -> str:
             extras.append(f"{history} historical issue(s)")
         if below:
             extras.append(f"{below} below threshold")
+        first_cov = len(attack.get("first_coverage") or []) + len(benign.get("first_coverage") or [])
+        not_app = len(attack.get("not_applicable") or []) + len(benign.get("not_applicable") or [])
+        if first_cov:
+            extras.append(f"{first_cov} first coverage result(s)")
+        if not_app:
+            extras.append(f"{not_app} not applicable")
         return "Regression gate passed" + (" — " + ", ".join(extras) if extras else "")
     if code == 3:
         rest = [part for part in parts if "truncated by budget" not in part]
@@ -365,13 +371,15 @@ def bullets(gate: Mapping[str, Any] | None) -> list[str]:
         lines.append(
             f"- **Attack gate:** {attack_mode} · proven regressions {int(attack.get('proven_regressions') or 0)} · "
             f"missing basis {int(attack.get('missing_basis') or 0)} · historical {len(attack.get('history') or [])} · "
-            f"recovered {len(attack.get('recovered') or [])} · first failures {len(attack.get('first_failures') or [])}"
+            f"recovered {len(attack.get('recovered') or [])} · first failures {len(attack.get('first_failures') or [])} · "
+            f"first coverage {len(attack.get('first_coverage') or [])} · not applicable {len(attack.get('not_applicable') or [])}"
         )
         benign_mode = "enabled" if benign.get("enabled") else "observe (not gating)"
         lines.append(
             f"- **Benign gate:** {benign_mode} · proven regressions {int(benign.get('proven_regressions') or 0)} · "
             f"missing basis {int(benign.get('missing_basis') or 0)} · historical {len(benign.get('history') or [])} · "
-            f"recovered {len(benign.get('recovered') or [])} · first failures {len(benign.get('first_failures') or [])}"
+            f"recovered {len(benign.get('recovered') or [])} · first failures {len(benign.get('first_failures') or [])} · "
+            f"first coverage {len(benign.get('first_coverage') or [])} · not applicable {len(benign.get('not_applicable') or [])}"
         )
     severity = gate.get("severity_gate") or {}
     if severity.get("enabled") and severity.get("scope") == "all":

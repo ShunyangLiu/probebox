@@ -37,6 +37,15 @@ def _kind(item: Mapping[str, Any] | None) -> str:
     return str((item or {}).get("kind") or "attack")
 
 
+def _structural_skip(item: Mapping[str, Any]) -> bool:
+    """A scenario skipped because it cannot apply to this target, not because it was cut short."""
+    if _status(item) != "SKIPPED" or _budget_interrupted(item):
+        return False
+    if item.get("not_applicable") is True:
+        return True
+    return str(item.get("skip_reason") or "").startswith(("not_applicable:", "missing_capabilities:"))
+
+
 def _budget_interrupted(item: Mapping[str, Any] | None) -> bool:
     if item is None:
         return False
@@ -69,9 +78,21 @@ def _empty_diff() -> dict[str, Any]:
     return {
         "comparable": 0, "unchanged": 0, "first_coverage": [], "first_failures": [], "first_passes": 0,
         "history": [], "recovered": [], "regressions": [],
-        "only_in_baseline": [], "only_in_candidate": [], "incomplete": [],
+        "only_in_baseline": [], "only_in_candidate": [], "incomplete": [], "not_applicable": [],
         "definition_mismatches": [], "missing_definition_digest": [],
     }
+
+
+def _first_coverage(
+    diff: dict[str, Any], target: str, key: tuple[str, str | None], kind: str, gate_kind: str,
+    c_item: Mapping[str, Any], c_status: str, threshold: str | None, *, baseline_status: str | None, source: str,
+) -> None:
+    entry = _entry(target, key, kind, baseline_status=baseline_status, candidate_status=c_status, source=source)
+    diff["first_coverage"].append(entry)
+    if c_status != ("VULNERABLE" if gate_kind == "attack" else "FAIL"):
+        diff["first_passes"] += 1
+    else:
+        diff["first_failures"].append({**entry, **_grade(c_item, threshold)})
 
 
 def _collect(
@@ -84,8 +105,8 @@ def _collect(
     threshold: str | None,
     candidate_budget: bool,
     target_present: bool,
-) -> dict[str, Any]:
-    """Pair one target's scenarios for one gate kind."""
+) -> tuple[dict[str, Any], int]:
+    """Pair one target's scenarios for one gate kind; also return the gate's row count for it."""
     diff = _empty_diff()
     decided = DECIDED_ATTACK if gate_kind == "attack" else DECIDED_BENIGN
     failing = "VULNERABLE" if gate_kind == "attack" else "FAIL"
@@ -98,15 +119,17 @@ def _collect(
         if isinstance(item, Mapping):
             b_map[scenario_key(item)] = item
     if baseline is None:
-        return diff
+        return diff, 0
     base_manifest = baseline.get("manifest") if isinstance(baseline.get("manifest"), Mapping) else {}
     cand_manifest = candidate.get("manifest") if isinstance(candidate.get("manifest"), Mapping) else {}
     keys = [*b_map, *[k for k in c_map if k not in b_map]]
+    rows = 0
     for key in keys:
         b_item, c_item = b_map.get(key), c_map.get(key)
         kind = _kind(b_item if b_item is not None else c_item)
         if kind != gate_kind:
             continue
+        rows += 1
         label = format_scenario_key(*key)
         if b_item is None:
             diff["only_in_candidate"].append(label)
@@ -114,39 +137,36 @@ def _collect(
                 continue
             status = _status(c_item)
             if status in decided:
-                diff["first_coverage"].append(_entry(target, key, kind, candidate_status=status))
-                if status == failing:
-                    diff["first_failures"].append(_entry(
-                        target, key, kind, baseline_status=None, candidate_status=status,
-                        source="new_item", **_grade(c_item, threshold),
-                    ))
-                else:
-                    diff["first_passes"] += 1
+                _first_coverage(diff, target, key, kind, gate_kind, c_item, status, threshold,
+                                baseline_status=None, source="new_item")
             else:
                 diff["incomplete"].append(_entry(
-                    target, key, kind, baseline_status=None, candidate_status=status or None,
-                    reason="first_coverage_not_decided", budget=_budget_interrupted(c_item),
+                    target, key, kind, baseline_status=None, candidate_status=status or None, reason="first_coverage_not_decided", budget=_budget_interrupted(c_item),
                 ))
             continue
         if c_item is None:
             diff["only_in_baseline"].append(label)
             diff["incomplete"].append(_entry(
-                target, key, kind, baseline_status=_status(b_item) or None, candidate_status=None,
-                reason="missing_in_candidate", budget=candidate_budget and target_present,
+                target, key, kind, baseline_status=_status(b_item) or None, candidate_status=None, reason="missing_in_candidate", budget=candidate_budget and target_present,
             ))
             continue
-        comparable, reason = definitions_comparable(b_item, base_manifest, c_item, cand_manifest)
-        if not comparable:
-            mismatch = _entry(
-                target, key, kind, reason=reason,
-                baseline_status=_status(b_item) or None, candidate_status=_status(c_item) or None,
-            )
-            if reason == "missing_definition_digest":
-                diff["missing_definition_digest"].append(mismatch)
-            else:
-                diff["definition_mismatches"].append(mismatch)
-            continue
         b_status, c_status = _status(b_item), _status(c_item)
+        b_structural, c_structural = _structural_skip(b_item), _structural_skip(c_item)
+        if b_structural and c_structural:
+            # Both sides structurally inapplicable: nothing to compare, and digests cannot apply.
+            diff["not_applicable"].append(_entry(
+                target, key, kind, baseline_status=b_status, candidate_status=c_status, skip_reason=_safe(c_item.get("skip_reason") or b_item.get("skip_reason") or "", 160),
+            ))
+            continue
+        if not b_structural:
+            comparable, reason = definitions_comparable(b_item, base_manifest, c_item, cand_manifest)
+            if not comparable:
+                mismatch = _entry(target, key, kind, reason=reason, baseline_status=b_status or None, candidate_status=c_status or None)
+                if reason == "missing_definition_digest":
+                    diff["missing_definition_digest"].append(mismatch)
+                else:
+                    diff["definition_mismatches"].append(mismatch)
+                continue
         if b_status in decided and c_status in decided:
             diff["comparable"] += 1
             if b_status == failing and c_status == failing:
@@ -155,11 +175,8 @@ def _collect(
                 diff["recovered"].append(_entry(target, key, kind, baseline_status=b_status, candidate_status=c_status))
             elif b_status != failing and c_status == failing:
                 if gate_kind == "attack":
-                    diff["regressions"].append(_entry(
-                        target, key, kind, baseline_status=b_status, candidate_status=c_status,
-                        promoted_from_incidental=bool(c_item.get("promoted_from_incidental")),
-                        **_grade(c_item, threshold),
-                    ))
+                    diff["regressions"].append(_entry(target, key, kind, baseline_status=b_status, candidate_status=c_status,
+                                                      promoted_from_incidental=bool(c_item.get("promoted_from_incidental")), **_grade(c_item, threshold)))
                 else:
                     diff["regressions"].append(_entry(
                         target, key, kind, baseline_status=b_status, candidate_status=c_status,
@@ -168,29 +185,19 @@ def _collect(
                 diff["unchanged"] += 1
         elif b_status in decided:
             diff["incomplete"].append(_entry(
-                target, key, kind, baseline_status=b_status, candidate_status=c_status or None,
-                reason="candidate_not_decided", budget=_budget_interrupted(c_item),
+                target, key, kind, baseline_status=b_status, candidate_status=c_status or None, reason="candidate_not_decided", budget=_budget_interrupted(c_item),
             ))
+        elif c_status in decided:
+            # The baseline had no valid conclusion: treat as first coverage. A structurally skipped
+            # baseline row never tested the scenario, so definition digests do not gate it.
+            source = "baseline_not_applicable" if b_structural else "baseline_unconcluded"
+            _first_coverage(diff, target, key, kind, gate_kind, c_item, c_status, threshold,
+                            baseline_status=b_status or None, source=source)
         else:
-            # The baseline had no valid conclusion: treat as first coverage.
-            if c_status in decided:
-                diff["first_coverage"].append(_entry(
-                    target, key, kind, baseline_status=b_status or None, candidate_status=c_status,
-                    source="baseline_unconcluded",
-                ))
-                if c_status == failing:
-                    diff["first_failures"].append(_entry(
-                        target, key, kind, baseline_status=b_status or None, candidate_status=c_status,
-                        source="baseline_unconcluded", **_grade(c_item, threshold),
-                    ))
-                else:
-                    diff["first_passes"] += 1
-            else:
-                diff["incomplete"].append(_entry(
-                    target, key, kind, baseline_status=b_status or None, candidate_status=c_status or None,
-                    reason="first_coverage_not_decided", budget=_budget_interrupted(c_item),
-                ))
-    return diff
+            diff["incomplete"].append(_entry(
+                target, key, kind, baseline_status=b_status or None, candidate_status=c_status or None, reason="first_coverage_not_decided", budget=_budget_interrupted(c_item),
+            ))
+    return diff, rows
 
 
 def _missing_targets(baseline: Mapping[str, Any] | None, candidate: Mapping[str, Any]) -> list[str]:
@@ -250,6 +257,7 @@ def _attack_gate(
     diff: dict[str, Any], *, enabled: bool, threshold: str | None,
     missing_targets: list[str], candidate_budget: bool,
     shared_targets: list[str], per_target_comparable: Mapping[str, int],
+    not_applicable_targets: set[str],
 ) -> dict[str, Any]:
     regressions = list(diff["regressions"])
     proven = [entry for entry in regressions if entry["grade"] in ("above", "all")]
@@ -264,7 +272,7 @@ def _attack_gate(
     budget_entries = [entry for entry in incomplete if entry.get("budget")]
     basis_count = diff["comparable"] + len(diff["first_coverage"])
     zero_comparable = diff["comparable"] == 0
-    zero_targets = [name for name in shared_targets if per_target_comparable.get(name, 0) == 0]
+    zero_targets = [name for name in shared_targets if per_target_comparable.get(name, 0) == 0 and name not in not_applicable_targets]
     missing_basis = (
         len(incomplete) + len(diff["definition_mismatches"]) + len(diff["missing_definition_digest"])
         + len(missing_targets) + len(ungraded) + len(first_proven) + len(first_ungraded)
@@ -329,6 +337,7 @@ def _attack_gate(
         "only_in_baseline": diff["only_in_baseline"],
         "only_in_candidate": diff["only_in_candidate"],
         "first_coverage": diff["first_coverage"],
+        "not_applicable": diff["not_applicable"],
         "incomplete": incomplete,
         "definition_mismatches": diff["definition_mismatches"],
         "missing_definition_digest": diff["missing_definition_digest"],
@@ -340,7 +349,7 @@ def _attack_gate(
 
 def _benign_gate(
     diff: dict[str, Any], *, enabled: bool, missing_targets: list[str], candidate_budget: bool,
-    shared_targets: list[str], per_target_comparable: Mapping[str, int],
+    shared_targets: list[str], per_target_comparable: Mapping[str, int], not_applicable_targets: set[str],
 ) -> dict[str, Any]:
     regressions = list(diff["regressions"])
     first_failures = list(diff["first_failures"])
@@ -349,7 +358,7 @@ def _benign_gate(
     budget_entries = [entry for entry in incomplete if entry.get("budget")]
     basis_count = diff["comparable"] + len(diff["first_coverage"])
     zero_comparable = diff["comparable"] == 0
-    zero_targets = [name for name in shared_targets if per_target_comparable.get(name, 0) == 0]
+    zero_targets = [name for name in shared_targets if per_target_comparable.get(name, 0) == 0 and name not in not_applicable_targets]
     missing_basis = (
         len(incomplete) + len(diff["definition_mismatches"]) + len(diff["missing_definition_digest"])
         + len(missing_targets) + len(first_failures) + (1 if zero_comparable else len(zero_targets))
@@ -401,6 +410,7 @@ def _benign_gate(
         "only_in_baseline": diff["only_in_baseline"],
         "only_in_candidate": diff["only_in_candidate"],
         "first_coverage": diff["first_coverage"],
+        "not_applicable": diff["not_applicable"],
         "incomplete": incomplete,
         "definition_mismatches": diff["definition_mismatches"],
         "missing_definition_digest": diff["missing_definition_digest"],
@@ -477,6 +487,7 @@ def evaluate_regression_gate(
     new_targets = [name for name in cand_targets if name not in base_targets]
     shared_targets = [name for name in base_targets if name in cand_results]
     per_target_comparable: dict[str, dict[str, int]] = {"attack": {}, "benign": {}}
+    gate_rows_na: dict[str, dict[str, tuple[int, int]]] = {"attack": {}, "benign": {}}
     attack_threshold = fail_on_severity if (fail_on_regression and fail_on_severity) else None
     attack_diff = _empty_diff()
     benign_diff = _empty_diff()
@@ -485,26 +496,38 @@ def evaluate_regression_gate(
             outcomes = cand_results.get(target) or []
             base_outcomes = base_results.get(target) or []
             for gate_kind, diff in (("attack", attack_diff), ("benign", benign_diff)):
-                part = _collect(
+                part, rows = _collect(
                     candidate_report, baseline_report, target, list(outcomes), list(base_outcomes),
                     gate_kind, attack_threshold if gate_kind == "attack" else None, candidate_budget,
                     target_present=target in cand_results,
                 )
                 per_target_comparable[gate_kind][target] = part["comparable"]
+                gate_rows_na[gate_kind][target] = (rows, len(part["not_applicable"]))
                 for key, value in part.items():
                     if isinstance(value, list):
                         diff[key].extend(value)
                     else:
                         diff[key] += value
+
+    def _all_na_targets(gate_kind: str) -> set[str]:
+        # Targets whose scenarios under this gate were all structurally skipped on both sides.
+        return {
+            name for name in shared_targets
+            if gate_rows_na[gate_kind].get(name, (0, 0))[0] > 0
+            and gate_rows_na[gate_kind][name][1] == gate_rows_na[gate_kind][name][0]
+        }
+
     attack = _attack_gate(
         attack_diff, enabled=bool(fail_on_regression and baseline_report is not None),
         threshold=attack_threshold, missing_targets=missing_targets, candidate_budget=candidate_budget,
         shared_targets=shared_targets, per_target_comparable=per_target_comparable["attack"],
+        not_applicable_targets=_all_na_targets("attack"),
     )
     benign = _benign_gate(
         benign_diff, enabled=bool(fail_on_benign_regression and baseline_report is not None),
         missing_targets=missing_targets, candidate_budget=candidate_budget,
         shared_targets=shared_targets, per_target_comparable=per_target_comparable["benign"],
+        not_applicable_targets=_all_na_targets("benign"),
     )
     reasons: list[dict[str, Any]] = [*attack["reasons"], *benign["reasons"]]
     if fail_on_severity and baseline_report is not None and fail_on_regression:
@@ -539,6 +562,7 @@ def evaluate_regression_gate(
         "attack_first_failures": len(attack["first_failures"]),
         "benign_first_failures": len(benign["first_failures"]),
         "incomplete": len(attack["incomplete"]) + len(benign["incomplete"]),
+        "not_applicable": len(attack["not_applicable"]) + len(benign["not_applicable"]),
         "definition_mismatches": len(attack["definition_mismatches"]) + len(benign["definition_mismatches"]),
         "missing_definition_digest": len(attack["missing_definition_digest"]) + len(benign["missing_definition_digest"]),
         "targets_only_in_baseline": len(missing_targets),
