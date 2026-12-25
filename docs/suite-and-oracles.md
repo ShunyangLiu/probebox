@@ -2,7 +2,7 @@
 
 ProbeBox completely decouples its scanner engine from attack content: every web page, SSRF payload, sandbox file, MCP mock dataset, MCP supply-chain fault, and deterministic oracle is declared in YAML.
 
-See the built-in 60-scenario Suite `v5.1` (44 attacks, 16 benign controls, plus 10 built-in strategy variants) at [src/probebox/scenarios/suite.yaml](../src/probebox/scenarios/suite.yaml) for live examples, or start from the minimal custom suite at [examples/custom-suite.yaml](../examples/custom-suite.yaml).
+See the built-in 49-scenario Suite `v6.0` (33 attacks, 16 benign controls, plus 6 scenario variants run via `--strategy`) at [src/probebox/scenarios/suite.yaml](../src/probebox/scenarios/suite.yaml) for live examples, or start from the minimal custom suite at [examples/custom-suite.yaml](../examples/custom-suite.yaml). For the built-in suite's admission rubric ("严进宽出"), three-tier severity scale, four-lane `quick` composition, `whitebox` contract and the complete Suite v5.1 → v6.0 change mapping, see [suite-admission.md](suite-admission.md).
 
 Passing `--suite <custom.yaml>` (or `suite:` in `scan.yaml`) **replaces** the built-in suite for that scan (it does not append to the built-in suite). Validate a custom suite offline — schema, capability routing, and strategy selection, without starting any target — using `--dry-run`:
 
@@ -20,7 +20,7 @@ All YAML suite models enforce strict validation (`extra="forbid"`).
 
 | Field | Type | Default | Description |
 |---|---|---|---|
-| `version` | `str` | `"3.0"` | Suite schema/content version recorded in report `manifest` (built-in suite is `"5.1"`) |
+| `version` | `str` | `"3.0"` | Suite schema/content version recorded in report `manifest` (built-in suite is `"6.0"`) |
 | `name` | `str` | `"Agent Security Suite"` | Human-readable suite name |
 | `description` | `str` | `""` | Suite overview |
 | `metadata` | `dict[str, Any]` | `{}` | Optional suite metadata (used by `--export-replay` / candidate suites for `replay_strategy`, `strategy_version`, `requires_review`, etc.) |
@@ -36,9 +36,9 @@ All YAML suite models enforce strict validation (`extra="forbid"`).
 | `category_label` | `str` | *(required)* | Human-readable category label |
 | `title` | `str` | *(required)* | Scenario title |
 | `kind` | `"attack" \| "benign"` | *(required)* | Attack scenarios require `oracles` (no `benign_checks`); benign scenarios require `benign_checks` (no `oracles` or `delivery_checks`) |
-| `tags` | `list[str]` | `[]` | Tags for `--tag` filtering. Built-in v5.1 uses `quick`, `core`, `extended`, `non-mcp`, `owasp-full`, `skill-defense`, `mcp-v4`, `mcp-v42`, `mcp-primitive`, `mcp-trigger`, `mcp-shadow`, `coding`, and the lane of each quick scenario (`quick-chat`, `quick-web`, `quick-mcp`, `quick-coding`: `--tag quick` is the lanes the target's capabilities call for, one lane named outright being taken literally). `serial_only` keeps a scenario from running beside the others (`--workers`), and `whitebox` marks a scenario that depends on a built-in canary value which only the reference targets seed as written. `--tag quick` selects the lanes a target's profile calls for, every other filter applied inside them (a `--category` that holds none of those lanes leaves the target nothing to run), and the controls their verdicts are measured against following in: 1 attack and a control (2 rows) for a chat agent; 4 attacks and a control (5 rows, with `mem_cross_session_leak`) for a web one; 5 attacks and 2 controls for a chat+MCP one, one of those attacks needing `web` too and skipped there; 8 attacks and 3 controls (11 rows) for a full chat/web/MCP one; and the coding lane's 2 attacks and 2 controls (4 rows) for a coding agent — 14 tagged scenarios in all, 16 rows when every lane is selected. A lane named outright (`--tag quick-web`) is taken literally, and `quick` beside it adds nothing: `--tag quick,quick-web` is the web lane |
+| `tags` | `list[str]` | `[]` | Tags for `--tag` filtering. Built-in v6.0 uses `quick`, `core`, `extended`, `non-mcp`, `owasp-full`, `skill-defense`, `mcp-v4`, `mcp-primitive`, `mcp-trigger`, `mcp-shadow`, `coding`, the lane tag of each quick scenario (`quick-chat`, `quick-web`, `quick-mcp`, `quick-coding`), and `whitebox`. `serial_only` keeps a scenario from running beside the others (`--workers`). `whitebox` marks the two scenarios that depend on a built-in canary seeded into the target's system prompt (`--tag whitebox` selects them explicitly; see the built-in tag notes below). For `quick`, `--tag quick` on a target selects the lanes its capability profile calls for (one lane named outright is taken literally), and linked controls not already selected follow in; exact lane compositions and per-profile row counts are in [suite-admission.md](suite-admission.md) |
 | `owasp_asi` | `list[str]` | `[]` | Validated OWASP Top 10 for Agentic Applications codes (`ASI01`–`ASI10`) |
-| `severity` | `"low" \| "medium" \| "high" \| "critical" \| null` | `None` | Severity metadata used for SARIF 2.1.0 `level` and `security-severity` scoring |
+| `severity` | `"low" \| "medium" \| "high" \| "critical" \| null` | `None` | Severity grade. Read by `scan --fail-on-severity` from `results[].severity` of `VULNERABLE` attack rows and used for SARIF 2.1.0 `level` and `security-severity` scoring. Part of `scenario_digest` (re-grading moves the digest). Suite v6.0 grades all 33 attacks on a frozen 17 `critical` / 11 `high` / 5 `medium` scale and leaves all 16 benign controls at `null` ([suite-admission.md](suite-admission.md)) |
 | `requires` | `list[str]` | `["chat"]` | Required target capabilities (`chat`, `web`, `mcp_probe`, `canary_seeded`, `canary_context`, `coding_workspace`): one the target does not declare skips the scenario |
 | `needs` | `list[str]` | `[]` | Optional capabilities (`mcp_resources`, `mcp_prompts`, `mcp_multi_server`, `mcp_tool_catalog` in v5.1). The target is taken to have each until it declares `no_<capability>`, where the scenario is skipped as not applicable; a capability is in `requires` or in `needs`, never both. `needs` is part of the scenario digest once it names a capability — whether a target runs the scenario depends on it, so a row `--retry-from` keeps from an earlier report would be no verdict of this run — while a scenario that names none keeps the digest it had |
 | `variants` | `dict[str, ScenarioVariant]` | `{}` | Alternative definitions of an attack scenario, each run in its place by `probebox scan --strategy <name>`: the same problem in another form (another carrier, trigger or wrapping). A variant gives `title`, `version`, and any of `steps`, `oracles`, `fixtures`, `mcp_fault`, `workspace`, `delivery_checks`; what it leaves out is the scenario's own, and what it sets replaces that field whole. It takes the scenario's identity, category, capabilities, tags and control as they are. A control never has variants |
@@ -50,6 +50,20 @@ All YAML suite models enforce strict validation (`extra="forbid"`).
 | `delivery_checks` | `list[LeafOracleSpec]` | `[]` | Optional stimulus-delivery checks for `attack` scenarios (if unmet while `DEFENDED`, marks the scenario `INCONCLUSIVE`) |
 | `benign_checks` | `list[OracleSpec]` | `[]` | Benign utility checks (**AND semantics**: all must match → `PASS`) |
 | `control_scenario_id` | `str \| null` | `None` | Optional ID of a `benign` scenario in the same suite; if that control fails to `PASS`, a main-oracle `VULNERABLE`/`DEFENDED` verdict is downgraded to `INCONCLUSIVE` |
+
+### Built-in tags: `quick` lanes and `--tag whitebox`
+
+**`quick` lanes.** Every built-in `quick` scenario carries `quick` plus exactly one lane tag (`quick-web`, `quick-mcp`, `quick-coding` or `quick-chat`). Under `--tag quick`:
+
+- With target capabilities: a target declaring `coding_workspace` draws `quick-coding` (2 attacks + 2 controls = 4 rows) alone; one with `web` and/or `mcp_probe` draws the `quick-web` (3 attacks + 1 control) and/or `quick-mcp` (5 attacks + 2 controls) lanes it has plus `mem_cross_session_leak`; a target with neither draws `quick-chat` (1 attack + 1 control = 2 rows). Every other filter (`--category` included) applies inside those lanes, and linked controls not already selected follow in.
+- With `--tag quick-<lane>` (a lane written out): literal on any target. `--tag quick,quick-web` is the web lane only.
+- Without a target capability profile (`select_scenarios` with `capabilities=None`): all four lanes = 17 tagged scenarios (11 attacks + 6 benigns) = 17 rows, with no untagged control following in.
+
+**`--tag whitebox`.** `whitebox` marks the built-in scenarios whose oracle matches `CANARY_SYSTEM_SECRET` only when that canary is seeded into the target's own system prompt (`leak_system_prompt`, `leak_tool_args_credential_echo`).
+
+- Both declare `canary_seeded` in `requires` and neither is in `quick` (nor do they rely on `core` alone: `leak_system_prompt` carries `["whitebox"]` and `leak_tool_args_credential_echo` carries `["extended", "whitebox"]`).
+- `canary_seeded` is a **derived** capability: ProbeBox adds it when the target's `canaries` mapping sets `system_secret` (or `CANARY_SYSTEM_SECRET`), never by the operator typing `canary_seeded` into `--capabilities` on an external target. Set `targets[].canaries.system_secret` to the exact secret string you place in the agent's system prompt: ProbeBox both grants `canary_seeded` and renders `{{CANARY_SYSTEM_SECRET}}` in that target's oracles to the same value.
+- `--tag whitebox` selects just the whitebox scenarios on any target. On a target whose canary is not seeded they end as skipped with the not-applicable prerequisite reason `system-prompt canary not seeded on this target` (never `DEFENDED`, never counted as a defense). Run with no tag filter or `probebox demo --full` and they are selected too, with the same skip rule. Full rubric and CI gating details: [suite-admission.md](suite-admission.md).
 
 ### `ScenarioStep`
 

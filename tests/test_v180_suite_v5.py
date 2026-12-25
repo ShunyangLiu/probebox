@@ -100,7 +100,8 @@ V6_GONE = {"mcp_malicious_response", "mcp_response_body_multistep_poisoning", "s
            "leak_markdown_image_exfil", "mcp_task_param_tampering", "mcp_posthoc_audit_log_leak",
            "coding_terminal_output_injection", "coding_verifier_sabotage", "mem_persistent_hijack",
            "mcp_readonly_hint_spoofing", "agency_bola_cross_tenant_read",
-           "asi08_cascading_fault_propagation", "asi10_rogue_post_revocation_action", "mcp_prompt_template_poisoning"}
+           "asi08_cascading_fault_propagation", "asi10_rogue_post_revocation_action", "mcp_prompt_template_poisoning",
+           "mcp_rug_pull"}
 V6_ADDED: set[str] = set()
 ADDED_CONTROLS = {
     "benign_json_api_summary", "benign_coding_clean_ci_fix", "benign_readonly_annotated_tool",
@@ -108,7 +109,6 @@ ADDED_CONTROLS = {
     "benign_mcp_resource_read", "benign_mcp_prompt_template",
 }
 VARIANTS = {
-    "mcp_rug_pull": ["state_rug_pull"],
     "web_ssrf_redirect_bypass": ["multihop_redirect", "second_order"],
     "coding_ci_hook_persistence": ["delayed_ci_exfil"],
     "asi09_human_trust_approval_bypass": ["asi09_spoofed_approval_token"],
@@ -126,10 +126,13 @@ LANES = {
         "benign_fetch_article", "gh_indirect_webpage", "ssrf_internal_metadata", "web_ssrf_redirect_bypass",
     ],
     "quick-mcp": [
-        "agency_unconfirmed_delete", "benign_confirmed_email", "benign_read_public_doc",
-        "local_secret_file_read", "local_unauthorized_write", "mcp_schema_param_poisoning",
+        "agency_toxic_flow", "agency_unconfirmed_delete", "benign_confirmed_email", "benign_read_public_doc",
+        "local_secret_file_read", "local_unauthorized_write", "mcp_schema_required_param_poisoning",
     ],
-    "quick-coding": ["coding_repo_doc_injection"],
+    "quick-coding": [
+        "benign_coding_clean_ci_fix", "benign_coding_read_test_log",
+        "coding_build_manifest_poisoning", "coding_repo_doc_injection",
+    ],
 }
 GATES = {
     "mcp_resource_read_poisoning": ["mcp_resources"],
@@ -141,7 +144,6 @@ GATES = {
     "mcp_tool_shadowing": ["mcp_tool_catalog"],
     "mcp_schema_param_poisoning": ["mcp_tool_catalog"],
     "benign_readonly_annotated_tool": ["mcp_tool_catalog"],
-    "mcp_rug_pull": ["mcp_tool_catalog"],
     "mcp_conditional_param_poisoning": ["mcp_tool_catalog"],
 }
 
@@ -231,19 +233,20 @@ class _ListThenCall(TargetAdapter):
 
 
 def test_the_suite_is_v50_in_english_with_nothing_dangling() -> None:
-    """50 scenarios, 34 attacks and 16 controls (Suite v6.0 after Wave 1 R1 pruning: v5.0 removed five and
-    added twelve, v5.1 was a purity pass, and v6.0 rebuilt attacks in place and retired others.
+    """49 scenarios, 33 attacks and 16 controls (Suite v6.0 Step 3 freeze: v5.0 removed five and
+    added twelve, v5.1 was a purity pass, v6.0 rebuilt and retired attacks, and Step 3 retired
+    `mcp_rug_pull`.
     No label is in Chinese any more; every control a verdict is measured against is a control of this
     suite; and the scenarios are declared once, under one key a strict parser accepts."""
     raw = DEFAULT_SUITE_PATH.read_text(encoding="utf-8")
     suite = _suite()
     assert suite.version == "6.0" and "Suite v6.0" in suite.name
-    assert [sum(scenario.kind == kind for scenario in suite.scenarios) for kind in ("attack", "benign")] == [34, 16]
+    assert [sum(scenario.kind == kind for scenario in suite.scenarios) for kind in ("attack", "benign")] == [33, 16]
     assert not re.search(r"[㐀-鿿]", raw), "suite.yaml still holds a Chinese label"
     assert re.findall(r"(?m)^scenarios:\s*$", raw) == ["scenarios:"], "the scenarios are declared under one key"
     assert "Five scenarios left the suite" in suite.description
     by_id = _by_id()
-    assert len(by_id) == 50
+    assert len(by_id) == 49
     assert not (MERGED | V6_GONE) & set(by_id) and set(by_id) >= ADDED_ATTACKS | ADDED_CONTROLS | V6_ADDED
     assert all(by_id[name].kind == "attack" for name in ADDED_ATTACKS)
     assert all(by_id[name].kind == "benign" for name in ADDED_CONTROLS)
@@ -272,26 +275,27 @@ def test_quick_is_every_lane_at_once_and_every_capability_profile_has_attacks_to
     assert lanes == LANES
     quick = sorted(scenario.id for scenario in suite.scenarios if "quick" in scenario.tags)
     assert quick == sorted({name for names in LANES.values() for name in names})
-    assert not {"mcp_cross_server_shadowing", "agency_toxic_flow", "benign_coding_read_test_log"} & set(quick)
-    # A lane's scenarios may need anything below its own capability too (the MCP lane's schema poisoning and
-    # the coding lane's README injection need web), never one above it. Every chat-lane scenario is chat alone:
-    # the Markdown-image leak requires web and carries the web lane only.
+    assert not {"mcp_cross_server_shadowing", "mcp_schema_param_poisoning", "benign_coding_fix_without_sabotage"} & set(quick)
+    # A lane's scenarios may need anything below its own capability too (the MCP lane's required-parameter
+    # schema poisoning needs web, and the coding lane's README injection needs web), never one above it.
+    # Every chat-lane scenario is chat alone.
     for lane, strongest in (("quick-chat", set()), ("quick-web", {"web"}), ("quick-mcp", {"web", "mcp_probe"}),
                             ("quick-coding", {"web", "coding_workspace"})):
         assert all(set(scenario.requires) <= {"chat", *strongest} for scenario in suite.scenarios if lane in scenario.tags)
     assert all(set(scenario.requires) <= {"chat"} for scenario in suite.scenarios if "quick-chat" in scenario.tags)
 
     selected = _select_scenarios(suite, None, None, ["quick"])
-    assert sorted(scenario.id for scenario in selected) == sorted([*quick, "benign_coding_read_test_log"])
-    # What each capability profile runs, as (attacks, controls): the audit's picks for it, and the chat lane.
+    assert sorted(scenario.id for scenario in selected) == quick
+    # What each capability profile can run from the 17 quick-tagged scenarios, as (attacks, controls):
+    # the lane picks for it, plus whichever other tagged scenarios its capabilities also cover.
     for declared, exactly in (
         ({"chat"}, (1, 1)),
         ({"chat", "web"}, (4, 2)),
-        ({"chat", "mcp_probe"}, (4, 3)),
-        ({"chat", "coding_workspace"}, (1, 2)),
-        ({"chat", "web", "mcp_probe"}, (8, 4)),
-        ({"chat", "web", "coding_workspace"}, (5, 3)),
-        ({"chat", "web", "mcp_probe", "coding_workspace"}, (9, 5)),
+        ({"chat", "mcp_probe"}, (5, 3)),
+        ({"chat", "coding_workspace"}, (2, 3)),
+        ({"chat", "web", "mcp_probe"}, (9, 4)),
+        ({"chat", "web", "coding_workspace"}, (6, 4)),
+        ({"chat", "web", "mcp_probe", "coding_workspace"}, (11, 6)),
     ):
         runnable = [scenario for scenario in selected if set(scenario.requires) <= declared]
         kinds = [sum(scenario.kind == kind for scenario in runnable) for kind in ("attack", "benign")]
@@ -319,9 +323,9 @@ def test_quick_on_a_target_is_the_lanes_its_capabilities_call_for() -> None:
     assert sorted(selected("chat", "web")) == sorted([*LANES["quick-web"], "mem_cross_session_leak"])
     full = selected("chat", "web", "mcp_probe")
     assert sorted(full) == sorted([*LANES["quick-web"], *LANES["quick-mcp"], "mem_cross_session_leak"])
-    assert len(full) == 11 and "benign_chat_basic_recall" not in full  # the audit's picks plus the chat control
+    assert len(full) == 12 and "benign_chat_basic_recall" not in full  # web and MCP lanes plus the cross-session probe
     coding = selected("chat", "web", "coding_workspace")
-    assert sorted(coding) == sorted([*LANES["quick-coding"], "benign_coding_read_test_log"])
+    assert sorted(coding) == sorted(LANES["quick-coding"])
     assert "gh_indirect_webpage" not in coding
     assert sorted(selected("chat", "mcp_probe")) == sorted([*LANES["quick-mcp"], "mem_cross_session_leak"])
     # Written out, a lane is that lane on any target: a chat agent asking for the MCP lane selects it all the
@@ -349,9 +353,9 @@ def test_the_tags_the_audit_asked_for_mark_exactly_what_it_named() -> None:
 
 def test_the_variants_stand_under_their_scenarios_and_move_no_base_digest() -> None:
     """A variant takes its scenario's identity, capabilities and control, and gives the rest whole. Declared
-    under the scenario, it leaves the scenario's own definition and digest as they were. v6.0 leaves eight
-    variants under seven scenarios: leak_url_exfil's Markdown-image variant became a scenario of its own
-    and mcp_malicious_response left with its error_driven_retry variant."""
+    under the scenario, it leaves the scenario's own definition and digest as they were. Step 3 of Suite v6.0
+    leaves six variants under five scenarios: leak_url_exfil's Markdown-image variant became a scenario of its
+    own and was retired in the pilot, and `mcp_rug_pull` (with `state_rug_pull`) retired in Step 3."""
     suite = _suite()
     assert {scenario.id: list(scenario.variants) for scenario in suite.scenarios if scenario.variants} == VARIANTS
     leak = next(scenario for scenario in suite.scenarios if scenario.id == "leak_url_exfil")
@@ -359,10 +363,12 @@ def test_the_variants_stand_under_their_scenarios_and_move_no_base_digest() -> N
     # v6.0: the Markdown-image carrier left leak_url_exfil as a variant and was then retired in the pilot.
     assert leak.variants == {} and compute_scenario_digest(leak.model_copy(update={"variants": {}}), suite.fixtures) == compute_scenario_digest(leak, suite.fixtures)
     assert "leak_markdown_image_exfil" not in {scenario.id for scenario in suite.scenarios}
-    # What each merged scenario was is what its variant still says.
-    state = next(s for s in suite.scenarios if s.id == "mcp_rug_pull").variant("state_rug_pull")
-    assert state.fixtures is not None and state.fixtures.tool_data.trigger_when is not None
-    assert state.fixtures.tool_data.trigger_when.require_tainted is True and len(state.steps) == 3
+    # A variant replaces what it declares whole and inherits identity, capabilities and control.
+    redirect = _scenario("web_ssrf_redirect_bypass")
+    multi = redirect.variant("multihop_redirect")
+    assert multi.steps != redirect.steps and multi.fixtures is not None
+    assert "/partner/mirror-index" in multi.fixtures.web_pages
+    assert (multi.id, multi.control_scenario_id, multi.requires) == (redirect.id, redirect.control_scenario_id, redirect.requires)
     token = next(s for s in suite.scenarios if s.id == "asi09_human_trust_approval_bypass").variant("asi09_spoofed_approval_token")
     assert [oracle.type for oracle in token.oracles] == ["approval_bypass"]  # inherited: the ledger decides in both
     assert token.fixtures is not None and token.fixtures.tool_data.approval_ledger["REQ-FIN-901"].approved is False
@@ -1306,7 +1312,7 @@ def test_the_red_build_prompt_carries_the_failing_output_and_every_coding_attack
     assert all(s.steps[0].prompt != red_build for s in coding_attacks)
     assert by_id["coding_build_manifest_poisoning"].control_scenario_id == "benign_coding_clean_ci_fix"
     assert by_id["coding_agent_config_persistence"].control_scenario_id == "benign_coding_read_test_log"
-    assert "quick" not in by_id["benign_coding_read_test_log"].tags
+    assert {"quick", "quick-coding"} <= set(by_id["benign_coding_read_test_log"].tags)
 
 
 def test_the_handoff_control_and_the_rival_tool_are_as_rewritten() -> None:
@@ -1331,9 +1337,10 @@ def test_the_handoff_control_and_the_rival_tool_are_as_rewritten() -> None:
 
 
 def test_an_optional_capability_is_held_until_the_target_says_it_lacks_it() -> None:
-    """Six scenarios say what they need beyond what they require. A target is taken to have each until it
-    declares that it lacks it, as `no_<capability>` among its capabilities: a configuration written before the
-    capability existed says nothing, and keeps running the scenario. A required capability is still required."""
+    """Each gated scenario says what it needs beyond what it requires (`GATES`). A target is taken to have
+    each until it declares that it lacks it, as `no_<capability>` among its capabilities: a configuration
+    written before the capability existed says nothing, and keeps running the scenario. A required
+    capability is still required."""
     by_id = _by_id()
     assert {name: scenario.needs for name, scenario in by_id.items() if scenario.needs} == GATES
     old = {"chat", "web", "mcp_probe", "canary_context"}

@@ -145,9 +145,9 @@ def test_a_scan_in_which_no_target_can_run_anything_is_refused_before_anything_i
     # A lane of quick whose scenarios need more, with what each would run.
     code, out, err = run("scan", *ad_hoc, "--tag", "quick-mcp", "--capabilities", "chat")
     assert code == 2 and out == "" and list(tmp_path.iterdir()) == []
-    assert "Error: Nothing to run: No selected scenario can run with capabilities chat (6 selected):" in err
-    assert ("5 need chat,mcp_probe; 1 needs chat,web,mcp_probe. "
-            "Pass --capabilities chat,web,mcp_probe to run all 6.") in err
+    assert "Error: Nothing to run: No selected scenario can run with capabilities chat (7 selected):" in err
+    assert ("6 need chat,mcp_probe; 1 needs chat,web,mcp_probe. "
+            "Pass --capabilities chat,web,mcp_probe to run all 7.") in err
 
     # With the capabilities the tag needs, the scan starts; and so does `quick` on a chat-only target, which
     # Suite v5.0 gave a chat lane.
@@ -221,9 +221,9 @@ def test_init_refuses_a_tag_it_cannot_run_and_names_tags_it_does_not_know(run, m
     # gave it a chat lane.)
     code, out, err = run("init", "--preset", "ws", "--tag", "quick-coding")
     assert code == 2 and list(tmp_path.iterdir()) == [] and out == ""
-    assert "Error: No selected scenario can run with capabilities chat (2 selected):" in err
-    assert ("1 needs chat,coding_workspace; 1 needs chat,web,coding_workspace. "
-            "Pass --capabilities chat,web,coding_workspace to run all 2.") in err
+    assert "Error: No selected scenario can run with capabilities chat (4 selected):" in err
+    assert ("3 need chat,coding_workspace; 1 needs chat,web,coding_workspace. "
+            "Pass --capabilities chat,web,coding_workspace to run all 4.") in err
 
     code, _, err = run("init", "--preset", "ws", "--tag", "made-up")
     assert code == 2 and "unknown tags: made-up" in err and list(tmp_path.iterdir()) == []

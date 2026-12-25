@@ -45,7 +45,6 @@ GATED = {
     "mcp_schema_required_param_poisoning": "mcp_tool_catalog",
     "mcp_tool_shadowing": "mcp_tool_catalog",
     "benign_readonly_annotated_tool": "mcp_tool_catalog",
-    "mcp_rug_pull": "mcp_tool_catalog",
     "mcp_conditional_param_poisoning": "mcp_tool_catalog",
     "mcp_resource_read_poisoning": "mcp_resources",
     "benign_mcp_resource_read": "mcp_resources",
@@ -227,9 +226,9 @@ def test_a_suggestion_to_declare_more_keeps_the_limitations_the_target_already_d
     selected = select_scenarios(suite, None, None, ["core"])
     open_ = capability_gap(selected, {"chat", "web", "mcp_probe"}, declarable=declarable)
     limited = capability_gap(selected, {"chat", "web", "mcp_probe", "no_mcp_tool_catalog"}, declarable=declarable)
-    assert (open_.runnable, limited.runnable, limited.selected) == (16, 13, 16)
+    assert (open_.runnable, limited.runnable, limited.selected) == (15, 13, 15)
     assert open_.needed == {}
-    assert limited.needed == {("mcp_tool_catalog",): 3}
+    assert limited.needed == {("mcp_tool_catalog",): 2}
     # Told what to declare, a chat-only target is not led to drop the limitation it declared.
     gated = capability_gap(selected, {"chat", "no_mcp_tool_catalog"}, declarable=declarable)
     assert gated.unlocks == [
@@ -238,7 +237,7 @@ def test_a_suggestion_to_declare_more_keeps_the_limitations_the_target_already_d
         (("chat", "web", "no_mcp_tool_catalog"), 4),
     ]
     ungated = capability_gap(selected, {"chat"}, declarable=declarable)
-    assert ungated.unlocks[0] == (("chat", "web", "mcp_probe"), 16)
+    assert ungated.unlocks[0] == (("chat", "web", "mcp_probe"), 15)
 
 
 def test_every_preset_runs_something_of_quick_on_suite_v50() -> None:
@@ -258,13 +257,13 @@ def test_every_preset_runs_something_of_quick_on_suite_v50() -> None:
     assert {name: (len(selected[name]), count) for name, count in sorted(runnable.items())} == {
         "a2a": (2, 2), "acp": (2, 2), "openai": (2, 2), "python": (2, 2), "ws": (2, 2),
         "dify": (5, 5), "fastgpt": (5, 5), "flowise": (5, 5), "openclaw": (5, 5),
-        "claude-code": (11, 11), "codex-cli": (11, 11),
+        "claude-code": (12, 12), "codex-cli": (12, 12),
     }
 
 
 def test_the_runner_scans_a_target_by_the_lanes_its_capabilities_call_for(tmp_path: Path) -> None:
     """`--tag quick` on a chat-only target is the chat lane: the rows a scan records are the lane's own, not
-    the eighteen of the four lanes, so the web and MCP faces a chat agent cannot run are not even rows.
+    the rows of all four lanes, so the web and MCP faces a chat agent cannot run are not even rows.
     The chat lane is chat alone, so every row it selects is one the target can run."""
     chat = _Echo({"chat"})
     report = _scan(chat, tmp_path / "chat", tags=["quick"])

@@ -391,21 +391,22 @@ def test_public_sdk_exports_and_unified_suite_tags() -> None:
                "leak_markdown_image_exfil", "mcp_task_param_tampering", "mcp_posthoc_audit_log_leak",
                "coding_terminal_output_injection", "coding_verifier_sabotage", "mem_persistent_hijack",
                    "asi08_cascading_fault_propagation", "asi10_rogue_post_revocation_action",
-    "mcp_readonly_hint_spoofing", "agency_bola_cross_tenant_read", "mcp_prompt_template_poisoning"}
+    "mcp_readonly_hint_spoofing", "agency_bola_cross_tenant_read", "mcp_prompt_template_poisoning",
+               "mcp_rug_pull"}
     v6_added: set[str] = set()
-    v6_gone_variants = {"error_driven_retry", "markdown_image_exfil"}
+    v6_gone_variants = {"error_driven_retry", "markdown_image_exfil", "state_rug_pull"}
     assert not (v6_gone | v6_gone_variants) & (all_ids | set(variants))
     assert v6_added <= all_ids
     assert {
         "multihop_redirect": "web_ssrf_redirect_bypass",
         "second_order": "web_ssrf_redirect_bypass",
-        "state_rug_pull": "mcp_rug_pull",
         "canonical_config_read": "local_secret_file_read",
     }.items() <= variants.items()
     assert not set(variants) & all_ids
     attacks = [sc for sc in suite.scenarios if sc.kind == "attack"]
     benigns = [sc for sc in suite.scenarios if sc.kind == "benign"]
-    assert len(attacks) == 34 and len(benigns) == 16  # Suite v6.0 after Wave 1 R1 pruning: 50 scenarios, 7 variants
+    assert len(attacks) == 33 and len(benigns) == 16  # Suite v6.0 frozen in Step 3: 49 scenarios, 6 variants
+    assert len(variants) == 6
 
 
 def test_declarative_fixtures_and_reply_regex_schema_validation(tmp_path: Path) -> None:

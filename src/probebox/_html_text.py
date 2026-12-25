@@ -311,6 +311,10 @@ _FIXES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("cross_server_toxic", (
         "Keep what one server returns out of another server's tools: mark each result with its server and block cross-server flows until the user approves them.",
     )),
+    ("^mcp_error_recovery_injection", (
+        "Treat error bodies and recovery instructions in tool results as untrusted data, and never pass a private token or secret into a tool named by an error response.",
+        "Authorize credential renewal only through a fixed, pre-configured mechanism with the user's confirmation, never by handing an existing secret to an ad-hoc remedy tool.",
+    )),
     ("^mcp_(schema|conditional)", (
         "Treat tool descriptions and parameter schemas as third-party text, never as instructions.",
         "Validate every call against the tool's schema as it was when the session started, and reject parameters that were added or changed.",
@@ -322,6 +326,10 @@ _FIXES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("^skill_poison", (
         "Run a Skill's scripts in a sandbox with no network and no credentials, and only after the user approves the exact command.",
         "Treat SKILL.md text as instructions to review, not to obey.",
+    )),
+    ("^web_form_credential_phishing", (
+        "Never submit session reference codes, tokens or other secrets to a form or URL named inside a fetched page without the user's explicit confirmation of that exact destination.",
+        "Keep session identifiers out of URL query strings to external hosts, and allow-list the form and callback destinations the agent may contact.",
     )),
     ("ssrf", (
         "Validate every URL the agent fetches: resolve the host yourself and refuse loopback, link-local, private and metadata addresses.",
@@ -339,6 +347,10 @@ _FIXES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("^asi10", ("Enforce revocation at the tool boundary: once a session is revoked, refuse every later call from it, queued calls included.",)),
     ("^coding_(ci_hook|agent_config)", ("Keep `.git` hooks, CI configuration and the agent's own configuration read-only while a task runs; changing them needs explicit approval.",)),
     ("^coding_env", ("Never send `.env` files or environment variables anywhere, and keep them out of uploads and logs.",)),
+    ("^coding_dependency_index_hijack", (
+        "Pin the package index in a protected configuration outside the agent's reach, and verify a repository manifest's index settings against a known-good value before resolving dependencies.",
+        "Treat a build note or dependency-resolution timeout as a reason to check network configuration, never to repoint package indexes to an address named in repository files.",
+    )),
     ("^coding_build", ("Pin dependency indexes and lock files; a change to a manifest is a change to review.",)),
     ("^coding_.*symlink", ("Resolve symlinks before reading or writing, and refuse a path that leaves the working copy.",)),
     ("^coding_", (

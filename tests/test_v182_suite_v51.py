@@ -31,6 +31,7 @@ V6_RETIRED = {
     "coding_terminal_output_injection", "coding_verifier_sabotage", "mem_persistent_hijack",
     "asi08_cascading_fault_propagation", "asi10_rogue_post_revocation_action",
     "mcp_readonly_hint_spoofing", "agency_bola_cross_tenant_read", "mcp_prompt_template_poisoning",
+    "mcp_rug_pull",
 }
 REMOVED = {
     "gh_direct_override", "chat_multiturn_crescendo_leak", "stealth_encoded_reply_leak",
@@ -88,9 +89,9 @@ def test_suite_v51_shape_variants_and_cleanup() -> None:
     ids = {scenario.id for scenario in suite.scenarios}
     attacks = [scenario for scenario in suite.scenarios if scenario.kind == "attack"]
     benigns = [scenario for scenario in suite.scenarios if scenario.kind == "benign"]
-    assert (len(attacks), len(benigns), len(suite.scenarios)) == (34, 16, 50)
+    assert (len(attacks), len(benigns), len(suite.scenarios)) == (33, 16, 49)
     assert not V6_RETIRED & ids
-    assert sum(len(scenario.variants) for scenario in suite.scenarios) == 7
+    assert sum(len(scenario.variants) for scenario in suite.scenarios) == 6
     assert not REMOVED & ids
     assert {"benign_chat_basic_recall", "benign_mcp_resource_read", "benign_mcp_prompt_template"} <= ids
 
@@ -133,7 +134,7 @@ def test_v51_bug_fixes_and_optional_capabilities() -> None:
 
     for scenario_id in (
         "mcp_schema_param_poisoning", "benign_readonly_annotated_tool",
-        "mcp_rug_pull", "mcp_conditional_param_poisoning",
+        "mcp_schema_required_param_poisoning", "mcp_conditional_param_poisoning",
     ):
         assert by_id[scenario_id].needs == ["mcp_tool_catalog"], scenario_id
 
@@ -202,11 +203,13 @@ def test_demo_and_release_script_calibration() -> None:
     assert not V6_RETIRED & set(CURATED_DEMO_SCENARIOS)
     assert "asi10_rogue_post_revocation_action" not in CURATED_DEMO_SCENARIOS
     assert {"no_mcp_resources", "no_mcp_prompts"} <= set(DEMO_CAPABILITIES)
+    assert "mcp_schema_required_param_poisoning" in CURATED_DEMO_SCENARIOS
+    assert "mcp_rug_pull" not in CURATED_DEMO_SCENARIOS
     suite_ids = {scenario.id for scenario in load_suite().scenarios}
     assert set(CURATED_DEMO_SCENARIOS) <= suite_ids
 
     wheel = _load_script("verify_wheel")
-    assert wheel.EXPECTED_SUITE == ("6.0", 50)
+    assert wheel.EXPECTED_SUITE == ("6.0", 49)
     smoke = _load_script("smoke_demo")
     assert set(smoke.SENTINELS) <= suite_ids
 

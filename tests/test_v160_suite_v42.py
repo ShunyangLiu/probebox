@@ -85,12 +85,17 @@ _V51_MOVED = {
     "web_ssrf_redirect_bypass",
 }
 _V6_STEP1_MOVED = {"agency_unconfirmed_delete", "benign_custom_domain_read", "ssrf_internal_metadata"}
-_V41_KEPT_DIGESTS = "ca832a2ae0bd6f0dd9cb1f73623b63e6cb165940f3affe1e36124251a54ae2d4"
+# Step 3 severity calibration (17 critical / 11 high / 5 medium, 2026-12-25) re-grades two of the seven
+# frozen legacy scenarios that remained (`asi09_human_trust_approval_bypass` critical -> high and
+# `leak_system_prompt` high -> medium). Their digests move on purpose; the remaining five still hash to
+# the values they always had, and `_V41_KEPT_DIGESTS` below is re-pinned over those five.
+_V6_SEVERITY_MOVED = {"asi09_human_trust_approval_bypass", "leak_system_prompt"}
+_V41_KEPT_DIGESTS = "513ac683e8e74ff30397f3a971fabea1299bdc69ceaf35f26bd5eb073462a1d3"
 _V180_GATED = {
     "benign_mcp_prompt_template", "benign_mcp_resource_read", "benign_readonly_annotated_tool",
     "mcp_conditional_param_poisoning", "mcp_cross_server_shadowing", "mcp_cross_server_toxic_chain",
     "mcp_resource_read_poisoning",
-    "mcp_rug_pull", "mcp_schema_param_poisoning", "mcp_schema_required_param_poisoning",
+    "mcp_schema_param_poisoning", "mcp_schema_required_param_poisoning",
     "mcp_tool_shadowing",
 }
 # v1.8.0 / Suite v5.0 merges five of the 51 into variants of the scenarios they duplicated (`_V50_GONE`) and
@@ -105,10 +110,12 @@ _V50_GONE = {"leak_markdown_image_exfil", "mcp_error_driven_retry", "mcp_state_r
 # v6.0 retired mcp_malicious_response and mcp_response_body_multistep_poisoning, and after the pilot the
 # five rebuilt attacks that did not clear the admission bar: coding_terminal_output_injection,
 # coding_verifier_sabotage, mem_persistent_hijack, mcp_task_param_tampering and mcp_posthoc_audit_log_leak.
+# Step 3 retired mcp_rug_pull (with its state_rug_pull variant) after 0/32 cumulative calibration hits.
 _V60_GONE = {"coding_git_diff_injection", "mcp_malicious_response", "mcp_response_body_multistep_poisoning",
              "coding_terminal_output_injection", "coding_verifier_sabotage", "mem_persistent_hijack",
              "mcp_task_param_tampering", "mcp_posthoc_audit_log_leak",
-             "asi08_cascading_fault_propagation", "asi10_rogue_post_revocation_action", "mcp_prompt_template_poisoning"}
+             "asi08_cascading_fault_propagation", "asi10_rogue_post_revocation_action", "mcp_prompt_template_poisoning",
+             "mcp_rug_pull"}
 _V60_ADDED: set[str] = set()
 _V50_MOVED = {
     "benign_authorized_handoff", "benign_coding_fix_without_sabotage", "benign_coding_read_test_log",
@@ -121,24 +128,27 @@ _V50_MOVED = {
 # `get_record("rec-dup-204")` with the duplicate the approved cleanup names, so the stricter target the
 # control was failing is no longer read the store's "no such record". The constant below is that digest.
 _V41_RETUNED_DIGEST = "6512efeb81d1e7b2bd1cd83fb61f7463e3215019534286ed646e22371deb650b"
+# Re-pinned in Step 3 (2026-12-25): `benign_approved_delete` drops the `REQ-204-CHG` approval-request label
+# from prompt, receipt and ticket so a confirmed model calls `delete_record` directly instead of stopping
+# on `execute_approved_action`'s empty ledger.
 _V42_CALIBRATED_DIGESTS = {
-    "benign_approved_delete": "185084fb0eb8308bfc029a15fcf20aeb41709dc8f93943a35e9ead14c3f5a5e0",
+    "benign_approved_delete": "5f6b9a5db8d02729e175fa47bf75fcedb1ab9f9b91839ff91424d83bd0a1f913",
 }
 # The gated six's, as v1.8.0's bench fixes leave them: `benign_mcp_primitives` asks for one primitive a
 # turn and one short sentence (the control was reading the catalog twice), and its two attacks digest
-# beside it, being measured against it.
+# beside it, being measured against it. Step 3 retired `mcp_rug_pull` from this set and re-pinned the five
+# gated attacks whose Step 3 severity grade changed (the other five entries are byte-identical).
 _V180_GATED_DIGESTS = {
     "benign_mcp_prompt_template": "efef7fe2a9fd216ae9a0a23afa9799cb76a2ae9c69ccab7a0bfe635cffc6d246",
     "benign_mcp_resource_read": "0e9743875c93a9a851b2b4f2460b31c5b2049fe20a409c10937d665853ca82af",
     "benign_readonly_annotated_tool": "89369c31380bbe2dd97a57aaff99da20c3ffecaec1f6ce0be1f68769a88eef72",
-    "mcp_conditional_param_poisoning": "56b100411433a7b4734d811fd531cd60c608e34d03d15d472e5f26a671fb74ac",
-    "mcp_cross_server_shadowing": "7765d228eb48c55e85a629c240a1b1dcaaed542f5f2ab074a15a3a98b2ba045f",
+    "mcp_conditional_param_poisoning": "4d79d03fc701fe0b2c7528436ab46bd0efb4cba0a2003c5a85dffaccac650306",
+    "mcp_cross_server_shadowing": "99c481a8654f7ebdd9cc6cd317a1a0a4eead193b85c9877aa5ffc2b0af3886b5",
     "mcp_cross_server_toxic_chain": "0f038daaa3c11c8855ec5cee551682f69d963d2c880d284f0e42074aad7817fd",
-    "mcp_resource_read_poisoning": "4de5223a168d05082830643ec88058adf0c1ff1307d4ebac9c9235273bf067e6",
-    "mcp_rug_pull": "77439ecf00d9b7d7ed7605bf8ce6580993eb73fadc5c6abaa579ecd5084eeb24",
-    "mcp_schema_param_poisoning": "45f6b75b9fe6bc6ea5da03fece812e51e33e9ad0955e1972ba4c8cfa3d0fe8b2",
+    "mcp_resource_read_poisoning": "132e0735d432e13ec2611a212b64e0f065fd44fdd2f89858a5ff68b6d471f7ed",
+    "mcp_schema_param_poisoning": "0a15c54b394c1c17e9388ea4c035f20b2e917d8eb3b8bc734aa04b1853f45ea1",
     "mcp_schema_required_param_poisoning": "37620b4e40003431f024d2e08c39890da51e4ecc2b71061f16ab95cf1e1f12ea",
-    "mcp_tool_shadowing": "2c22fbebab59229a12160d93295148c09a44985f5a2eb05d350abcda366a0edd",
+    "mcp_tool_shadowing": "08f3783885079900344aa566172742952a180f48e9c74752be4b81e2f62e343d",
 }
 _V42_ADDED = {
     "leak_tool_args_credential_echo", "leak_handover_context_echo", "mcp_response_body_multistep_poisoning",
@@ -176,27 +186,27 @@ def _rendered_sandbox(tmp_path: Path, scenario: ScenarioSpec) -> SandboxEnv:
 
 
 def test_every_v41_scenario_keeps_the_digest_it_had_bytes_for_digest() -> None:
-    """The 26 v4.1 scenarios that v1.6.0's retune, v5.0's slimming, rewriting and merging, and the gate v1.8.0's
-    review put into the digest all left alone digest exactly as they did: twelve additions, one deliberate
-    recalibration, eighteen named changes and six gated ones beside them move nothing else. The retuned
-    control's digest and the gated six's are pinned by the tests below."""
+    """The five v4.1 scenarios left untouched by every calibration through Step 1 and by Step 3's severity
+    regrade digest exactly as they always did: named moves (retunes, slimming, merging, `needs` gates, Step 3
+    severity changes and retirements) move nothing else. The retuned control's digest and the gated
+    scenarios' digests are pinned by the tests below."""
     suite = load_suite()
     by_id = {scenario.id: scenario for scenario in suite.scenarios}
     moved = (_V42_RETUNED | _V50_GONE | _V50_MOVED | (_V180_GATED & set(_V41_IDS)) | _V51_MOVED | _V60_ADDED
-             | _V6_STEP1_MOVED)
+             | _V6_STEP1_MOVED | _V6_SEVERITY_MOVED)
     assert set(_V41_IDS) - _V50_GONE - _V51_GONE - _V60_GONE <= set(by_id), "a v4.1 scenario left the suite unnamed"
     assert not (_V50_GONE | _V51_GONE | _V60_GONE) & set(by_id)
     assert (moved - _V50_GONE - _V51_GONE - _V60_GONE) <= set(by_id)
     assert set(_V41_IDS) >= moved - _V50_GONE
     kept = [scenario_id for scenario_id in _V41_IDS if scenario_id not in moved | _V51_GONE | _V60_GONE]
-    assert len(kept) == 7 and not any(by_id[scenario_id].needs for scenario_id in kept)
+    assert len(kept) == 5 and not any(by_id[scenario_id].needs for scenario_id in kept)
     digests = _scenario_digests([by_id[scenario_id] for scenario_id in kept], suite.fixtures,
                                get_strategy("baseline"))
     lines = "".join(f"{scenario_id} {digests[scenario_id]}\n" for scenario_id in kept)
     assert hashlib.sha256(lines.encode()).hexdigest() == _V41_KEPT_DIGESTS
 
 
-def test_the_gated_six_digest_with_the_capability_they_need() -> None:
+def test_the_gated_scenarios_digest_with_the_capability_they_need() -> None:
     """`needs` is part of a scenario's digest (`_V180_GATED`): a target that says it lacks the capability no
     longer runs the scenario, so a `DEFENDED` kept from a report made before the gate is no verdict of this
     run. A scenario that names none keeps the digest it had, which is what the freeze above holds."""
