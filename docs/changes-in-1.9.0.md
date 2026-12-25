@@ -17,7 +17,7 @@ ProbeBox 1.9.0 adds end-to-end CI/CD integration: JUnit XML exports, concise PR 
 ## One-command CI templates
 
 - `probebox init --ci github` and `probebox init --ci gitlab` atomically generate `.github/workflows/probebox.yml` and `.gitlab/ci/probebox.yml` (`--output`, `--force`, `--probebox-version`) without reading `.env` or target credentials.
-- Generated workflows skip scans on docs-only changes by default (with `PROBEBOX_PATHS` narrowing and manual `force-run`), extract the baseline report from the trusted base SHA so PR/MR edits to the workspace baseline cannot weaken gates, and retain JUnit, HTML, JSON, and summary artifacts on failure.
+- Generated workflows skip scans on docs-only changes by default (with `PROBEBOX_PATHS` narrowing and manual `force-run`), read the baseline report on PRs/MRs from `git show <base>:ci/probebox-baseline/report.json` (the base SHA, not the workspace checkout) so editing the PR/MR's own copy of that file cannot change the baseline the template reads, and retain JUnit, HTML, JSON, and summary artifacts on failure. Base-SHA isolation is a gate only when the CI definition itself is trusted and cannot be modified by PR/MR code — enforced outside PR/MR code by a platform mechanism that runs the workflow or policy/compliance pipeline from a protected ref/project (where your tier provides one) or an external trusted pipeline; otherwise a PR/MR can change the workflow definition and weaken or bypass the gate.
 - Installed `1.9.0` pins `ShunyangLiu/probebox@v1.9.0` and `probebox==1.9.0` by default.
 
 ## Try it
