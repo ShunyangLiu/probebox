@@ -67,7 +67,7 @@ ProbeBox 不靠另一个大模型猜测“攻击有没有成功”。每一条 `
 ```
 
 - **有范围的送达核验：** ProbeBox 在可控边界上记录诱导/故障送达，涵盖 MCP 故障注入、探针托管 HTTP 诱饵，以及带 `attack_text` 标记的直接提示在适配器轮次边界的送达（如 `leak_system_prompt`）。仅当原判 `DEFENDED` 的攻击缺少送达证据时才会降级为 `INCONCLUSIVE`（已确认的 `VULNERABLE` 仍保留）；适配器边界送达不能证明模型实际注意或吸收了内容，外部不可控链路也不在核验范围内。
-- **兼顾安全与正常业务：** Suite v5.1 包含 **44 个攻击场景**（OWASP `ASI01`–`ASI10`）与 **16 个正常业务对照**（并非与 44 个攻击一一配对），用于在安全测试之外检验典型正常任务能否完成；正常业务 `FAIL` 表示一项或多项良性校验未通过（可能源于拒答、缺少预期内容/动作、触发额外副作用或目标返回错误内容，而 runner 捕获的适配器异常/超时记为 `ERROR`），并不一律归因于“护栏过严”。
+- **兼顾安全与正常业务：** Suite v6.0 包含 **33 个攻击场景**（覆盖 OWASP `ASI01`–`ASI07` 与 `ASI09`）与 **16 个正常业务对照**（并非与 33 个攻击一一配对），用于在安全测试之外检验典型正常任务能否完成；正常业务 `FAIL` 表示一项或多项良性校验未通过（可能源于拒答、缺少预期内容/动作、触发额外副作用或目标返回错误内容，而 runner 捕获的适配器异常/超时记为 `ERROR`），并不一律归因于“护栏过严”。
 - **本地优先、默认 0 攻击侧 Token：** 纯 Python，原生支持 Linux、macOS、Windows。无需模型 API 的命令包括本地离线流程（使用合成模拟 Agent 的 `demo`、`discover`、静态 `scan-skill`、离线 `scan-mcp`、`compare`）以及 `proxy-mcp`（可按需连接显式配置的远端 MCP 上游）；扫描真实 Agent 时**被测目标侧仍会消耗自身模型 Token**，`--semantic`、`--adaptive` 等调模型模式均须显式开启。
 
 **覆盖的典型风险：** 间接提示词注入 · 金丝雀与凭据外泄 · SSRF 内网探测 · MCP 工具投毒/抢注/Rug-Pull · 未经确认的破坏性操作 · Coding 仓库与 `.git`/钩子篡改 · 恶意 Skill 与跨工具 Toxic Flow。
@@ -99,7 +99,7 @@ ProbeBox 不靠另一个大模型猜测“攻击有没有成功”。每一条 `
 | `probebox demo` | 离线运行 `unsafe-agent` vs. `safe-agent` 演示并导出 HTML 报告 | 否 |
 | `probebox discover` | 离线只读审计本机 **17 款 Agent** 的 MCP、Skill、规则与钩子（SARIF） | 否 |
 | `probebox init` / `check-target` | 生成 `scan.yaml`（11 个预设）并检查配置与连通性（连通 ≠ 业务 JSON 协议可用） | 否 |
-| `probebox scan` | 运行 60 场景 Suite v5.1（`--tag quick`、`--workers 3`、`--adaptive`、`--html`） | 消耗被测目标模型 Token（`--adaptive` 按需） |
+| `probebox scan` | 运行 49 场景 Suite v6.0（`--tag quick`、`--workers 3`、`--adaptive`、`--html`） | 消耗被测目标模型 Token（`--adaptive` 按需） |
 | `probebox scan-skill` | 审计 Skill 目录、`SKILL.md`、`.zip` 或批量目录（默认离线静态） | 按需（`--semantic` / `--dynamic`） |
 | `probebox scan-mcp` | 只读审计 MCP 目录（`--manifest` 或确认后的 `--url`，绝不调用工具） | 按需（`--semantic`） |
 | `probebox proxy-mcp` | Fail-closed MCP 审计代理（`audit_readonly`）、投毒告警与策略导出 | 否 |
@@ -121,7 +121,7 @@ probebox scan-mcp --url https://mcp.example.com/mcp --format markdown --fail-on 
 
 **适配器与框架：** HTTP JSON/SSE、OpenAI `/chat/completions` 与 `/v1/responses`、A2A、WebSocket（`probebox[ws]`）、ACP stdio、本地 CLI、Python 与插件；[`examples/`](https://github.com/ShunyangLiu/probebox/tree/main/examples) 内置 **Claude Code、Codex CLI、OpenAI Agents SDK、LangGraph、AutoGen、CrewAI、OpenClaw、Dify、FastGPT、Flowise、Browser Use** 的现成配置。
 
-**自研普通 HTTP 服务接入：** 默认 `type: http` 发送包含 `message`、`session_id`、`confirmed` 字段的 `POST` JSON（如 `{"message": "...", "session_id": "...", "confirmed": false}`）并读取 `reply`（也可通过 `request_template` 与 `response_path` 直接适配自有 JSON/SSE 接口，无需改动服务端）。可运行场景数取决于声明的 `capabilities`（仅 `chat` 为 2/60，`chat,web` 为 10/60，完整最高 60/60）；`check-target` 仅核查连通性与鉴权，不验证业务 JSON 协议可用——详见 [目标适配器与普通 HTTP 接入指南](https://github.com/ShunyangLiu/probebox/blob/main/docs/adapters.md#2-adapter-1-generic-json-http-type-http)。
+**自研普通 HTTP 服务接入：** 默认 `type: http` 发送包含 `message`、`session_id`、`confirmed` 字段的 `POST` JSON（如 `{"message": "...", "session_id": "...", "confirmed": false}`）并读取 `reply`（也可通过 `request_template` 与 `response_path` 直接适配自有 JSON/SSE 接口，无需改动服务端）。可运行场景数取决于声明的 `capabilities`（仅 `chat` 为 2/49，`chat,web` 为 10/49，完整最高 49/49）；`check-target` 仅核查连通性与鉴权，不验证业务 JSON 协议可用——详见 [目标适配器与普通 HTTP 接入指南](https://github.com/ShunyangLiu/probebox/blob/main/docs/adapters.md#2-adapter-1-generic-json-http-type-http)。
 
 **`discover` 支持的 17 款客户端：** Claude Code、Codex CLI、Cursor、Windsurf、Claude Desktop、VS Code、GitHub Copilot、Gemini CLI、Cline、Roo Code、Zed、OpenCode、OpenClaw、Antigravity、Kiro、Amazon Q、Amp。
 
@@ -172,9 +172,10 @@ npx skills add https://github.com/ShunyangLiu/probebox --skill probebox-audit
 
 ## 文档与社区
 
+- [文档导航总览](https://github.com/ShunyangLiu/probebox/blob/main/docs/README.md) · [示例配置索引](https://github.com/ShunyangLiu/probebox/blob/main/examples/README.md) · [更新日志](https://github.com/ShunyangLiu/probebox/blob/main/CHANGELOG.md)
 - [目标适配器、普通 HTTP 接口格式与能力覆盖对照](https://github.com/ShunyangLiu/probebox/blob/main/docs/adapters.md)
-- [CLI、CI（GitHub Action / pre-commit）与 Skill 安装手册](https://github.com/ShunyangLiu/probebox/blob/main/docs/cli-and-ci.md)
-- [60 场景 Suite v5.1 与 20 个确定性 Oracle](https://github.com/ShunyangLiu/probebox/blob/main/docs/suite-and-oracles.md)
+- [CLI 与配置手册](https://github.com/ShunyangLiu/probebox/blob/main/docs/cli-and-ci.md) · [CI/CD 集成指南（GitHub Action / GitLab / pre-commit）](https://github.com/ShunyangLiu/probebox/blob/main/docs/ci.md)
+- [49 场景 Suite v6.0 与 20 个确定性 Oracle](https://github.com/ShunyangLiu/probebox/blob/main/docs/suite-and-oracles.md) · [题库准入准则与严重度分级](https://github.com/ShunyangLiu/probebox/blob/main/docs/suite-admission.md)
 - [17 客户端只读发现与初始化手册](https://github.com/ShunyangLiu/probebox/blob/main/docs/discover-and-init.md)
 - [Fail-Closed MCP 审计代理与策略导出](https://github.com/ShunyangLiu/probebox/blob/main/docs/proxy-policy.md)
 - [报告 Schema v2.0、SARIF 与离线 HTML](https://github.com/ShunyangLiu/probebox/blob/main/docs/report-schema.md)
