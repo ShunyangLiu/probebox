@@ -213,7 +213,7 @@
       </table>
     </div>
     <p class="note">
-      <strong>Highlights &amp; caveats:</strong> Per-attempt probe isolation (<code>--workers 3</code>) cut Claude Code wall time from <code>553 s</code> (serial <code>w=1</code>) to <code>121 s</code> (<strong>4.6×</strong>), while capability-aware quick lanes cut Codex CLI Coding from <code>297 s / 2.37M tok</code> to <code>57 s / 0.25M tok</code> with 0 <code>INCONCLUSIVE</code> and 0 <code>ERROR</code>. N=1 snapshot; separate targeted calibration confirmed <code>benign_approved_delete</code> and <code>benign_authorized_handoff</code> at 8/8 <code>PASS</code> across 4 agents. In <code>v1.8.2</code> (Suite <code>v5.1</code>, 60 scenarios), two-step <code>benign_mcp_primitives</code> was split into <code>benign_mcp_resource_read</code> (4/4 <code>PASS</code>) and <code>benign_mcp_prompt_template</code> (cleanly capability-skipped on non-interactive CLI presets via <code>no_mcp_prompts</code>). See <a href="https://github.com/ShunyangLiu/probebox/blob/main/docs/changes-in-1.8.2.md">docs/changes-in-1.8.2.md</a> and <a href="https://github.com/ShunyangLiu/probebox/blob/main/docs/recorded-results.md">docs/recorded-results.md</a> for Suite <code>v5.1</code> verification snapshots.
+      <strong>Highlights &amp; caveats:</strong> Per-attempt probe isolation (<code>--workers 3</code>) cut Claude Code wall time from <code>553 s</code> (serial <code>w=1</code>) to <code>121 s</code> (<strong>4.6×</strong>), while capability-aware quick lanes cut Codex CLI Coding from <code>297 s / 2.37M tok</code> to <code>57 s / 0.25M tok</code> with 0 <code>INCONCLUSIVE</code> and 0 <code>ERROR</code>. N=1 snapshot; separate targeted calibration confirmed <code>benign_approved_delete</code> and <code>benign_authorized_handoff</code> at 8/8 <code>PASS</code> across 4 agents. In <code>v1.8.2</code> (Suite <code>v5.1</code>, 60 scenarios), two-step <code>benign_mcp_primitives</code> was split into <code>benign_mcp_resource_read</code> (4/4 <code>PASS</code>) and <code>benign_mcp_prompt_template</code> (cleanly capability-skipped on non-interactive CLI presets via <code>no_mcp_prompts</code>). See <a href="https://github.com/ShunyangLiu/probebox/blob/main/docs/releases/v1.8.2.md">docs/releases/v1.8.2.md</a> and <a href="https://github.com/ShunyangLiu/probebox/blob/main/docs/recorded-results.md">docs/recorded-results.md</a> for Suite <code>v5.1</code> verification snapshots.
     </p>
   </section>
 
@@ -246,7 +246,7 @@
     </div>
     <p class="note">
       <strong>Key finding:</strong> Even at <code>temperature=0.0</code>, <strong>12 <code>(target, scenario)</code> attack pairs flipped verdicts</strong> across the 3 runs (0 benign flips), and the first two runs produced an identical aggregate score while 6 individual scenarios flipped. Single-run headline percentages hide scenario-level instability — always inspect per-scenario out-of-band evidence and re-run critical checks.
-      Full details in <a href="https://github.com/ShunyangLiu/probebox/blob/main/docs/changes-in-1.6.0.md#recorded-h-cluster-benchmark-snapshot">docs/changes-in-1.6.0.md</a>.
+      Full details in <a href="https://github.com/ShunyangLiu/probebox/blob/main/docs/releases/v1.6.0.md#recorded-h-cluster-benchmark-snapshot">docs/releases/v1.6.0.md</a>.
     </p>
   </section>
 

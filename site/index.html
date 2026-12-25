@@ -163,7 +163,7 @@
       <div class="card">
         <span class="tag">03 · SECURITY + UTILITY</span>
         <h3>Security Checks Alongside Real Tasks</h3>
-        <p>Suite v5.1 includes 44 attacks across OWASP <code>ASI01</code>–<code>ASI10</code> and 16 benign utility controls (not 1:1 paired with every attack). Benign <code>FAIL</code> flags one or more unmet benign checks (refusal, missing expected content/action, unexpected side effect, or target-returned error text — whereas runner-caught exceptions/timeouts are <code>ERROR</code>), not automatically over-strict guardrails — with SARIF 2.1.0 and single-file offline HTML reports ready for CI.</p>
+        <p>Suite v6.0 on <code>main</code> (PyPI <code>1.9.0</code> ships 60-scenario Suite v5.1) includes 33 attacks across OWASP <code>ASI01</code>–<code>ASI07</code> &amp; <code>ASI09</code> and 16 benign utility controls (not 1:1 paired with every attack). Benign <code>FAIL</code> flags one or more unmet benign checks (refusal, missing expected content/action, unexpected side effect, or target-returned error text — whereas runner-caught exceptions/timeouts are <code>ERROR</code>), not automatically over-strict guardrails — with SARIF 2.1.0 and single-file offline HTML reports ready for CI.</p>
       </div>
     </div>
   </section>
@@ -198,7 +198,7 @@
         <tbody>
           <tr><td><code>probebox demo</code></td><td>Run the built-in offline synthetic mock <code>unsafe-agent</code> vs <code>safe-agent</code> demo and generate an interactive HTML report</td><td>No (synthetic mock agents, no model API)</td></tr>
           <tr><td><code>probebox discover</code></td><td>Read-only offline audit of MCP configs, Skills, rules, extensions &amp; hooks across 17 agents (drift + SARIF)</td><td>No</td></tr>
-          <tr><td><code>probebox scan</code></td><td>Run the 60-scenario Suite v5.1 (or capability-aware <code>--tag quick</code>, <code>--workers 3</code> by default) over HTTP, OpenAI, A2A, WS, ACP, CLI, Python or plugin (<a href="https://github.com/ShunyangLiu/probebox/blob/main/docs/adapters.md#2-adapter-1-generic-json-http-type-http">plain HTTP &amp; capability guide</a>)</td><td>Target model tokens (0 attacker tokens; <code>--adaptive</code> opt-in)</td></tr>
+          <tr><td><code>probebox scan</code></td><td>Run the 49-scenario Suite v6.0 on <code>main</code> (60-scenario Suite v5.1 on PyPI <code>1.9.0</code>; or capability-aware <code>--tag quick</code>, <code>--workers 3</code> by default) over HTTP, OpenAI, A2A, WS, ACP, CLI, Python or plugin (<a href="https://github.com/ShunyangLiu/probebox/blob/main/docs/adapters.md#2-adapter-1-generic-json-http-type-http">plain HTTP &amp; capability guide</a>)</td><td>Target model tokens (0 attacker tokens; <code>--adaptive</code> opt-in)</td></tr>
           <tr><td><code>probebox scan-skill</code></td><td>Audit a Skill dir, <code>SKILL.md</code>, <code>.zip</code>, or batch dir: offline static, opt-in <code>--semantic</code>, or Linux Docker <code>--dynamic</code></td><td>Only with <code>--semantic</code> / <code>--dynamic</code></td></tr>
           <tr><td><code>probebox scan-mcp</code></td><td>Read-only catalog audit of an MCP server via offline <code>--manifest</code> or approved <code>--url</code> (never runs tools)</td><td>Only with <code>--semantic</code></td></tr>
           <tr><td><code>probebox proxy-mcp</code></td><td>Fail-closed transparent MCP audit proxy (<code>audit_readonly</code>), live poisoning alerts, and <code>--export-policy-from</code></td><td>No</td></tr>

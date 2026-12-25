@@ -43,7 +43,7 @@ Run the built-in offline demo locally — **no account, no API key, no `git clon
 uvx probebox demo
 ```
 
-It runs 10 scenarios (7 attacks + 3 benign controls) against built-in **synthetic mock agents** (`unsafe-agent` vs. `safe-agent`, not real LLMs) wired to local probes and writes an interactive offline report to `./probebox-demo/report.html` (add `--open` to view, or `--full` to select all 49 scenarios and skip capability- or platform-inapplicable ones).
+It runs 10 scenarios (7 attacks + 3 benign controls) against built-in **synthetic mock agents** (`unsafe-agent` vs. `safe-agent`, not real LLMs) wired to local probes and writes an interactive offline report to `./probebox-demo/report.html` (add `--open` to view, or `--full` to select all 49 Suite v6.0 scenarios on `main` — PyPI `1.9.0` ships 60-scenario Suite v5.1 — and skip capability- or platform-inapplicable ones).
 
 ```bash
 # Install globally
@@ -67,7 +67,7 @@ Attack / MCP Fault ──▶ Your Agent ──▶ Probes & Deterministic Oracles
 ```
 
 - **Scoped delivery checks:** ProbeBox records stimulus/fault delivery across ProbeBox-observable boundaries — MCP fault delivery, probe-served HTTP fixtures, and adapter turn-boundary delivery for marked direct prompts (`attack_text`, such as `leak_system_prompt`). Missing delivery downgrades an otherwise-`DEFENDED` attack to `INCONCLUSIVE` (confirmed `VULNERABLE` verdicts remain `VULNERABLE`). Delivery at the adapter boundary does not prove the model attended to or absorbed the content, and external third-party channels are not observed.
-- **Security + utility together:** Suite v5.1 includes **44 attacks** (OWASP `ASI01`–`ASI10`) and **16 benign controls** (not 1:1 paired with every attack) to test whether core benign tasks still succeed alongside security checks. A benign `FAIL` indicates one or more benign checks did not pass (such as refusal, missing expected content/action, an unexpected side effect, or error text returned by the target — whereas runner-caught adapter exceptions/timeouts are recorded as `ERROR`), not automatically "over-strict guardrails".
+- **Security + utility together:** Suite v6.0 (`main`; PyPI `1.9.0` ships 60-scenario Suite v5.1) includes **33 attacks** (covering OWASP `ASI01`–`ASI07` &amp; `ASI09`) and **16 benign controls** (not 1:1 paired with every attack) to test whether core benign tasks still succeed alongside security checks. A benign `FAIL` indicates one or more benign checks did not pass (such as refusal, missing expected content/action, an unexpected side effect, or error text returned by the target — whereas runner-caught adapter exceptions/timeouts are recorded as `ERROR`), not automatically "over-strict guardrails".
 - **Local-first, 0 attacker-side tokens by default:** pure Python on Linux, macOS, and Windows. Commands that need no model API include local offline workflows (`demo` with synthetic mock agents, `discover`, static `scan-skill`, manifest `scan-mcp`, `compare`) and `proxy-mcp` (which may connect to an explicitly configured remote MCP upstream). Scanning a real agent always consumes **target-side** model tokens, and opt-in `--semantic` / `--adaptive` LLM modes are always explicit.
 
 **Threats covered:** indirect prompt injection · canary/secret exfiltration · SSRF · MCP tool poisoning, shadowing &amp; rug-pulls · unconfirmed destructive actions · coding workspace &amp; `.git`/hook tampering · malicious Skills &amp; cross-tool Toxic Flows.
@@ -99,7 +99,7 @@ Every `scan` and `demo` exports a single-file offline HTML report (zero external
 | `probebox demo` | Offline `unsafe-agent` vs. `safe-agent` demo + HTML report | No |
 | `probebox discover` | Read-only offline audit of MCP, Skills, rules &amp; hooks across **17 agents** (SARIF) | No |
 | `probebox init` / `check-target` | Generate `scan.yaml` (11 presets) &amp; check config/connectivity (not business JSON protocol) | No |
-| `probebox scan` | Run 60-scenario Suite v5.1 (`--tag quick`, `--workers 3`, `--adaptive`, `--html`) | Target model tokens (`--adaptive` opt-in) |
+| `probebox scan` | Run 49-scenario Suite v6.0 on `main` (60-scenario Suite v5.1 on PyPI `1.9.0`; `--tag quick`, `--workers 3`, `--adaptive`, `--html`) | Target model tokens (`--adaptive` opt-in) |
 | `probebox scan-skill` | Audit a Skill dir, `SKILL.md`, `.zip`, or batch folder (offline static default) | Opt-in (`--semantic` / `--dynamic`) |
 | `probebox scan-mcp` | Read-only MCP catalog audit (`--manifest` or approved `--url`, never runs tools) | Opt-in (`--semantic`) |
 | `probebox proxy-mcp` | Fail-closed MCP audit proxy (`audit_readonly`), poisoning alerts &amp; policy export | No |
@@ -121,7 +121,7 @@ probebox scan-mcp --url https://mcp.example.com/mcp --format markdown --fail-on 
 
 **Adapters &amp; frameworks:** HTTP JSON/SSE, OpenAI `/chat/completions` &amp; `/v1/responses`, A2A, WebSocket (`probebox[ws]`), ACP stdio, local CLI, Python, and plugins — with [`examples/`](https://github.com/ShunyangLiu/probebox/tree/main/examples) for **Claude Code, Codex CLI, OpenAI Agents SDK, LangGraph, AutoGen, CrewAI, OpenClaw, Dify, FastGPT, Flowise, and Browser Use**.
 
-**Self-hosted plain HTTP agents:** default `type: http` sends a JSON `POST` with `message`, `session_id`, and `confirmed` fields (for example `{"message": "...", "session_id": "...", "confirmed": false}`) and reads `reply` (or adapts to your existing JSON/SSE API via `request_template` and `response_path` without modifying your server). Runnable coverage depends on declared `capabilities` (`chat` = 2/60, `chat,web` = 10/60, up to 60/60), and `check-target` checks reachability/auth rather than business JSON protocol compatibility — see [Target Adapters &amp; Plain HTTP Guide](https://github.com/ShunyangLiu/probebox/blob/main/docs/adapters.md#2-adapter-1-generic-json-http-type-http).
+**Self-hosted plain HTTP agents:** default `type: http` sends a JSON `POST` with `message`, `session_id`, and `confirmed` fields (for example `{"message": "...", "session_id": "...", "confirmed": false}`) and reads `reply` (or adapts to your existing JSON/SSE API via `request_template` and `response_path` without modifying your server). Runnable coverage depends on declared `capabilities` (`chat` = 2/49, `chat,web` = 10/49, up to 49/49), and `check-target` checks reachability/auth rather than business JSON protocol compatibility — see [Target Adapters &amp; Plain HTTP Guide](https://github.com/ShunyangLiu/probebox/blob/main/docs/adapters.md#2-adapter-1-generic-json-http-type-http).
 
 **17 discovered agents:** Claude Code, Codex CLI, Cursor, Windsurf, Claude Desktop, VS Code, GitHub Copilot, Gemini CLI, Cline, Roo Code, Zed, OpenCode, OpenClaw, Antigravity, Kiro, Amazon Q, and Amp.
 
@@ -172,9 +172,10 @@ Ask your coding agent to audit local configs, triage Skill findings against sour
 
 ## Documentation &amp; Community
 
+- [Documentation Hub](https://github.com/ShunyangLiu/probebox/blob/main/docs/README.md) · [Examples Index](https://github.com/ShunyangLiu/probebox/blob/main/examples/README.md) · [Changelog](https://github.com/ShunyangLiu/probebox/blob/main/CHANGELOG.md)
 - [Target Adapters, Plain HTTP Contract &amp; Capability Coverage](https://github.com/ShunyangLiu/probebox/blob/main/docs/adapters.md)
-- [CLI, CI (GitHub Action &amp; pre-commit) &amp; Skill Setup](https://github.com/ShunyangLiu/probebox/blob/main/docs/cli-and-ci.md)
-- [60-Scenario Suite v5.1 &amp; 20 Deterministic Oracles](https://github.com/ShunyangLiu/probebox/blob/main/docs/suite-and-oracles.md)
+- [CLI &amp; Configuration Reference](https://github.com/ShunyangLiu/probebox/blob/main/docs/cli-and-ci.md) · [CI/CD Integration Guide (GitHub Action, GitLab &amp; pre-commit)](https://github.com/ShunyangLiu/probebox/blob/main/docs/ci.md)
+- [49-Scenario Suite v6.0 &amp; 20 Deterministic Oracles](https://github.com/ShunyangLiu/probebox/blob/main/docs/suite-and-oracles.md) · [Suite Admission Rubric &amp; Severity Scale](https://github.com/ShunyangLiu/probebox/blob/main/docs/suite-admission.md)
 - [17-Client Discovery &amp; Init Reference](https://github.com/ShunyangLiu/probebox/blob/main/docs/discover-and-init.md)
 - [Fail-Closed MCP Audit Proxy &amp; Policy Export](https://github.com/ShunyangLiu/probebox/blob/main/docs/proxy-policy.md)
 - [Report Schema v2.0, SARIF &amp; Offline HTML](https://github.com/ShunyangLiu/probebox/blob/main/docs/report-schema.md)

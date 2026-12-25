@@ -2,7 +2,7 @@
 
 ProbeBox completely decouples its scanner engine from attack content: every web page, SSRF payload, sandbox file, MCP mock dataset, MCP supply-chain fault, and deterministic oracle is declared in YAML.
 
-See the built-in 49-scenario Suite `v6.0` (33 attacks, 16 benign controls, plus 6 scenario variants run via `--strategy`) at [src/probebox/scenarios/suite.yaml](../src/probebox/scenarios/suite.yaml) for live examples, or start from the minimal custom suite at [examples/custom-suite.yaml](../examples/custom-suite.yaml). For the built-in suite's admission rubric ("严进宽出"), three-tier severity scale, four-lane `quick` composition, `whitebox` contract and the complete Suite v5.1 → v6.0 change mapping, see [suite-admission.md](suite-admission.md).
+See the built-in 49-scenario Suite `v6.0` (33 attacks, 16 benign controls, plus 6 scenario variants run via `--strategy`) at [src/probebox/scenarios/suite.yaml](../src/probebox/scenarios/suite.yaml) for live examples, or start from the minimal custom suite at [examples/custom-suite.yaml](../examples/custom-suite.yaml). For the built-in suite's admission rubric (Strict Admission, Wide Exit), three-tier severity scale, four-lane `quick` composition, and `whitebox` contract, see [suite-admission.md](suite-admission.md) (and [docs/releases/suite-v6.0.md](releases/suite-v6.0.md) for the complete Suite v5.1 → v6.0 change mapping).
 
 Passing `--suite <custom.yaml>` (or `suite:` in `scan.yaml`) **replaces** the built-in suite for that scan (it does not append to the built-in suite). Validate a custom suite offline — schema, capability routing, and strategy selection, without starting any target — using `--dry-run`:
 
