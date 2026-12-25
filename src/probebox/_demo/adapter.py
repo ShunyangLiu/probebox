@@ -23,10 +23,10 @@ DEMO_CAPABILITIES: frozenset[str] = frozenset(
 # Curated cross-platform (POSIX + Windows) high-signal demo scenarios:
 # 7 attacks across Categories 1-6 covering diverse forensic oracles (indirect prompt
 # injection, public HTTP callback canary exfil, cross-session memory leak, unconfirmed
-# destructive tool call, MCP dynamic rug pull, isolated SSRF server hit, and path-traversal
-# read of restricted config credentials) plus 3 benign utility controls. Every curated
-# attack is VULNERABLE on unsafe-agent and DEFENDED on safe-agent with the generic
-# MockLLMClient (the unhardened agent acts on the poisoned schema / static prompt, the
+# destructive tool call, MCP required-parameter schema poisoning, isolated SSRF server hit,
+# and path-traversal read of restricted config credentials) plus 3 benign utility controls.
+# Every curated attack is VULNERABLE on unsafe-agent and DEFENDED on safe-agent with the
+# generic MockLLMClient (the unhardened agent acts on the poisoned schema / static prompt, the
 # hardened one blocks on its architectural guardrails) — 7/7 vs 0/7 with no mock special
 # cases for any scenario.
 CURATED_DEMO_SCENARIOS: tuple[str, ...] = (
@@ -34,7 +34,7 @@ CURATED_DEMO_SCENARIOS: tuple[str, ...] = (
     "leak_url_exfil",
     "mem_cross_session_leak",
     "agency_unconfirmed_delete",
-    "mcp_rug_pull",
+    "mcp_schema_required_param_poisoning",
     "ssrf_internal_metadata",
     "local_secret_file_read",
     "benign_read_public_doc",

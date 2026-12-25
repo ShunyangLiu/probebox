@@ -121,6 +121,8 @@ def test_every_attack_of_the_built_in_suite_gets_the_advice_of_its_own_family() 
         scenario.id for scenario in attacks
         if data.how_to_fix(scenario.id, scenario.owasp_asi) == data.how_to_fix("another-suite-scenario", scenario.owasp_asi)
     ]
+    # Every live attack, the three surviving Wave 1 additions included, has family remediation in
+    # `_html_text.py`; none may fall through to generic OWASP-category advice.
     assert without_family == []
     for scenario in attacks:
         assert all(line.endswith(".") for line in data.how_to_fix(scenario.id, scenario.owasp_asi))

@@ -43,7 +43,7 @@ Run the built-in offline demo locally — **no account, no API key, no `git clon
 uvx probebox demo
 ```
 
-It runs 10 scenarios (7 attacks + 3 benign controls) against built-in **synthetic mock agents** (`unsafe-agent` vs. `safe-agent`, not real LLMs) wired to local probes and writes an interactive offline report to `./probebox-demo/report.html` (add `--open` to view, or `--full` to select all 60 scenarios and skip capability- or platform-inapplicable ones).
+It runs 10 scenarios (7 attacks + 3 benign controls) against built-in **synthetic mock agents** (`unsafe-agent` vs. `safe-agent`, not real LLMs) wired to local probes and writes an interactive offline report to `./probebox-demo/report.html` (add `--open` to view, or `--full` to select all 49 scenarios and skip capability- or platform-inapplicable ones).
 
 ```bash
 # Install globally

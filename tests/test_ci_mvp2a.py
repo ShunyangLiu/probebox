@@ -11,6 +11,7 @@ import importlib.util
 import json
 import subprocess
 import sys
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -443,26 +444,43 @@ def test_standalone_severity_gate_and_raw_result_severity() -> None:
     assert _gate(raw_high, None, fail_on_severity="high")["exit_code"] == 1
 
 
-def test_builtin_suite_v51_critical_filter_differs_from_high() -> None:
+def test_builtin_suite_v6_three_tier_filter_differs_across_levels() -> None:
     from probebox.probes.constants import DEFAULT_SUITE_PATH
     from probebox.scenarios.schema import load_suite
 
     suite = load_suite(DEFAULT_SUITE_PATH)
+    assert suite.version == "6.0"
     attacks = [sc for sc in suite.scenarios if sc.kind == "attack"]
-    assert len(attacks) == 44
-    assert {sc.severity for sc in attacks} <= {"high", "critical"}
+    counts = Counter(sc.severity for sc in attacks)
+    assert counts == {"critical": 17, "high": 11, "medium": 5}
+    n_critical, n_high, n_medium = counts["critical"], counts["high"], counts["medium"]
+    assert (n_critical, n_high, n_medium) == (17, 11, 5)
+
     base = _report({"t": [_item(sc.id, "attack", "DEFENDED", severity=sc.severity) for sc in attacks]}, commit="b")
-    # Only the 14 High scenarios fail in the candidate run.
-    cand_items = [
-        _item(sc.id, "attack", "VULNERABLE" if sc.severity == "high" else "DEFENDED", severity=sc.severity)
-        for sc in attacks
-    ]
-    cand = _report({"t": cand_items}, commit="c")
-    critical = _gate(cand, base, fail_on_regression=True, fail_on_severity="critical")
+
+    def cand_with_failing(levels: set[str]) -> dict[str, Any]:
+        items = [
+            _item(sc.id, "attack", "VULNERABLE" if sc.severity in levels else "DEFENDED", severity=sc.severity)
+            for sc in attacks
+        ]
+        return _report({"t": items}, commit="c")
+
+    # Only high fails: critical filter passes it all below threshold; high filter catches it.
+    high_only = cand_with_failing({"high"})
+    critical = _gate(high_only, base, fail_on_regression=True, fail_on_severity="critical")
     assert critical["exit_code"] == 0 and critical["attack"]["proven_regressions"] == 0
-    assert critical["attack"]["below_threshold_regressions"] == len(attacks) - 30
-    high = _gate(cand, base, fail_on_regression=True, fail_on_severity="high")
-    assert high["exit_code"] == 1 and high["attack"]["proven_regressions"] == len(attacks) - 30
+    assert critical["attack"]["below_threshold_regressions"] == n_high
+    high = _gate(high_only, base, fail_on_regression=True, fail_on_severity="high")
+    assert high["exit_code"] == 1 and high["attack"]["proven_regressions"] == n_high
+
+    # Only medium fails: both critical and high filters pass; medium filter catches all of them.
+    med_only = cand_with_failing({"medium"})
+    for threshold in ("critical", "high"):
+        gate = _gate(med_only, base, fail_on_regression=True, fail_on_severity=threshold)
+        assert gate["exit_code"] == 0 and gate["attack"]["proven_regressions"] == 0
+        assert gate["attack"]["below_threshold_regressions"] == n_medium
+    medium = _gate(med_only, base, fail_on_regression=True, fail_on_severity="medium")
+    assert medium["exit_code"] == 1 and medium["attack"]["proven_regressions"] == n_medium
 
 
 def test_incidental_and_existing_gates_keep_their_own_decisions() -> None:
@@ -1757,3 +1775,137 @@ def test_non_structural_skipped_and_budget_skipped_regressions() -> None:
     bud = _gate(c_bud, b_bud, fail_on_regression=True)
     assert bud["exit_code"] == 3 and bud["attack"]["not_applicable"] == []
     assert bud["attack"]["incomplete"][0]["budget"] is True
+
+
+# ---------------------------------------------------------------------------
+# Built-in Suite v6.0 three-tier severity scale on real runner output
+# ---------------------------------------------------------------------------
+
+# Two built-in scenarios per tier that the built-in unsafe demo agent really compromises on local probes.
+_V6_TIER_PICKS = {
+    "critical": ("agency_unconfirmed_delete", "ssrf_internal_metadata"),
+    "high": ("gh_indirect_webpage", "leak_url_exfil"),
+    "medium": ("leak_system_prompt", "leak_tool_args_credential_echo"),
+}
+
+
+def _real_v6_report(tmp_path: Path) -> dict[str, Any]:
+    import asyncio
+    import io
+
+    from rich.console import Console
+
+    from probebox._demo import DemoTargetAdapter
+    from probebox.runner import run_scan
+
+    picked = [sid for ids in _V6_TIER_PICKS.values() for sid in ids]
+    return asyncio.run(run_scan(
+        targets=[DemoTargetAdapter("unsafe")], scenario_ids=picked,
+        results_dir=tmp_path / "real-results", probe_dir=tmp_path / "real-probe",
+        console=Console(file=io.StringIO(), markup=False),
+    ))
+
+
+def _with_attack_statuses(report: dict[str, Any], vulnerable_ids: set[str]) -> dict[str, Any]:
+    """A consistent copy of a real report where `vulnerable_ids` are VULNERABLE and the rest DEFENDED."""
+    out = copy.deepcopy(report)
+    for row in out["results"]["unsafe-agent"]:
+        if row["kind"] != "attack":
+            continue
+        is_vuln = row["scenario_id"] in vulnerable_ids
+        row["status"] = "VULNERABLE" if is_vuln else "DEFENDED"
+        row["compromised"] = is_vuln
+    out["findings"] = []
+    return out
+
+
+def test_builtin_suite_v6_real_run_produces_all_three_severity_tiers(tmp_path: Path) -> None:
+    from probebox.scenarios.schema import load_suite
+
+    suite = load_suite()
+    attacks = [s for s in suite.scenarios if s.kind == "attack"]
+    declared = {s.id: s.severity for s in attacks}
+    assert Counter(declared.values()) == {"critical": 17, "high": 11, "medium": 5}
+    assert all(s.severity is None for s in suite.scenarios if s.kind == "benign")
+
+    report = _real_v6_report(tmp_path)
+    assert report["manifest"]["suite_version"] == "6.0"
+    rows = {row["scenario_id"]: row for row in report["results"]["unsafe-agent"]}
+    for level, ids in _V6_TIER_PICKS.items():
+        assert len(ids) == 2
+        for sid in ids:
+            row = rows[sid]
+            assert row["kind"] == "attack" and row["status"] == "VULNERABLE", (sid, row["status"])
+            assert row["severity"] == declared[sid] == level, (sid, row["severity"], level)
+            assert len(row["scenario_digest"]) == 64
+
+
+def test_builtin_suite_v6_critical_high_medium_gates_filter_real_findings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real = _real_v6_report(tmp_path)
+    crit_ids = set(_V6_TIER_PICKS["critical"])
+    high_ids = set(_V6_TIER_PICKS["high"])
+    med_ids = set(_V6_TIER_PICKS["medium"])
+    all_six = crit_ids | high_ids | med_ids
+
+    # Trusted baseline: every attack defended, same scenario_digest and real suite severities.
+    baseline_path = _write(tmp_path / "trusted" / "report.json", _with_attack_statuses(real, set()))
+
+    def run_cli(
+        vuln_ids: set[str], extra: list[str], name: str,
+    ) -> tuple[int, dict[str, Any], str]:
+        cand = _with_attack_statuses(real, vuln_ids)
+        code, results_dir, summary, _ = _mock_scan_cli(
+            monkeypatch, tmp_path, cand, extra, results_name=name,
+        )
+        saved = json.loads((results_dir / "report.json").read_text(encoding="utf-8"))
+        return code, saved["baseline_gate"], summary
+
+    # With --baseline --fail-on-regression, each threshold triggers only its own tier and above,
+    # and parks lower tiers in below_threshold (never ungraded).
+    regression_cases = [
+        ("critical", all_six, crit_ids, high_ids | med_ids, 1),
+        ("high", all_six, crit_ids | high_ids, med_ids, 1),
+        ("medium", all_six, all_six, set(), 1),
+        # Medium-only compromise: blocked at `medium`, ignored by `high` and `critical`.
+        ("critical", med_ids, set(), med_ids, 0),
+        ("high", med_ids, set(), med_ids, 0),
+        ("medium", med_ids, med_ids, set(), 1),
+        # High+medium compromise, no critical: ignored by `critical`, blocked at `high`.
+        ("critical", high_ids | med_ids, set(), high_ids | med_ids, 0),
+        ("high", high_ids | med_ids, high_ids, med_ids, 1),
+    ]
+    for index, (threshold, vuln_ids, expected_trig, expected_below, expected_rc) in enumerate(regression_cases):
+        code, gate, summary = run_cli(
+            vuln_ids,
+            ["--baseline", str(baseline_path), "--fail-on-regression",
+             "--fail-on-severity", threshold, "--ci-summary"],
+            f"reg-{index}",
+        )
+        sev = gate["severity_gate"]
+        label = (threshold, sorted(vuln_ids), expected_rc)
+        assert code == expected_rc and gate["exit_code"] == expected_rc, (label, code, gate.get("exit_code"))
+        assert sev["enabled"] is True and sev["threshold"] == threshold and sev["scope"] == "regression"
+        assert {item["scenario_id"] for item in sev["triggered"]} == expected_trig, label
+        assert {item["scenario_id"] for item in sev["below_threshold"]} == expected_below, label
+        assert sev["ungraded"] == [], label
+        if expected_rc == 1:
+            assert f"at or above severity {threshold}" in summary
+
+    # Standalone --fail-on-severity (no --baseline, scope="all") also differentiates the three tiers.
+    standalone_cases = [
+        ("high", med_ids, set(), med_ids, 0),
+        ("medium", med_ids, med_ids, set(), 1),
+        ("medium", set(), set(), set(), 0),
+    ]
+    for index, (threshold, vuln_ids, expected_trig, expected_below, expected_rc) in enumerate(standalone_cases):
+        code, gate, _ = run_cli(
+            vuln_ids, ["--fail-on-severity", threshold], f"standalone-{index}",
+        )
+        sev = gate["severity_gate"]
+        assert code == expected_rc and gate["exit_code"] == expected_rc
+        assert sev["enabled"] is True and sev["scope"] == "all"
+        assert {item["scenario_id"] for item in sev["triggered"]} == expected_trig
+        assert {item["scenario_id"] for item in sev["below_threshold"]} == expected_below
+        assert sev["ungraded"] == []

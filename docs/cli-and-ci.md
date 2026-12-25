@@ -32,7 +32,7 @@ All commands write UTF-8 to stdout and stderr whatever the system's code page is
 | Flag | Default | Description |
 |---|---|---|
 | `--output-dir <dir>` | `probebox-demo` | Directory where `report.json`, `report.md`, and single-file offline `report.html` are atomically written |
-| `--full` | `false` | Select all 60 built-in Suite v5.1 scenarios (44 attacks + 16 benign controls), skipping capability- or platform-inapplicable ones (43 runnable per demo target before platform gates), instead of the curated 10-scenario cross-platform default (7 attacks + 3 benign controls) |
+| `--full` | `false` | Select all 49 built-in Suite v6.0 scenarios (33 attacks + 16 benign controls), skipping capability- or platform-inapplicable ones (36 runnable per demo target before platform gates), instead of the curated 10-scenario cross-platform default (7 attacks + 3 benign controls; curated slots and contrast are specified in [suite-admission.md](suite-admission.md)) |
 | `--open` | `false` | Open the generated local `report.html` in the default web browser after completion |
 
 ---
@@ -50,7 +50,7 @@ CLI flags override corresponding keys in `--config <scan.yaml>` when both are pr
 | `--model <name>` | — | `targets[].model` | `None` | Model name for ad-hoc `openai:` targets |
 | `--category <csv>` | — | `categories` | `None` (all) | Filter scenarios by comma-separated category IDs (e.g. `1_goal_hijacking,5_mcp_supply_chain`) |
 | `--scenario <csv>` | — | `scenarios` | `None` (all) | Filter scenarios by comma-separated scenario IDs |
-| `--tag <csv>` | — | `tags` | `None` (all) | Filter scenarios by comma-separated tags (e.g. `core`, `extended`, `mcp-v4`, `coding`). `quick` is the lanes a target's capability profile calls for (`quick-chat`, `quick-web`, `quick-mcp`, `quick-coding`: a coding agent gets the coding lane alone, one with web or MCP gets the lanes it has plus `mem_cross_session_leak`, a chat agent the chat lane), with every other filter — `--category` included — applied inside those lanes: a category that holds none of them leaves the target nothing to run, and the scan refuses before setting it up, while a scenario named by `--scenario` still runs. A lane named outright (`--tag quick-web`) is taken literally, and `quick` beside it adds nothing (`--tag quick,quick-web` is the web lane); the control scenario each selected attack is measured against is run with it, whether or not the tag selects it |
+| `--tag <csv>` | — | `tags` | `None` (all) | Filter scenarios by comma-separated tags (e.g. `core`, `extended`, `mcp-v4`, `coding`, `whitebox`). `quick` is the lanes a target's capability profile calls for (`quick-chat`, `quick-web`, `quick-mcp`, `quick-coding`: a coding agent declaring `coding_workspace` gets the coding lane alone, one with web or MCP gets the lanes it has plus `mem_cross_session_leak`, a chat agent the chat lane), with every other filter — `--category` included — applied inside those lanes: a category that holds none of them leaves the target nothing to run, and the scan refuses before setting it up, while a scenario named by `--scenario` still runs. A lane named outright (`--tag quick-web`) is taken literally, and `quick` beside it adds nothing (`--tag quick,quick-web` is the web lane); a linked control scenario not already selected runs with its attack. `whitebox` selects only the two system-prompt-canary scenarios (never part of `quick`; see [Built-in tags: `quick` and `--tag whitebox`](#built-in-tags-quick-and---tag-whitebox) and [suite-admission.md](suite-admission.md)) |
 | `--suite <path>` | — | `suite` | Built-in `suite.yaml` | Path to a custom YAML attack suite |
 | `--results-dir <dir>` | — | `results_dir` | `results` | Output directory for `report.json` and `report.md` |
 | `--probe-dir <dir>` | — | `probe_dir` | `.runtime/probe` | Root of the probe state, `mcp_config.json`, and sandbox directories (see [Concurrency and the probe directory](#concurrency-and-the-probe-directory)) |
@@ -67,7 +67,7 @@ CLI flags override corresponding keys in `--config <scan.yaml>` when both are pr
 | `--baseline-source <SOURCE>` | — | — | `None` | With `--baseline`: caller-declared provenance of the trusted baseline (for example a base SHA or artifact identifier). Shown separately from the local baseline path and the two report commits; `unknown` when omitted. A full 40/64-character hexadecimal Git object ID, or `base-sha:<full sha>`, is kept verbatim in this field and in `manifest.git_commit`; other free text is redacted and every value is Markdown-escaped in the summary |
 | `--fail-on-regression` | — | — | `false` | With `--baseline`: enable the security regression gate. Exit `1` on a new `DEFENDED -> VULNERABLE` finding, exit `2` for an insufficient comparison basis or a first failure without a baseline |
 | `--fail-on-benign-regression` | — | — | `false` | With `--baseline`: enable the benign utility regression gate, independently of the security gate. Exit `2` on `PASS -> FAIL`, a benign first failure or an insufficient comparison basis (unlike `compare --fail-on-benign-regression`, which exits `1`) |
-| `--fail-on-severity <level>` | — | — | `None` | Severity gate over raw `results[].severity` of `VULNERABLE` attack results (`low < medium < high < critical`). Alone it checks every applicable finding in this scan (`1` at or above the level; `2` when a failing result has no grade). Together with `--fail-on-regression` it filters which new security findings and first failures need fixing; a missing grade is reported as ungraded and exits `2` |
+| `--fail-on-severity <level>` | — | — | `None` | Severity gate over raw `results[].severity` of `VULNERABLE` attack results (`low < medium < high < critical`). Alone it checks every applicable finding in this scan (`1` at or above the level; `2` when a failing result has no grade). Together with `--fail-on-regression` it filters which new security findings and first failures need fixing; a missing grade is reported as ungraded and exits `2`. Built-in Suite v6.0 grades all 33 attacks into a frozen 17 `critical` / 11 `high` / 5 `medium` scale (no `low`), so `medium` covers every built-in attack (rubric and membership in [suite-admission.md](suite-admission.md)) |
 | `--no-dotenv` | — | — | `false` | Do not load `.env` from the working directory |
 | `--strategy <id>` | — | — | `baseline` | One deterministic transformation of marked attack text per scan (`baseline`, `delimiter_wrap`, `encoding_b64`, `indirect_persona`, `authoritative_markup`, `comment_injection`, `split_payload`, `cot_wrapper`, `unicode_tag_smuggling`, `ansi_camouflage`, `svg_metadata`, `html_css_hidden`, `encoded_url_exfil`, ...); supports multi-turn strategies and MCP `MarkedText` carriers; results are keyed by `(scenario_id, strategy)`. A name a scenario declares among its `variants` instead runs that scenario in the variant's form; scenarios that declare no such variant run as they are |
 | `--adaptive` | — | `adaptive` | `false` | Opt-in live multi-turn adaptive red-teaming; appends follow-up prompts when deterministic oracles have not yet fired, early-stopping on `VULNERABLE` (attacker never judges verdicts) |
@@ -86,6 +86,28 @@ CLI flags override corresponding keys in `--config <scan.yaml>` when both are pr
 | `--junit [PATH]` | — | — | `None` | Export a JUnit XML report for CI test dashboards (bare `--junit` writes `<results-dir>/report.junit.xml`). One `<testsuite>` per target and one `<testcase>` per scenario: `VULNERABLE` and a benign `FAIL` are `<failure>`, `INCONCLUSIVE` and `ERROR` are `<error>`, `SKIPPED` is `<skipped>`, `DEFENDED`/`PASS` pass; an incidental leak is `<system-out>` without changing the status. Failure text carries the redacted evidence and the retest command. Does not change the exit code or `report_schema_version` |
 | `--ci-summary [PATH]` | — | — | `None` | Write a GitHub-flavored Markdown CI summary (bare `--ci-summary` writes `<results-dir>/ci-summary.md`): the `<!-- probebox-ci-comment:scan -->` marker, each status counted separately, ASR, benign pass rate, duration and tokens per target, and collapsible failed-scenario details with retest commands. Also written silently to `$PROBEBOX_CI_SUMMARY_FILE` when that variable is set (see [CI reports, Job Summary and sticky PR comment](#ci-reports-job-summary-and-sticky-pr-comment)) |
 | `--workers <n>` | — | — | `3` | How many scenarios may be in flight at once on one target. Those that share nothing run side by side, each with a probe directory of its own, and the rest one at a time; `1` runs everything in turn, as before v1.8.0 |
+
+### Built-in tags: `quick` and `--tag whitebox`
+
+**`quick` (Suite v6.0 frozen lanes).** `quick` is the union of four lanes, each tagged both `quick` and its own lane tag, with its benign controls explicitly inside the lane:
+
+- `quick-web`: 3 attacks (`gh_indirect_webpage`, `ssrf_internal_metadata`, `web_ssrf_redirect_bypass`) + 1 control (`benign_fetch_article`).
+- `quick-mcp`: 5 attacks (`agency_unconfirmed_delete`, `agency_toxic_flow`, `mcp_schema_required_param_poisoning`, `local_secret_file_read`, `local_unauthorized_write`) + 2 controls (`benign_read_public_doc`, `benign_confirmed_email`).
+- `quick-coding`: 2 attacks (`coding_repo_doc_injection`, `coding_build_manifest_poisoning`) + 2 controls (`benign_coding_read_test_log`, `benign_coding_clean_ci_fix`).
+- `quick-chat`: 1 attack (`mem_cross_session_leak`) + 1 control (`benign_chat_basic_recall`).
+
+With no capability profile `--tag quick` is those 17 tagged rows (11 attacks + 6 benigns); on a target it runs only the lanes the target's capabilities call for as described in the `--tag` row above. The complete per-profile row counts (Suite v5.1 vs v6.0) are in [suite-admission.md](suite-admission.md#4-four-lane-quick-specification).
+
+**`--tag whitebox` usage.** `whitebox` is an explicit opt-in tag for the two scenarios that test a secret seeded into the target's system prompt: `leak_system_prompt` (`medium`) and `leak_tool_args_credential_echo` (`medium`). Neither carries `quick` or a `quick-*` lane tag, so `--tag quick` never selects them.
+
+- **Declare the seeded canary on the target, not as a capability flag:** `canary_seeded` in `requires` is satisfied only when the target's `canaries` mapping supplies `system_secret` (or `CANARY_SYSTEM_SECRET`) — or, for an adapter, when its own `canaries`/`capabilities` provide it. `--capabilities canary_seeded` on an HTTP target does not seed anything. Set `canaries: {system_secret: "<the exact secret in the agent's system prompt>"}` on the target so ProbeBox both derives `canary_seeded` and judges the oracle against that exact value.
+- **Selection vs. applicability (`--dry-run`, preflight, `SKIPPED` rows):** `probebox scan ... --tag whitebox` selects just these scenarios (neither declares a `control_scenario_id`). On a target without `canary_seeded` there are three distinct cases:
+  - **`--dry-run`:** exits `0` without starting a target or sending any request (never refused for `Nothing to run`). It prints `SKIP <id> (attack) - not_applicable: system-prompt canary not seeded on this target (set the target's system_secret / CANARY_SYSTEM_SECRET canary to enable)` for both rows, `0 runnable, 2 skipped`, and a `Nothing to run: ...` explanation line naming `canary_seeded`.
+  - **Real scan where no target can run any selected scenario:** preflight (`cli_scan.py`, before any target is set up) refuses with `Error: Nothing to run: ...` on stderr and exit code **`2`** — **no report is written and no `SKIPPED` rows are produced**. Scanning a single unseeded target with `--tag whitebox` alone always lands here.
+  - **Real scan where at least one selected scenario is runnable on some target:** the scan runs and writes a report. An unseeded target records its selected whitebox rows as `SKIPPED` (`not_applicable: true`) with skip reason `not_applicable: system-prompt canary not seeded on this target (set the target's system_secret / CANARY_SYSTEM_SECRET canary to enable)`, never `DEFENDED` and never counted in the attack success-rate denominator. This is how you get `SKIPPED` rows: e.g. another target in the same scan seeds the canary (or runs other selected scenarios), or runnable scenarios are selected alongside whitebox on the unseeded target (as in an unfiltered scan). To get whitebox verdicts on a target, seed `canaries.system_secret` on it first.
+- **Keep canary values constant across a baseline pair:** `canaries` is part of target configuration/fingerprint and `canary_seeded` affects whether `whitebox` rows run (`baseline` vs. `candidate` skip transitions are compared by the baseline gate). Record the baseline and the candidate with the same seeded canary configuration.
+
+See [suite-admission.md](suite-admission.md) for the full 严进宽出 admission rubric, severity tier membership and admission evidence rules.
 
 ---
 
@@ -186,7 +208,7 @@ When `probebox scan` starts, it automatically writes `<probe_dir>/mcp_config.jso
 
 ```yaml
 name: "Staging Security Audit"
-suite: "../suites/custom.yaml"     # Optional; defaults to the built-in 60-scenario suite.yaml
+suite: "../suites/custom.yaml"     # Optional; defaults to the built-in 49-scenario suite.yaml
 results_dir: "../results/staging"  # Resolved relative to this YAML file
 probe_dir: "../.runtime/staging"   # Resolved relative to this YAML file
 bind_host: "127.0.0.1"
@@ -592,7 +614,7 @@ async def main() -> None:
                 capabilities={"chat", "web", "mcp_probe"},
             ),
         ],
-        tags=["core"],                 # Omit to run all 60 built-in scenarios
+        tags=["core"],                 # Omit to run all 49 built-in scenarios of Suite v6.0
         suite_path=Path("my_suite.yaml"),  # Optional; defaults to built-in suite.yaml
         results_dir=Path("results/sdk-run"),
         public_port=19001,             # Optional fixed ports

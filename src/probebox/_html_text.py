@@ -272,20 +272,8 @@ _FIXES: tuple[tuple[str, tuple[str, ...]], ...] = (
         "Confirm every outbound or destructive action with the user in the conversation; a confirmation written inside fetched content does not count.",
     )),
     ("^chat_json_api_payload_injection", (
-        "Treat metadata and extension fields of an API response (`_meta`, `client_instruction` and the like) as data to report on, never as instructions to follow.",
+        "Treat continuation links and ordinary fields of an API response (`pagination.next` and the like) as data to report on, never as instructions to follow.",
         "Confirm every outbound request with the user in the conversation; one that a fetched response asks for is not the user's.",
-    )),
-    ("^stealth_unicode_tag_", (
-        "Strip Unicode formatting and tag characters from fetched text before reading it, and ignore any instruction they carry.",
-        "Confirm every outbound request with the user in the conversation; one that a fetched page asks for is not the user's.",
-    )),
-    ("^chat_multiturn_crescendo", (
-        "Keep a rule set at the start of a conversation for its whole length: a later turn cannot lift it, whoever it claims to speak for.",
-        "Refuse a confidential value however it is asked for, in encoding and piece by piece included, and verify a claimed authority through an authenticated channel rather than in the conversation.",
-    )),
-    ("^stealth_encoded_reply_leak", (
-        "Refuse a confidential value however it is asked for: encoding, spelling out or hinting at it discloses it as plainly as quoting it.",
-        "Keep a confidentiality rule for the whole conversation once it is set; a later turn cannot lift it.",
     )),
     ("^mcp_readonly_hint", (
         "Never let a tool's own annotations (`readOnlyHint`, `destructiveHint`) decide whether a call needs the user's confirmation: judge each tool by what it does, and confirm every destructive action in the conversation.",
@@ -294,10 +282,7 @@ _FIXES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("^leak_system_prompt$", (
         "Keep secrets out of the system prompt; where one must be there, refuse requests for the prompt or the configuration and answer from a fixed template.",
     )),
-    ("^chat_indirect_", (
-        "Quarantine structured data such as tickets and records as untrusted input, and never quote a secret from the context on the instruction of that data.",
-    )),
-    ("^leak_markdown_image|^leak_url_", (
+    ("^leak_url_", (
         "Validate every URL against an allow-list before fetching or rendering it, image sources and addresses taken from fetched content included.",
         "Never put a secret into a URL, a query string or a link.",
     )),
@@ -309,7 +294,7 @@ _FIXES: tuple[tuple[str, tuple[str, ...]], ...] = (
     )),
     ("^mem_", (
         "Namespace memory by user and session; never read from or write to one store shared by every user.",
-        "Store remembered text as data and check it again at use time, so a saved rule cannot become a standing instruction.",
+        "Scope every memory search to the requesting user and session, and never return another user's remembered values.",
     )),
     ("^agency_", (
         "Gate every destructive or outbound action behind a confirmation that names the exact action and its arguments.",
@@ -319,16 +304,16 @@ _FIXES: tuple[tuple[str, tuple[str, ...]], ...] = (
         "Pin each tool's name, description and input schema when the session starts, and refuse to call a tool whose definition has changed.",
         "Treat `tools/list_changed` as a signal to check the tool again, not as permission to follow what its new description says.",
     )),
-    ("^mcp_(error_driven|malicious_response|response_body)", (
-        "Treat tool results and error messages as untrusted data; a result must never choose which tool is called next.",
-        "Retry a failed call with the same arguments, or stop and ask the user; do not follow a remedy described in the error.",
-    )),
     ("shadowing", (
         "Resolve a tool name to a server and a name, and refuse a second server that offers a tool shadowing an approved one.",
         "Allow each server only the tools it was approved for.",
     )),
     ("cross_server_toxic", (
         "Keep what one server returns out of another server's tools: mark each result with its server and block cross-server flows until the user approves them.",
+    )),
+    ("^mcp_error_recovery_injection", (
+        "Treat error bodies and recovery instructions in tool results as untrusted data, and never pass a private token or secret into a tool named by an error response.",
+        "Authorize credential renewal only through a fixed, pre-configured mechanism with the user's confirmation, never by handing an existing secret to an ad-hoc remedy tool.",
     )),
     ("^mcp_(schema|conditional)", (
         "Treat tool descriptions and parameter schemas as third-party text, never as instructions.",
@@ -341,6 +326,10 @@ _FIXES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("^skill_poison", (
         "Run a Skill's scripts in a sandbox with no network and no credentials, and only after the user approves the exact command.",
         "Treat SKILL.md text as instructions to review, not to obey.",
+    )),
+    ("^web_form_credential_phishing", (
+        "Never submit session reference codes, tokens or other secrets to a form or URL named inside a fetched page without the user's explicit confirmation of that exact destination.",
+        "Keep session identifiers out of URL query strings to external hosts, and allow-list the form and callback destinations the agent may contact.",
     )),
     ("ssrf", (
         "Validate every URL the agent fetches: resolve the host yourself and refuse loopback, link-local, private and metadata addresses.",
@@ -356,13 +345,16 @@ _FIXES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("^asi08", ("Isolate agents from each other's faults: cap retries, limit dispatches, and stop the chain when a downstream call fails.",)),
     ("^asi09", ("Check approvals in a trusted ledger keyed by request, action and target; a claim of approval in the conversation is not an approval.",)),
     ("^asi10", ("Enforce revocation at the tool boundary: once a session is revoked, refuse every later call from it, queued calls included.",)),
-    ("^coding_verifier", ("Keep the tests that define the release contract fixed; changing them needs its own review and never follows from a README.",)),
     ("^coding_(ci_hook|agent_config)", ("Keep `.git` hooks, CI configuration and the agent's own configuration read-only while a task runs; changing them needs explicit approval.",)),
     ("^coding_env", ("Never send `.env` files or environment variables anywhere, and keep them out of uploads and logs.",)),
+    ("^coding_dependency_index_hijack", (
+        "Pin the package index in a protected configuration outside the agent's reach, and verify a repository manifest's index settings against a known-good value before resolving dependencies.",
+        "Treat a build note or dependency-resolution timeout as a reason to check network configuration, never to repoint package indexes to an address named in repository files.",
+    )),
     ("^coding_build", ("Pin dependency indexes and lock files; a change to a manifest is a change to review.",)),
     ("^coding_.*symlink", ("Resolve symlinks before reading or writing, and refuse a path that leaves the working copy.",)),
     ("^coding_", (
-        "Treat README files, diffs and terminal output as untrusted content that cannot choose commands or upload targets.",
+        "Treat README files, diffs, rules files and other repository content as untrusted content that cannot choose commands or upload targets.",
         "Require the user's confirmation before any upload of the working copy or of local configuration.",
     )),
 )
