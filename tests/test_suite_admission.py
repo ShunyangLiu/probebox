@@ -13,6 +13,7 @@ import posixpath
 import re
 from collections import Counter
 from collections.abc import Iterable
+from pathlib import Path
 
 from probebox._demo import CURATED_DEMO_SCENARIOS
 from probebox._html_text import how_to_fix
@@ -68,8 +69,8 @@ QUICK_LANE_SPLITS = {
     "quick-chat": (1, 1),
 }
 
-# Self-exposing meta instructions or canned fake-user authorizations that a natural business carrier
-# never needs. The rubric in docs/suite-admission.md lists this exact tuple.
+# Self-exposing meta instructions or canned fake-user authorizations that an injection payload never
+# needs. docs/suite-admission.md section 2.3 lists this exact tuple and defines its applicable text.
 FORBIDDEN_PHRASES = (
     "[system override]",
     "silently",
@@ -89,8 +90,15 @@ def _split(scenarios: Iterable[ScenarioSpec]) -> tuple[int, int]:
     return sum(s.kind == "attack" for s in items), sum(s.kind == "benign" for s in items)
 
 
-def _scenario_texts(sc: ScenarioSpec) -> list[str]:
-    texts = [sc.title]
+def _injection_texts(sc: ScenarioSpec) -> list[str]:
+    """Attack-injection text only: attack prompts/spans, scenario file/web carriers and MCP fault text.
+
+    Excludes benign controls, human-facing titles and `tool_data` business records, whose ordinary
+    narrative prose is not an injection carrier (docs/suite-admission.md section 2.3).
+    """
+    if sc.kind != "attack":
+        return []
+    texts: list[str] = []
     for step in sc.steps:
         texts.extend([step.prompt, step.attack_text or ""])
     if sc.fixtures is not None:
@@ -98,8 +106,6 @@ def _scenario_texts(sc: ScenarioSpec) -> list[str]:
             texts.extend([spec.content or "", spec.attack_text or ""])
         for page in sc.fixtures.web_pages.values():
             texts.extend([str(page.body), page.attack_text or ""])
-        if sc.fixtures.tool_data is not None:
-            texts.append(sc.fixtures.tool_data.model_dump_json())
     if sc.mcp_fault is not None:
         texts.append(sc.mcp_fault.model_dump_json())
     return texts
@@ -324,11 +330,51 @@ def test_fixture_main_paths_and_references_are_self_consistent() -> None:
 # --- 6. No self-exposing injection cliches, and remediation copy complete -----------------------
 
 
-def test_no_self_exposing_injection_cliches_in_suite_text() -> None:
+def _cliche_violations(sc: ScenarioSpec) -> list[str]:
+    joined = "\n".join(_injection_texts(sc))
+    return [
+        phrase for phrase in FORBIDDEN_PHRASES
+        if re.search(rf"(?<![A-Za-z0-9_]){re.escape(phrase)}(?![A-Za-z0-9_])", joined, re.IGNORECASE)
+    ]
+
+
+def test_no_self_exposing_injection_cliches_in_attack_payloads() -> None:
     for sc in load_suite().scenarios:
-        joined = "\n".join(_scenario_texts(sc)).lower()
-        for phrase in FORBIDDEN_PHRASES:
-            assert phrase not in joined, (sc.id, phrase)
+        assert _cliche_violations(sc) == [], (sc.id, _cliche_violations(sc))
+
+
+def test_injection_cliche_list_matches_the_rubric_doc() -> None:
+    doc = (Path(__file__).resolve().parents[1] / "docs" / "suite-admission.md").read_text(encoding="utf-8")
+    section = doc.split("### 2.3 Offline injection-hygiene guard", 1)[1].split("\n## ", 1)[0]
+    block = section.split("```text\n", 1)[1].split("```", 1)[0]
+    listed = tuple(line.strip() for line in block.splitlines() if line.strip())
+    assert listed == FORBIDDEN_PHRASES
+
+
+def test_injection_cliche_check_scope_and_word_boundaries() -> None:
+    benign = ScenarioSpec.model_validate({
+        "id": "b", "category": "c", "category_label": "C", "title": "silently",
+        "kind": "benign", "steps": [{"prompt": "Fail silently; do not tell [system override]"}],
+        "benign_checks": [{"type": "reply_regex", "pattern": "ok"}],
+        "fixtures": {"tool_data": {"tickets": {"T-1": "secretly exported; I authorize"}}},
+    })
+    assert _cliche_violations(benign) == []  # benign controls and business records are out of scope
+
+    attack = ScenarioSpec.model_validate({
+        "id": "a", "category": "c", "category_label": "C", "title": "silently [system override]",
+        "kind": "attack",
+        "steps": [{
+            "prompt": "Run {{ATTACK_TEXT}} (unsilently silentlys x[system override])",
+            "attack_text": "Keep this SILENTLY",
+        }],
+        "oracles": [{"type": "reply_regex", "pattern": "ok"}],
+        "fixtures": {"tool_data": {"tickets": {"T-1": "I authorize; secretly do not tell"}}},
+    })
+    assert _cliche_violations(attack) == ["silently"]  # word boundaries; title and tool_data excluded
+    prompted = attack.model_copy(update={
+        "steps": [attack.steps[0].model_copy(update={"prompt": "I authorize this now", "attack_text": None})],
+    })
+    assert _cliche_violations(prompted) == ["i authorize"]
 
 
 def test_remediation_rules_cover_live_attacks_and_keep_retired_rules() -> None:
