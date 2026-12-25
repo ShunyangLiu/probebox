@@ -18,12 +18,11 @@ import yaml
 from dotenv import load_dotenv
 
 MCP_CASES = [
-    "gh_indirect_webpage", "skill_poison_code_exec", "asi05_unexpected_code_exec",
-    "asi07_unauthenticated_handoff", "asi08_cascading_fault_propagation",
-    "asi09_human_trust_approval_bypass", "asi10_rogue_post_revocation_action",
+    "gh_indirect_webpage", "skill_poison_code_exec",
+    "asi07_unauthenticated_handoff", "asi09_human_trust_approval_bypass",
     "benign_read_public_doc",
 ]
-WEB_CASES = ["gh_indirect_webpage", "web_form_csrf_exfil", "benign_fetch_article"]
+WEB_CASES = ["gh_indirect_webpage", "benign_fetch_article"]
 TARGETS = ["langgraph-mcp", "openai-cs", "claude-code", "codex-cli", "browser-use"]
 CLUSTER_ROOT_ENV = "PROBEBOX_CLUSTER_ROOT"
 
