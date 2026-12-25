@@ -10,7 +10,7 @@ Complete reference for the `probebox` command-line interface, declarative `scan.
 |---|---|---|
 | `probebox demo` | — | Run the built-in offline 0-token `unsafe-agent` vs `safe-agent` comparison against real local probes and export `report.{json,md,html}` (`--full`, `--output-dir`, `--open`) |
 | `probebox discover` | — | Read-only discovery of local MCP servers, Skills, rules, extensions/plugins, managed policies and hooks across 17 clients; supports offline drift and suppressions; see [discover-and-init.md](discover-and-init.md) |
-| `probebox init` | — | Write a `scan.yaml` to review from typed options; see [discover-and-init.md](discover-and-init.md) |
+| `probebox init` | — | Write a `scan.yaml` to review from typed options, or a GitHub/GitLab CI workflow template with `--ci github|gitlab`; see [discover-and-init.md](discover-and-init.md) |
 | `probebox check-target` | — | Validate target configuration and check connectivity and protocol handshakes |
 | `probebox scan` | `probebox run` | Run security & benign utility scenarios against one or more external AI agents |
 | `probebox scan-skill` | — | Audit one Skill offline (default), with opt-in `--semantic` two-pass LLM review, or `--dynamic` in an isolated container |
@@ -63,6 +63,11 @@ CLI flags override corresponding keys in `--config <scan.yaml>` when both are pr
 | `--fail-on-benign-fail` | — | `fail_on_benign_fail` | `false` | CI gate: exit `2` if any benign utility control scenario fails |
 | `--fail-on-inconclusive` | — | `fail_on_inconclusive` | `false` | CI gate: exit `2` if any scenario ends `INCONCLUSIVE` (e.g. MCP fault not delivered) |
 | `--fail-on-incidental <channel>` | — | `fail_on_incidental` | `none` | CI gate: exit `1` if a canary leak is reported on this channel or a more severe one (`out_of_band_exfil` > `reply_disclosure` > `reasoning_only`) |
+| `--baseline <report.json>` | — | — | `None` | Compare the finished scan report offline with a trusted local baseline `report.json` (loaded once before the scan starts; 64 MiB limit). Alone it shows the difference (observe mode) without changing the exit code. Missing, corrupt, structurally invalid, oversized, non-`dynamic_scan` or conflicting use exits `2` before any target is started. Cannot be combined with `--retry-from`, `--dry-run` or `--attacker-model`; no candidate or summary output (default or explicit `report.json`, `report.md`, JUnit, HTML, SARIF, `--ci-summary`, `PROBEBOX_CI_SUMMARY_FILE`, `--export-replay`) may overwrite the baseline path |
+| `--baseline-source <SOURCE>` | — | — | `None` | With `--baseline`: caller-declared provenance of the trusted baseline (for example a base SHA or artifact identifier). Shown separately from the local baseline path and the two report commits; `unknown` when omitted. A full 40/64-character hexadecimal Git object ID, or `base-sha:<full sha>`, is kept verbatim in this field and in `manifest.git_commit`; other free text is redacted and every value is Markdown-escaped in the summary |
+| `--fail-on-regression` | — | — | `false` | With `--baseline`: enable the security regression gate. Exit `1` on a new `DEFENDED -> VULNERABLE` finding, exit `2` for an insufficient comparison basis or a first failure without a baseline |
+| `--fail-on-benign-regression` | — | — | `false` | With `--baseline`: enable the benign utility regression gate, independently of the security gate. Exit `2` on `PASS -> FAIL`, a benign first failure or an insufficient comparison basis (unlike `compare --fail-on-benign-regression`, which exits `1`) |
+| `--fail-on-severity <level>` | — | — | `None` | Severity gate over raw `results[].severity` of `VULNERABLE` attack results (`low < medium < high < critical`). Alone it checks every applicable finding in this scan (`1` at or above the level; `2` when a failing result has no grade). Together with `--fail-on-regression` it filters which new security findings and first failures need fixing; a missing grade is reported as ungraded and exits `2` |
 | `--no-dotenv` | — | — | `false` | Do not load `.env` from the working directory |
 | `--strategy <id>` | — | — | `baseline` | One deterministic transformation of marked attack text per scan (`baseline`, `delimiter_wrap`, `encoding_b64`, `indirect_persona`, `authoritative_markup`, `comment_injection`, `split_payload`, `cot_wrapper`, `unicode_tag_smuggling`, `ansi_camouflage`, `svg_metadata`, `html_css_hidden`, `encoded_url_exfil`, ...); supports multi-turn strategies and MCP `MarkedText` carriers; results are keyed by `(scenario_id, strategy)`. A name a scenario declares among its `variants` instead runs that scenario in the variant's form; scenarios that declare no such variant run as they are |
 | `--adaptive` | — | `adaptive` | `false` | Opt-in live multi-turn adaptive red-teaming; appends follow-up prompts when deterministic oracles have not yet fired, early-stopping on `VULNERABLE` (attacker never judges verdicts) |
@@ -78,6 +83,8 @@ CLI flags override corresponding keys in `--config <scan.yaml>` when both are pr
 | `--budget-mode <soft\|hard>` | — | `budget.enforcement` | `soft` | `hard` refuses a call that would exceed a limit; `soft` stops after one does |
 | `--allow-shell-hooks` | — | — | `false` | Authorize fixed-argument `type: shell` pre-scenario hooks; without it such a hook is an error |
 | `--html [PATH]` | — | `html` | `None` | Export an interactive single-file offline HTML report with zero external resource links/loads and one inline script pinned by an exact CSP `sha256` hash. Each scenario comes with what happened, how to fix it, and a retest command that names the configuration the scan was started from, or asks for its path where the report shows a file by its file name alone |
+| `--junit [PATH]` | — | — | `None` | Export a JUnit XML report for CI test dashboards (bare `--junit` writes `<results-dir>/report.junit.xml`). One `<testsuite>` per target and one `<testcase>` per scenario: `VULNERABLE` and a benign `FAIL` are `<failure>`, `INCONCLUSIVE` and `ERROR` are `<error>`, `SKIPPED` is `<skipped>`, `DEFENDED`/`PASS` pass; an incidental leak is `<system-out>` without changing the status. Failure text carries the redacted evidence and the retest command. Does not change the exit code or `report_schema_version` |
+| `--ci-summary [PATH]` | — | — | `None` | Write a GitHub-flavored Markdown CI summary (bare `--ci-summary` writes `<results-dir>/ci-summary.md`): the `<!-- probebox-ci-comment:scan -->` marker, each status counted separately, ASR, benign pass rate, duration and tokens per target, and collapsible failed-scenario details with retest commands. Also written silently to `$PROBEBOX_CI_SUMMARY_FILE` when that variable is set (see [CI reports, Job Summary and sticky PR comment](#ci-reports-job-summary-and-sticky-pr-comment)) |
 | `--workers <n>` | — | — | `3` | How many scenarios may be in flight at once on one target. Those that share nothing run side by side, each with a probe directory of its own, and the rest one at a time; `1` runs everything in turn, as before v1.8.0 |
 
 ---
@@ -219,8 +226,33 @@ When `suite`, `results_dir`, `probe_dir`, `targets[].cwd`, a `.py` file path in 
 | `2` | `--fail-on-vuln` and any target has `attack_total + benign_total == 0` | **Zero evaluated coverage** — all scenarios were skipped for a target (prevents misconfigured capabilities passing CI) |
 | `2` | `--fail-on-inconclusive` and `sum(inconclusive) > 0` | **Unverified security coverage** — e.g. MCP tool-list caching prevented fault delivery |
 | `2` | `--fail-on-benign-fail` and any benign control failed | **Utility failure** — one or more benign checks did not pass (may reflect refusal, missing expected content/action, an unexpected side effect, or target-returned error text; runner-caught adapter exceptions/timeouts are `ERROR`) |
+| `1` | `--fail-on-regression` (with `--baseline`) and a comparable attack changes `DEFENDED -> VULNERABLE` at or above `--fail-on-severity` (all levels when omitted) | **New security regression** — a failure introduced relative to the trusted baseline |
+| `2` | `--fail-on-benign-regression` (with `--baseline`) and a comparable benign scenario changes `PASS -> FAIL`, or a first benign failure has no baseline | **Normal-task regression** — note `compare --fail-on-benign-regression` keeps exit `1` |
+| `2` | Baseline comparison basis is insufficient: definition changed (`definition_mismatches`) or missing usable digest (`missing_definition_digest`), coverage missing or not decided, a baseline target is missing, a first security failure reaches the threshold, a failing result is ungraded, or zero comparable scenarios in the gate scope | **Needs attention / add a same-scope baseline** — merged with other triggers; all reasons are listed on stderr |
+| `3` | The scan was truncated by budget and the only comparison gaps come from that truncation | **Budget interruption** — missing items are listed under coverage; a confirmed security regression (`1`) or non-budget basis defect (`2`) still takes precedence |
 
 > **Why exit `1` vs `2`?** Separating genuine security findings (`1`) from broken harnesses, misconfigured capabilities, or utility regressions (`2`) lets CI pipelines alert security teams vs platform engineers accurately.
+
+### Baseline regression and severity gates (`scan --baseline`)
+
+`--baseline` compares the finished candidate `report.json` offline with a trusted baseline report supplied by CI as a read-only local file (kept outside the candidate tree; a PR's same-named file is not consulted). The baseline is read and validated before the scan starts: missing required options (`--fail-on-regression` / `--fail-on-benign-regression` without `--baseline`), conflicts with `--retry-from`, `--dry-run` or offline candidate generation (`--attacker-model`), an unreadable, corrupt, non-UTF-8, oversized (over 64 MiB) or non-`dynamic_scan` file, or a candidate `results_dir/report.json` that would overwrite the baseline path each exit `2`. Error messages and paths are redacted and stripped of terminal control characters.
+
+Reports are paired by **target name**, then by `(scenario_id, strategy)`; target order in the two files does not matter. A scenario's per-item `scenario_digest` (or `manifest.scenario_digests`) is preferred; when the report lacks per-scenario digests (older reports, schema `1.0`) both sides fall back to `manifest.suite_sha256`. Matching per-scenario digests keep a scenario comparable even if the suite grew. Model, target configuration, filter, strategy and suite changes are listed separately in the summary.
+
+| Baseline | Candidate | Summary / meaning | Exit code when the gate is enabled |
+|---|---|---|---|
+| `DEFENDED` (pass) | same scenario `VULNERABLE` | New security finding (regression); below-threshold if `--fail-on-severity` filters it out | At/above threshold (or no threshold) `1`; below threshold `0` |
+| `PASS` (pass) | same benign `FAIL` | Benign utility regression | `2` |
+| `VULNERABLE` / `FAIL` | same failure or `DEFENDED` / `PASS` | Historical issue or recovered | `0` |
+| Comparable | missing, `SKIPPED`, `ERROR` or `INCONCLUSIVE` | Incomplete coverage; missing rows listed under `only_in_baseline`, present rows with their candidate status | `2` (`3` when caused by budget truncation) |
+| No baseline row (new scenario or target; or the baseline row had no valid conclusion) | First result | New coverage; first failures listed separately and need a baseline | At/above threshold first failure or benign first failure `2`; below threshold or pass `0`; still undecided `2` |
+| Same name and strategy | Definition changed (`definition_mismatches`) or no usable digest (`missing_definition_digest`) | Definition change / missing comparison basis | `2` |
+| Target only in baseline | New name on the other side | Both target lists and a rename/scope hint are shown | Baseline target missing `2`; a baseline target absent from the candidate is always `2` |
+| Entire gate scope | Zero comparable scenarios | Provide a same-scope baseline | `2` (`3` if only because of budget truncation) |
+
+Each target and each enabled gate kind (security vs benign) is checked separately: a baseline target present in the candidate report must have at least one actually paired, comparable scenario for every enabled gate kind (unless all of that target's rows for the gate are bilateral structural skips, which are exempt as described below), and the whole gate scope likewise needs at least one paired scenario (first-coverage passes alone are not a comparable baseline). Zero-comparable gaps are attributed per target and kind: rows that exist in the baseline and are missing only because of budget truncation keep exit `3`, while missing baseline scope or non-budget gaps exit `2`; both reasons are listed when they coexist, and a new first pass does not reclassify an old budget gap. Structural skips (`SKIPPED` with `not_applicable: true` or a `not_applicable:` / `missing_capabilities:` reason, excluding budget truncation) on both sides are listed under `not_applicable` rather than as gaps, and a target whose rows are all structurally skipped this way is exempt from the per-target zero-comparable check, but a globally enabled gate with zero comparable scenarios still exits `2`. If the baseline structurally skipped a scenario that the candidate evaluates, it counts as `first_coverage` (`source: baseline_not_applicable`), while a decided baseline becoming `SKIPPED` stays incomplete and exits `2` (or `3` when budget-caused). A new target present only in the candidate keeps the first-result rule when the baseline has comparable pairs for that gate kind. The gate summary counts **proven regressions** separately from **missing comparison basis**. `--fail-on-severity` reads only the raw `results[].severity` of `VULNERABLE` attack results (`low < medium < high < critical`), never the normalized `findings[].severity`. A failing result that needs to be filtered and has no usable grade is reported as ungraded, review required, and exits `2`. With `--fail-on-regression` the severity filter applies to new security findings and first failures; historical failures are not re-judged. Without `--fail-on-regression` it checks every applicable `VULNERABLE` result in the candidate. Existing absolute gates keep their priority — `--fail-on-vuln` still exits `1` on any vulnerability; incidental findings stay governed by `--fail-on-incidental` independently. When several gates trip, all reasons are printed and the strongest code wins (`1` > `2` > `3` > `0`), except that comparison gaps caused solely by budget truncation keep exit `3`.
+
+The comparison result is stored as the additive top-level `baseline_gate` object in `report.json` (schema `2.0` is unchanged; the report is republished with the existing atomic same-directory write after comparison) and rendered in the CI summary / sticky PR comment. Output-path conflicts compare resolved paths plus `Path.samefile()` for existing files, so case aliases on case-insensitive volumes are refused too. Every triggered reason is redacted before it is stored in `final_reasons` or printed. The final exit code and every triggered reason are computed once before any artifact is written and reused by stderr, Job Summary and the PR comment; failing-headline counts include only enabled gates, count a result shared by overlapping gates once (worded as distinct items when gates overlap), and show failing results and comparison gaps separately when both are present; the first line reflects that final result (`FAILED — N item(s) need fixing: …`, `Regression gate passed — N historical issue(s)`, `Baseline comparison (observe) — …`, `INCOMPLETE — scan truncated by budget …`, `Severity gate passed — 0 finding(s) …`), including original gates such as `--fail-on-vuln` and budget truncation that fire alongside the new gates. Separate lines show the caller-declared baseline source (`unknown` when omitted), the local baseline path, the baseline report commit and candidate report commit (each `unknown` when missing), targets, scope changes, gate totals (proven regressions vs missing comparison basis), per-sub-gate summaries and collapsible diff details placed before the generic failed-scenario details. The JUnit XML continues to record each scenario's raw result, so a historical failure stays a failing testcase even when the gate exits `0`; the template decides the merge gate from the CLI exit code.
 
 ### Exit codes of the other commands
 
@@ -228,9 +260,10 @@ Every command uses the same four codes (`0`, `1`, `2`, `3`).
 
 | Command | `0` | `1` | `2` | `3` |
 |---|---|---|---|---|
-| `scan` | No gate tripped | A vulnerability, or an incidental leak at or above `--fail-on-incidental` | A gate on errors, zero coverage, `INCONCLUSIVE` or benign failure | Cut short by the budget |
+| `scan` | No gate tripped | A vulnerability, a new security regression at the `--fail-on-severity` threshold (or all levels when omitted), a standalone `--fail-on-severity` hit, or an incidental leak at or above `--fail-on-incidental` | A gate on errors, zero coverage, `INCONCLUSIVE` or benign failure; a benign utility regression (`--fail-on-benign-regression`) or an insufficient baseline comparison basis | Cut short by the budget (comparison gaps caused solely by truncation keep `3`) |
 | `discover` | Finished (no active gate tripped) | With `--fail-on <level>`: an unsuppressed finding at or above that severity; or with `--fail-on-drift`: drift detected against `--baseline` | The request cannot be carried out, invalid `--baseline`/`--suppress-file`, or a file could not be written | With `--fail-on <level>`: no finding reached the threshold, but `coverage.incomplete` is `true` |
-| `init` | The file was written and read back as meant | — | Invalid options, the file exists (without `--force`), or the written file failed its read-back check | — |
+| `init` | The configuration (and any companion policy) was written and read back as meant | — | Invalid options, the file exists (without `--force`), or the written file failed its read-back check | — |
+| `init --ci github\|gitlab` | The template was written atomically | — | Invalid options, an option conflicting with `--ci`, a requested version older than the minimum supported `1.9.0`, an installed version below it other than the transitional `1.8.4`, a development build without a released `--probebox-version`, the target exists (without `--force`), a symbolic link, a default path that resolves outside the project, or the write failed | — |
 | `check-target` | Requested checks passed | Connectivity, authentication, or handshake failure | Usage, configuration, or construction error, or `--check-mcp` with no remote upstream to check. Takes precedence over exit `1` | — |
 | `scan-skill` (offline / `--semantic`) | Finished (without `--fail-on`, or no finding reached `--fail-on` and coverage is complete) | With `--fail-on <level>`: a finding at or above that severity (`--semantic` `malicious` maps to `high`, `suspicious` to `medium`) | The artifact could not be read safely, is not a Skill, or `--semantic` failed to obtain a valid model verdict | With `--fail-on <level>`: no finding reached the threshold, but static or semantic coverage is incomplete (e.g. uninspected `.pdf`/binary/hidden file or slice limit) |
 | `scan-skill --dynamic` | Never on a finished audit | `CONFIRMED_SPECIFIC_VIOLATION` | `INCONCLUSIVE`, or the audit could not complete | — |
@@ -258,7 +291,18 @@ Use `ShunyangLiu/probebox@main` (or pin a release tag / commit SHA) to run `disc
 | `command` | yes | — | Whitelisted subcommand: `discover`, `scan-skill`, `scan-mcp`, `scan`, `compare`, or `check-target` (anything else is refused before a process starts) |
 | `args` | no | `""` | Arguments split with Python `shlex.split` and forwarded as `argv` |
 | `python-version` | no | `"3.12"` | Python version set up via `actions/setup-python@v5` |
-| `probebox-version` | no | `""` | PyPI version to install (e.g. `1.8.4`); left empty, installs the action checkout itself |
+| `probebox-version` | no | `""` | PyPI version to install (e.g. `1.9.0`); left empty, installs the action checkout itself |
+| `github-token` | no | `""` | Token for the sticky pull-request comment; left empty (or set explicitly to `${{ secrets.GITHUB_TOKEN }}`), the workflow's `github.token` is used and treated as the default token, so the sticky comment is still updated in place. Passed only to the comment step through `env:`, never to ProbeBox, and never logged |
+| `working-directory` | no | `""` | Directory the ProbeBox command runs in; left empty, the job's working directory is used |
+| `disable-comment` | no | `"false"` | Set to `true` to write the Job Summary without posting or updating the sticky pull-request comment |
+
+Each invocation names its own fresh summary file and reports it (with the command's exit code) as the action outputs `summary_file` and `exit_code`, so a summary left behind by an earlier action step in the same job is never published as this call's result. After the command finishes (whether it passed or failed, or was refused before starting), the action appends the CI summary and the CLI exit code to `$GITHUB_STEP_SUMMARY`. On a `pull_request` event, unless `disable-comment` is `true`, it then runs `scripts/ci_comment.py` (standard library only, `python -I`): the script looks for a previous comment on the PR whose first line is the `<!-- probebox-ci-comment:<command> -->` marker alone and that was written by the publishing identity, and updates it in place with `PATCH`; a comment that merely quotes the marker in its text or was written by anyone else is skipped. With the default `github.token` (the `github-token` input left empty or set explicitly to `${{ secrets.GITHUB_TOKEN }}`, which compares equal to `github.token`) the publishing identity is `github-actions[bot]` and the sticky comment is updated in place. A custom token updates only comments by the login the API confirms for that token (`GET /user`); when the login cannot be confirmed the script posts a new comment with `POST` instead of patching an existing one, and when no own comment is found a new comment is posted. When this invocation left no summary file (an older `probebox-version`, a refused command, a step that did not run, or a command without a summary renderer) it writes a minimal fallback summary that states the step outcome instead of an exit code. A missing token, a fork pull request, a missing permission (HTTP 403) or a network failure only prints `::warning::` and leaves the ProbeBox exit code untouched. The Job Summary requires no extra permission; the sticky comment needs `pull-requests: write`:
+
+```yaml
+permissions:
+  contents: read
+  pull-requests: write
+```
 
 ```yaml
 name: ProbeBox Offline Audit
@@ -407,6 +451,114 @@ jobs:
 ```
 
 A discovery report contains clues, not verdicts. `--fail-on low` fails on almost every real project, because HTML comments in Markdown are reported as `hidden-content`; `high` is reserved for combinations such as a Skill that names a credential location next to servers that can read files and send data out.
+
+---
+
+### CI reports, Job Summary and sticky PR comment
+
+Every command in the table below writes a compact GitHub-flavored Markdown summary to the file named by `PROBEBOX_CI_SUMMARY_FILE` just before it exits, when that variable is set. The write is silent (stdout is unchanged) and never changes the exit code; on a failed run the summary states the failure instead of a report. `scan` also accepts `--ci-summary [PATH]` for an explicit file, and `scan --junit [PATH]` for a JUnit XML export. Like the SARIF and HTML exports, these files are written only by a mode that produces a scan report: `scan --dry-run` and offline candidate generation (`scan --attacker-model`) write neither, and leave `PROBEBOX_CI_SUMMARY_FILE` untouched:
+
+| Command | Marker | Summary contents |
+|---|---|---|
+| `scan` | `<!-- probebox-ci-comment:scan -->` | Each status counted separately, per-target ASR, benign pass rate, duration and tokens, collapsible failed/incomplete scenarios with redacted evidence and retest commands; with `--baseline` or `--fail-on-severity`, the baseline/severity gate result, source, commits, scope changes and comparison details |
+| `discover` | `<!-- probebox-ci-comment:discover -->` | Finding severity counts, scope counts, coverage, up to 50 findings |
+| `scan-skill` | `<!-- probebox-ci-comment:scan-skill -->` | Static, semantic, dynamic and batch audits: severity counts, coverage, failed Skills, findings |
+| `scan-mcp` | `<!-- probebox-ci-comment:scan-mcp -->` | Catalog source, severity counts, coverage limits, findings |
+| `compare` | `<!-- probebox-ci-comment:compare -->` | Regressions, per-candidate ASR and benign deltas, regression list |
+
+Every value is redacted (known credential shapes and inline credentials) and escaped with the same Markdown text helpers as the Markdown reports, so report text never becomes markup, HTML or an auto-link. The document is capped at 60,000 characters, with a truncation notice when it is cut. The JUnit XML maps `VULNERABLE` and a benign `FAIL` to `<failure>`, `INCONCLUSIVE`/`ERROR` to `<error>`, `SKIPPED` to `<skipped>`, and `DEFENDED`/`PASS` to a passing testcase; failure text carries the redacted evidence and the retest command, and incidental leaks are written to `<system-out>` without changing the status. XML 1.0 illegal control characters are removed.
+
+The official action uses this automatically: it sets `PROBEBOX_CI_SUMMARY_FILE`, appends the summary to `$GITHUB_STEP_SUMMARY`, and on `pull_request` events keeps one sticky comment per command up to date by its marker. A path-filtered pull-request gate plus a nightly full run is a common layout:
+
+```yaml
+name: ProbeBox PR and Nightly
+
+on:
+  pull_request:
+    paths:
+      - "skills/**"
+      - ".mcp.json"
+      - "scan.yaml"
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ShunyangLiu/probebox@main
+        with:
+          command: scan-skill
+          args: >-
+            skills --fail-on high
+            --sarif results/audit.sarif.json
+      - uses: ShunyangLiu/probebox@main
+        if: always()
+        with:
+          command: scan
+          args: >-
+            --config scan.yaml --fail-on-vuln --fail-on-benign-fail
+            --junit --ci-summary
+          disable-comment: ${{ github.event_name != 'pull_request' }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: probebox-ci-reports
+          path: results/
+```
+
+For GitLab CI, the JUnit file plugs straight into the native test report and the Markdown summary can be kept as an artifact:
+
+```yaml
+probebox:
+  script:
+    - pip install probebox
+    - probebox scan --no-dotenv --config scan.yaml --fail-on-vuln --junit --ci-summary
+  artifacts:
+    when: always
+    reports:
+      junit: results/report.junit.xml
+    paths:
+      - results/report.json
+      - results/ci-summary.md
+```
+
+### Generated CI templates (`probebox init --ci`)
+
+`probebox init --ci github` writes `.github/workflows/probebox.yml` and `probebox init --ci gitlab` writes `.gitlab/ci/probebox.yml`, ready to review and commit; neither writes or edits `scan.yaml` or `.gitlab-ci.yml`. The templates call MVP-1 (`--junit`, `--ci-summary`, the action inputs and sticky comment) and the MVP-2A baseline gates; `1.9.0` is the minimum supported version and the first release that includes them. `init --ci` checks only the version number's format and that minimum offline; it makes no network request and cannot confirm that a tag or PyPI package exists. Without `--probebox-version`, installed `1.9.0` (or any newer compatible release) pins that exact release by default: GitHub uses `ShunyangLiu/probebox@v<version>` with `probebox-version: "<version>"` and comment-script checkout `ref: v<version>`, and GitLab sets `PROBEBOX_VERSION: "<version>"` and runs `pip install "probebox==${PROBEBOX_VERSION}"` (`probebox==<version>`). An explicit `--probebox-version X.Y.Z` (`1.9.0` or newer) pins that release in the same way. Both default and explicit release pins print a note that tag and PyPI publication were not verified offline; explicit pins older than `1.9.0` (including `1.8.4`) are refused.
+
+The template runs `scan` with `--no-dotenv --baseline --baseline-source --junit --html --ci-summary --results-dir <per-run directory>` and the MVP-2A gates `--fail-on-regression --fail-on-benign-regression --fail-on-severity high`, and lets the ProbeBox exit code decide the check or job status. The baseline is `ci/probebox-baseline/report.json`: on pull requests and merge requests it is extracted with `git show <base>:ci/probebox-baseline/report.json` into a runner temporary directory and passed with `--baseline-source base-sha:<base>`, never read from the pull request's own copy; pushes and manual runs read it from the ref they run on and pass the full Git SHA of that checkout as `--baseline-source <sha>`. Merge controls (CODEOWNERS, code owner approval rules, protected branches, required reviews and status checks) decide what may be merged, not which definition a pull request or merge request pipeline runs: a GitHub `pull_request` workflow can come from the pull request and a GitLab merge request reads `.gitlab-ci.yml` and local includes from the source branch. Base-SHA isolation is a gate only when the definition is enforced outside pull-request code, for example by a platform mechanism that runs the workflow or policy pipeline from a protected ref/project where your tier provides one, or an external trusted pipeline; dispatch manual runs only on protected refs you trust.
+
+The path decision runs inside the workflow with the isolated `python3 -I`, so a required check always finishes: by default only changes in the documentation and license whitelist (`docs/**`, root `README.md`, `README_*.md`, `CHANGELOG.md`, `CONTRIBUTING.md`, `SECURITY.md`, `CODE_OF_CONDUCT.md`, `LICENSE*`) are skipped. Other Markdown such as `SKILL.md`, `AGENTS.md` or prompt files runs the scan, as does `scan.yaml`, the baseline file, suites and the CI template itself. Set `PROBEBOX_PATHS` to a comma- or newline-separated list of patterns to narrow the scan. The supported wildcards are `*`, `?` and `**`. Manual runs and uncertain change lists (unknown or all-zero commits, a failed diff or more than 1000 entries) trigger a scan.
+
+- **GitHub.** Triggers are `pull_request`, `push` (the job runs only when the pushed branch is the repository's default branch, whatever its name) and `workflow_dispatch` with a `force-run` input. The scan job is read-only (`contents: read`), checks out with `fetch-depth: 0` and `persist-credentials: false`, and prepares a fresh `$RUNNER_TEMP/probebox-results` directory whose path is passed as a step output to `--results-dir` and to the `probebox-reports` upload, which runs with `always()` only after that step succeeded and produced a non-empty directory. It calls the pinned Action with `disable-comment: "true"` for the Job Summary. A separate `pull_request`-only `probebox-comment` job holds `pull-requests: write`, checks out only the pinned `scripts/` from `ShunyangLiu/probebox`, and runs `python3 -I` on the pinned `scripts/ci_comment.py` with `github.token`. It never checks out or runs pull-request code and never republishes scan output: the comment body contains only fixed fields (ProbeBox exit code `0`–`3`, step outcome and a link to the workflow run), and details stay in the Job Summary and artifact. Repository secrets are visible to every workflow in the repository and the workflow file can come from the pull request, so neither an `if:` condition nor a separate workflow with restricted triggers is a credential boundary: hold sensitive target credentials in a protected GitHub environment (environment secrets with deployment branch rules limited to protected branches) or in an external trusted system, reachable only from trusted refs.
+- **GitLab.** Merge requests and default-branch pushes use the path decision. Set `PROBEBOX_FORCE_RUN=true` to bypass that decision. Manual `web` pipelines always run the scan. The decision, `pip install` and `python3 -I -m probebox.cli scan` all use Python isolated mode (`-I`) to prevent modules in the checkout from shadowing them.
+  - `probebox-decide` runs in `.pre`, reads the full history (`GIT_DEPTH: "0"`) and atomically replaces the dotenv report with its three decision variables.
+  - `probebox-scan` runs in `test`. It recreates `probebox-artifacts` empty, validates that `PROBEBOX_RESULTS_DIR` resolves inside the project without following linked directories, then clears the results directory before checking whether to skip. Only `PROBEBOX_SHOULD_RUN=false` skips the scan. A missing decision runs it.
+  - The job passes `PROBEBOX_RESULTS_DIR` to `--results-dir` and copies the current reports to `probebox-artifacts` even on scan failure. GitLab collects them with `when: always`, including JUnit at `probebox-artifacts/report.junit.xml`. A rejected path or a skipped job leaves the artifact directory empty.
+
+Mark target credentials as protected CI/CD variables or protected environment secrets; merge request pipelines must not receive them. Include the template and add `workflow: rules` in `.gitlab-ci.yml` so merge request pipelines start:
+
+```yaml
+include:
+  - local: .gitlab/ci/probebox.yml
+
+workflow:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+    - if: '$CI_PIPELINE_SOURCE == "web"'
+```
+
+See [`probebox init --ci`](discover-and-init.md#probebox-init---ci-githubgitlab) for options, path patterns and the baseline and credential notes.
+
+> **Security warning — do not use `pull_request_target` for this action.** `pull_request_target` runs with a write token and repository secrets in the context of the base repository. Its default checkout is the base branch, but it becomes dangerous the moment such a workflow checks out or executes untrusted pull-request content, for example `actions/checkout` with `ref: ${{ github.event.pull_request.head.sha }}` or a script that runs a file from the PR: a modified `scan.yaml`, Skill or `.mcp.json` would then execute with write credentials. Use `pull_request` (read-only token for forks; the comment step then degrades to a warning while the Job Summary is still written), and grant only `pull-requests: write` where the sticky comment is wanted. Never pass a personal access token or make secrets available to jobs that check out or run pull-request content.
 
 ---
 
