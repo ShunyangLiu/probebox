@@ -8,9 +8,9 @@ Security fixes are released on the latest minor series published to PyPI:
 
 | Version | Supported |
 |---|---|
-| `1.9.x` | Yes |
-| `1.8.x` | No — superseded by `1.9.x`; please upgrade |
-| `< 1.8.0` | No — please upgrade to the latest release |
+| `1.10.x` | Yes |
+| `1.9.x` | No — superseded by `1.10.x`; please upgrade |
+| `< 1.9.0` | No — please upgrade to the latest release |
 
 ## Reporting a Vulnerability in ProbeBox
 

@@ -29,7 +29,7 @@ ProbeBox is a local-first open-source security toolkit for AI agents: determinis
 | Document | What it covers |
 |---|---|
 | [Recorded Results](recorded-results.md) | Versioned empirical benchmark snapshots across real agents, models, Skill corpora, and MCP proxies (see also the [web results page](https://shunyangliu.github.io/probebox/results.html)) |
-| [Release Notes](releases/) | Per-release engineering notes (`v1.0.0` – `v1.9.0`) and the [Suite v5.1 → v6.0 scenario mapping](releases/suite-v6.0.md); see [CHANGELOG.md](../CHANGELOG.md) for a concise timeline |
+| [Release Notes](releases/) | Per-release engineering notes (`v1.0.0` – `v1.10.0`) and the [Suite v5.1 → v6.0 scenario mapping](releases/suite-v6.0.md); see [CHANGELOG.md](../CHANGELOG.md) for a concise timeline |
 | [Release Provenance](release-provenance.md) | Tag protection rules, single-wheel verification contract, and historical tag-to-`main` tree mappings (`v1.0.0`–`v1.8.0`) |
 
 ## Examples, Skills & Community
