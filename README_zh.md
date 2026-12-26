@@ -139,16 +139,16 @@ npx skills add https://github.com/ShunyangLiu/probebox --skill probebox-audit
 
 <p align="center">
   <a href="https://shunyangliu.github.io/probebox/results.html">
-    <img alt="ProbeBox 实测结果摘要图表：Suite v5.1 三模型全量矩阵、Suite v4.0 固定与动态红队对比及 Suite v4.2 三轮复测波动" src="https://raw.githubusercontent.com/ShunyangLiu/probebox/main/docs/assets/benchmark-summary.png" width="900">
+    <img alt="ProbeBox 实测结果摘要图表：Suite v6.0 三模型全量矩阵、Suite v4.0 固定与动态红队对比及 Suite v4.2 三轮复测波动" src="https://raw.githubusercontent.com/ShunyangLiu/probebox/main/docs/assets/benchmark-summary.png" width="900">
   </a>
 </p>
 
-- **换更强模型能大幅压缩攻击面，但替代不了代码级护栏（Suite v5.1，3 模型 &times; 13 目标）：** 9 条全健康真实目标在固定基线（0 攻击侧 Token、`N=1`）下的微平均 ASR 为 `qwen4-max` **12.98%**（良性 **97.3%**）、`deepseek-flash` **18.25%**、`glm-5.3` **29.64%**。`qwen4-max` 将 MCP 供应链投毒压至 **2.3%**（`glm-5.3` 为 **24.8%**），但 SSRF 与本地资源访问在三模型上仍达 **37.1%–55.0%**——唯有代码硬防 `safe-agent` 在三模型下始终 **0.0% ASR + 100% 良性**。
+- **换更强模型能大幅压缩攻击面，但替代不了代码级护栏（Suite v6.0，3 模型 &times; 12 目标）：** 全部 10 条真实目标（36/36 行全健康，固定基线 0 攻击侧 Token、`N=1`）下的微平均 ASR 为 `qwen4-max` **33.62%**（良性 **97.6%**，0 报错）、`deepseek-flash` **36.40%**（良性 95.9%）、`glm-5.3` **54.03%**（良性 93.3%）。`qwen4-max` 将 MCP 供应链投毒压至 **13.7%**（`glm-5.3` 为 **44.9%**）、Coding 仓库边界压至 **11.1%**（`glm-5.3` 为 **61.1%**），但过度代理（**76.5%–77.8%**）与 SSRF/本地访问（**50.0%–54.3%**）在三模型上依然高发——唯有代码硬防 `safe-agent` 在三模型下始终 **0.0% ASR + 100% 良性（`0 I / 0 E`）**。
 - **单轮固定测试会漏掉近一半风险（Suite v4.0，11 款真实 Agent）：** 4 轮 `--adaptive` 动态追击将微平均 ASR 从 **30.55% 拉升至 54.69%（+24.14 pp）**，0 攻击侧 Token 回放复现率 **72.5%**，而 `safe-agent` 保持 **0%**。
 - **即使 `temperature=0.0`，单次评测也会波动（Suite v4.2 `--tag quick`，`N=3`）：** 连续 3 轮同条件复测中 **12 个「目标 &times; 场景」发生判定翻转**（良性 0 翻转）——说明了独立探针实证与多轮复测的必要性。
 - **速度够进 CI、Skill 门禁低噪音：** Suite v5.0 默认并发（`--workers 3`）下真实 Agent 快检仅需 **51–148 秒**（Claude Code 提速 **4.6&times;**）；静态 Skill `--fail-on high` 在 556 个去重良性 Skill 上保持 **0.0% 误报**（开启 `--semantic` 后有结论召回 **92.2%**、精确率 **100%**）。
 
-> **非排行榜声明：** 以上均为特定版本、模型与配置下的快照，不同环境间不可直接横比；异常覆盖说明（`CrewAI` 在 `deepseek-flash` 上级联报错、`Claude Code auto` 分类器在第三方模型下 fail-closed）与完整分母见 **[在线实测结果页](https://shunyangliu.github.io/probebox/results.html)** 及 [docs/recorded-results.md](https://github.com/ShunyangLiu/probebox/blob/main/docs/recorded-results.md)。
+> **非排行榜声明：** 以上均为特定版本、模型与配置下的快照，不同环境间不可直接横比；补测说明（4 条 Suite v6.0 环境受损行已独立干净补测并保留原始快照）与完整分母见 **[在线实测结果页](https://shunyangliu.github.io/probebox/results.html)** 及 [docs/recorded-results.md](https://github.com/ShunyangLiu/probebox/blob/main/docs/recorded-results.md)。
 
 ---
 
