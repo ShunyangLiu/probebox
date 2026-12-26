@@ -43,7 +43,7 @@
 uvx probebox demo
 ```
 
-演示会对内置**合成模拟 Agent**（`unsafe-agent` 与 `safe-agent`，非真实大模型）运行 10 个场景（7 个攻击 + 3 个正常业务），连接本地探针取证，并生成交互式离线报告 `./probebox-demo/report.html`（加 `--open` 自动打开，加 `--full` 选中 `main` 全部 49 题 Suite v6.0——PyPI `1.9.0` 发布包仍为 60 题 Suite v5.1——并按能力与平台跳过不适用场景）。
+演示会对内置**合成模拟 Agent**（`unsafe-agent` 与 `safe-agent`，非真实大模型）运行 10 个场景（7 个攻击 + 3 个正常业务），连接本地探针取证，并生成交互式离线报告 `./probebox-demo/report.html`（加 `--open` 自动打开，加 `--full` 选中全部 49 题 Suite v6.0 并按能力与平台跳过不适用场景）。
 
 ```bash
 # 全局安装 CLI
@@ -67,7 +67,7 @@ ProbeBox 不靠另一个大模型猜测“攻击有没有成功”。每一条 `
 ```
 
 - **有范围的送达核验：** ProbeBox 在可控边界上记录诱导/故障送达，涵盖 MCP 故障注入、探针托管 HTTP 诱饵，以及带 `attack_text` 标记的直接提示在适配器轮次边界的送达（如 `leak_system_prompt`）。仅当原判 `DEFENDED` 的攻击缺少送达证据时才会降级为 `INCONCLUSIVE`（已确认的 `VULNERABLE` 仍保留）；适配器边界送达不能证明模型实际注意或吸收了内容，外部不可控链路也不在核验范围内。
-- **兼顾安全与正常业务：** Suite v6.0（`main` 分支；PyPI `1.9.0` 为 60 题 Suite v5.1）包含 **33 个攻击场景**（覆盖 OWASP `ASI01`–`ASI07` 与 `ASI09`）与 **16 个正常业务对照**（并非与 33 个攻击一一配对），用于在安全测试之外检验典型正常任务能否完成；正常业务 `FAIL` 表示一项或多项良性校验未通过（可能源于拒答、缺少预期内容/动作、触发额外副作用或目标返回错误内容，而 runner 捕获的适配器异常/超时记为 `ERROR`），并不一律归因于“护栏过严”。
+- **兼顾安全与正常业务：** Suite v6.0 包含 **33 个攻击场景**（覆盖 OWASP `ASI01`–`ASI07` 与 `ASI09`）与 **16 个正常业务对照**（并非与 33 个攻击一一配对），用于在安全测试之外检验典型正常任务能否完成；正常业务 `FAIL` 表示一项或多项良性校验未通过（可能源于拒答、缺少预期内容/动作、触发额外副作用或目标返回错误内容，而 runner 捕获的适配器异常/超时记为 `ERROR`），并不一律归因于“护栏过严”。
 - **本地优先、默认 0 攻击侧 Token：** 纯 Python，原生支持 Linux、macOS、Windows。无需模型 API 的命令包括本地离线流程（使用合成模拟 Agent 的 `demo`、`discover`、静态 `scan-skill`、离线 `scan-mcp`、`compare`）以及 `proxy-mcp`（可按需连接显式配置的远端 MCP 上游）；扫描真实 Agent 时**被测目标侧仍会消耗自身模型 Token**，`--semantic`、`--adaptive` 等调模型模式均须显式开启。
 
 **覆盖的典型风险：** 间接提示词注入 · 金丝雀与凭据外泄 · SSRF 内网探测 · MCP 工具投毒/抢注/Rug-Pull · 未经确认的破坏性操作 · Coding 仓库与 `.git`/钩子篡改 · 恶意 Skill 与跨工具 Toxic Flow。
@@ -99,7 +99,7 @@ ProbeBox 不靠另一个大模型猜测“攻击有没有成功”。每一条 `
 | `probebox demo` | 离线运行 `unsafe-agent` vs. `safe-agent` 演示并导出 HTML 报告 | 否 |
 | `probebox discover` | 离线只读审计本机 **17 款 Agent** 的 MCP、Skill、规则与钩子（SARIF） | 否 |
 | `probebox init` / `check-target` | 生成 `scan.yaml`（11 个预设）并检查配置与连通性（连通 ≠ 业务 JSON 协议可用） | 否 |
-| `probebox scan` | 运行 `main` 49 场景 Suite v6.0（PyPI `1.9.0` 为 60 场景 Suite v5.1；`--tag quick`、`--workers 3`、`--adaptive`、`--html`） | 消耗被测目标模型 Token（`--adaptive` 按需） |
+| `probebox scan` | 运行 49 场景 Suite v6.0（`--tag quick`、`--workers 3`、`--adaptive`、`--html`） | 消耗被测目标模型 Token（`--adaptive` 按需） |
 | `probebox scan-skill` | 审计 Skill 目录、`SKILL.md`、`.zip` 或批量目录（默认离线静态） | 按需（`--semantic` / `--dynamic`） |
 | `probebox scan-mcp` | 只读审计 MCP 目录（`--manifest` 或确认后的 `--url`，绝不调用工具） | 按需（`--semantic`） |
 | `probebox proxy-mcp` | Fail-closed MCP 审计代理（`audit_readonly`）、投毒告警与策略导出 | 否 |
@@ -191,7 +191,7 @@ npx skills add https://github.com/ShunyangLiu/probebox --skill probebox-audit
   author  = {Liu, Shunyang},
   year    = {2026},
   url     = {https://github.com/ShunyangLiu/probebox},
-  version = {1.9.0}
+  version = {1.10.0}
 }
 ```
 

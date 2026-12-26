@@ -15,7 +15,7 @@ Use `ShunyangLiu/probebox@main` (or pin a release tag / commit SHA) to run `disc
 | `command` | yes | — | Whitelisted subcommand: `discover`, `scan-skill`, `scan-mcp`, `scan`, `compare`, or `check-target` (anything else is refused before a process starts) |
 | `args` | no | `""` | Arguments split with Python `shlex.split` and forwarded as `argv` |
 | `python-version` | no | `"3.12"` | Python version set up via `actions/setup-python@v5` |
-| `probebox-version` | no | `""` | PyPI version to install (e.g. `1.9.0`); left empty, installs the action checkout itself |
+| `probebox-version` | no | `""` | PyPI version to install (e.g. `1.10.0`); left empty, installs the action checkout itself |
 | `github-token` | no | `""` | Token for the sticky pull-request comment; left empty (or set explicitly to `${{ secrets.GITHUB_TOKEN }}`), the workflow's `github.token` is used and treated as the default token, so the sticky comment is still updated in place. Passed only to the comment step through `env:`, never to ProbeBox, and never logged |
 | `working-directory` | no | `""` | Directory the ProbeBox command runs in; left empty, the job's working directory is used |
 | `disable-comment` | no | `"false"` | Set to `true` to write the Job Summary without posting or updating the sticky pull-request comment |

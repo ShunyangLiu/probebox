@@ -24,7 +24,7 @@ inputs:
     default: "3.12"
   probebox-version:
     description: >-
-      Version to install from PyPI, such as 1.9.0. Left empty, this action's own checkout is installed, which is
+      Version to install from PyPI, such as 1.10.0. Left empty, this action's own checkout is installed, which is
       right when it runs from the ProbeBox repository or a fork.
     required: false
     default: ""

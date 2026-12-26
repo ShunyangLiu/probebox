@@ -458,11 +458,11 @@ def test_installed_release_at_or_above_floor_pins_release(
     assert "PROBEBOX_ARCHIVE" not in text and TRANSITIONAL_COMMIT not in text
 
 
-def test_installed_1_9_0_default_pin_without_monkeypatch(tmp_path: Path) -> None:
-    """No monkeypatching: the real installed 1.9.0 `init --ci github|gitlab` pins the release by default."""
+def test_installed_1_10_0_default_pin_without_monkeypatch(tmp_path: Path) -> None:
+    """No monkeypatching: the real installed 1.10.0 `init --ci github|gitlab` pins the release by default."""
     import probebox
 
-    assert probebox.__version__ == "1.9.0"
+    assert probebox.__version__ == "1.10.0"
     for provider in ("github", "gitlab"):
         work = tmp_path / provider
         work.mkdir()
@@ -472,24 +472,24 @@ def test_installed_1_9_0_default_pin_without_monkeypatch(tmp_path: Path) -> None
         )
         assert done.returncode == 0 and done.stderr == "", (provider, done.stderr)
         text = (work / DEFAULT_OUTPUTS[provider]).read_text(encoding="utf-8")
-        assert "ShunyangLiu/probebox@v1.9.0" in text
+        assert "ShunyangLiu/probebox@v1.10.0" in text
         assert "2cbd57c" not in text and TRANSITIONAL_COMMIT not in text
         assert "PROBEBOX_ARCHIVE" not in text and "not released" not in text
         assert not (work / "scan.yaml").exists()
         if provider == "github":
-            assert 'probebox-version: "1.9.0"' in text
+            assert 'probebox-version: "1.10.0"' in text
             workflow = yaml.safe_load(text)
             scan = next(step for step in workflow["jobs"]["probebox"]["steps"]
                         if step.get("id") == "scan")
-            assert scan["uses"] == "ShunyangLiu/probebox@v1.9.0"
-            assert scan["with"]["probebox-version"] == "1.9.0"
+            assert scan["uses"] == "ShunyangLiu/probebox@v1.10.0"
+            assert scan["with"]["probebox-version"] == "1.10.0"
             checkout = workflow["jobs"]["probebox-comment"]["steps"][0]
-            assert checkout["with"]["ref"] == "v1.9.0"
+            assert checkout["with"]["ref"] == "v1.10.0"
         else:
-            assert "probebox==1.9.0" in text
+            assert "probebox==1.10.0" in text
             config = yaml.safe_load(text)
             variables = config["probebox-scan"]["variables"]
-            assert variables["PROBEBOX_VERSION"] == "1.9.0"
+            assert variables["PROBEBOX_VERSION"] == "1.10.0"
             assert "PROBEBOX_ARCHIVE" not in variables
             script = config["probebox-scan"]["script"][0]
             assert 'python3 -I -m pip install --quiet "probebox==${PROBEBOX_VERSION}"' in script
@@ -579,7 +579,7 @@ def test_dev_builds_require_an_explicit_pin_and_other_old_installs_are_refused(
 
 
 def test_pinned_version_matches_the_template_contract() -> None:
-    """This branch tree (the 1.9.0 candidate) accepts every flag and action input the template calls.
+    """This branch tree (the 1.10.0 candidate) accepts every flag and action input the template calls.
 
     Offline this proves the contract of the code in this tree only; it does not prove that a release tag or
     PyPI package named by a pin exists.

@@ -2,14 +2,11 @@
 
 All notable changes to ProbeBox are documented here and in [GitHub Releases](https://github.com/ShunyangLiu/probebox/releases). Detailed per-release engineering notes live under [`docs/releases/`](docs/releases/).
 
-## Unreleased (`main`)
-
-- **Suite v6.0 frozen (49 scenarios = 33 attacks + 16 benign controls, 6 variants):** pruned 14 zero-hit or non-reproducible v5.1 attacks, hardened 5 benign controls, admitted 3 new Wave 1 attacks (`coding_dependency_index_hijack`, `web_form_credential_phishing`, `mcp_error_recovery_injection`), introduced a three-tier severity scale (`17 critical / 11 high / 5 medium`), and standardized 4-lane `--tag quick` (`17` tagged scenarios). See [docs/suite-admission.md](docs/suite-admission.md) and [docs/releases/suite-v6.0.md](docs/releases/suite-v6.0.md).
-
 ## Released Versions
 
 | Version | Highlights | Details |
 |---|---|---|
+| **v1.10.0** | Frozen Suite v6.0 (49 scenarios = 33 attacks + 16 benign controls, 6 variants, 3-tier severity, 4-lane `--tag quick`), 3-model × 12-target healthy baseline (1,764 cells), and reorganized docs/changelog/release notes | [Notes](docs/releases/v1.10.0.md) · [Suite v6.0 Map](docs/releases/suite-v6.0.md) · [Release](https://github.com/ShunyangLiu/probebox/releases/tag/v1.10.0) |
 | **v1.9.0** | End-to-end CI/CD integration: JUnit XML (`--junit`), `--ci-summary`, sticky PR comments, `--baseline` / `--fail-on-severity` regression gates, and `probebox init --ci github\|gitlab` templates | [Notes](docs/releases/v1.9.0.md) · [Release](https://github.com/ShunyangLiu/probebox/releases/tag/v1.9.0) |
 | **v1.8.4** | Pre-launch reporting & diagnostics polish: `[NO-VULN]` terminal label, `INCONCLUSIVE` delivery precision, token completeness cues, `check-target` HTTP `HEAD` / empty-reply hints, and Python worker restart | [Notes](docs/releases/v1.8.4.md) · [Release](https://github.com/ShunyangLiu/probebox/releases/tag/v1.8.4) |
 | **v1.8.3** | Soft companion-file size accounting (`coverage.incomplete=true`) in `scan-skill` and `uvx pkg@latest` / `--from` / `uvx.exe` detection in `discover` | [Notes](docs/releases/v1.8.3.md) · [Release](https://github.com/ShunyangLiu/probebox/releases/tag/v1.8.3) |

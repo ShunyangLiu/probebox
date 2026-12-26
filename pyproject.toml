@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "probebox"
-version = "1.9.0"
+version = "1.10.0"
 description = "Observable security testing for AI agents: out-of-band probes, fail-closed MCP audit proxy, Skill & 17-client discovery"
 readme = "README.md"
 license = { text = "MIT" }
