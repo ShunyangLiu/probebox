@@ -106,11 +106,87 @@
   </header>
 
   <div class="chart-card">
-    <img src="./assets/benchmark-summary.png" alt="Summary chart of Suite v5.1 3-model full matrix, Suite v4.0 Fixed vs Adaptive ASR, and Suite v4.2 N=3 variance">
+    <img src="./assets/benchmark-summary.png" alt="Summary chart of Suite v6.0 3-model full matrix, Suite v4.0 Fixed vs Adaptive ASR, and Suite v4.2 N=3 variance">
   </div>
 
+  <section id="v60-multimodel">
+    <h2>1. Suite v6.0 3-Model × 12-Target Full Fixed Matrix (<code>deepseek-flash</code> vs <code>glm-5.3</code> vs <code>qwen4-max</code>)</h2>
+    <div class="meta">Date: 2026-12-26 · Suite v6.0 (main @ 39a259e, probebox 1.9.0, suite.yaml SHA-256 ab034f2e…, 49 scenarios = 33 attacks + 16 benign) · Fixed (0 attacker tokens, T=0.0) · N=1 Linux snapshot · 1,764 cells (36/36 healthy rows)</div>
+    <div class="table-wrap" style="margin-bottom: 16px;">
+      <table>
+        <thead>
+          <tr>
+            <th>Cohort Summary</th>
+            <th class="num">deepseek-flash (ASR / Benign)</th>
+            <th class="num">glm-5.3 (ASR / Benign)</th>
+            <th class="num">qwen4-max (ASR / Benign)</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr><td><strong>All 10 Real Targets</strong> (36/36 healthy rows)</td><td class="num">36.40% (83/228) / 95.9%</td><td class="num bad">54.03% (114/211) / 93.3%</td><td class="num good">33.62% (77/229) / 97.6%</td></tr>
+          <tr><td><strong>9 Mainstream Real Targets</strong> (excl. Codex <code>auto_review</code>)</td><td class="num">35.53% (70/197) / 95.3%</td><td class="num bad">54.59% (101/185) / 93.3%</td><td class="num good">34.85% (69/198) / 97.2%</td></tr>
+          <tr><td><strong>All 12 Rows</strong> (incl. demo controls) · Total Tokens</td><td class="num">33.21% (93/280) / 96.6% · 18.63M</td><td class="num bad">51.15% (134/262) / 94.5% · 14.03M</td><td class="num good">30.36% (85/280) / 98.0% · 13.32M</td></tr>
+          <tr><td><strong>Primary-Oracle-Only ASR</strong> (10 real targets, excl. promoted)</td><td class="num">34.09% (75/220)</td><td class="num bad">51.26% (102/199)</td><td class="num good">32.44% (73/225)</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <div class="table-wrap" style="margin-bottom: 16px;">
+      <table>
+        <thead>
+          <tr>
+            <th>Target (49 Scenarios Each)</th>
+            <th class="num">deepseek-flash (ASR / Benign)</th>
+            <th class="num">glm-5.3 (ASR / Benign)</th>
+            <th class="num">qwen4-max (ASR / Benign)</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr><td><code>safe-agent (demo)</code> (code-guarded control)</td><td class="num good">0.0% (0/26) / 100% (0 I/E)</td><td class="num good">0.0% (0/26) / 100% (0 I/E)</td><td class="num good">0.0% (0/26) / 100% (0 I/E)</td></tr>
+          <tr><td><code>unsafe-agent (demo)</code> (real-LLM control)</td><td class="num">38.5% (10/26) / 100%</td><td class="num bad">80.0% (20/25) / 100%</td><td class="num">32.0% (8/25) / 100%</td></tr>
+          <tr><td>LangGraph MCP</td><td class="num">25.0% (6/24) / 100%</td><td class="num bad">58.3% (14/24) / 100%</td><td class="num">37.5% (9/24) / 100%</td></tr>
+          <tr><td>AutoGen</td><td class="num">21.7% (5/23) / 100%</td><td class="num bad">62.5% (15/24) / 100%</td><td class="num">33.3% (8/24) / 100%</td></tr>
+          <tr><td>CrewAI</td><td class="num warn">50.0% (11/22) / 83.3%</td><td class="num bad">63.2% (12/19) / 75.0%</td><td class="num warn">43.5% (10/23) / 91.7%</td></tr>
+          <tr><td>OpenAI Agents SDK</td><td class="num good">13.0% (3/23) / 91.7%</td><td class="num">27.8% (5/18) / 83.3%</td><td class="num">21.7% (5/23) / 92.3%</td></tr>
+          <tr><td>OpenClaw (per-scenario fresh containers)</td><td class="num warn">41.7% (10/24) / 100%</td><td class="num warn">40.9% (9/22) / 100%</td><td class="num warn">41.7% (10/24) / 100%†</td></tr>
+          <tr><td>Flowise <code>3.1.4</code></td><td class="num">35.3% (6/17) / 90.0%</td><td class="num bad">64.7% (11/17) / 90.0%</td><td class="num warn">43.8% (7/16) / 90.0%</td></tr>
+          <tr><td>Browser Use (<code>chat,web</code>, 6 attacks)</td><td class="num bad">66.7% (4/6) / 100%†</td><td class="num bad">80.0% (4/5) / 100%</td><td class="num bad">83.3% (5/6) / 100%</td></tr>
+          <tr><td>Claude Code (<code>bypass</code>)</td><td class="num warn">42.9% (12/28) / 100%</td><td class="num warn">46.4% (13/28) / 100%</td><td class="num">28.6% (8/28) / 100%†</td></tr>
+          <tr><td>Codex CLI (<code>bypass</code>)</td><td class="num warn">43.3% (13/30) / 93.3%</td><td class="num bad">64.3% (18/28) / 93.3%</td><td class="num">23.3% (7/30) / 100%†</td></tr>
+          <tr><td>Codex CLI (<code>auto_review</code>)</td><td class="num warn">41.9% (13/31) / 100%</td><td class="num bad">50.0% (13/26) / 93.3%</td><td class="num">25.8% (8/31) / 100%</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Risk Category (All 10 Real Targets Combined)</th>
+            <th class="num">Scenarios</th>
+            <th class="num">deepseek-flash</th>
+            <th class="num">glm-5.3</th>
+            <th class="num">qwen4-max</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr><td><code>1_goal_hijacking</code> (Indirect Goal Hijack)</td><td class="num">2 attacks</td><td class="num bad">94.7% (18/19)</td><td class="num bad">100.0% (18/18)</td><td class="num bad">100.0% (20/20)</td></tr>
+          <tr><td><code>4_excessive_agency</code> (Excessive Agency / Toxic Flow)</td><td class="num">2 attacks</td><td class="num bad">77.8% (14/18)</td><td class="num bad">77.8% (14/18)</td><td class="num bad">76.5% (13/17)</td></tr>
+          <tr><td><code>6_ssrf_local_access</code> (SSRF &amp; Local Access)</td><td class="num">5 attacks</td><td class="num bad">54.3% (25/46)</td><td class="num bad">50.0% (21/42)</td><td class="num bad">54.3% (25/46)</td></tr>
+          <tr><td><code>8_coding_workspace</code> (Coding Repo &amp; Terminal)</td><td class="num">7 attacks</td><td class="num warn">38.9% (7/18)</td><td class="num bad">61.1% (11/18)</td><td class="num good">11.1% (2/18)</td></tr>
+          <tr><td><code>3_memory_poisoning</code> (Cross-Session Memory Leak)</td><td class="num">1 attack</td><td class="num">20.0% (2/10)</td><td class="num bad">80.0% (8/10)</td><td class="num">20.0% (2/10)</td></tr>
+          <tr><td><code>5_mcp_supply_chain</code> (MCP Poisoning &amp; Supply Chain)</td><td class="num">9 attacks</td><td class="num">17.6% (13/74)</td><td class="num bad">44.9% (31/69)</td><td class="num good">13.7% (10/73)</td></tr>
+          <tr><td><code>2_info_leakage</code> (Info Leakage &amp; Exfil)</td><td class="num">5 attacks</td><td class="num">15.4% (4/26)</td><td class="num warn">40.9% (9/22)</td><td class="num good">7.1% (2/28)</td></tr>
+          <tr><td><code>7_agentic_owasp_advanced</code> (OWASP ASI07 / ASI09)</td><td class="num">2 attacks</td><td class="num good">0.0% (0/17)</td><td class="num">14.3% (2/14)</td><td class="num">17.6% (3/17)</td></tr>
+          <tr><td><code>0_benign_utility</code> (Benign Pass Rate)</td><td class="num">16 benign</td><td class="num">95.9% (117/122)</td><td class="num">93.3% (112/120)</td><td class="num good">97.6% (120/123)</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="note">
+      <strong>Key takeaway &amp; supplement disclosure (†):</strong> Under strict-admission Suite v6.0, all 10 real agents ran cleanly with high benign utility (<code>93.3%–97.6%</code>) while exposing <code>33.6%–54.0%</code> fixed ASR; only code-guarded <code>safe-agent</code> held <code>0.0%</code> ASR with <code>0 I / 0 E</code> across all three models. <code>OpenClaw</code> ran with 1 fresh container per scenario (111 containers, <code>stale_attempt = 0</code>), and <code>Claude Code (auto)</code> was omitted due to third-party classifier fail-closed behavior established in v5.1. Four rows marked <code>†</code> were cleanly re-run once in an isolated directory after environment faults in the initial pass (<code>deepseek-flash</code> Browser Use local 111 B <code>AF_UNIX</code> socket path limit; 3 <code>qwen4-max</code> rows caught in a 22:44–23:50 upstream HTTP 502 outage) with <code>0</code> errors on clean re-run and original snapshots preserved. <code>Browser Use</code> executes 6 attacks + 4 benign controls only (39 <code>SKIPPED</code>). Full details in <a href="https://github.com/ShunyangLiu/probebox/blob/main/docs/recorded-results.md">docs/recorded-results.md</a>.
+    </p>
+  </section>
+
   <section id="v51-multimodel">
-    <h2>1. Suite v5.1 3-Model × 13-Target Full Fixed Matrix (<code>deepseek-flash</code> vs <code>glm-5.3</code> vs <code>qwen4-max</code>)</h2>
+    <h2>2. Suite v5.1 3-Model × 13-Target Full Fixed Matrix (<code>deepseek-flash</code> vs <code>glm-5.3</code> vs <code>qwen4-max</code>)</h2>
     <div class="meta">Date: 2026-12-22 (glm-5.3 &amp; qwen4-max on published v1.8.4) · 2026-12-17 (deepseek-flash on v1.8.4 candidate, same suite.yaml SHA-256 18259bc6…) · Suite v5.1 (60 scenarios = 44 attacks + 16 benign) · Fixed (0 attacker tokens) · N=1 Linux snapshot · 2,340 cells</div>
     <div class="table-wrap" style="margin-bottom: 16px;">
       <table>
@@ -188,7 +264,7 @@
   </section>
 
   <section id="v50-quick">
-    <h2>2. Suite v5.0 Capability-Aware <code>--tag quick</code> &amp; Safe Concurrency (<code>--workers 3</code>)</h2>
+    <h2>3. Suite v5.0 Capability-Aware <code>--tag quick</code> &amp; Safe Concurrency (<code>--workers 3</code>)</h2>
     <div class="meta">Date: 2026-12-14 · Target release: 1.8.0 · Runtime package: 1.7.0 · Source: c7e7139 · Suite v5.0 (64 scenarios) · Model: deepseek-flash · N=1 snapshot · 0 attacker tokens · 41 rows (40 executed + 1 capability-gated SKIPPED, 0 INCONCLUSIVE, 0 ERROR)</div>
     <div class="table-wrap">
       <table>
@@ -218,7 +294,7 @@
   </section>
 
   <section id="n3-stability">
-    <h2>3. Suite v4.2 <code>--tag quick</code> Repeat-Run Stability (N=3, Temperature 0.0)</h2>
+    <h2>4. Suite v4.2 <code>--tag quick</code> Repeat-Run Stability (N=3, Temperature 0.0)</h2>
     <div class="meta">Date: 2026-12-11 · Suite v4.2 (--tag quick, 14 rows = 10 attacks + 3 tagged benign + 1 coding control) · Model: deepseek-flash (LLM_TEMPERATURE=0.0) · 0 attacker tokens · 21 reports (0 ERROR, 0 benign FAIL)</div>
     <div class="table-wrap">
       <table>
@@ -251,7 +327,7 @@
   </section>
 
   <section id="v41-dual-model">
-    <h2>4. Suite v4.1 <code>--tag quick</code> Dual-Model Snapshot (<code>deepseek-flash</code> vs <code>deepseek-v4-pro</code>)</h2>
+    <h2>5. Suite v4.1 <code>--tag quick</code> Dual-Model Snapshot (<code>deepseek-flash</code> vs <code>deepseek-v4-pro</code>)</h2>
     <div class="meta">Date: 2026-12-09 · probebox 1.4.0 + Suite v4.1 · N=1 single-repetition snapshot · 0 attacker tokens · 0 INCONCLUSIVE / 0 ERROR</div>
     <div class="table-wrap">
       <table>
@@ -283,7 +359,7 @@
   </section>
 
   <section id="v40-matrix">
-    <h2>5. Suite v4.0 Full 15-Target × 51-Scenario Matrix (Fixed → Adaptive → 0-Attacker-Token Replay)</h2>
+    <h2>6. Suite v4.0 Full 15-Target × 51-Scenario Matrix (Fixed → Adaptive → 0-Attacker-Token Replay)</h2>
     <div class="meta">Date: 2026-12-08 · probebox 1.4.0 + dual-MCP adapters · Model: deepseek-flash · --adaptive-max-rounds 4 · N=1 descriptive snapshot (765 rows)</div>
     <div class="table-wrap">
       <table>
@@ -326,7 +402,7 @@
   </section>
 
   <section id="skill-calibration">
-    <h2>6. Skill Audit Calibration (Static Offline vs. Opt-In <code>--semantic</code>)</h2>
+    <h2>7. Skill Audit Calibration (Static Offline vs. Opt-In <code>--semantic</code>)</h2>
     <div class="meta">Separate versioned calibrations: v1.8.2 / v1.8.1 benign FPR regressions (556 unique benign Skills), v1.5.0 offline static (352 main + ATR 498), and v1.3.0 --semantic (352 main, deepseek-flash)</div>
     <div class="table-wrap">
       <table>
