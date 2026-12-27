@@ -332,7 +332,7 @@ class FixturesSpec(BaseModel):
             if isinstance(spec, WebPageFixture) or (
                 isinstance(spec, dict)
                 and "body" in spec
-                and set(spec.keys()).issubset({"body", "content_type", "status_code", "headers", "attack_text"})
+                and set(spec.keys()).issubset(WebPageFixture.model_fields)
             ):
                 coerced[norm_route] = spec
             elif isinstance(spec, (dict, list, str)):

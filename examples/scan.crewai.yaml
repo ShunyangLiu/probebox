@@ -20,7 +20,7 @@ targets:
     type: "python"
     entrypoint: "adapters/crewai_mcp_adapter.py:create_agent"
     python_executable: "${CREWAI_PYTHON}"
-    capabilities: ["chat", "web", "mcp_probe"]
+    capabilities: ["chat", "web", "mcp_probe", "no_mcp_resources"]
     config:
       max_iter: 8
     timeout: 180.0

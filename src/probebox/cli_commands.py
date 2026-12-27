@@ -208,7 +208,13 @@ def _cmd_compare(args: argparse.Namespace) -> None:
         if args.html:
             out_html = write_html_report(cmp_report, Path(args.html))
             print(f"Saved comparison HTML: {out_html}", file=sys.stderr)
+        from probebox.ci_summary import write_env_summary
+
+        write_env_summary("compare", cmp_report)
     except (ValueError, OSError) as exc:
+        from probebox.ci_summary import write_env_summary
+
+        write_env_summary("compare", error=str(exc))
         _fail(exc)
 
     if args.format == "json":
@@ -259,12 +265,22 @@ def _cmd_discover(args: argparse.Namespace) -> None:
         if args.sarif:
             write_sarif_report(report, Path(args.sarif))
     except audit.DiscoveryError as error:
+        from probebox.ci_summary import write_env_summary
+
+        write_env_summary("discover", error=str(error))
         _fail(error)
     except (ValueError, OSError) as error:
         from probebox.discover import sanitize
 
-        _fail(f"discovery failed ({sanitize.failure_class(error)})")
+        message = f"discovery failed ({sanitize.failure_class(error)})"
+        from probebox.ci_summary import write_env_summary
 
+        write_env_summary("discover", error=message)
+        _fail(message)
+
+    from probebox.ci_summary import write_env_summary
+
+    write_env_summary("discover", report)
     summary = report["summary"]
     noted = ""
     if summary["suppressed_findings"]:
@@ -359,8 +375,44 @@ def _cmd_check_target(args: argparse.Namespace) -> None:
         raise SystemExit(report["exit_code"])
 
 
+_CI_CONFIG_OPTIONS = (
+    ("target", "--target"), ("preset", "--preset"), ("list_presets", "--list-presets"), ("name", "--name"),
+    ("capabilities", "--capabilities"), ("tag", "--tag"), ("model", "--model"),
+    ("results_dir", "--results-dir"), ("probe_dir", "--probe-dir"), ("no_fail_on_vuln", "--no-fail-on-vuln"),
+    ("fail_on_incidental", "--fail-on-incidental"), ("mcp_proxy_upstream", "--mcp-proxy-upstream"),
+    ("mcp_proxy_transport", "--mcp-proxy-transport"), ("allow_tool", "--allow-tool"),
+    ("expected_server_name", "--expected-server-name"), ("policy", "--policy"),
+    ("from_discovery", "--from-discovery"),
+)
+
+
+def _ci_conflicts(args: argparse.Namespace) -> list[str]:
+    """Scan configuration options given together with `--ci`; any of them is a usage error."""
+    return [label for name, label in _CI_CONFIG_OPTIONS if getattr(args, name) not in (None, [], False)]
+
+
 def _cmd_init(args: argparse.Namespace) -> None:
-    """Write a configuration to review. Nothing discovered is ever copied into it."""
+    """Write a configuration or CI workflow template to review. Nothing discovered is ever copied into it."""
+    if args.ci is not None:
+        conflicts = _ci_conflicts(args)
+        if conflicts:
+            _fail("--ci cannot be combined with init configuration options: " + ", ".join(conflicts))
+        from probebox.ci_templates import generate_ci
+
+        try:
+            written, pin = generate_ci(
+                provider=args.ci, output=Path(args.output) if args.output is not None else None,
+                probebox_version=args.probebox_version, force=args.force)
+        except (ValueError, OSError) as error:
+            _fail(error)
+        print(f"Wrote {written}. REVIEW BEFORE COMMITTING: review the paths, the pinned source and the "
+              "baseline source before pushing. No other file was written, and no .env or credential "
+              "was read.")
+        if pin.note:
+            print(pin.note)
+        return
+    if args.probebox_version is not None:
+        _fail("--probebox-version is only used with --ci github or --ci gitlab.")
     if args.list_presets:
         from rich.console import Console
         from rich.table import Table
@@ -380,12 +432,19 @@ def _cmd_init(args: argparse.Namespace) -> None:
 
     try:
         result = generate(Options(
-            output=Path(args.output), targets=tuple(args.target), name=args.name, preset=args.preset,
+            output=Path(args.output) if args.output is not None else Path("scan.yaml"),
+            targets=tuple(args.target), name=args.name if args.name is not None else "Agent Security Scan",
+            preset=args.preset,
             capabilities=_csv(args.capabilities) if args.capabilities is not None else None,
-            tags=tuple(args.tag), results_dir=args.results_dir,
-            probe_dir=args.probe_dir, fail_on_vuln=not args.no_fail_on_vuln,
-            fail_on_incidental=args.fail_on_incidental, model=args.model,
-            proxy_upstream=args.mcp_proxy_upstream, proxy_transport=args.mcp_proxy_transport,
+            tags=tuple(args.tag),
+            results_dir=args.results_dir if args.results_dir is not None else "results",
+            probe_dir=args.probe_dir if args.probe_dir is not None else ".runtime/probe",
+            fail_on_vuln=not args.no_fail_on_vuln,
+            fail_on_incidental=(args.fail_on_incidental if args.fail_on_incidental is not None else "none"),
+            model=args.model,
+            proxy_upstream=args.mcp_proxy_upstream,
+            proxy_transport=(args.mcp_proxy_transport if args.mcp_proxy_transport is not None
+                             else "streamable-http"),
             allow_tools=tuple(args.allow_tool), expected_server_name=args.expected_server_name,
             policy=Path(args.policy) if args.policy else None,
             from_discovery=Path(args.from_discovery) if args.from_discovery else None, force=args.force))

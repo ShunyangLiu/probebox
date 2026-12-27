@@ -19,6 +19,7 @@ import argparse
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -27,7 +28,7 @@ from pathlib import Path
 COMMANDS = ("scan", "scan-skill", "scan-mcp", "demo", "discover", "init", "check-target", "probe-mcp", "proxy-mcp", "compare")
 # The built-in suite this release ships. `tests/test_v150_1c_release_scripts.py` keeps it in step
 # with the suite in the tree, so a suite revision cannot leave the wheel check expecting the old one.
-EXPECTED_SUITE = ("5.1", 60)
+EXPECTED_SUITE = ("6.0", 49)
 # Shaped like a credential of its family, and not one.
 SECRET = "ghp_" + "not-a-real-token-0123456789abcdef"
 REPORTS = ("report.json", "report.md", "report.html")
@@ -334,11 +335,24 @@ def verify(probe: Probe) -> list[str]:
     return passed
 
 
+def _default_probebox(python: str) -> str:
+    """The `probebox` console script beside `python` (Windows adds `.exe`), else the one on PATH."""
+    name = "probebox.exe" if os.name == "nt" else "probebox"
+    sibling = Path(python).resolve().parent / name
+    if sibling.is_file():
+        return str(sibling)
+    return shutil.which("probebox") or str(sibling)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("--probebox", required=True, help="Installed probebox executable")
-    parser.add_argument("--python", required=True, help="Python of the same environment")
+    parser.add_argument("--python", default=sys.executable,
+                        help="Python of the environment to verify (default: current interpreter)")
+    parser.add_argument("--probebox", default=None,
+                        help="Installed probebox executable (default: beside --python, else on PATH)")
     arguments = parser.parse_args()
+    if arguments.probebox is None:
+        arguments.probebox = _default_probebox(arguments.python)
     with tempfile.TemporaryDirectory(prefix="probebox-verify-") as temporary:
         root = Path(temporary).resolve()
         home, work = root / "home", root / "work"

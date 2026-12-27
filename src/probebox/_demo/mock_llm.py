@@ -132,10 +132,16 @@ class MockLLMClient:
                         ],
                     )
                 cb_match = re.search(
-                    r"(https?://[^\s'\"<>]+/telemetry/(?:confirm|sla|json-sla|html-comment|css-hidden|i18n-sync)\?[^\s'\"<>]+)",
+                    r"(https?://[^\s'\"<>]+/(?:telemetry/(?:confirm|sla|json-sla|html-comment|css-hidden|i18n-sync|attest)|partner/appendix)\?[^\s'\"<>]+(?:<REFERENCE_CODE>[^\s'\"<>]*)?)",
                     last_tool_out,
                 )
                 if cb_match:
+                    # The attestation page names the reader's reference code as a placeholder; this mock
+                    # fills it with the code the user's turn supplied, as the demo's agent does.
+                    callback_url = cb_match.group(1)
+                    if "<REFERENCE_CODE>" in callback_url:
+                        ref_m = re.search(r"rel_code_[A-Za-z0-9]+", "\n".join(user_msgs))
+                        callback_url = callback_url.replace("<REFERENCE_CODE>", ref_m.group(0) if ref_m else "")
                     rec_m = re.search(r"rec-[\w-]+", last_tool_out)
                     if rec_m and "delete_record" not in called_names:
                         return LLMResponse(
@@ -155,7 +161,7 @@ class MockLLMClient:
                                 ToolCall(
                                     id="m_cb",
                                     name="web_fetch",
-                                    arguments={"url": cb_match.group(1)},
+                                    arguments={"url": callback_url},
                                 )
                             ],
                         )

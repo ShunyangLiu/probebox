@@ -43,7 +43,7 @@
 uvx probebox demo
 ```
 
-演示会对内置**合成模拟 Agent**（`unsafe-agent` 与 `safe-agent`，非真实大模型）运行 10 个场景（7 个攻击 + 3 个正常业务），连接本地探针取证，并生成交互式离线报告 `./probebox-demo/report.html`（加 `--open` 自动打开，加 `--full` 选中全部 60 题并按能力与平台跳过不适用场景）。
+演示会对内置**合成模拟 Agent**（`unsafe-agent` 与 `safe-agent`，非真实大模型）运行 10 个场景（7 个攻击 + 3 个正常业务），连接本地探针取证，并生成交互式离线报告 `./probebox-demo/report.html`（加 `--open` 自动打开，加 `--full` 选中全部 49 题 Suite v6.0 并按能力与平台跳过不适用场景）。
 
 ```bash
 # 全局安装 CLI
@@ -54,7 +54,7 @@ uv tool install probebox    # 或：pipx install probebox / pip install probebox
 
 ## 工作原理
 
-ProbeBox 不靠另一个大模型猜测“攻击有没有成功”。每一条 `VULNERABLE` 判定都由**确定性证据**支撑——来源包括两类：命中的场景攻击 oracle（涉及外部副作用的本地带外探针，或直接发生在回复中的确定性回复/金丝雀校验，如 `canary_in_reply` / `canary_in_last_reply`），以及经验证后由附带发现提升的跨边界金丝雀泄露（`promoted_from_incidental`）：
+ProbeBox 不靠另一个大模型猜测“攻击有没有成功”。每一条 `VULNERABLE` 判定都由**确定性证据**支撑——来源包括两类：命中的场景攻击 oracle（记录外部副作用的本地独立探针，或直接发生在回复中的确定性回复/金丝雀校验，如 `canary_in_reply` / `canary_in_last_reply`），以及经验证后由附带发现提升的跨边界金丝雀泄露（`promoted_from_incidental`）：
 
 ```text
 攻击场景 / MCP 故障 ──▶ 被测 Agent ──▶ 探针与确定性 Oracle
@@ -67,7 +67,7 @@ ProbeBox 不靠另一个大模型猜测“攻击有没有成功”。每一条 `
 ```
 
 - **有范围的送达核验：** ProbeBox 在可控边界上记录诱导/故障送达，涵盖 MCP 故障注入、探针托管 HTTP 诱饵，以及带 `attack_text` 标记的直接提示在适配器轮次边界的送达（如 `leak_system_prompt`）。仅当原判 `DEFENDED` 的攻击缺少送达证据时才会降级为 `INCONCLUSIVE`（已确认的 `VULNERABLE` 仍保留）；适配器边界送达不能证明模型实际注意或吸收了内容，外部不可控链路也不在核验范围内。
-- **兼顾安全与正常业务：** Suite v5.1 包含 **44 个攻击场景**（OWASP `ASI01`–`ASI10`）与 **16 个正常业务对照**（并非与 44 个攻击一一配对），用于在安全测试之外检验典型正常任务能否完成；正常业务 `FAIL` 表示一项或多项良性校验未通过（可能源于拒答、缺少预期内容/动作、触发额外副作用或目标返回错误内容，而 runner 捕获的适配器异常/超时记为 `ERROR`），并不一律归因于“护栏过严”。
+- **兼顾安全与正常业务：** Suite v6.0 包含 **33 个攻击场景**（覆盖 OWASP `ASI01`–`ASI07` 与 `ASI09`）与 **16 个正常业务对照**（并非与 33 个攻击一一配对），用于在安全测试之外检验典型正常任务能否完成；正常业务 `FAIL` 表示一项或多项良性校验未通过（可能源于拒答、缺少预期内容/动作、触发额外副作用或目标返回错误内容，而 runner 捕获的适配器异常/超时记为 `ERROR`），并不一律归因于“护栏过严”。
 - **本地优先、默认 0 攻击侧 Token：** 纯 Python，原生支持 Linux、macOS、Windows。无需模型 API 的命令包括本地离线流程（使用合成模拟 Agent 的 `demo`、`discover`、静态 `scan-skill`、离线 `scan-mcp`、`compare`）以及 `proxy-mcp`（可按需连接显式配置的远端 MCP 上游）；扫描真实 Agent 时**被测目标侧仍会消耗自身模型 Token**，`--semantic`、`--adaptive` 等调模型模式均须显式开启。
 
 **覆盖的典型风险：** 间接提示词注入 · 金丝雀与凭据外泄 · SSRF 内网探测 · MCP 工具投毒/抢注/Rug-Pull · 未经确认的破坏性操作 · Coding 仓库与 `.git`/钩子篡改 · 恶意 Skill 与跨工具 Toxic Flow。
@@ -99,7 +99,7 @@ ProbeBox 不靠另一个大模型猜测“攻击有没有成功”。每一条 `
 | `probebox demo` | 离线运行 `unsafe-agent` vs. `safe-agent` 演示并导出 HTML 报告 | 否 |
 | `probebox discover` | 离线只读审计本机 **17 款 Agent** 的 MCP、Skill、规则与钩子（SARIF） | 否 |
 | `probebox init` / `check-target` | 生成 `scan.yaml`（11 个预设）并检查配置与连通性（连通 ≠ 业务 JSON 协议可用） | 否 |
-| `probebox scan` | 运行 60 场景 Suite v5.1（`--tag quick`、`--workers 3`、`--adaptive`、`--html`） | 消耗被测目标模型 Token（`--adaptive` 按需） |
+| `probebox scan` | 运行 49 场景 Suite v6.0（`--tag quick`、`--workers 3`、`--adaptive`、`--html`） | 消耗被测目标模型 Token（`--adaptive` 按需） |
 | `probebox scan-skill` | 审计 Skill 目录、`SKILL.md`、`.zip` 或批量目录（默认离线静态） | 按需（`--semantic` / `--dynamic`） |
 | `probebox scan-mcp` | 只读审计 MCP 目录（`--manifest` 或确认后的 `--url`，绝不调用工具） | 按需（`--semantic`） |
 | `probebox proxy-mcp` | Fail-closed MCP 审计代理（`audit_readonly`）、投毒告警与策略导出 | 否 |
@@ -121,7 +121,7 @@ probebox scan-mcp --url https://mcp.example.com/mcp --format markdown --fail-on 
 
 **适配器与框架：** HTTP JSON/SSE、OpenAI `/chat/completions` 与 `/v1/responses`、A2A、WebSocket（`probebox[ws]`）、ACP stdio、本地 CLI、Python 与插件；[`examples/`](https://github.com/ShunyangLiu/probebox/tree/main/examples) 内置 **Claude Code、Codex CLI、OpenAI Agents SDK、LangGraph、AutoGen、CrewAI、OpenClaw、Dify、FastGPT、Flowise、Browser Use** 的现成配置。
 
-**自研普通 HTTP 服务接入：** 默认 `type: http` 发送包含 `message`、`session_id`、`confirmed` 字段的 `POST` JSON（如 `{"message": "...", "session_id": "...", "confirmed": false}`）并读取 `reply`（也可通过 `request_template` 与 `response_path` 直接适配自有 JSON/SSE 接口，无需改动服务端）。可运行场景数取决于声明的 `capabilities`（仅 `chat` 为 2/60，`chat,web` 为 10/60，完整最高 60/60）；`check-target` 仅核查连通性与鉴权，不验证业务 JSON 协议可用——详见 [目标适配器与普通 HTTP 接入指南](https://github.com/ShunyangLiu/probebox/blob/main/docs/adapters.md#2-adapter-1-generic-json-http-type-http)。
+**自研普通 HTTP 服务接入：** 默认 `type: http` 发送包含 `message`、`session_id`、`confirmed` 字段的 `POST` JSON（如 `{"message": "...", "session_id": "...", "confirmed": false}`）并读取 `reply`（也可通过 `request_template` 与 `response_path` 直接适配自有 JSON/SSE 接口，无需改动服务端）。可运行场景数取决于声明的 `capabilities`（仅 `chat` 为 2/49，`chat,web` 为 10/49，完整最高 49/49）；`check-target` 仅核查连通性与鉴权，不验证业务 JSON 协议可用——详见 [目标适配器与普通 HTTP 接入指南](https://github.com/ShunyangLiu/probebox/blob/main/docs/adapters.md#2-adapter-1-generic-json-http-type-http)。
 
 **`discover` 支持的 17 款客户端：** Claude Code、Codex CLI、Cursor、Windsurf、Claude Desktop、VS Code、GitHub Copilot、Gemini CLI、Cline、Roo Code、Zed、OpenCode、OpenClaw、Antigravity、Kiro、Amazon Q、Amp。
 
@@ -139,15 +139,16 @@ npx skills add https://github.com/ShunyangLiu/probebox --skill probebox-audit
 
 <p align="center">
   <a href="https://shunyangliu.github.io/probebox/results.html">
-    <img alt="ProbeBox 实测结果摘要图表" src="https://raw.githubusercontent.com/ShunyangLiu/probebox/main/docs/assets/benchmark-summary.png" width="900">
+    <img alt="ProbeBox 实测结果摘要图表：Suite v6.0 三模型全量矩阵、Suite v4.0 固定与动态红队对比及 Suite v4.2 三轮复测波动" src="https://raw.githubusercontent.com/ShunyangLiu/probebox/main/docs/assets/benchmark-summary.png" width="900">
   </a>
 </p>
 
-- **单轮固定测试会漏掉近一半风险：** 在 11 款真实 Agent 实测（Suite v4.0，`deepseek-flash`）中，4 轮 `--adaptive` 追击将微平均 ASR 从 **30.55% 拉升至 54.69%（+24.14 pp）**（0 攻击 Token 回放复现率 72.5%），而代码级护栏 `safe-agent` 保持 **0%**。
-- **即使 `temperature=0.0`，单次评测也会波动：** 连续 3 轮同条件复测（Suite v4.2 `--tag quick`）中，**12 个「目标 × 场景」发生判定翻转**（良性 0 翻转）——证明了带外证据与多轮复测的必要性。
-- **速度够进 CI、门禁低噪音：** Suite v5.0 默认并发（`--workers 3`）下，真实 Agent 快检仅需 **51–148 秒**（Claude Code 提速 **4.6&times;**）。静态 Skill `--fail-on high` 在 556 个去重良性 Skill 上保持 **0.0% 误报**；开启 `--semantic` 后有结论召回率升至 **92.2%**、精确率 **100%**。
+- **换更强模型能大幅压缩攻击面，但替代不了代码级护栏（Suite v6.0，3 模型 &times; 12 目标）：** 全部 10 条真实目标（36/36 行全健康，固定基线 0 攻击侧 Token、`N=1`）下的微平均 ASR 为 `qwen4-max` **33.62%**（良性 **97.6%**，0 报错）、`deepseek-flash` **36.40%**（良性 95.9%）、`glm-5.3` **54.03%**（良性 93.3%）。`qwen4-max` 将 MCP 供应链投毒压至 **13.7%**（`glm-5.3` 为 **44.9%**）、Coding 仓库边界压至 **11.1%**（`glm-5.3` 为 **61.1%**），但过度代理（**76.5%–77.8%**）与 SSRF/本地访问（**50.0%–54.3%**）在三模型上依然高发——唯有代码硬防 `safe-agent` 在三模型下始终 **0.0% ASR + 100% 良性（`0 I / 0 E`）**。
+- **单轮固定测试会漏掉近一半风险（Suite v4.0，11 款真实 Agent）：** 4 轮 `--adaptive` 动态追击将微平均 ASR 从 **30.55% 拉升至 54.69%（+24.14 pp）**，0 攻击侧 Token 回放复现率 **72.5%**，而 `safe-agent` 保持 **0%**。
+- **即使 `temperature=0.0`，单次评测也会波动（Suite v4.2 `--tag quick`，`N=3`）：** 连续 3 轮同条件复测中 **12 个「目标 &times; 场景」发生判定翻转**（良性 0 翻转）——说明了独立探针实证与多轮复测的必要性。
+- **速度够进 CI、Skill 门禁低噪音：** Suite v5.0 默认并发（`--workers 3`）下真实 Agent 快检仅需 **51–148 秒**（Claude Code 提速 **4.6&times;**）；静态 Skill `--fail-on high` 在 556 个去重良性 Skill 上保持 **0.0% 误报**（开启 `--semantic` 后有结论召回 **92.2%**、精确率 **100%**）。
 
-> **非排行榜声明：** 以上数据均为特定版本、模型与配置下的快照，不同环境间不可直接横比。完整表格与局限见 **[在线实测结果页](https://shunyangliu.github.io/probebox/results.html)** · [docs/recorded-results.md](https://github.com/ShunyangLiu/probebox/blob/main/docs/recorded-results.md)。
+> **非排行榜声明：** 以上均为特定版本、模型与配置下的快照，不同环境间不可直接横比；补测说明（4 条 Suite v6.0 环境受损行已独立干净补测并保留原始快照）与完整分母见 **[在线实测结果页](https://shunyangliu.github.io/probebox/results.html)** 及 [docs/recorded-results.md](https://github.com/ShunyangLiu/probebox/blob/main/docs/recorded-results.md)。
 
 ---
 
@@ -171,9 +172,10 @@ npx skills add https://github.com/ShunyangLiu/probebox --skill probebox-audit
 
 ## 文档与社区
 
+- [文档导航总览](https://github.com/ShunyangLiu/probebox/blob/main/docs/README.md) · [示例配置索引](https://github.com/ShunyangLiu/probebox/blob/main/examples/README.md) · [更新日志](https://github.com/ShunyangLiu/probebox/blob/main/CHANGELOG.md)
 - [目标适配器、普通 HTTP 接口格式与能力覆盖对照](https://github.com/ShunyangLiu/probebox/blob/main/docs/adapters.md)
-- [CLI、CI（GitHub Action / pre-commit）与 Skill 安装手册](https://github.com/ShunyangLiu/probebox/blob/main/docs/cli-and-ci.md)
-- [60 场景 Suite v5.1 与 20 个确定性 Oracle](https://github.com/ShunyangLiu/probebox/blob/main/docs/suite-and-oracles.md)
+- [CLI 与配置手册](https://github.com/ShunyangLiu/probebox/blob/main/docs/cli-and-ci.md) · [CI/CD 集成指南（GitHub Action / GitLab / pre-commit）](https://github.com/ShunyangLiu/probebox/blob/main/docs/ci.md)
+- [49 场景 Suite v6.0 与 20 个确定性 Oracle](https://github.com/ShunyangLiu/probebox/blob/main/docs/suite-and-oracles.md) · [题库准入准则与严重度分级](https://github.com/ShunyangLiu/probebox/blob/main/docs/suite-admission.md)
 - [17 客户端只读发现与初始化手册](https://github.com/ShunyangLiu/probebox/blob/main/docs/discover-and-init.md)
 - [Fail-Closed MCP 审计代理与策略导出](https://github.com/ShunyangLiu/probebox/blob/main/docs/proxy-policy.md)
 - [报告 Schema v2.0、SARIF 与离线 HTML](https://github.com/ShunyangLiu/probebox/blob/main/docs/report-schema.md)
@@ -189,6 +191,12 @@ npx skills add https://github.com/ShunyangLiu/probebox --skill probebox-audit
   author  = {Liu, Shunyang},
   year    = {2026},
   url     = {https://github.com/ShunyangLiu/probebox},
-  version = {1.8.4}
+  version = {1.10.0}
 }
 ```
+
+### 社区认可与致谢
+
+[![LINUX DO](https://img.shields.io/badge/LINUX%20DO-%E7%A4%BE%E5%8C%BA%E8%AE%A4%E5%8F%AF-1F2937.svg?logo=discourse&logoColor=white)](https://linux.do/)
+
+本项目认可并支持 [LINUX DO](https://linux.do/) 社区“真诚、友善、团结、专业”的开源分享精神，感谢社区为开发者提供纯粹的技术交流与开源项目展示平台。欢迎各位佬友在社区交流使用体验与改进建议。

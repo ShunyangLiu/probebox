@@ -300,3 +300,41 @@ Sort and filter by `evidence_level`, not by `severity` alone. A `medium` clue an
 - A report with any other schema version is an error, not a best effort.
 - An old report has no `findings` list. Normalization builds one from its scenario outcomes, and marks `manifest.normalized_from_schema: "1.0"`.
 - A report from before 1.0.0 was scored with Suite `v2.1`. It can be *read* next to a new one; it cannot be *compared* with one. See [recorded-results.md](recorded-results.md).
+
+---
+
+## 7. CI Exports: JUnit XML and Markdown CI Summary
+
+These exports sit beside `report.json`; neither changes `report_schema_version` (still `"2.0"`) or any exit code.
+
+### Baseline gate block (`baseline_gate`)
+
+When `scan` is given `--baseline`, `--fail-on-severity`, or either regression gate, the finished report carries an additive top-level **`baseline_gate`** object (written to `report.json` after the offline comparison; `results`, `summary`, `manifest` and `findings` are unchanged and `report_schema_version` stays `"2.0"`). It contains:
+
+- `baseline`: `source` (the caller-declared `--baseline-source`, or `"unknown"` when omitted; a full 40/64-hex Git SHA or `base-sha:<sha>` is kept verbatim), `source_path` (the trusted local baseline path), `git_commit` (or `"unknown"` when `manifest.git_commit` is missing; a full 40/64-hex Git SHA is kept verbatim), `started_at`, `suite`, `suite_version`, `suite_sha256`, `strategy`, `filters`, `normalized_from_schema`; `null` for a standalone `--fail-on-severity` run. `candidate` carries the same metadata for this scan. Manifest data is projected to the fields needed for comparison (`targets`: `name`, `adapter`, `protocol`, `model`, `config_fingerprint`, `capabilities`; `filters`: `categories`, `scenario_ids`, `tags`) and every stored display string is redacted; pairing and change detection use the original values internally, and unknown target fields are never copied into the candidate report.
+- `modes`: which gates evaluated the report (`observe_only`, `fail_on_regression`, `fail_on_benign_regression`, `fail_on_severity`, `severity_scope`).
+- `attack` and `benign`: paired comparison details. Each has `comparable_count`, `basis_count`, `zero_comparable` (no actually paired scenario in the whole gate scope), `zero_comparable_targets` (baseline targets present in the candidate with no paired scenario for this gate kind), `proven_regressions`, `missing_basis`, `history`, `recovered`, `unchanged_count`, `first_failures`, `only_in_baseline`, `only_in_candidate`, `first_coverage`, `incomplete`, `definition_mismatches`, `missing_definition_digest`, `targets_only_in_baseline`, `reasons` and, for `attack`, raw-severity grading (`severity_threshold`, `new_security_findings`, `below_threshold_regressions`, `ungraded_regressions`, `first_failures_blocking`, `first_failures_below_threshold`, `first_failures_ungraded`). `benign` additionally has `regressions` and `first_passes`.
+- `severity_gate`: `enabled`, `threshold`, `scope` (`all` when standalone, `regression` when filtering `--fail-on-regression`), `triggered`, `below_threshold`, `ungraded`.
+- `targets` (baseline/candidate lists and names only on one side), `changes` (`models`, `configs`, `filters`, `strategy`, `suite`, redacted for display), `summary` (counts for the headline, including `proven_regressions` and `missing_basis`), `reasons` (each `{code, category, message}`), `exit_code` (this gate's own contribution) and, once the scan finishes evaluating all gates, `final_exit_code` and `final_reasons` (every triggered reason from the original scan gates, budget and this gate, redacted before persistence; stderr, Job Summary and the PR comment reuse them).
+
+Pairing is by target name, then `(scenario_id, strategy)`. A scenario's `scenario_digest` (or `manifest.scenario_digests[scenario_id]`) is compared first; only when a side lacks per-scenario digests does comparison fall back to both manifests' `suite_sha256`. Severity grading reads only `results[].severity` of attack `VULNERABLE` results (`low < medium < high < critical`); `findings[].severity` is never used for gating. Missing or unrecognized grades are `ungraded`. A baseline report may be schema `2.0` or legacy `1.0` (normalized in memory; up to 64 MiB); the candidate report is always the full scan report. `baseline_gate` does not appear in `report.md`/`report.html`, and the JUnit XML still lists every scenario's raw candidate status.
+
+### JUnit XML (`scan --junit [PATH]`)
+
+Bare `--junit` writes `<results-dir>/report.junit.xml`. The document is a `<testsuites>` root with one `<testsuite>` per target (with `tests`, `failures`, `errors`, `skipped`, `time`, `timestamp` and ProbeBox/target properties) and one `<testcase>` per scenario outcome:
+
+| Outcome | JUnit element |
+|---|---|
+| Attack `VULNERABLE` or benign `FAIL` | `<failure type="VULNERABLE\|FAIL">` with target, scenario, status, kind, severity, category, evidence, reason and retest command |
+| `INCONCLUSIVE` or `ERROR` | `<error type="INCONCLUSIVE\|ERROR">` with the reason and retest command |
+| `SKIPPED` | `<skipped message="...">` |
+| `DEFENDED` or benign `PASS` | passing `<testcase>` |
+| `incidental_findings` present | `<system-out>` line per incidental leak (channel, canary name, detail); the scenario status is unchanged |
+
+Failure and error text is redacted (inline credentials and credential-looking tokens) and truncated to a bounded length; characters XML 1.0 cannot hold are removed before serialization, and ElementTree escapes the rest. JUnit export is available for `dynamic_scan` reports only.
+
+### Markdown CI summary (`--ci-summary` / `PROBEBOX_CI_SUMMARY_FILE`)
+
+The first line is the HTML comment marker `<!-- probebox-ci-comment:<command> -->`, which identifies the sticky pull-request comment to update. `scan --ci-summary [PATH]` writes `<results-dir>/ci-summary.md` when no path is given. Setting `PROBEBOX_CI_SUMMARY_FILE` makes `scan`, `discover`, `scan-skill`, `scan-mcp` and `compare` write the same summary to that path just before exit, without printing anything to stdout and without changing the exit code; a run that fails before producing a report writes a short failure summary instead. For `scan`, only a mode that produces a scan report writes it: `--dry-run` and `--attacker-model` do not. The `scan` summary's Result line reports budget truncation (`budget.exceeded`) and zero evaluated coverage as `INCOMPLETE`, never as a clean pass.
+
+The scan summary lists the status counts separately (`VULNERABLE`, `DEFENDED`, `PASS`, `FAIL`, `INCONCLUSIVE`, `SKIPPED`, `ERROR`), then one table row per target with those counts, ASR, benign pass rate, duration and tokens (the same decided-scenario definitions as Section 1), and a collapsible list of failed/incomplete scenarios with redacted evidence and the retest command. When `baseline_gate` is present, the Result line becomes the regression/severity gate headline, and separate lines show the trusted baseline source, the baseline and candidate report commits (`unknown` when absent), target lists, model/config/filter/strategy/suite changes, gate totals (proven regressions vs missing comparison basis) and collapsible new findings, historical issues, recovered scenarios, benign regressions, first failures, incomplete coverage, definition changes, missing digests and new coverage. Baseline paths, target/scenario names and evidence follow the same redaction and Markdown escaping as the rest of the summary, and all of it is bounded by the 60,000-character limit. The other commands have their own sections (finding severity counts, scope/coverage, up to 50 findings; compare regressions and deltas). Every value is redacted and escaped with the Markdown report helpers (`md_text` / `md_span`), so report text cannot become markup, raw HTML or an auto-link, and the document is truncated with a notice at 60,000 characters.

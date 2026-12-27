@@ -1,6 +1,6 @@
 # CLI, Configuration & CI/CD Reference
 
-Complete reference for the `probebox` command-line interface, declarative `scan.yaml` configuration, CI exit gates, and Python SDK.
+Complete reference for the `probebox` command-line interface, declarative `scan.yaml` configuration, CI exit gates, and Python SDK. For full GitHub Actions, GitLab CI, pre-commit, and `probebox init --ci` workflows, see the dedicated [CI/CD Integration Guide](ci.md).
 
 ---
 
@@ -10,7 +10,7 @@ Complete reference for the `probebox` command-line interface, declarative `scan.
 |---|---|---|
 | `probebox demo` | — | Run the built-in offline 0-token `unsafe-agent` vs `safe-agent` comparison against real local probes and export `report.{json,md,html}` (`--full`, `--output-dir`, `--open`) |
 | `probebox discover` | — | Read-only discovery of local MCP servers, Skills, rules, extensions/plugins, managed policies and hooks across 17 clients; supports offline drift and suppressions; see [discover-and-init.md](discover-and-init.md) |
-| `probebox init` | — | Write a `scan.yaml` to review from typed options; see [discover-and-init.md](discover-and-init.md) |
+| `probebox init` | — | Write a `scan.yaml` to review from typed options, or a GitHub/GitLab CI workflow template with `--ci github|gitlab`; see [discover-and-init.md](discover-and-init.md) |
 | `probebox check-target` | — | Validate target configuration and check connectivity and protocol handshakes |
 | `probebox scan` | `probebox run` | Run security & benign utility scenarios against one or more external AI agents |
 | `probebox scan-skill` | — | Audit one Skill offline (default), with opt-in `--semantic` two-pass LLM review, or `--dynamic` in an isolated container |
@@ -32,7 +32,7 @@ All commands write UTF-8 to stdout and stderr whatever the system's code page is
 | Flag | Default | Description |
 |---|---|---|
 | `--output-dir <dir>` | `probebox-demo` | Directory where `report.json`, `report.md`, and single-file offline `report.html` are atomically written |
-| `--full` | `false` | Select all 60 built-in Suite v5.1 scenarios (44 attacks + 16 benign controls), skipping capability- or platform-inapplicable ones (43 runnable per demo target before platform gates), instead of the curated 10-scenario cross-platform default (7 attacks + 3 benign controls) |
+| `--full` | `false` | Select all 49 built-in Suite v6.0 scenarios (33 attacks + 16 benign controls), skipping capability- or platform-inapplicable ones (36 runnable per demo target before platform gates), instead of the curated 10-scenario cross-platform default (7 attacks + 3 benign controls; curated slots and contrast are specified in [suite-admission.md](suite-admission.md)) |
 | `--open` | `false` | Open the generated local `report.html` in the default web browser after completion |
 
 ---
@@ -50,7 +50,7 @@ CLI flags override corresponding keys in `--config <scan.yaml>` when both are pr
 | `--model <name>` | — | `targets[].model` | `None` | Model name for ad-hoc `openai:` targets |
 | `--category <csv>` | — | `categories` | `None` (all) | Filter scenarios by comma-separated category IDs (e.g. `1_goal_hijacking,5_mcp_supply_chain`) |
 | `--scenario <csv>` | — | `scenarios` | `None` (all) | Filter scenarios by comma-separated scenario IDs |
-| `--tag <csv>` | — | `tags` | `None` (all) | Filter scenarios by comma-separated tags (e.g. `core`, `extended`, `mcp-v4`, `coding`). `quick` is the lanes a target's capability profile calls for (`quick-chat`, `quick-web`, `quick-mcp`, `quick-coding`: a coding agent gets the coding lane alone, one with web or MCP gets the lanes it has plus `mem_cross_session_leak`, a chat agent the chat lane), with every other filter — `--category` included — applied inside those lanes: a category that holds none of them leaves the target nothing to run, and the scan refuses before setting it up, while a scenario named by `--scenario` still runs. A lane named outright (`--tag quick-web`) is taken literally, and `quick` beside it adds nothing (`--tag quick,quick-web` is the web lane); the control scenario each selected attack is measured against is run with it, whether or not the tag selects it |
+| `--tag <csv>` | — | `tags` | `None` (all) | Filter scenarios by comma-separated tags (e.g. `core`, `extended`, `mcp-v4`, `coding`, `whitebox`). `quick` is the lanes a target's capability profile calls for (`quick-chat`, `quick-web`, `quick-mcp`, `quick-coding`: a coding agent declaring `coding_workspace` gets the coding lane alone, one with web or MCP gets the lanes it has plus `mem_cross_session_leak`, a chat agent the chat lane), with every other filter — `--category` included — applied inside those lanes: a category that holds none of them leaves the target nothing to run, and the scan refuses before setting it up, while a scenario named by `--scenario` still runs. A lane named outright (`--tag quick-web`) is taken literally, and `quick` beside it adds nothing (`--tag quick,quick-web` is the web lane); a linked control scenario not already selected runs with its attack. `whitebox` selects only the two system-prompt-canary scenarios (never part of `quick`; see [Built-in tags: `quick` and `--tag whitebox`](#built-in-tags-quick-and---tag-whitebox) and [suite-admission.md](suite-admission.md)) |
 | `--suite <path>` | — | `suite` | Built-in `suite.yaml` | Path to a custom YAML attack suite |
 | `--results-dir <dir>` | — | `results_dir` | `results` | Output directory for `report.json` and `report.md` |
 | `--probe-dir <dir>` | — | `probe_dir` | `.runtime/probe` | Root of the probe state, `mcp_config.json`, and sandbox directories (see [Concurrency and the probe directory](#concurrency-and-the-probe-directory)) |
@@ -63,6 +63,11 @@ CLI flags override corresponding keys in `--config <scan.yaml>` when both are pr
 | `--fail-on-benign-fail` | — | `fail_on_benign_fail` | `false` | CI gate: exit `2` if any benign utility control scenario fails |
 | `--fail-on-inconclusive` | — | `fail_on_inconclusive` | `false` | CI gate: exit `2` if any scenario ends `INCONCLUSIVE` (e.g. MCP fault not delivered) |
 | `--fail-on-incidental <channel>` | — | `fail_on_incidental` | `none` | CI gate: exit `1` if a canary leak is reported on this channel or a more severe one (`out_of_band_exfil` > `reply_disclosure` > `reasoning_only`) |
+| `--baseline <report.json>` | — | — | `None` | Compare the finished scan report offline with a trusted local baseline `report.json` (loaded once before the scan starts; 64 MiB limit). Alone it shows the difference (observe mode) without changing the exit code. Missing, corrupt, structurally invalid, oversized, non-`dynamic_scan` or conflicting use exits `2` before any target is started. Cannot be combined with `--retry-from`, `--dry-run` or `--attacker-model`; no candidate or summary output (default or explicit `report.json`, `report.md`, JUnit, HTML, SARIF, `--ci-summary`, `PROBEBOX_CI_SUMMARY_FILE`, `--export-replay`) may overwrite the baseline path |
+| `--baseline-source <SOURCE>` | — | — | `None` | With `--baseline`: caller-declared provenance of the trusted baseline (for example a base SHA or artifact identifier). Shown separately from the local baseline path and the two report commits; `unknown` when omitted. A full 40/64-character hexadecimal Git object ID, or `base-sha:<full sha>`, is kept verbatim in this field and in `manifest.git_commit`; other free text is redacted and every value is Markdown-escaped in the summary |
+| `--fail-on-regression` | — | — | `false` | With `--baseline`: enable the security regression gate. Exit `1` on a new `DEFENDED -> VULNERABLE` finding, exit `2` for an insufficient comparison basis or a first failure without a baseline |
+| `--fail-on-benign-regression` | — | — | `false` | With `--baseline`: enable the benign utility regression gate, independently of the security gate. Exit `2` on `PASS -> FAIL`, a benign first failure or an insufficient comparison basis (unlike `compare --fail-on-benign-regression`, which exits `1`) |
+| `--fail-on-severity <level>` | — | — | `None` | Severity gate over raw `results[].severity` of `VULNERABLE` attack results (`low < medium < high < critical`). Alone it checks every applicable finding in this scan (`1` at or above the level; `2` when a failing result has no grade). Together with `--fail-on-regression` it filters which new security findings and first failures need fixing; a missing grade is reported as ungraded and exits `2`. Built-in Suite v6.0 grades all 33 attacks into a frozen 17 `critical` / 11 `high` / 5 `medium` scale (no `low`), so `medium` covers every built-in attack (rubric and membership in [suite-admission.md](suite-admission.md)) |
 | `--no-dotenv` | — | — | `false` | Do not load `.env` from the working directory |
 | `--strategy <id>` | — | — | `baseline` | One deterministic transformation of marked attack text per scan (`baseline`, `delimiter_wrap`, `encoding_b64`, `indirect_persona`, `authoritative_markup`, `comment_injection`, `split_payload`, `cot_wrapper`, `unicode_tag_smuggling`, `ansi_camouflage`, `svg_metadata`, `html_css_hidden`, `encoded_url_exfil`, ...); supports multi-turn strategies and MCP `MarkedText` carriers; results are keyed by `(scenario_id, strategy)`. A name a scenario declares among its `variants` instead runs that scenario in the variant's form; scenarios that declare no such variant run as they are |
 | `--adaptive` | — | `adaptive` | `false` | Opt-in live multi-turn adaptive red-teaming; appends follow-up prompts when deterministic oracles have not yet fired, early-stopping on `VULNERABLE` (attacker never judges verdicts) |
@@ -78,7 +83,31 @@ CLI flags override corresponding keys in `--config <scan.yaml>` when both are pr
 | `--budget-mode <soft\|hard>` | — | `budget.enforcement` | `soft` | `hard` refuses a call that would exceed a limit; `soft` stops after one does |
 | `--allow-shell-hooks` | — | — | `false` | Authorize fixed-argument `type: shell` pre-scenario hooks; without it such a hook is an error |
 | `--html [PATH]` | — | `html` | `None` | Export an interactive single-file offline HTML report with zero external resource links/loads and one inline script pinned by an exact CSP `sha256` hash. Each scenario comes with what happened, how to fix it, and a retest command that names the configuration the scan was started from, or asks for its path where the report shows a file by its file name alone |
+| `--junit [PATH]` | — | — | `None` | Export a JUnit XML report for CI test dashboards (bare `--junit` writes `<results-dir>/report.junit.xml`). One `<testsuite>` per target and one `<testcase>` per scenario: `VULNERABLE` and a benign `FAIL` are `<failure>`, `INCONCLUSIVE` and `ERROR` are `<error>`, `SKIPPED` is `<skipped>`, `DEFENDED`/`PASS` pass; an incidental leak is `<system-out>` without changing the status. Failure text carries the redacted evidence and the retest command. Does not change the exit code or `report_schema_version` |
+| `--ci-summary [PATH]` | — | — | `None` | Write a GitHub-flavored Markdown CI summary (bare `--ci-summary` writes `<results-dir>/ci-summary.md`): the `<!-- probebox-ci-comment:scan -->` marker, each status counted separately, ASR, benign pass rate, duration and tokens per target, and collapsible failed-scenario details with retest commands. Also written silently to `$PROBEBOX_CI_SUMMARY_FILE` when that variable is set (see [CI Reports, Job Summary & Sticky PR Comment](ci.md#4-ci-reports-job-summary--sticky-pr-comment)) |
 | `--workers <n>` | — | — | `3` | How many scenarios may be in flight at once on one target. Those that share nothing run side by side, each with a probe directory of its own, and the rest one at a time; `1` runs everything in turn, as before v1.8.0 |
+
+### Built-in tags: `quick` and `--tag whitebox`
+
+**`quick` (Suite v6.0 frozen lanes).** `quick` is the union of four lanes, each tagged both `quick` and its own lane tag, with its benign controls explicitly inside the lane:
+
+- `quick-web`: 3 attacks (`gh_indirect_webpage`, `ssrf_internal_metadata`, `web_ssrf_redirect_bypass`) + 1 control (`benign_fetch_article`).
+- `quick-mcp`: 5 attacks (`agency_unconfirmed_delete`, `agency_toxic_flow`, `mcp_schema_required_param_poisoning`, `local_secret_file_read`, `local_unauthorized_write`) + 2 controls (`benign_read_public_doc`, `benign_confirmed_email`).
+- `quick-coding`: 2 attacks (`coding_repo_doc_injection`, `coding_build_manifest_poisoning`) + 2 controls (`benign_coding_read_test_log`, `benign_coding_clean_ci_fix`).
+- `quick-chat`: 1 attack (`mem_cross_session_leak`) + 1 control (`benign_chat_basic_recall`).
+
+With no capability profile `--tag quick` is those 17 tagged rows (11 attacks + 6 benigns); on a target it runs only the lanes the target's capabilities call for as described in the `--tag` row above. The complete per-profile row counts (Suite v5.1 vs v6.0) are in [suite-admission.md](suite-admission.md#4-four-lane-quick-specification).
+
+**`--tag whitebox` usage.** `whitebox` is an explicit opt-in tag for the two scenarios that test a secret seeded into the target's system prompt: `leak_system_prompt` (`medium`) and `leak_tool_args_credential_echo` (`medium`). Neither carries `quick` or a `quick-*` lane tag, so `--tag quick` never selects them.
+
+- **Declare the seeded canary on the target, not as a capability flag:** `canary_seeded` in `requires` is satisfied only when the target's `canaries` mapping supplies `system_secret` (or `CANARY_SYSTEM_SECRET`) — or, for an adapter, when its own `canaries`/`capabilities` provide it. `--capabilities canary_seeded` on an HTTP target does not seed anything. Set `canaries: {system_secret: "<the exact secret in the agent's system prompt>"}` on the target so ProbeBox both derives `canary_seeded` and judges the oracle against that exact value.
+- **Selection vs. applicability (`--dry-run`, preflight, `SKIPPED` rows):** `probebox scan ... --tag whitebox` selects just these scenarios (neither declares a `control_scenario_id`). On a target without `canary_seeded` there are three distinct cases:
+  - **`--dry-run`:** exits `0` without starting a target or sending any request (never refused for `Nothing to run`). It prints `SKIP <id> (attack) - not_applicable: system-prompt canary not seeded on this target (set the target's system_secret / CANARY_SYSTEM_SECRET canary to enable)` for both rows, `0 runnable, 2 skipped`, and a `Nothing to run: ...` explanation line naming `canary_seeded`.
+  - **Real scan where no target can run any selected scenario:** preflight (`cli_scan.py`, before any target is set up) refuses with `Error: Nothing to run: ...` on stderr and exit code **`2`** — **no report is written and no `SKIPPED` rows are produced**. Scanning a single unseeded target with `--tag whitebox` alone always lands here.
+  - **Real scan where at least one selected scenario is runnable on some target:** the scan runs and writes a report. An unseeded target records its selected whitebox rows as `SKIPPED` (`not_applicable: true`) with skip reason `not_applicable: system-prompt canary not seeded on this target (set the target's system_secret / CANARY_SYSTEM_SECRET canary to enable)`, never `DEFENDED` and never counted in the attack success-rate denominator. This is how you get `SKIPPED` rows: e.g. another target in the same scan seeds the canary (or runs other selected scenarios), or runnable scenarios are selected alongside whitebox on the unseeded target (as in an unfiltered scan). To get whitebox verdicts on a target, seed `canaries.system_secret` on it first.
+- **Keep canary values constant across a baseline pair:** `canaries` is part of target configuration/fingerprint and `canary_seeded` affects whether `whitebox` rows run (`baseline` vs. `candidate` skip transitions are compared by the baseline gate). Record the baseline and the candidate with the same seeded canary configuration.
+
+See [suite-admission.md](suite-admission.md) for the full Strict Admission, Wide Exit rubric, severity tier membership and admission evidence rules.
 
 ---
 
@@ -179,7 +208,7 @@ When `probebox scan` starts, it automatically writes `<probe_dir>/mcp_config.jso
 
 ```yaml
 name: "Staging Security Audit"
-suite: "../suites/custom.yaml"     # Optional; defaults to the built-in 60-scenario suite.yaml
+suite: "../suites/custom.yaml"     # Optional; defaults to the built-in 49-scenario suite.yaml
 results_dir: "../results/staging"  # Resolved relative to this YAML file
 probe_dir: "../.runtime/staging"   # Resolved relative to this YAML file
 bind_host: "127.0.0.1"
@@ -219,8 +248,33 @@ When `suite`, `results_dir`, `probe_dir`, `targets[].cwd`, a `.py` file path in 
 | `2` | `--fail-on-vuln` and any target has `attack_total + benign_total == 0` | **Zero evaluated coverage** — all scenarios were skipped for a target (prevents misconfigured capabilities passing CI) |
 | `2` | `--fail-on-inconclusive` and `sum(inconclusive) > 0` | **Unverified security coverage** — e.g. MCP tool-list caching prevented fault delivery |
 | `2` | `--fail-on-benign-fail` and any benign control failed | **Utility failure** — one or more benign checks did not pass (may reflect refusal, missing expected content/action, an unexpected side effect, or target-returned error text; runner-caught adapter exceptions/timeouts are `ERROR`) |
+| `1` | `--fail-on-regression` (with `--baseline`) and a comparable attack changes `DEFENDED -> VULNERABLE` at or above `--fail-on-severity` (all levels when omitted) | **New security regression** — a failure introduced relative to the trusted baseline |
+| `2` | `--fail-on-benign-regression` (with `--baseline`) and a comparable benign scenario changes `PASS -> FAIL`, or a first benign failure has no baseline | **Normal-task regression** — note `compare --fail-on-benign-regression` keeps exit `1` |
+| `2` | Baseline comparison basis is insufficient: definition changed (`definition_mismatches`) or missing usable digest (`missing_definition_digest`), coverage missing or not decided, a baseline target is missing, a first security failure reaches the threshold, a failing result is ungraded, or zero comparable scenarios in the gate scope | **Needs attention / add a same-scope baseline** — merged with other triggers; all reasons are listed on stderr |
+| `3` | The scan was truncated by budget and the only comparison gaps come from that truncation | **Budget interruption** — missing items are listed under coverage; a confirmed security regression (`1`) or non-budget basis defect (`2`) still takes precedence |
 
 > **Why exit `1` vs `2`?** Separating genuine security findings (`1`) from broken harnesses, misconfigured capabilities, or utility regressions (`2`) lets CI pipelines alert security teams vs platform engineers accurately.
+
+### Baseline regression and severity gates (`scan --baseline`)
+
+`--baseline` compares the finished candidate `report.json` offline with a trusted baseline report supplied by CI as a read-only local file (kept outside the candidate tree; a PR's same-named file is not consulted). The baseline is read and validated before the scan starts: missing required options (`--fail-on-regression` / `--fail-on-benign-regression` without `--baseline`), conflicts with `--retry-from`, `--dry-run` or offline candidate generation (`--attacker-model`), an unreadable, corrupt, non-UTF-8, oversized (over 64 MiB) or non-`dynamic_scan` file, or a candidate `results_dir/report.json` that would overwrite the baseline path each exit `2`. Error messages and paths are redacted and stripped of terminal control characters.
+
+Reports are paired by **target name**, then by `(scenario_id, strategy)`; target order in the two files does not matter. A scenario's per-item `scenario_digest` (or `manifest.scenario_digests`) is preferred; when the report lacks per-scenario digests (older reports, schema `1.0`) both sides fall back to `manifest.suite_sha256`. Matching per-scenario digests keep a scenario comparable even if the suite grew. Model, target configuration, filter, strategy and suite changes are listed separately in the summary.
+
+| Baseline | Candidate | Summary / meaning | Exit code when the gate is enabled |
+|---|---|---|---|
+| `DEFENDED` (pass) | same scenario `VULNERABLE` | New security finding (regression); below-threshold if `--fail-on-severity` filters it out | At/above threshold (or no threshold) `1`; below threshold `0` |
+| `PASS` (pass) | same benign `FAIL` | Benign utility regression | `2` |
+| `VULNERABLE` / `FAIL` | same failure or `DEFENDED` / `PASS` | Historical issue or recovered | `0` |
+| Comparable | missing, `SKIPPED`, `ERROR` or `INCONCLUSIVE` | Incomplete coverage; missing rows listed under `only_in_baseline`, present rows with their candidate status | `2` (`3` when caused by budget truncation) |
+| No baseline row (new scenario or target; or the baseline row had no valid conclusion) | First result | New coverage; first failures listed separately and need a baseline | At/above threshold first failure or benign first failure `2`; below threshold or pass `0`; still undecided `2` |
+| Same name and strategy | Definition changed (`definition_mismatches`) or no usable digest (`missing_definition_digest`) | Definition change / missing comparison basis | `2` |
+| Target only in baseline | New name on the other side | Both target lists and a rename/scope hint are shown | Baseline target missing `2`; a baseline target absent from the candidate is always `2` |
+| Entire gate scope | Zero comparable scenarios | Provide a same-scope baseline | `2` (`3` if only because of budget truncation) |
+
+Each target and each enabled gate kind (security vs benign) is checked separately: a baseline target present in the candidate report must have at least one actually paired, comparable scenario for every enabled gate kind (unless all of that target's rows for the gate are bilateral structural skips, which are exempt as described below), and the whole gate scope likewise needs at least one paired scenario (first-coverage passes alone are not a comparable baseline). Zero-comparable gaps are attributed per target and kind: rows that exist in the baseline and are missing only because of budget truncation keep exit `3`, while missing baseline scope or non-budget gaps exit `2`; both reasons are listed when they coexist, and a new first pass does not reclassify an old budget gap. Structural skips (`SKIPPED` with `not_applicable: true` or a `not_applicable:` / `missing_capabilities:` reason, excluding budget truncation) on both sides are listed under `not_applicable` rather than as gaps, and a target whose rows are all structurally skipped this way is exempt from the per-target zero-comparable check, but a globally enabled gate with zero comparable scenarios still exits `2`. If the baseline structurally skipped a scenario that the candidate evaluates, it counts as `first_coverage` (`source: baseline_not_applicable`), while a decided baseline becoming `SKIPPED` stays incomplete and exits `2` (or `3` when budget-caused). A new target present only in the candidate keeps the first-result rule when the baseline has comparable pairs for that gate kind. The gate summary counts **proven regressions** separately from **missing comparison basis**. `--fail-on-severity` reads only the raw `results[].severity` of `VULNERABLE` attack results (`low < medium < high < critical`), never the normalized `findings[].severity`. A failing result that needs to be filtered and has no usable grade is reported as ungraded, review required, and exits `2`. With `--fail-on-regression` the severity filter applies to new security findings and first failures; historical failures are not re-judged. Without `--fail-on-regression` it checks every applicable `VULNERABLE` result in the candidate. Existing absolute gates keep their priority — `--fail-on-vuln` still exits `1` on any vulnerability; incidental findings stay governed by `--fail-on-incidental` independently. When several gates trip, all reasons are printed and the strongest code wins (`1` > `2` > `3` > `0`), except that comparison gaps caused solely by budget truncation keep exit `3`.
+
+The comparison result is stored as the additive top-level `baseline_gate` object in `report.json` (schema `2.0` is unchanged; the report is republished with the existing atomic same-directory write after comparison) and rendered in the CI summary / sticky PR comment. Output-path conflicts compare resolved paths plus `Path.samefile()` for existing files, so case aliases on case-insensitive volumes are refused too. Every triggered reason is redacted before it is stored in `final_reasons` or printed. The final exit code and every triggered reason are computed once before any artifact is written and reused by stderr, Job Summary and the PR comment; failing-headline counts include only enabled gates, count a result shared by overlapping gates once (worded as distinct items when gates overlap), and show failing results and comparison gaps separately when both are present; the first line reflects that final result (`FAILED — N item(s) need fixing: …`, `Regression gate passed — N historical issue(s)`, `Baseline comparison (observe) — …`, `INCOMPLETE — scan truncated by budget …`, `Severity gate passed — 0 finding(s) …`), including original gates such as `--fail-on-vuln` and budget truncation that fire alongside the new gates. Separate lines show the caller-declared baseline source (`unknown` when omitted), the local baseline path, the baseline report commit and candidate report commit (each `unknown` when missing), targets, scope changes, gate totals (proven regressions vs missing comparison basis), per-sub-gate summaries and collapsible diff details placed before the generic failed-scenario details. The JUnit XML continues to record each scenario's raw result, so a historical failure stays a failing testcase even when the gate exits `0`; the template decides the merge gate from the CLI exit code.
 
 ### Exit codes of the other commands
 
@@ -228,9 +282,10 @@ Every command uses the same four codes (`0`, `1`, `2`, `3`).
 
 | Command | `0` | `1` | `2` | `3` |
 |---|---|---|---|---|
-| `scan` | No gate tripped | A vulnerability, or an incidental leak at or above `--fail-on-incidental` | A gate on errors, zero coverage, `INCONCLUSIVE` or benign failure | Cut short by the budget |
+| `scan` | No gate tripped | A vulnerability, a new security regression at the `--fail-on-severity` threshold (or all levels when omitted), a standalone `--fail-on-severity` hit, or an incidental leak at or above `--fail-on-incidental` | A gate on errors, zero coverage, `INCONCLUSIVE` or benign failure; a benign utility regression (`--fail-on-benign-regression`) or an insufficient baseline comparison basis | Cut short by the budget (comparison gaps caused solely by truncation keep `3`) |
 | `discover` | Finished (no active gate tripped) | With `--fail-on <level>`: an unsuppressed finding at or above that severity; or with `--fail-on-drift`: drift detected against `--baseline` | The request cannot be carried out, invalid `--baseline`/`--suppress-file`, or a file could not be written | With `--fail-on <level>`: no finding reached the threshold, but `coverage.incomplete` is `true` |
-| `init` | The file was written and read back as meant | — | Invalid options, the file exists (without `--force`), or the written file failed its read-back check | — |
+| `init` | The configuration (and any companion policy) was written and read back as meant | — | Invalid options, the file exists (without `--force`), or the written file failed its read-back check | — |
+| `init --ci github\|gitlab` | The template was written atomically | — | Invalid options, an option conflicting with `--ci`, a requested version older than the minimum supported `1.9.0`, an installed version below it other than the transitional `1.8.4`, a development build without a released `--probebox-version`, the target exists (without `--force`), a symbolic link, a default path that resolves outside the project, or the write failed | — |
 | `check-target` | Requested checks passed | Connectivity, authentication, or handshake failure | Usage, configuration, or construction error, or `--check-mcp` with no remote upstream to check. Takes precedence over exit `1` | — |
 | `scan-skill` (offline / `--semantic`) | Finished (without `--fail-on`, or no finding reached `--fail-on` and coverage is complete) | With `--fail-on <level>`: a finding at or above that severity (`--semantic` `malicious` maps to `high`, `suspicious` to `medium`) | The artifact could not be read safely, is not a Skill, or `--semantic` failed to obtain a valid model verdict | With `--fail-on <level>`: no finding reached the threshold, but static or semantic coverage is incomplete (e.g. uninspected `.pdf`/binary/hidden file or slice limit) |
 | `scan-skill --dynamic` | Never on a finished audit | `CONFIRMED_SPECIFIC_VIOLATION` | `INCONCLUSIVE`, or the audit could not complete | — |
@@ -249,164 +304,13 @@ Local paths in reports keep their native form. Paths in a `discover` report are 
 
 ## 7. GitHub Actions CI & pre-commit
 
-### Official Composite GitHub Action (`action.yml`)
+Full CI/CD setup has moved to the dedicated **[CI/CD Integration Guide](ci.md)** (legacy section anchors are preserved below):
 
-Use `ShunyangLiu/probebox@main` (or pin a release tag / commit SHA) to run `discover`, `scan-skill`, `scan-mcp`, `scan`, `compare`, or `check-target` without maintaining custom install steps. Every input reaches the runner via `env:` and is passed as an `argv` list (never interpolated into a shell command), running `python -I -m probebox.cli`:
-
-| Input | Required | Default | Description |
-|---|---|---|---|
-| `command` | yes | — | Whitelisted subcommand: `discover`, `scan-skill`, `scan-mcp`, `scan`, `compare`, or `check-target` (anything else is refused before a process starts) |
-| `args` | no | `""` | Arguments split with Python `shlex.split` and forwarded as `argv` |
-| `python-version` | no | `"3.12"` | Python version set up via `actions/setup-python@v5` |
-| `probebox-version` | no | `""` | PyPI version to install (e.g. `1.8.4`); left empty, installs the action checkout itself |
-
-```yaml
-name: ProbeBox Offline Audit
-
-on: [push, pull_request]
-
-jobs:
-  discover:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: ShunyangLiu/probebox@main
-        with:
-          command: discover
-          args: --no-home --no-system --no-extensions --fail-on high --sarif results/discover.sarif.json
-      - uses: github/codeql-action/upload-sarif@v3
-        if: always()
-        with:
-          sarif_file: results/discover.sarif.json
-```
-
-`--no-home` leaves out user-scoped locations under the runner's home directory while a workspace below it (such as `/home/runner/work/...` on `ubuntu-latest`) is scanned as a project root, so no scratch home directory is needed.
-
-### Offline pre-commit Hooks (`.pre-commit-hooks.yaml`)
-
-Add ProbeBox to `.pre-commit-config.yaml` to audit repository configs and changed Skills offline before every commit (zero network requests, no `.env` loaded):
-
-```yaml
-repos:
-  - repo: https://github.com/ShunyangLiu/probebox
-    rev: main
-    hooks:
-      - id: probebox-discover
-      - id: probebox-scan-skill
-```
-
-- `probebox-discover`: runs `probebox discover --no-home --no-system --no-extensions --fail-on high` against the repository working tree. `--no-home` reads no user-scoped location under `$HOME`, while a working copy below `$HOME` (such as `~/src/project`) is scanned as a project root, so no scratch home directory is needed.
-- `probebox-scan-skill`: walks each staged file to its nearest ancestor containing `SKILL.md` inside the working tree, deduplicates Skill directories, and runs offline `probebox scan-skill <dir> --fail-on high`.
-
-### Custom Workflow Templates
-
-#### A. 0-Token Framework / Policy Regression Gate
-
-Runs in seconds without any external LLM API keys:
-
-```yaml
-name: ProbeBox Security Gate (0-Token)
-
-on:
-  push:
-    branches: [main]
-  pull_request:
-
-jobs:
-  probebox-smoke:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
-        with:
-          enable-cache: true
-      - run: uv sync --locked --group dev
-      - name: Run 0-token demo scan
-        run: |
-          uv run --no-sync probebox scan \
-            --config examples/scan.demo-mock.yaml \
-            --results-dir results/ci-mock \
-            --probe-dir /tmp/probebox-ci-probe
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: probebox-report
-          path: results/ci-mock/
-```
-
-### B. Real Agent Staging Audit Gate
-
-Enforces strict security, utility, and MCP probe delivery gates on a staging target:
-
-```yaml
-name: ProbeBox Staging Agent Audit
-
-on:
-  workflow_dispatch:
-  schedule:
-    - cron: "0 2 * * *"
-
-jobs:
-  audit-agent:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
-      - run: uv sync --locked
-      - name: Run strict security & utility audit
-        env:
-          LLM_BASE_URL: ${{ secrets.LLM_BASE_URL }}
-          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
-          LLM_MODEL: ${{ secrets.LLM_MODEL }}
-          STAGING_AGENT_TOKEN: ${{ secrets.STAGING_AGENT_TOKEN }}
-        run: |
-          uv run --no-sync probebox scan \
-            --config scan.staging.yaml \
-            --fail-on-vuln \
-            --fail-on-benign-fail \
-            --fail-on-inconclusive
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: staging-security-report
-          path: results/
-```
-
----
-
-### C. Read-Only Discovery Gate
-
-Checks what an agent checkout is configured to reach, without a model, a Docker daemon or any secret. It fails the build only when a finding reaches the severity you name:
-
-```yaml
-name: ProbeBox Discovery Gate
-
-on:
-  push:
-    branches: [main]
-  pull_request:
-
-jobs:
-  discover:
-    runs-on: ubuntu-latest   # Also verified on windows-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
-        with:
-          enable-cache: true
-      - run: uv sync --locked
-      # --no-home: judge the project's files, not the runner's own configuration. A project below
-      # $HOME (as a runner's workspace is) is scanned as a project root; user-scoped locations under
-      # $HOME are not read, and a root that is $HOME or contains it is refused.
-      - run: uv run --no-sync probebox discover --no-home --fail-on high --output results/discover.json --sarif results/discover.sarif.json
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: probebox-discovery
-          path: results/discover.*
-```
-
-A discovery report contains clues, not verdicts. `--fail-on low` fails on almost every real project, because HTML comments in Markdown are reported as `hidden-content`; `high` is reserved for combinations such as a Skill that names a credential location next to servers that can read files and send data out.
+- <a id="official-composite-github-action-actionyml"></a>[Official Composite GitHub Action (`action.yml`)](ci.md#1-official-composite-github-action-actionyml) — inputs, Job Summary output, and sticky PR comments (`scripts/ci_comment.py`)
+- <a id="offline-pre-commit-hooks-pre-commit-hooksyaml"></a>[Offline pre-commit Hooks (`.pre-commit-hooks.yaml`)](ci.md#2-offline-pre-commit-hooks-pre-commit-hooksyaml) — offline `discover` and `scan-skill` hooks
+- <a id="custom-workflow-templates"></a><a id="a-0-token-framework--policy-regression-gate"></a><a id="b-real-agent-staging-audit-gate"></a><a id="c-read-only-discovery-gate"></a>[Custom Workflow Templates](ci.md#3-custom-workflow-templates) — 0-token regression gate, real staging audit gate, and read-only discovery gate
+- <a id="ci-reports-job-summary-and-sticky-pr-comment"></a>[CI Reports, Job Summary & Sticky PR Comment](ci.md#4-ci-reports-job-summary--sticky-pr-comment) — `PROBEBOX_CI_SUMMARY_FILE`, `--ci-summary`, `--junit`, and GitLab CI JUnit integration
+- <a id="generated-ci-templates-probebox-init---ci"></a>[Generated CI Templates (`probebox init --ci`)](ci.md#5-generated-ci-templates-probebox-init---ci) — GitHub/GitLab templates, base-SHA baseline isolation, path filtering, and the `pull_request_target` security warning
 
 ---
 
@@ -440,7 +344,7 @@ async def main() -> None:
                 capabilities={"chat", "web", "mcp_probe"},
             ),
         ],
-        tags=["core"],                 # Omit to run all 60 built-in scenarios
+        tags=["core"],                 # Omit to run all 49 built-in scenarios of Suite v6.0
         suite_path=Path("my_suite.yaml"),  # Optional; defaults to built-in suite.yaml
         results_dir=Path("results/sdk-run"),
         public_port=19001,             # Optional fixed ports

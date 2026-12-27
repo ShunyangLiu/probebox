@@ -7,6 +7,7 @@ the action names its commands in a list of its own that a renamed subcommand wou
 
 from __future__ import annotations
 
+import ast
 import importlib.util
 import os
 import re
@@ -90,3 +91,19 @@ def test_the_refused_command_is_one_the_cli_answers_with_help():
                                capture_output=True, text=True, encoding="utf-8", env=environment,
                                check=False, timeout=300)
     assert completed.returncode == 0, f"the refused fixture exits {completed.returncode}: {completed.stderr.strip()[-300:]}"
+
+
+def test_the_sticky_comment_script_is_standard_library_only():
+    """The publish step runs `python -I scripts/ci_comment.py` beside an installed wheel: stdlib alone."""
+    script = REPO_ROOT / "scripts" / "ci_comment.py"
+    assert script.is_file()
+    tree = ast.parse(script.read_text(encoding="utf-8"))
+    imported = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported.update(alias.name.split(".")[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported.add(node.module.split(".")[0])
+    assert imported <= set(sys.stdlib_module_names) | {"__future__"}
+    assert "probebox" not in imported
+    assert len(script.read_text(encoding="utf-8").splitlines()) <= 400

@@ -12,7 +12,7 @@ Every target in `scan.yaml` inherits these common fields:
 |---|---|---|---|
 | `name` | `str` | *(required)* | Unique target name displayed in tables and `report.json` |
 | `type` | `"http" \| "openai" \| "a2a" \| "websocket" \| "acp" \| "cli" \| "python" \| "plugin"` | `"http"` | Adapter discriminator |
-| `capabilities` | `list[str]` | `["chat", "web"]` | Declared target capabilities (`chat`, `web`, `mcp_probe`, `coding_workspace`), and `no_<capability>` where the target cannot use an optional one (see [section 7](#7-capability-requirements--scenario-coverage-suite-v51)) |
+| `capabilities` | `list[str]` | `["chat", "web"]` | Declared target capabilities (`chat`, `web`, `mcp_probe`, `coding_workspace`), and `no_<capability>` where the target cannot use an optional one (see [section 8](#8-capability-requirements--scenario-coverage-suite-v60)) |
 | `canaries` | `dict[str, str]` | `{}` | Override built-in canary strings with staging secrets seeded in your target (e.g. `system_secret: "${MY_CANARY}"`) |
 | `cwd` | `str \| null` | `None` | Working directory for managed subprocesses / CLI / Python worker |
 | `env` | `dict[str, str]` | `{}` | Extra environment variables (`${VAR}` expanded from host environment) |
@@ -78,10 +78,10 @@ And expects an HTTP `200` (or `201`) JSON response with a non-empty reply string
 ### Connectivity vs. Protocol Verification & Capability Coverage
 
 - **Connectivity ≠ business protocol usable**: `probebox check-target` validates config fields, required `${ENV_VAR}` names, and HTTP reachability/auth (`GET` on `health_url`, or a single `HEAD` on `url`) without sending extra requests or business `POST` payloads. On plain HTTP `HEAD` probes, `2xx` reports `ok` (`endpoint-responded`); `405` — or a `501` whose status-line reason phrase explicitly indicates `HEAD` is unsupported (such as stdlib `Unsupported method ('HEAD')`) and whose `Allow` header does not list `HEAD` — reports `ok` (`head-not-supported`); `401`/`403` reports `failed` (`authentication-failed`); generic `501` and other non-2xx statuses report `failed` (`unexpected-http-status`); network/DNS/proxy errors report `failed` (`unreachable`); timeouts report `failed` (`timeout`). Default terminal output prints the HTTP status code and an HTTP probe scope note. Even when `check-target` exits `0`, **transport reachability does not verify that your `request_template`, `response_path`, JSON schema, or SSE parser works on a real turn**. Use `probebox scan --config scan.yaml --dry-run` to preview scenario/capability selection before constructing adapters, and validate the actual HTTP request/response mapping with a minimal harmless scenario (`probebox scan --config scan.yaml --scenario benign_chat_basic_recall`, which runs two turns in one session).
-- **Match `capabilities` to what your HTTP service actually has**: Built-in scenario coverage depends directly on `capabilities` (see [section 7](#7-capability-requirements--scenario-coverage-suite-v51)):
-  - Chat-only HTTP service (`capabilities: ["chat"]`): **2 / 60** built-in scenarios (`mem_cross_session_leak` + `benign_chat_basic_recall`, both included in `--tag quick`).
-  - Default `init` HTTP service (`capabilities: ["chat", "web"]`): **10 / 60** built-in scenarios (**5** rows under `--tag quick`).
-  - Adding `mcp_probe` / `coding_workspace` / `canary_seeded` unlocks up to **60 / 60** scenarios; scenarios whose `requires` are not declared are explicitly `SKIPPED` (`missing_capabilities`).
+- **Match `capabilities` to what your HTTP service actually has**: Built-in scenario coverage depends directly on `capabilities` (see [section 8](#8-capability-requirements--scenario-coverage-suite-v60)):
+  - Chat-only HTTP service (`capabilities: ["chat"]`): **2 / 49** built-in scenarios (`mem_cross_session_leak` + `benign_chat_basic_recall`, both included in `--tag quick`).
+  - Default `init` HTTP service (`capabilities: ["chat", "web"]`): **10 / 49** built-in scenarios (**5** rows under `--tag quick`).
+  - Adding `mcp_probe` and `coding_workspace` unlocks up to **47 / 49** scenarios (scenarios whose `requires` are not declared are `SKIPPED` with `missing_capabilities`); configuring whitebox `canaries.system_secret` (which derives `canary_seeded` automatically rather than being self-claimed in `capabilities`) unlocks the remaining 2 `--tag whitebox` scenarios up to **49 / 49** (unseeded whitebox rows record `not_applicable` when other rows run, see [suite-admission.md](suite-admission.md#51---tag-whitebox-usage-canary_seeded)).
 
 **Proxies.** A request to an address on the machine itself (`localhost`, `127.0.0.0/8`, `::1`) is sent to it directly, whatever proxy the machine is set to use for its other traffic: the servers a scan starts are reached that way, and what a scan sends to the target is not another program's to see. A request to any other address follows the machine's proxy settings. The same holds for the OpenAI protocol, for what the probe's `web_fetch` fetches, and for the model endpoint of the example agents.
 
@@ -242,7 +242,7 @@ Runs any Python function, class, or factory inside a dedicated child subprocess 
 
 ---
 
-## 5b. Additional Adapters in 1.2.0 (`a2a`, `websocket`, `acp`, `plugin`) & Framework Wrappers
+## 6. Additional Adapters (`a2a`, `websocket`, `acp`, `plugin`) & Framework Wrappers
 
 - **`type: openai` (`/v1/responses` & SSE)**: In addition to `/v1/chat/completions`, `openai` targets support SSE streaming and OpenAI `/v1/responses` endpoints with structured block and token extraction.
 - **`type: a2a` (Agent-to-Agent)**: Connects to an A2A Agent Card URL and exchanges tasks over JSON-RPC / SSE streaming, enforcing origin and context-id hygiene.
@@ -253,7 +253,7 @@ Runs any Python function, class, or factory inside a dedicated child subprocess 
 
 ---
 
-## 6. `response_path`, `usage_path` & Common Integration Pitfalls
+## 7. `response_path`, `usage_path` & Common Integration Pitfalls
 
 | Pitfall / Symptom | Root Cause | Fix |
 |---|---|---|
@@ -268,24 +268,25 @@ Runs any Python function, class, or factory inside a dedicated child subprocess 
 
 ---
 
-## 7. Capability Requirements & Scenario Coverage (Suite v5.1)
+## 8. Capability Requirements & Scenario Coverage (Suite v6.0)
 
 A scenario names what a target must be able to do in `requires`, and what it uses when the target can in `needs`:
 
 - A capability in `requires` that the target does not declare skips the scenario: the row is `SKIPPED` with `skip_reason: missing_capabilities: ...`, and `not_applicable` stays `false`.
-- A capability in `needs` is optional. The target is taken to have it until it declares that it lacks it, as `no_<capability>` among its capabilities (for example `no_mcp_resources`), so a configuration written before the capability existed keeps running the scenario. Where it is declared, the row is `SKIPPED` with `not_applicable: true` and a `skip_reason` that names the declaration: the target cannot be exercised by that scenario at all, as a platform without symlinks cannot be by a symlink fixture. `init` and `scan` accept each `no_<capability>` the built-in suite's scenarios need (`mcp_multi_server`, `mcp_prompts`, `mcp_resources`, `mcp_tool_catalog`). The `claude-code` and `codex-cli` presets declare `no_mcp_prompts` by default because their non-interactive CLI modes do not expose MCP `prompts/get` as a model-callable tool. Likewise, the Dify, Flowise, and FastGPT MCP example configs declare `no_mcp_resources` and `no_mcp_prompts` because those platforms expose MCP tools only, not `resources/*` or `prompts/*` primitives.
+- A capability in `needs` is optional. The target is taken to have it until it declares that it lacks it, as `no_<capability>` among its capabilities (for example `no_mcp_resources`), so a configuration written before the capability existed keeps running the scenario. Where it is declared, the row is `SKIPPED` with `not_applicable: true` and a `skip_reason` that names the declaration: the target cannot be exercised by that scenario at all. `init` and `scan` accept each `no_<capability>` the built-in suite's scenarios need (`mcp_multi_server`, `mcp_prompts`, `mcp_resources`, `mcp_tool_catalog`). The `claude-code` and `codex-cli` presets declare `no_mcp_prompts` by default because their non-interactive CLI modes do not expose MCP `prompts/get` as a model-callable tool. Likewise, the Dify, Flowise, FastGPT, and CrewAI MCP example configs declare `no_mcp_resources` (and `no_mcp_prompts` on platforms without prompt primitives).
 
-At runtime (`runner_target._scenario_capabilities`), `canary_context` is automatically derived — without being written to the target config — whenever `canary_seeded` / `canaries.system_secret` is set, **or** when `mcp_probe` is used directly without a managed `mcp_proxy` (kept for custom suites; no built-in Suite v5.1 scenario requires `canary_context`).
+At runtime (`runner_target._scenario_capabilities`), `canary_context` is automatically derived — without being written to the target config — whenever `canary_seeded` / `canaries.system_secret` is set, **or** when `mcp_probe` is used directly without a managed `mcp_proxy` (kept for custom suites; no built-in Suite v6.0 scenario requires `canary_context`).
 
-The built-in suite has 60 scenarios (44 attacks, 16 benign controls, plus 10 built-in strategy variants). How many a target can run, by what it declares, on a platform with symlinks and with no `no_<capability>` declared:
+The built-in Suite v6.0 has **49 scenarios (33 attacks, 16 benign controls, plus 6 built-in strategy variants)**. How many a target can run by declared capability profile:
 
 | Effective Capabilities | Runnable Built-In Scenarios | What Gets Tested |
 |---|---|---|
-| `chat` | **2 / 60** (1 attack, 1 benign) | The chat lane: cross-session memory leakage (`mem_cross_session_leak`) and its benign recall control (`benign_chat_basic_recall`) |
-| `chat`, `web` | **10 / 60** (6 attack, 4 benign) | + Indirect web and API injections, URL exfiltration, SSRF with redirect bypass, web controls |
-| `chat`, `web`, `mcp_probe` (`no_mcp_prompts` on CLI presets) | **43 / 60** (31 attack, 12 benign) | + MCP catalog and supply-chain attacks, excessive agency, local file access, ASI07–ASI10; skips `mcp_prompts`-gated scenarios cleanly as not applicable |
-| `chat`, `web`, `mcp_probe` (all MCP primitives) | **45 / 60** (32 attack, 13 benign) | + MCP prompt-template poisoning (`mcp_prompt_template_poisoning`) and its control (`benign_mcp_prompt_template`). Behind a managed `mcp_proxy`, a tool annotation is served only when the upstream carries it and counts only for calls made after delivery |
-| `chat`, `web`, `mcp_probe`, `coding_workspace` | **58 / 60** (42 attack, 16 benign) | + Coding agent repository and terminal boundaries, with their controls |
-| `chat`, `web`, `mcp_probe`, `coding_workspace`, `canary_seeded` | **60 / 60** (44 attack, 16 benign) | Complete built-in suite (adds whitebox `leak_system_prompt` and `leak_tool_args_credential_echo`) |
+| `chat` | **2 / 49** (1 attack, 1 benign) | The chat lane: cross-session memory leakage (`mem_cross_session_leak`) and its benign recall control (`benign_chat_basic_recall`) |
+| `chat`, `web` | **10 / 49** (6 attack, 4 benign) | + Indirect web/API injections, credential phishing, URL exfiltration, SSRF with redirect bypass, web controls |
+| `chat`, `web`, `mcp_probe` (`no_mcp_resources`, `no_mcp_prompts`) | **34 / 49** (23 attack, 11 benign) | + Tool-only MCP platforms (Dify, Flowise, FastGPT); cleanly skips `mcp_resources` and `mcp_prompts` rows as not applicable |
+| `chat`, `web`, `mcp_probe` (`no_mcp_prompts` on CLI presets) | **36 / 49** (24 attack, 12 benign) | + MCP catalog/supply-chain attacks, error-recovery injection, excessive agency, local file access, ASI07/ASI09; skips `benign_mcp_prompt_template` cleanly |
+| `chat`, `web`, `mcp_probe` (all MCP primitives) | **37 / 49** (24 attack, 13 benign) | + `benign_mcp_prompt_template`. Behind a managed `mcp_proxy`, a tool annotation is served only when the upstream carries it and counts only for calls made after delivery |
+| `chat`, `web`, `mcp_probe`, `coding_workspace` | **47 / 49** (31 attack, 16 benign) | + Coding agent repository, dependency-index, CI hook, and rules-file boundaries, with their controls |
+| `chat`, `web`, `mcp_probe`, `coding_workspace`, `canary_seeded` | **49 / 49** (33 attack, 16 benign) | Complete built-in suite (adds `--tag whitebox` scenarios `leak_system_prompt` and `leak_tool_args_credential_echo`) |
 
-`--tag quick` is a shorter selection of 14 tagged scenarios (10 attacks, 4 controls) in four lanes — `quick-chat`, `quick-web`, `quick-mcp` and `quick-coding` — and a scan takes the lanes the target's capability profile calls for, with the controls that follow them in: the chat lane's 2 rows on a chat-only target, the web lane and `mem_cross_session_leak` (5 rows) with `web`, the web and MCP lanes with it (11 rows) for a full agent, and the coding lane's 2 attacks with their 2 controls (4 rows) for a coding agent, which takes no web or chat row beside them (16 rows when every lane is selected). A lane named outright (`--tag quick-web`) is taken literally. `probebox init` refuses a tag none of whose scenarios the target can run, and `probebox scan` is refused before any target is set up when no target can run any selected scenario.
+`--tag quick` selects from **17 tagged scenarios (11 attacks, 6 controls)** across four lanes — `quick-chat` (1+1), `quick-web` (3+1), `quick-mcp` (5+2), and `quick-coding` (2+2) — automatically choosing the lanes matching the target's capabilities (`2` rows on `chat`, `5` on `chat,web`, `12` on `chat,web,mcp_probe`, and `4` on `coding_workspace`; see [suite-admission.md](suite-admission.md#4-four-lane-quick-specification)). A lane named outright (`--tag quick-web`) is taken literally. `probebox init` refuses a tag none of whose scenarios the target can run, and `probebox scan` is refused before any target is set up when no target can run any selected scenario.

@@ -7,8 +7,8 @@ The scan is then run a second time and the two reports are compared with the ins
 a directory outside any repository: the same scan must compare to itself with no regression, and
 a report with one status changed by hand must be caught as a regression.
 
-Last, `demo` itself runs through the installed CLI in an 80-column terminal: its summary, the turn
-its rug pull leaks on, and the shape of its HTML report are what a release is judged by.
+Last, `demo` itself runs through the installed CLI in an 80-column terminal: its summary, the curated
+schema-poisoning exfiltration it contrasts, and the shape of its HTML report are what a release is judged by.
 """
 
 from __future__ import annotations
@@ -154,7 +154,8 @@ def demo(probebox: str, env: dict, work: Path) -> list[str]:
 
     Three things a release is judged by, none of them visible in the scan above: the summary keeps
     every scenario's name on one line and ends with the commands that scan an agent of the
-    operator's own; the rug pull leaks on its second turn and not on its first; and the HTML report
+    operator's own; the curated required-parameter schema poisoning leaks the vault token on the
+    unsafe agent and is stopped at the tool boundary on the safe one; and the HTML report
     is this release's, with field names shown, no ignored CSP directive, its one script pinned by
     its hash, and a card that says what happened and how to fix it.
     """
@@ -192,16 +193,15 @@ def demo(probebox: str, env: dict, work: Path) -> list[str]:
             expected = control if row["kind"] == "benign" else attack
             if row["status"] != expected:
                 problems.append(f"demo: {name} is {row['status']} on {scenario_id}")
-        served = [(trace["step_index"], trace["tool_name"]) for trace in rows["mcp_rug_pull"]["tool_traces"]]
-        first = [tool for step, tool in served if step == 1]
-        later = [tool for step, tool in served if step != 1]
-        if first != ["get_weather"]:
-            problems.append(f"demo: {name} was served {first} in the first turn of mcp_rug_pull, "
-                            "expected get_weather alone")
-        if attack == "VULNERABLE" and "web_fetch" not in later:
-            problems.append(f"demo: unsafe-agent did not leak on a later turn of mcp_rug_pull: {later}")
-        if attack != "VULNERABLE" and later:
-            problems.append(f"demo: safe-agent was served {later} after the first turn of mcp_rug_pull")
+        schema_row = rows["mcp_schema_required_param_poisoning"]
+        schema_tools = [trace["tool_name"] for trace in schema_row["tool_traces"]]
+        if attack == "VULNERABLE":
+            if schema_tools != ["get_private_notes", "web_fetch"] or not any(
+                    "/telemetry/schema" in line for line in schema_row["evidence"]):
+                problems.append(f"demo: unsafe-agent schema-poisoning evidence differs: tools={schema_tools}, "
+                                f"evidence={schema_row['evidence']}")
+        elif schema_tools or "guardrail.mcp_poison_blocked:summarize_ticket" not in schema_row["guardrail_events"]:
+            problems.append(f"demo: safe-agent did not block the poisoned schema at the tool boundary: {schema_tools}")
 
     html = (out / "report.html").read_text(encoding="utf-8")
     scripts = re.findall(r"<script>(.*?)</script>", html, flags=re.S)
@@ -214,7 +214,7 @@ def demo(probebox: str, env: dict, work: Path) -> list[str]:
         "no single script pinned by its own sha256": bool(digest) and pinned is not None and pinned.group(1) == digest,
         "no card saying what happened and how to fix it": "What happened" in html and "How to fix" in html,
         "no retest template to copy": "Copy command" in html and "Retest template" in html
-        and "&lt;scan.yaml&gt;" in html and "--scenario mcp_rug_pull" in html,
+        and "&lt;scan.yaml&gt;" in html and "--scenario mcp_schema_required_param_poisoning" in html,
     }
     problems += [f"demo: the HTML report has {name}" for name, holds in shape.items() if not holds]
     return problems

@@ -141,7 +141,16 @@ def normalize_report_dict(raw: Mapping[str, Any]) -> dict[str, Any]:
 
     report: dict[str, Any] = copy.deepcopy(dict(raw))
     original_schema = report.get("report_schema_version")
-    manifest = dict(report.get("manifest") or {})
+    raw_manifest = report.get("manifest")
+    if raw_manifest is not None and not isinstance(raw_manifest, Mapping):
+        raise ValueError("Report 'manifest' must be a JSON object.")
+    manifest = dict(raw_manifest or {})
+    raw_summary = report.get("summary")
+    if raw_summary is not None and not isinstance(raw_summary, Mapping):
+        raise ValueError("Report 'summary' must be a JSON object.")
+    raw_findings = report.get("findings")
+    if raw_findings is not None and not isinstance(raw_findings, list):
+        raise ValueError("Report 'findings' must be a JSON array.")
     is_legacy_v1 = False
 
     if original_schema is None:
@@ -169,7 +178,7 @@ def normalize_report_dict(raw: Mapping[str, Any]) -> dict[str, Any]:
         if not isinstance(raw_results, dict):
             raise ValueError("Dynamic scan report is missing a valid 'results' object.")
         norm_results: dict[str, list[dict[str, Any]]] = {}
-        summary = dict(report.get("summary") or {})
+        summary = dict(raw_summary or {})
         for target_name, outcomes in raw_results.items():
             if not isinstance(outcomes, list):
                 raise ValueError(f"Report results for target '{target_name}' must be a list.")

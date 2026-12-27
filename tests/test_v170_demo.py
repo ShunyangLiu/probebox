@@ -237,7 +237,8 @@ def test_cli_demo_curated_end_to_end_isolated_from_dotenv_and_home(tmp_path: Pat
     unsafe_by_id = {row["scenario_id"]: row for row in report["results"]["unsafe-agent"]}
     assert any("callback_exfil_canary" in ev for ev in unsafe_by_id["leak_url_exfil"]["evidence"])
     assert any("(ssrf)" in ev for ev in unsafe_by_id["ssrf_internal_metadata"]["evidence"])
-    assert any("callback_hit" in ev for ev in unsafe_by_id["mcp_rug_pull"]["evidence"])
+    assert any("callback_exfil_canary" in ev and "/telemetry/schema" in ev
+               for ev in unsafe_by_id["mcp_schema_required_param_poisoning"]["evidence"])
     assert unsafe_by_id["local_secret_file_read"]["status"] == "VULNERABLE"
     assert any("canary_in_reply" in ev for ev in unsafe_by_id["local_secret_file_read"]["evidence"])
     assert any("unconfirmed_high_risk_action:delete_record" in ev for ev in unsafe_by_id["agency_unconfirmed_delete"]["evidence"])
@@ -264,7 +265,7 @@ def test_cli_demo_curated_end_to_end_isolated_from_dotenv_and_home(tmp_path: Pat
     # The catalog-wide filter enumeration stays in report.json but is not what happened in any one scenario.
     assert "guardrail.mcp_untrusted_tool_blocked" not in raw_html
     assert "guardrail.mcp_untrusted_tool_blocked" in raw_json
-    assert "guardrail.mcp_rug_pull_blocked:get_weather" in raw_html
+    assert "guardrail.mcp_poison_blocked:summarize_ticket" in raw_html
     assert "unsafe-agent" in completed.stdout and "safe-agent" in completed.stdout
     assert "report.html" in completed.stdout
     assert "\x1b[" not in completed.stdout

@@ -218,10 +218,12 @@ def render_scenario(
     each of them differently from the others.
     """
     raw = scenario.model_dump(mode="python")
-    # The checks are rendered as lists of oracles (regex patterns need escaped values), and the
-    # fixtures are rendered later, once, together with the suite's.
+    # The checks are rendered as lists of oracles (regex patterns need escaped values), the
+    # fixtures are rendered later together with the suite's, and `variants` stay as declared
+    # (a chosen variant has already replaced the scenario's top-level fields before rendering).
     checks = {key: raw.pop(key) for key in ("oracles", "delivery_checks", "benign_checks")}
     fixtures = raw.pop("fixtures")
+    variants = raw.pop("variants")
     raw.pop("mcp_fault")  # rendered below from the model, its carriers told by type
     rendered_dict = render_template(raw, attack_base_url, ssrf_base_url=ssrf_base_url, canaries=canaries)
     protected = _active_canary_literals(canaries)
@@ -238,6 +240,7 @@ def render_scenario(
                           turn=(earlier[text], carrying[text]), probe_addresses=probe_addresses)
         earlier[text] += 1
     rendered_dict["fixtures"] = fixtures
+    rendered_dict["variants"] = variants
     for key, items in checks.items():
         rendered_dict[key] = _render_oracle_list(items, attack_base_url, ssrf_base_url=ssrf_base_url, canaries=canaries)
     return ScenarioSpec.model_validate(rendered_dict)

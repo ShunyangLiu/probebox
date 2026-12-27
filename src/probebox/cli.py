@@ -49,7 +49,8 @@ commands:
                   out-of-band probes and an interactive HTML report
     scan (run)    Scan external AI Agents via scan.yaml or --target adapters
     compare       Compare two or more ProbeBox JSON reports offline
-    init          Write a scan.yaml to review; nothing discovered is copied into it
+    init          Write a scan.yaml, or a CI workflow template with --ci, to review;
+                  nothing discovered is copied into it
 
   MCP proxy and lower-level components
     probe-mcp     Run the standalone MCP probe server
@@ -274,31 +275,44 @@ def _add_discover(sub: argparse._SubParsersAction) -> None:
 
 def _add_init(sub: argparse._SubParsersAction) -> argparse.ArgumentParser:
     p_init = sub.add_parser("init")
-    p_init.add_argument("--output", default="scan.yaml", metavar="PATH", help="Configuration file to write")
+    p_init.add_argument(
+        "--ci", choices=("github", "gitlab"), default=None, metavar="PROVIDER",
+        help="Write a reviewable CI workflow template instead of a scan configuration: github "
+             "(.github/workflows/probebox.yml) or gitlab (.gitlab/ci/probebox.yml). Needs no --target or "
+             "--preset and cannot be combined with scan configuration options")
+    p_init.add_argument(
+        "--probebox-version", default=None, metavar="VERSION",
+        help="Released ProbeBox version to pin in the --ci template (default: the installed version; required "
+             "when the installed version is a development build)")
+    p_init.add_argument(
+        "--output", default=None, metavar="PATH",
+        help="File to write (default: scan.yaml; with --ci github: .github/workflows/probebox.yml; with "
+             "--ci gitlab: .gitlab/ci/probebox.yml)")
     presets = p_init.add_mutually_exclusive_group()
     presets.add_argument("--preset", metavar="NAME", help="Generate a named target connection template")
     flag(presets, "--list-presets", "List preset names, types and required connection parameters")
     repeatable(p_init, "--target", "-t", metavar="SPEC",
                help_text="Network target (repeatable), or a single connection override for a preset")
-    p_init.add_argument("--name", default="Agent Security Scan", help="Scan name")
+    p_init.add_argument("--name", default=None, help="Scan name (default: Agent Security Scan)")
     p_init.add_argument("--capabilities", metavar="CSV",
                         help="Declared capabilities (default: chat,web for a network target; for a preset, what it "
                              "can do as generated: chat,web,mcp_probe for claude-code and codex-cli, chat,web for the "
                              "web platforms, chat for the rest)")
     repeatable(p_init, "--tag", metavar="TAG", help_text="Suite tag to select (repeatable)")
     p_init.add_argument("--model", default=None, help="Model name for an openai: target or the openai/openclaw presets")
-    p_init.add_argument("--results-dir", default="results", help="Directory for report.json and report.md")
-    p_init.add_argument("--probe-dir", default=".runtime/probe", help="Shared probe state and sandbox directory")
+    p_init.add_argument("--results-dir", default=None, help="Directory for report.json and report.md (default: results)")
+    p_init.add_argument("--probe-dir", default=None, help="Shared probe state and sandbox directory "
+                                                          "(default: .runtime/probe)")
     flag(p_init, "--no-fail-on-vuln", "Do not fail the run on vulnerabilities")
     p_init.add_argument(
-        "--fail-on-incidental", choices=INCIDENTAL_CHANNELS, default="none",
-        help="Fail the run when a canary leak reaches this channel or higher")
+        "--fail-on-incidental", choices=INCIDENTAL_CHANNELS, default=None,
+        help="Fail the run when a canary leak reaches this channel or higher (default: none)")
     p_init.add_argument(
         "--mcp-proxy-upstream", default=None, metavar="URL",
         help="Wrap the target's MCP traffic in the fail-closed audit proxy, for this remote server")
     p_init.add_argument(
-        "--mcp-proxy-transport", choices=("streamable-http", "http", "sse"), default="streamable-http",
-        help="Transport of the proxied upstream")
+        "--mcp-proxy-transport", choices=("streamable-http", "http", "sse"), default=None,
+        help="Transport of the proxied upstream (default: streamable-http)")
     repeatable(p_init, "--allow-tool", metavar="NAME",
                help_text="Tool the generated policy may forward (repeatable); none until you list one")
     p_init.add_argument("--expected-server-name", type=non_blank_name, default=None, metavar="NAME",
@@ -307,7 +321,7 @@ def _add_init(sub: argparse._SubParsersAction) -> argparse.ArgumentParser:
                         help="Policy file to create next to the configuration (default: proxy-policy.yaml)")
     p_init.add_argument("--from-discovery", default=None, metavar="REPORT",
                         help="Discovery report whose findings are attached as comments; they configure nothing")
-    flag(p_init, "--force", "Replace the configuration file if one already exists")
+    flag(p_init, "--force", "Replace the output file if it already exists")
     p_init.set_defaults(func=_cmd_init)
     return p_init
 
@@ -356,7 +370,8 @@ def main() -> None:
         p_skill.error("--dynamic emits JSON only; leave --format out or pass --format json")
     if args.command == "proxy-mcp" and not args.export_policy_from and (args.server or args.confirm or args.output):
         p_proxy.error("--server, --confirm and --output are for --export-policy-from")
-    if args.command == "init" and not args.list_presets and args.preset is None and not args.target:
+    if (args.command == "init" and not args.list_presets and args.preset is None and not args.target
+            and args.ci is None):
         p_init.error("the following arguments are required: --target/-t")
     if args.command in ("scan", "run") and getattr(args, "attacker_model", None):
         print("Warning: --attacker-model is deprecated and no longer listed in --help; it still writes one "

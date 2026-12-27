@@ -145,9 +145,9 @@ def test_a_scan_in_which_no_target_can_run_anything_is_refused_before_anything_i
     # A lane of quick whose scenarios need more, with what each would run.
     code, out, err = run("scan", *ad_hoc, "--tag", "quick-mcp", "--capabilities", "chat")
     assert code == 2 and out == "" and list(tmp_path.iterdir()) == []
-    assert "Error: Nothing to run: No selected scenario can run with capabilities chat (6 selected):" in err
-    assert ("5 need chat,mcp_probe; 1 needs chat,web,mcp_probe. "
-            "Pass --capabilities chat,web,mcp_probe to run all 6.") in err
+    assert "Error: Nothing to run: No selected scenario can run with capabilities chat (7 selected):" in err
+    assert ("6 need chat,mcp_probe; 1 needs chat,web,mcp_probe. "
+            "Pass --capabilities chat,web,mcp_probe to run all 7.") in err
 
     # With the capabilities the tag needs, the scan starts; and so does `quick` on a chat-only target, which
     # Suite v5.0 gave a chat lane.

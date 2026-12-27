@@ -42,7 +42,11 @@ def _semantic(report: dict[str, Any], catalog: Any, args: argparse.Namespace) ->
     try:
         findings, section = mcp_scan_semantic.review(catalog, model=args.model)
     except Exception as error:  # A review that did not finish leaves the scan incomplete, never safe.
-        print(f"semantic review incomplete: {_reason(error)}", file=sys.stderr)
+        message = f"semantic review incomplete: {_reason(error)}"
+        print(message, file=sys.stderr)
+        from probebox.ci_summary import write_env_summary
+
+        write_env_summary("scan-mcp", error=message)
         raise SystemExit(EXIT_ERROR) from None
     report["findings"] = [*(report.get("findings") or ()), *findings]
     report["semantic"] = section
@@ -67,7 +71,11 @@ def _scan_mcp(args: argparse.Namespace) -> dict[str, Any]:
     try:
         catalog = _catalog(args)
     except (ValueError, OSError) as error:
-        print(f"scan-mcp failed: {_reason(error)}", file=sys.stderr)
+        message = f"scan-mcp failed: {_reason(error)}"
+        print(message, file=sys.stderr)
+        from probebox.ci_summary import write_env_summary
+
+        write_env_summary("scan-mcp", error=message)
         raise SystemExit(EXIT_ERROR) from None
     report = mcp_scan.scan_catalog(catalog)
     if args.semantic:
@@ -94,6 +102,9 @@ def _cmd_scan_mcp(args: argparse.Namespace) -> None:
 
     source = report["source"]
     summary = report["summary"]
+    from probebox.ci_summary import write_env_summary
+
+    write_env_summary("scan-mcp", report)
     print(f"Scanned the {source['kind']} catalog at {source['label']}: {summary['findings']} finding(s). "
           "Nothing was called, started or read.", file=sys.stderr)
     counts = summary["findings_by_severity"]

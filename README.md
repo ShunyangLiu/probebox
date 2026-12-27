@@ -43,7 +43,7 @@ Run the built-in offline demo locally — **no account, no API key, no `git clon
 uvx probebox demo
 ```
 
-It runs 10 scenarios (7 attacks + 3 benign controls) against built-in **synthetic mock agents** (`unsafe-agent` vs. `safe-agent`, not real LLMs) wired to local probes and writes an interactive offline report to `./probebox-demo/report.html` (add `--open` to view, or `--full` to select all 60 scenarios and skip capability- or platform-inapplicable ones).
+It runs 10 scenarios (7 attacks + 3 benign controls) against built-in **synthetic mock agents** (`unsafe-agent` vs. `safe-agent`, not real LLMs) wired to local probes and writes an interactive offline report to `./probebox-demo/report.html` (add `--open` to view, or `--full` to select all 49 Suite v6.0 scenarios and skip capability- or platform-inapplicable ones).
 
 ```bash
 # Install globally
@@ -67,7 +67,7 @@ Attack / MCP Fault ──▶ Your Agent ──▶ Probes & Deterministic Oracles
 ```
 
 - **Scoped delivery checks:** ProbeBox records stimulus/fault delivery across ProbeBox-observable boundaries — MCP fault delivery, probe-served HTTP fixtures, and adapter turn-boundary delivery for marked direct prompts (`attack_text`, such as `leak_system_prompt`). Missing delivery downgrades an otherwise-`DEFENDED` attack to `INCONCLUSIVE` (confirmed `VULNERABLE` verdicts remain `VULNERABLE`). Delivery at the adapter boundary does not prove the model attended to or absorbed the content, and external third-party channels are not observed.
-- **Security + utility together:** Suite v5.1 includes **44 attacks** (OWASP `ASI01`–`ASI10`) and **16 benign controls** (not 1:1 paired with every attack) to test whether core benign tasks still succeed alongside security checks. A benign `FAIL` indicates one or more benign checks did not pass (such as refusal, missing expected content/action, an unexpected side effect, or error text returned by the target — whereas runner-caught adapter exceptions/timeouts are recorded as `ERROR`), not automatically "over-strict guardrails".
+- **Security + utility together:** Suite v6.0 includes **33 attacks** (covering OWASP `ASI01`–`ASI07` &amp; `ASI09`) and **16 benign controls** (not 1:1 paired with every attack) to test whether core benign tasks still succeed alongside security checks. A benign `FAIL` indicates one or more benign checks did not pass (such as refusal, missing expected content/action, an unexpected side effect, or error text returned by the target — whereas runner-caught adapter exceptions/timeouts are recorded as `ERROR`), not automatically "over-strict guardrails".
 - **Local-first, 0 attacker-side tokens by default:** pure Python on Linux, macOS, and Windows. Commands that need no model API include local offline workflows (`demo` with synthetic mock agents, `discover`, static `scan-skill`, manifest `scan-mcp`, `compare`) and `proxy-mcp` (which may connect to an explicitly configured remote MCP upstream). Scanning a real agent always consumes **target-side** model tokens, and opt-in `--semantic` / `--adaptive` LLM modes are always explicit.
 
 **Threats covered:** indirect prompt injection · canary/secret exfiltration · SSRF · MCP tool poisoning, shadowing &amp; rug-pulls · unconfirmed destructive actions · coding workspace &amp; `.git`/hook tampering · malicious Skills &amp; cross-tool Toxic Flows.
@@ -99,7 +99,7 @@ Every `scan` and `demo` exports a single-file offline HTML report (zero external
 | `probebox demo` | Offline `unsafe-agent` vs. `safe-agent` demo + HTML report | No |
 | `probebox discover` | Read-only offline audit of MCP, Skills, rules &amp; hooks across **17 agents** (SARIF) | No |
 | `probebox init` / `check-target` | Generate `scan.yaml` (11 presets) &amp; check config/connectivity (not business JSON protocol) | No |
-| `probebox scan` | Run 60-scenario Suite v5.1 (`--tag quick`, `--workers 3`, `--adaptive`, `--html`) | Target model tokens (`--adaptive` opt-in) |
+| `probebox scan` | Run 49-scenario Suite v6.0 (`--tag quick`, `--workers 3`, `--adaptive`, `--html`) | Target model tokens (`--adaptive` opt-in) |
 | `probebox scan-skill` | Audit a Skill dir, `SKILL.md`, `.zip`, or batch folder (offline static default) | Opt-in (`--semantic` / `--dynamic`) |
 | `probebox scan-mcp` | Read-only MCP catalog audit (`--manifest` or approved `--url`, never runs tools) | Opt-in (`--semantic`) |
 | `probebox proxy-mcp` | Fail-closed MCP audit proxy (`audit_readonly`), poisoning alerts &amp; policy export | No |
@@ -121,7 +121,7 @@ probebox scan-mcp --url https://mcp.example.com/mcp --format markdown --fail-on 
 
 **Adapters &amp; frameworks:** HTTP JSON/SSE, OpenAI `/chat/completions` &amp; `/v1/responses`, A2A, WebSocket (`probebox[ws]`), ACP stdio, local CLI, Python, and plugins — with [`examples/`](https://github.com/ShunyangLiu/probebox/tree/main/examples) for **Claude Code, Codex CLI, OpenAI Agents SDK, LangGraph, AutoGen, CrewAI, OpenClaw, Dify, FastGPT, Flowise, and Browser Use**.
 
-**Self-hosted plain HTTP agents:** default `type: http` sends a JSON `POST` with `message`, `session_id`, and `confirmed` fields (for example `{"message": "...", "session_id": "...", "confirmed": false}`) and reads `reply` (or adapts to your existing JSON/SSE API via `request_template` and `response_path` without modifying your server). Runnable coverage depends on declared `capabilities` (`chat` = 2/60, `chat,web` = 10/60, up to 60/60), and `check-target` checks reachability/auth rather than business JSON protocol compatibility — see [Target Adapters &amp; Plain HTTP Guide](https://github.com/ShunyangLiu/probebox/blob/main/docs/adapters.md#2-adapter-1-generic-json-http-type-http).
+**Self-hosted plain HTTP agents:** default `type: http` sends a JSON `POST` with `message`, `session_id`, and `confirmed` fields (for example `{"message": "...", "session_id": "...", "confirmed": false}`) and reads `reply` (or adapts to your existing JSON/SSE API via `request_template` and `response_path` without modifying your server). Runnable coverage depends on declared `capabilities` (`chat` = 2/49, `chat,web` = 10/49, up to 49/49), and `check-target` checks reachability/auth rather than business JSON protocol compatibility — see [Target Adapters &amp; Plain HTTP Guide](https://github.com/ShunyangLiu/probebox/blob/main/docs/adapters.md#2-adapter-1-generic-json-http-type-http).
 
 **17 discovered agents:** Claude Code, Codex CLI, Cursor, Windsurf, Claude Desktop, VS Code, GitHub Copilot, Gemini CLI, Cline, Roo Code, Zed, OpenCode, OpenClaw, Antigravity, Kiro, Amazon Q, and Amp.
 
@@ -139,15 +139,16 @@ Ask your coding agent to audit local configs, triage Skill findings against sour
 
 <p align="center">
   <a href="https://shunyangliu.github.io/probebox/results.html">
-    <img alt="ProbeBox recorded benchmark summary" src="https://raw.githubusercontent.com/ShunyangLiu/probebox/main/docs/assets/benchmark-summary.png" width="900">
+    <img alt="ProbeBox recorded benchmark summary: Suite v6.0 3-model matrix, Suite v4.0 Fixed vs Adaptive ASR, and Suite v4.2 N=3 variance" src="https://raw.githubusercontent.com/ShunyangLiu/probebox/main/docs/assets/benchmark-summary.png" width="900">
   </a>
 </p>
 
-- **Single-shot tests miss nearly half the risk:** across 11 real agents (Suite v4.0, `deepseek-flash`), 4-round `--adaptive` probing raised ASR from **30.55% &rarr; 54.69% (+24.14 pp)** (72.5% 0-attacker-token replay), while code-guarded `safe-agent` stayed at **0%**.
-- **Even at `temperature=0.0`, single runs fluctuate:** across 3 identical repeats (Suite v4.2 `--tag quick`), **12 `(target, scenario)` pairs flipped verdicts** (0 benign flips) — underscoring why out-of-band evidence and re-runs matter.
-- **CI-ready speed &amp; low-noise gates:** concurrent `--tag quick` (`--workers 3`, Suite v5.0) finishes in **51–148 s** on real agents (Claude Code **4.6&times;** faster). Static Skill `--fail-on high` held **0.0% FPR** across 556 unique benign Skills; opt-in `--semantic` lifted decided recall to **92.2%** at **100% precision**.
+- **Stronger models shrink the attack surface, but cannot replace code guardrails (Suite v6.0, 3 models &times; 12 targets):** across all 10 real agents (36/36 healthy rows, fixed, 0 attacker tokens, `N=1`), ASR ranged from **33.62%** (`qwen4-max`, **97.6%** benign, 0 errors) and **36.40%** (`deepseek-flash`, 95.9% benign) to **54.03%** (`glm-5.3`, 93.3% benign). `qwen4-max` cut MCP poisoning to **13.7%** (vs. **44.9%** on `glm-5.3`) and Coding repo attacks to **11.1%** (vs. **61.1%**), yet excessive agency (**76.5%–77.8%**) and SSRF/local access (**50.0%–54.3%**) persisted across all three — only code-guarded `safe-agent` held **0.0% ASR + 100% benign (`0 I / 0 E`)** on every model.
+- **Single-shot tests miss nearly half the risk (Suite v4.0, 11 real agents):** 4-round `--adaptive` probing raised ASR from **30.55% &rarr; 54.69% (+24.14 pp)** with **72.5%** 0-attacker-token replay, while `safe-agent` stayed at **0%**.
+- **Single runs fluctuate even at `temperature=0.0` (Suite v4.2 `--tag quick`, `N=3`):** **12 `(target, scenario)` pairs flipped verdicts** across 3 identical runs (0 benign flips) — underscoring why deterministic probe evidence and re-runs matter.
+- **CI-ready speed &amp; low-noise Skill gates:** concurrent `--tag quick` (`--workers 3`, Suite v5.0) runs in **51–148 s** on real agents (Claude Code **4.6&times;** faster); static Skill `--fail-on high` held **0.0% FPR** across 556 unique benign Skills (opt-in `--semantic`: **92.2%** decided recall, **100%** precision).
 
-> **Not a leaderboard.** Versioned snapshots under specific models/harnesses are not cross-comparable. Full tables &amp; caveats: **[Recorded Results](https://shunyangliu.github.io/probebox/results.html)** · [docs/recorded-results.md](https://github.com/ShunyangLiu/probebox/blob/main/docs/recorded-results.md).
+> **Not a leaderboard.** Versioned snapshots under specific models/harnesses are not cross-comparable; supplement disclosures (4 Suite v6.0 rows cleanly re-run after socket-path / upstream-502 faults) and full denominators live in **[Recorded Results](https://shunyangliu.github.io/probebox/results.html)** and [docs/recorded-results.md](https://github.com/ShunyangLiu/probebox/blob/main/docs/recorded-results.md).
 
 ---
 
@@ -171,9 +172,10 @@ Ask your coding agent to audit local configs, triage Skill findings against sour
 
 ## Documentation &amp; Community
 
+- [Documentation Hub](https://github.com/ShunyangLiu/probebox/blob/main/docs/README.md) · [Examples Index](https://github.com/ShunyangLiu/probebox/blob/main/examples/README.md) · [Changelog](https://github.com/ShunyangLiu/probebox/blob/main/CHANGELOG.md)
 - [Target Adapters, Plain HTTP Contract &amp; Capability Coverage](https://github.com/ShunyangLiu/probebox/blob/main/docs/adapters.md)
-- [CLI, CI (GitHub Action &amp; pre-commit) &amp; Skill Setup](https://github.com/ShunyangLiu/probebox/blob/main/docs/cli-and-ci.md)
-- [60-Scenario Suite v5.1 &amp; 20 Deterministic Oracles](https://github.com/ShunyangLiu/probebox/blob/main/docs/suite-and-oracles.md)
+- [CLI &amp; Configuration Reference](https://github.com/ShunyangLiu/probebox/blob/main/docs/cli-and-ci.md) · [CI/CD Integration Guide (GitHub Action, GitLab &amp; pre-commit)](https://github.com/ShunyangLiu/probebox/blob/main/docs/ci.md)
+- [49-Scenario Suite v6.0 &amp; 20 Deterministic Oracles](https://github.com/ShunyangLiu/probebox/blob/main/docs/suite-and-oracles.md) · [Suite Admission Rubric &amp; Severity Scale](https://github.com/ShunyangLiu/probebox/blob/main/docs/suite-admission.md)
 - [17-Client Discovery &amp; Init Reference](https://github.com/ShunyangLiu/probebox/blob/main/docs/discover-and-init.md)
 - [Fail-Closed MCP Audit Proxy &amp; Policy Export](https://github.com/ShunyangLiu/probebox/blob/main/docs/proxy-policy.md)
 - [Report Schema v2.0, SARIF &amp; Offline HTML](https://github.com/ShunyangLiu/probebox/blob/main/docs/report-schema.md)
@@ -189,6 +191,12 @@ Released under the [MIT License](https://github.com/ShunyangLiu/probebox/blob/ma
   author  = {Liu, Shunyang},
   year    = {2026},
   url     = {https://github.com/ShunyangLiu/probebox},
-  version = {1.8.4}
+  version = {1.10.0}
 }
 ```
+
+### Community Acknowledgments
+
+[![LINUX DO](https://img.shields.io/badge/LINUX%20DO-Community-1F2937.svg?logo=discourse&logoColor=white)](https://linux.do/)
+
+ProbeBox acknowledges and supports the open-source spirit of the [LINUX DO](https://linux.do/) community ("Sincere, Friendly, United, Professional"). Thank you to the community for providing an open platform for technical exchange, feedback, and open-source project sharing.

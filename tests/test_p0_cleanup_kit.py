@@ -14,6 +14,7 @@ import ast
 import importlib
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -66,6 +67,9 @@ def _stub_install(tmp_path: Path) -> tuple[Path, dict[str, str], Path]:
         "import os, sys\n"
         'with open(os.environ["STUB_LOG"], "a", encoding="utf-8") as log:\n'
         '    log.write("\\n".join(sys.argv[1:]) + "\\n")\n'
+        'if os.environ.get("STUB_SUMMARY_LOG"):\n'
+        '    open(os.environ["STUB_SUMMARY_LOG"], "a", encoding="utf-8").write('
+        'os.environ.get("PROBEBOX_CI_SUMMARY_FILE", "") + "\\n")\n'
         'sys.exit(int(os.environ.get("STUB_EXIT", "0")))\n',
         encoding="utf-8",
     )
@@ -170,9 +174,15 @@ def test_shared_loader_returns_every_server_in_file_order(tmp_path: Path) -> Non
 def test_action_yml_declares_the_contract_and_never_interpolates_inputs() -> None:
     action = _yaml(ACTION_PATH)
     assert action["runs"]["using"] == "composite"
-    assert set(action["inputs"]) == {"command", "args", "python-version", "probebox-version"}
+    assert set(action["inputs"]) == {
+        "command", "args", "python-version", "probebox-version",
+        "github-token", "working-directory", "disable-comment",
+    }
     assert action["inputs"]["python-version"]["default"] == "3.12"
     assert action["inputs"]["probebox-version"]["default"] == ""
+    assert action["inputs"]["github-token"]["default"] == ""
+    assert action["inputs"]["working-directory"]["default"] == ""
+    assert action["inputs"]["disable-comment"]["default"] == "false"
     assert action["inputs"]["command"]["required"] is True
 
     for step in action["runs"]["steps"]:
@@ -181,12 +191,64 @@ def test_action_yml_declares_the_contract_and_never_interpolates_inputs() -> Non
         assert "${{ github." not in script, step.get("name")
     passed = {key for step in action["runs"]["steps"] for key in step.get("env", {})}
     assert {"PROBEBOX_COMMAND", "PROBEBOX_ARGS", "PROBEBOX_ACTION_PATH", "PROBEBOX_VERSION"} <= passed
+    run_env = _action_step(action, "Run ProbeBox")["env"]
+    # The Run step names a fresh summary path per invocation as a step output and gives it to the
+    # ProbeBox process alone; the Publish step reads only that path and the step's own outcome.
+    assert "PROBEBOX_WORKING_DIRECTORY" in run_env and "PROBEBOX_CI_SUMMARY_FILE" not in run_env
+    run = _action_step(action, "Run ProbeBox")["run"]
+    assert 'set_output("summary_file", summary_path)' in run and "PROBEBOX_CI_SUMMARY_FILE=summary_path" in run
+    publish = _action_step(action, "Publish CI summary")
+    assert publish["if"] == "always()" and publish["continue-on-error"] is True
+    assert {"PROBEBOX_SUMMARY_FILE", "PROBEBOX_EXIT_CODE", "PROBEBOX_STEP_OUTCOME", "PROBEBOX_DISABLE_COMMENT",
+            "PROBEBOX_PR_NUMBER", "PROBEBOX_PR_FROM_FORK", "GITHUB_TOKEN"} <= set(publish["env"])
+    assert publish["env"]["PROBEBOX_SUMMARY_FILE"] == "${{ steps.probe_box.outputs.summary_file }}"
+    assert publish["env"]["PROBEBOX_STEP_OUTCOME"] == "${{ steps.probe_box.outcome }}"
+    assert publish["env"]["PROBEBOX_DEFAULT_GITHUB_TOKEN"] == (
+        "${{ inputs.github-token == '' || inputs.github-token == github.token }}"
+    )
+    assert action["outputs"]["summary_file"]["value"] == "${{ steps.probe_box.outputs.summary_file }}"
+    # The token reaches the comment step alone, never the ProbeBox process.
+    assert "GITHUB_TOKEN" not in run_env
+    assert "scripts/ci_comment.py" in publish["run"]
 
     # The install and the wrapper run isolated (`-I`): the checked-out repository never joins the
     # import path, so a `pip.py`/`probebox/` in the workspace cannot be imported ahead of the real ones.
     install = _action_step(action, "Install ProbeBox")["run"]
     assert install.count("python -I -m pip install") == 3
     assert _action_step(action, "Run ProbeBox")["run"].startswith("python -I - <<'PY'\n")
+
+
+def _description_strings(node: Any) -> list[str]:
+    found: list[str] = []
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if key == "description" and isinstance(value, str):
+                found.append(value)
+            else:
+                found.extend(_description_strings(value))
+    elif isinstance(node, list):
+        for item in node:
+            found.extend(_description_strings(item))
+    return found
+
+
+def test_action_yml_descriptions_never_hold_github_expressions_or_secrets() -> None:
+    """GitHub Actions parses `${{ ... }}` inside every description; a composite action has no `secrets` context.
+
+    A `${{ secrets.GITHUB_TOKEN }}` expression written in a description fails workflow validation with
+    "Unrecognized named-value: 'secrets'", so descriptions stay plain text (the token is named as
+    `secrets.GITHUB_TOKEN` only), and no `${{ ... }}` expression in the file uses the secrets context.
+    """
+    action = _yaml(ACTION_PATH)
+    descriptions = _description_strings(action)
+    assert len(descriptions) >= len(action["inputs"]) + len(action["outputs"]) + 1
+    for description in descriptions:
+        assert "${{" not in description, description
+    source = ACTION_PATH.read_text(encoding="utf-8")
+    expressions = re.findall(r"\$\{\{(.*?)\}\}", source, flags=re.DOTALL)
+    assert expressions
+    for expression in expressions:
+        assert not re.search(r"\bsecrets\b", expression), expression
 
 
 def test_action_runner_whitelists_the_command_and_assembles_argv() -> None:
@@ -231,6 +293,34 @@ def test_action_runner_runs_the_command_without_a_shell(tmp_path: Path) -> None:
 
     failing = _run_stdin(runner, {**env, "STUB_EXIT": "3"}, tmp_path, python)
     assert failing.returncode == 3
+
+
+def test_action_runner_names_a_fresh_summary_path_and_reports_outputs(tmp_path: Path) -> None:
+    python, stub_env, _ = _stub_install(tmp_path)
+    runner = _action_runner()
+    runner_temp = tmp_path / "runner-temp"
+    runner_temp.mkdir()
+    outputs = tmp_path / "github-output.txt"
+    summary_log = tmp_path / "summaries.log"
+    env = {**os.environ, **stub_env, "PROBEBOX_COMMAND": "scan-skill", "PROBEBOX_ARGS": "--fail-on high",
+           "GITHUB_OUTPUT": str(outputs), "RUNNER_TEMP": str(runner_temp),
+           "STUB_SUMMARY_LOG": str(summary_log)}
+    assert _run_stdin(runner, env, tmp_path, python).returncode == 0
+    assert _run_stdin(runner, {**env, "STUB_EXIT": "3"}, tmp_path, python).returncode == 3
+    lines = outputs.read_text(encoding="utf-8").splitlines()
+    summaries = [line.split("=", 1)[1] for line in lines if line.startswith("summary_file=")]
+    assert len(summaries) == 2 and summaries[0] != summaries[1]
+    assert all(Path(path).parent == runner_temp and Path(path).name.startswith("probebox-ci-summary-")
+               for path in summaries)
+    assert summaries[0].endswith(".md") and summaries[1].endswith(".md")
+    assert [line for line in lines if line.startswith("exit_code=")] == ["exit_code=0", "exit_code=3"]
+    assert summary_log.read_text(encoding="utf-8").splitlines() == summaries
+
+    # A refused command names no summary path, so the Publish step can only fall back to a minimal
+    # summary: an earlier invocation's file is never pointed at.
+    assert _run_stdin(runner, {**env, "PROBEBOX_COMMAND": "rm"}, tmp_path, python).returncode == 2
+    assert outputs.read_text(encoding="utf-8").splitlines() == lines
+    assert summary_log.read_text(encoding="utf-8").splitlines() == summaries
 
 
 # --------------------------------------------------------------------------- .pre-commit-hooks.yaml
