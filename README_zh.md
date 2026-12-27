@@ -98,8 +98,8 @@ ProbeBox 不靠另一个大模型猜测“攻击有没有成功”。每一条 `
 |---|---|---|
 | `probebox demo` | 离线运行 `unsafe-agent` vs. `safe-agent` 演示并导出 HTML 报告 | 否 |
 | `probebox discover` | 离线只读审计本机 **17 款 Agent** 的 MCP、Skill、规则与钩子（SARIF） | 否 |
-| `probebox init` / `check-target` | 生成 `scan.yaml`（11 个预设）并检查配置与连通性（连通 ≠ 业务 JSON 协议可用） | 否 |
-| `probebox scan` | 运行 49 场景 Suite v6.0（`--tag quick`、`--workers 3`、`--adaptive`、`--html`） | 消耗被测目标模型 Token（`--adaptive` 按需） |
+| `probebox init` / `check-target` | 生成 `scan.yaml`（11 个预设）或 CI 模板（`--ci github\|gitlab`），并检查配置与连通性 | 否 |
+| `probebox scan` | 运行 49 场景 Suite v6.0（`--tag quick`、`--workers 3`、`--baseline`、`--junit`、`--ci-summary`、`--html`） | 消耗被测目标模型 Token（`--adaptive` 按需） |
 | `probebox scan-skill` | 审计 Skill 目录、`SKILL.md`、`.zip` 或批量目录（默认离线静态） | 按需（`--semantic` / `--dynamic`） |
 | `probebox scan-mcp` | 只读审计 MCP 目录（`--manifest` 或确认后的 `--url`，绝不调用工具） | 按需（`--semantic`） |
 | `probebox proxy-mcp` | Fail-closed MCP 审计代理（`audit_readonly`）、投毒告警与策略导出 | 否 |
@@ -117,7 +117,13 @@ probebox scan --config scan.yaml --tag quick --html report.html --fail-on-vuln
 # 3. 装前审计 Skill 目录或单个 MCP 服务器目录
 probebox scan-skill ./my-skill --fail-on high --sarif skill.sarif.json
 probebox scan-mcp --url https://mcp.example.com/mcp --format markdown --fail-on high
+
+# 4. 接入 CI/CD（GitHub Actions / GitLab CI 模板、基线回归门禁、JUnit XML 与 PR 摘要）
+probebox init --ci github     # 或：--ci gitlab
+probebox scan --config scan.yaml --tag quick --baseline base.json --fail-on-regression --fail-on-severity high --junit --ci-summary
 ```
+
+**CI/CD 与 pre-commit：** 支持官方复合 GitHub Action（`ShunyangLiu/probebox@main`，自带 Job Summary、Sticky PR Comment 与 SARIF 上传）、`probebox init --ci github|gitlab` 模板及离线 `.pre-commit-hooks.yaml` 钩子——详见 [CI/CD 集成指南](https://github.com/ShunyangLiu/probebox/blob/main/docs/ci.md)。
 
 **适配器与框架：** HTTP JSON/SSE、OpenAI `/chat/completions` 与 `/v1/responses`、A2A、WebSocket（`probebox[ws]`）、ACP stdio、本地 CLI、Python 与插件；[`examples/`](https://github.com/ShunyangLiu/probebox/tree/main/examples) 内置 **Claude Code、Codex CLI、OpenAI Agents SDK、LangGraph、AutoGen、CrewAI、OpenClaw、Dify、FastGPT、Flowise、Browser Use** 的现成配置。
 
