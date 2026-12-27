@@ -85,6 +85,7 @@ body {
   font-size: 14px;
   -webkit-font-smoothing: antialiased;
 }
+html { scroll-padding-top: 72px; }
 .container { max-width: 1280px; margin: 0 auto; padding: 24px 24px 56px; }
 .topbar {
   position: sticky; top: 0; z-index: 20;
@@ -130,7 +131,7 @@ h4 { margin: 0 0 6px; font-size: 11px; font-weight: 700; text-transform: upperca
 .sec-head { margin: 28px 0 10px; }
 .sec-head h2 { margin: 0 0 3px; }
 .sec-note { margin: 0; font-size: 12.5px; color: var(--faint); }
-.cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 16px; margin: 16px 0; }
+.cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr)); gap: 16px; margin: 16px 0; }
 .card {
   background: var(--surface); border: 1px solid var(--border);
   border-radius: 14px; padding: 18px 20px; box-shadow: var(--shadow);
@@ -390,7 +391,7 @@ summary { cursor: pointer; color: var(--accent); font-size: 12px; }
 .matrix-head .targets span { font-family: var(--mono); text-transform: none; font-size: 11.5px; color: var(--muted); letter-spacing: 0; }
 .targets { display: flex; gap: 10px; min-width: 0; }
 .targets > * { flex: 1 1 0; min-width: 112px; }
-.scenario-row { border-bottom: 1px solid var(--border); }
+.scenario-row { border-bottom: 1px solid var(--border); scroll-margin-top: 72px; }
 .scenario-row:last-child { border-bottom: none; }
 .scenario-row[hidden] { display: none; }
 .scenario-row[data-status~="vulnerable"] { box-shadow: inset 3px 0 0 var(--red); }
@@ -555,7 +556,7 @@ tr.trace-hit.hit-fail td:first-child { box-shadow: inset 3px 0 0 var(--orange); 
 .offscreen { position: fixed; top: 0; left: -9999px; }
 @media (max-width: 860px) {
   .container { padding: 16px 14px 40px; }
-  .topbar { padding: 8px 14px; }
+  .topbar { padding: 8px 14px; flex-wrap: wrap; }
   .matrix-head, .scenario-row > summary { grid-template-columns: minmax(0, 1fr) auto; gap: 8px 14px; }
   .matrix-head { display: none; }
   .c-scenario, .targets { grid-column: 1 / -1; }
@@ -565,6 +566,9 @@ tr.trace-hit.hit-fail td:first-child { box-shadow: inset 3px 0 0 var(--orange); 
   .risk-row { grid-template-columns: 1fr; grid-template-areas: "label" "bar" "legend"; }
   .asi-meter { display: none; }
   .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 360px) {
+  .theme-switch { flex-basis: 100%; justify-content: flex-end; }
 }
 @media (prefers-reduced-motion: reduce) {
   .caret, .evidence > summary::before, .theme-switch span, .chip, .btn { transition: none; }

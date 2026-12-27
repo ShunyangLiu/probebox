@@ -106,6 +106,11 @@
   footer { border-top: 1px solid var(--border); padding: 36px 0 54px; margin-top: 28px; color: var(--muted); font-size: 13.5px; }
   .footer-inner { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 16px; }
   .footer-links { display: flex; flex-wrap: wrap; gap: 18px; }
+  @media (max-width: 720px) {
+    .nav-inner { height: auto; min-height: 64px; align-items: flex-start; flex-wrap: wrap; padding-top: 12px; padding-bottom: 10px; }
+    .nav-links { flex: 1 1 100%; width: 100%; justify-content: flex-start; gap: 8px 14px; padding-top: 4px; }
+    .nav-links a { line-height: 1.35; }
+  }
 </style>
 </head>
 <body>
