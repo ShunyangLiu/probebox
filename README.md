@@ -98,8 +98,8 @@ Every `scan` and `demo` exports a single-file offline HTML report (zero external
 |---|---|---|
 | `probebox demo` | Offline `unsafe-agent` vs. `safe-agent` demo + HTML report | No |
 | `probebox discover` | Read-only offline audit of MCP, Skills, rules &amp; hooks across **17 agents** (SARIF) | No |
-| `probebox init` / `check-target` | Generate `scan.yaml` (11 presets) &amp; check config/connectivity (not business JSON protocol) | No |
-| `probebox scan` | Run 49-scenario Suite v6.0 (`--tag quick`, `--workers 3`, `--adaptive`, `--html`) | Target model tokens (`--adaptive` opt-in) |
+| `probebox init` / `check-target` | Generate `scan.yaml` (11 presets) or CI templates (`--ci github\|gitlab`), and check connectivity | No |
+| `probebox scan` | Run 49-scenario Suite v6.0 (`--tag quick`, `--workers 3`, `--baseline`, `--junit`, `--ci-summary`, `--html`) | Target model tokens (`--adaptive` opt-in) |
 | `probebox scan-skill` | Audit a Skill dir, `SKILL.md`, `.zip`, or batch folder (offline static default) | Opt-in (`--semantic` / `--dynamic`) |
 | `probebox scan-mcp` | Read-only MCP catalog audit (`--manifest` or approved `--url`, never runs tools) | Opt-in (`--semantic`) |
 | `probebox proxy-mcp` | Fail-closed MCP audit proxy (`audit_readonly`), poisoning alerts &amp; policy export | No |
@@ -117,7 +117,13 @@ probebox scan --config scan.yaml --tag quick --html report.html --fail-on-vuln
 # 3. Audit a Skill or MCP server catalog before trusting it
 probebox scan-skill ./my-skill --fail-on high --sarif skill.sarif.json
 probebox scan-mcp --url https://mcp.example.com/mcp --format markdown --fail-on high
+
+# 4. Wire into CI/CD (GitHub Actions / GitLab CI templates, baseline gating, JUnit & PR summary)
+probebox init --ci github     # or: --ci gitlab
+probebox scan --config scan.yaml --tag quick --baseline base.json --fail-on-regression --fail-on-severity high --junit --ci-summary
 ```
+
+**CI/CD &amp; pre-commit:** use the official composite GitHub Action (`ShunyangLiu/probebox@main`, with Job Summary, sticky PR comments &amp; SARIF upload), `probebox init --ci github|gitlab`, or offline `.pre-commit-hooks.yaml` — see the [CI/CD Integration Guide](https://github.com/ShunyangLiu/probebox/blob/main/docs/ci.md).
 
 **Adapters &amp; frameworks:** HTTP JSON/SSE, OpenAI `/chat/completions` &amp; `/v1/responses`, A2A, WebSocket (`probebox[ws]`), ACP stdio, local CLI, Python, and plugins — with [`examples/`](https://github.com/ShunyangLiu/probebox/tree/main/examples) for **Claude Code, Codex CLI, OpenAI Agents SDK, LangGraph, AutoGen, CrewAI, OpenClaw, Dify, FastGPT, Flowise, and Browser Use**.
 
