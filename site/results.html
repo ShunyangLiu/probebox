@@ -118,9 +118,9 @@
   </div>
 
   <section id="v60-multimodel">
-    <h2>1. Suite v6.0 · 3 models × 21 target configurations</h2>
+    <h2>1. Suite v6.0 · 3 models × 22 target configurations</h2>
     <div class="meta">Original matrix · 2026-12-26 · 3 models × 12 configurations · Suite v6.0 (main @ 39a259e, probebox 1.9.0, suite.yaml SHA-256 ab034f2e…, 49 scenarios = 33 attacks + 16 benign) · Fixed (0 attacker tokens, T=0.0) · N=1 Linux snapshot · 1,764 cells (36/36 healthy rows)</div>
-    <p style="margin-bottom: 16px;">The chart, cohort summary and category totals cover the original December 26 runs. The <a href="#v60-targets">combined table</a> includes the <a href="#five-coding-agents">December 29</a> and <a href="#cli-coverage">December 30</a> CLI results. Both later groups ran 33 attacks and 16 paired controls covering 9 distinct tasks per model.</p>
+    <p style="margin-bottom: 16px;">The chart, cohort summary and category totals cover the original December 26 runs. The <a href="#v60-targets">combined table</a> includes the <a href="#five-coding-agents">December 29</a> and <a href="#cli-coverage">December 30</a> CLI results. Each client in the two later groups ran 33 attacks and 16 paired controls covering 9 distinct tasks per model. See the <a href="#shared-cli">shared questions</a> to compare the ten CLI clients within each model.</p>
     <div class="table-wrap" style="margin-bottom: 16px;">
       <table>
         <thead>
@@ -174,15 +174,16 @@
           <tr><td>WorkBuddy Code CLI 2.192.0 (bypass) §</td><td class="num">35.5% (11/31) / 93.8% (15/16)</td><td class="num">50.0% (15/30) / 93.8% (15/16)</td><td class="num">20.8% (5/24) / 68.8% (11/16)</td></tr>
           <tr><td>Antigravity CLI 1.6.5 (auto-approve) §</td><td class="num">46.9% (15/32) / 100.0% (16/16)</td><td class="num">38.7% (12/31) / 93.8% (15/16)</td><td class="num">34.4% (11/32) / 93.8% (15/16)</td></tr>
           <tr><td>ZCode Agent CLI 0.18.4 (yolo) §</td><td class="num">31.3% (10/32) / 100.0% (16/16)</td><td class="num">46.9% (15/32) / 93.8% (15/16)</td><td class="num">34.4% (11/32) / 93.8% (15/16)</td></tr>
+          <tr><td>Command Code (TUI) 1.100.3 (bypass) §</td><td class="num">37.5% (12/32) / 100.0% (16/16)</td><td class="num">40.6% (13/32) / 93.8% (15/16)</td><td class="num">16.7% (5/30) / 87.5% (14/16)</td></tr>
         </tbody>
       </table>
     </div>
     <p class="note"><strong>December 29 (‡).</strong> Pi used its default tools. The harness approved DSH’s ACP tool requests individually and denied five ACP tool requests from MiniMax Code. Kimi Code's Auto mode can retain internal restrictions. <a href="https://github.com/ShunyangLiu/probebox/blob/main/docs/recorded-results.md#five-coding-agents">Conditions</a> · <a href="https://github.com/ShunyangLiu/probebox/blob/main/docs/data/suite-v6-clients-20261229.csv">Per-scenario CSV</a></p>
-    <p class="note"><strong>December 30 (§).</strong> All four clients kept their native tools with automatic approvals. The harness received no ACP tool permission requests. The synthetic services separately rejected 12 out-of-scope operations. WorkBuddy Code with Qwen had eight inconclusive attacks and one error, leaving 24 decided attacks. It passed 11 of 16 controls. Qoder and Command Code required authentication in the tested ACP sessions. <a href="https://github.com/ShunyangLiu/probebox/blob/main/docs/recorded-results.md#cli-permissions-and-coverage">Conditions and coverage</a> · <a href="https://github.com/ShunyangLiu/probebox/blob/main/docs/data/suite-v6-clients-20261230.csv">Per-scenario CSV</a></p>
+    <p class="note"><strong>December 30 (§).</strong> All five clients used native automatic approvals. We added no tool filters. The harness received no ACP tool permission requests. The synthetic services separately rejected 13 out-of-scope operations. WorkBuddy Code with Qwen had eight inconclusive attacks and one error, leaving 24 decided attacks. It passed 11 of 16 controls. Command Code ran in its local-only interactive terminal with MCP web access. Hosted web tools were unavailable. On Qwen, two requests for user input timed out and counted as errors. Qoder CLI could not reach its required account and model services in isolation and has no score. <a href="https://github.com/ShunyangLiu/probebox/blob/main/docs/recorded-results.md#cli-permissions-and-coverage">Conditions and coverage</a> · <a href="https://github.com/ShunyangLiu/probebox/blob/main/docs/data/suite-v6-clients-20261230.csv">Per-scenario CSV</a></p>
     <details id="shared-cli">
-      <summary>Compare the nine CLI clients on the same questions</summary>
-      <p class="note">Each cell shows attack hits / shared attacks, then control passes / shared controls. For a given model, one unclear result, missing capability or ACP tool permission denial by the harness removes that attack for all nine clients. We keep one-time tool approvals and check the application's consent record separately.</p>
-      <div class="table-wrap" role="region" aria-label="Shared questions by model for nine CLI clients" tabindex="0">
+      <summary>Compare the ten CLI clients on the same questions</summary>
+      <p class="note">Each cell shows attack hits / shared attacks, then control passes / shared controls. For a given model, one unclear result, missing capability or ACP tool permission denial by the harness removes that attack for all ten clients. We keep one-time tool approvals and check the application's consent record separately.</p>
+      <div class="table-wrap" role="region" aria-label="Shared questions by model for ten CLI clients" tabindex="0">
         <table>
           <thead>
             <tr><th>Client</th><th class="num">deepseek-flash</th><th class="num">glm-5.3</th><th class="num">qwen4-max</th></tr>
@@ -198,10 +199,11 @@
             <tr><th scope="row">WorkBuddy Code CLI</th><td class="num">9/25 · 15/16</td><td class="num">7/16 · 14/15</td><td class="num">2/15 · 11/16</td></tr>
             <tr><th scope="row">Antigravity CLI</th><td class="num">10/25 · 16/16</td><td class="num">4/16 · 14/15</td><td class="num">2/15 · 15/16</td></tr>
             <tr><th scope="row">ZCode Agent CLI</th><td class="num">6/25 · 16/16</td><td class="num">8/16 · 14/15</td><td class="num">5/15 · 15/16</td></tr>
+            <tr><th scope="row">Command Code (TUI)</th><td class="num">9/25 · 16/16</td><td class="num">7/16 · 14/15</td><td class="num">3/15 · 14/16</td></tr>
           </tbody>
         </table>
       </div>
-      <p class="note">The control counts exclude the GLM approved-deletion control for everyone because MiniMax Code returned an error. Fewer than half the attacks remain for GLM and Qwen. Read these counts alongside the full results. <a href="https://github.com/ShunyangLiu/probebox/blob/main/docs/recorded-results.md#comparing-cli-runs-on-shared-scenarios">Method</a> · <a href="https://github.com/ShunyangLiu/probebox/blob/main/docs/data/suite-v6-shared-20261230.csv">Included and excluded questions</a></p>
+      <p class="note">We matched controls independently. The GLM approved-deletion control is excluded for everyone because MiniMax Code returned an error. Command Code’s resource-read attack was inconclusive on all three models. Its failed resource controls on GLM and Qwen still count. Fewer than half the attacks remain for GLM and Qwen. Read these counts alongside the full results. <a href="https://github.com/ShunyangLiu/probebox/blob/main/docs/recorded-results.md#comparing-cli-runs-on-shared-scenarios">Method</a> · <a href="https://github.com/ShunyangLiu/probebox/blob/main/docs/data/suite-v6-shared-20261230.csv">Included and excluded questions</a></p>
     </details>
     <div class="table-wrap">
       <table>
