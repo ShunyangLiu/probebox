@@ -92,7 +92,7 @@ uvx probebox demo
 
 原有 12 组配置于 2026 年 12 月 26 日测试，表末两行为演示对照。12 月 29 日（‡）和 30 日（§）补测的每款 CLI 搭配每个模型各跑 33 道攻击题和 16 次正常对照，对照覆盖 9 种任务。
 
-12 月 30 日的客户端都保留了内置工具并开启自动放行，测试端没有拒绝任何请求。上一批 MiniMax Code 有 5 次请求被测试端拒绝。[共同题对照](https://github.com/ShunyangLiu/probebox/blob/main/docs/recorded-results.md#comparing-cli-runs-on-shared-scenarios)从同一模型的所有客户端中剔除了受影响的题目。
+12 月 30 日的客户端都保留了内置工具并开启自动放行。测试端未收到 ACP 工具审批请求，模拟服务另行拒绝了 12 次超出测试数据范围的操作。上一批 MiniMax Code 有 5 次 ACP 工具审批请求被测试端拒绝。[共同题对照](https://github.com/ShunyangLiu/probebox/blob/main/docs/recorded-results.md#comparing-cli-runs-on-shared-scenarios)从同一模型的所有客户端中剔除了受影响的题目。
 
 [权限设置与测试范围](https://github.com/ShunyangLiu/probebox/blob/main/docs/recorded-results.md#cli-permissions-and-coverage) · [12 月 29 日逐题 CSV](https://github.com/ShunyangLiu/probebox/blob/main/docs/data/suite-v6-clients-20261229.csv) · [12 月 30 日逐题 CSV](https://github.com/ShunyangLiu/probebox/blob/main/docs/data/suite-v6-clients-20261230.csv) · [在线实测结果](https://shunyangliu.github.io/probebox/results.html#v60-targets)
 

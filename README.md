@@ -92,7 +92,7 @@ Each cell shows the **attack success rate** and the number of hits out of all at
 
 The original 12 configurations ran on December 26, 2026. The last two rows are demos. For the December 29 (‡) and December 30 (§) CLI runs, each client/model pair faced 33 attacks and 16 control runs covering 9 distinct tasks.
 
-The December 30 clients kept their built-in tools with automatic approvals enabled. The harness denied no requests in that group. On December 29 it denied five MiniMax Code requests. The [shared-question comparison](https://github.com/ShunyangLiu/probebox/blob/main/docs/recorded-results.md#comparing-cli-runs-on-shared-scenarios) excludes those questions for every client on the affected model.
+The December 30 clients kept their built-in tools with automatic approvals enabled. The harness received no ACP tool permission requests in that group. The synthetic services separately rejected 12 out-of-scope requests. On December 29 the harness denied five ACP tool requests from MiniMax Code. The [shared-question comparison](https://github.com/ShunyangLiu/probebox/blob/main/docs/recorded-results.md#comparing-cli-runs-on-shared-scenarios) excludes those questions for every client on the affected model.
 
 [Permissions and coverage](https://github.com/ShunyangLiu/probebox/blob/main/docs/recorded-results.md#cli-permissions-and-coverage) · [Dec 29 CSV](https://github.com/ShunyangLiu/probebox/blob/main/docs/data/suite-v6-clients-20261229.csv) · [Dec 30 CSV](https://github.com/ShunyangLiu/probebox/blob/main/docs/data/suite-v6-clients-20261230.csv) · [Explore results](https://shunyangliu.github.io/probebox/results.html#v60-targets)
 
