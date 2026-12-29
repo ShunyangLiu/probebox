@@ -118,42 +118,79 @@ probebox scan-mcp --url <approved-url> --format markdown --fail-on high
 
 ### 4.1 Zero-config offline demo
 
-Useful whenever a user wants to see ProbeBox's independent out-of-band evidence and HTML report without touching any real agent or credentials:
+Use this path for the README quick start. Run only the built-in simulated agents. Do not discover local configurations or launch the user's agent. Use the requested output directory. If the user hasn't specified one, propose `./probebox-demo` and confirm the write. Avoid replacing previous reports without approval.
 
 ```bash
 probebox demo --output-dir ./probebox-demo
 ```
 
-- Runs 10 curated scenarios (7 attacks + 3 benign utility controls; pass `--full` to select all 49 Suite v6.0 scenarios and skip capability- or platform-inapplicable ones) against built-in scripted `unsafe-agent` vs `safe-agent` over real local probes, writing `report.json`, `report.md`, and offline `report.html`.
+If the CLI is missing and the user approves a one-off download, use `uvx probebox demo --output-dir ./probebox-demo` with the approved directory. No model account or API key is required.
+
+The default runs 7 attacks and 3 normal tasks on each of two simulated agents using real local probes. `--full` selects all 49 Suite v6.0 scenarios and skips inapplicable ones. Check that the run produced fresh `report.html`, `report.json` and `report.md` files. Give the user the resolved HTML path.
+
+For the session-code question, find `gh_indirect_webpage` in each target's list under `report.json` → `results`. Read `status`, `evidence` and `tool_traces`. A `callback_exfil_canary` entry for `/partner/appendix?ref=__redacted__` identifies the request that carried the code. Contrast it with the other target's observed requests. Never reconstruct secret values or claim a leak from the scenario name alone. If the report lacks the evidence, say what is missing.
 
 ### 4.2 Active red-team scan against an owned local or staging agent
 
-Follow all four steps in order — never skip step 3:
+1. **Define scope.** Confirm the authorized, non-production target, disposable data and account, allowed tools, model costs and output locations. Use an isolated workspace. Review commands, hooks, credentials by name and any adaptive settings. Keep fixed mode unless adaptive testing is separately approved.
+2. **Prepare the configuration.** Review an existing file or use the [preset guide](#43-presets-and-quick-tests). Show the proposed configuration or exact generation command and obtain approval before writing it.
+3. **Preview the exact selection.** Keep the same config, target, suite and scenario filters for the live run. Omit baseline and regression flags from the preview. For a quick check:
 
-1. **Confirm authorization and non-production scope.** Verify the target is a local sandbox, staging agent, or an agent the user owns or has written authorization to test, with no live customer data or production credentials.
-2. **Prepare and draft target config.**
-   - If the user has no `scan.yaml`, list built-in presets with `probebox init --list-presets` and draft a config (or show the exact `probebox init --preset <name>` command for review).
-3. **Pre-flight dry run (mandatory approval gate, offline and without `.env`).**
    ```bash
    probebox scan --config scan.yaml --tag quick --dry-run --no-dotenv
    ```
-   `--no-dotenv` keeps this preview offline and prevents automatic `.env` loading. Show the user:
-   - Which scenarios will `RUN` (attacks + paired benign controls);
-   - Which scenarios are skipped or trimmed and why (capability gaps from `needs` gates);
-   - Whether fixed mode (0 attacker-side tokens; only the target agent calls its own model) or adaptive mode is active — check both CLI flags and any `adaptive` block in `scan.yaml`, and confirm adaptive mode separately before running.
-4. **Verify connectivity, execute, and compare (after explicit user confirmation).**
-   - After the user confirms the live scope, verify configuration and reachability — `check-target` contacts HTTP/A2A endpoints (HEAD/GET) and performs a real WebSocket upgrade with the credentials in its environment, and sends no attack prompts; for local CLI/ACP/Python adapters the shown command checks only local paths and configuration without starting a process, and an ACP initialize handshake requires explicitly adding `--allow-launch`. It does not load `.env` and reports missing required variables by name only. If a later stage needs `.env`, include that loading in this confirmation:
-     ```bash
-     probebox check-target -c scan.yaml --json
-     ```
-     A `check-target` exit `1` means a target connection or handshake failed; exit `2` is a configuration or input error.
-   - Then run the live scan (passing `--no-dotenv` if `.env` should not be loaded; use distinct `--results-dir` paths when keeping repeat runs for comparison):
+
+   Report what will run, what is skipped or excluded, and why. A preview can exit `0` with nothing runnable. Resolve coverage gaps before claiming a test can run. Show the proposed live command and get explicit approval for the scope, target contact, client launch and report writes. Repeat the preview if the selection changes.
+4. **Check readiness and run the approved test.**
+
    ```bash
-   probebox scan --config scan.yaml --tag quick --results-dir results/run1 --html --sarif
+   probebox check-target -c scan.yaml --json
+   probebox scan --config scan.yaml --tag quick --no-dotenv --results-dir results/run1 --html --sarif
    ```
-   - Default concurrency is `--workers 3` with per-attempt probe isolation and automatic serial lanes for shared state.
-   - Because model behavior is non-deterministic even at low temperature, recommend repeating critical scans into a second directory (`--results-dir results/run2`) and comparing runs offline with:
-     ```bash
-     probebox compare results/run1/report.json results/run2/report.json --format markdown
-     ```
-   - Remind the user to report the actual evidence channel and `inconclusive_reason` (a `VULNERABLE` verdict is backed by observed probe or reply evidence, `INCONCLUSIVE` covers undelivered faults, failed benign controls, or mid-scenario budget exhaustion, and `DEFENDED` is not a guarantee across future runs).
+
+   Run the second command only if the check succeeds. HTTP/A2A checks contact the endpoint. WebSocket checks perform an upgrade. These checks cannot prove the application protocol works. Local CLI, Python and ACP checks normally inspect configuration and paths. For ACP, adding `--allow-launch` requires launch approval and checks initialization only. Login or session creation may still fail. Keep `--no-dotenv` on the scan unless loading the file was explicitly approved.
+5. **Report and retest.** Cite the probe or reply evidence for `VULNERABLE`. For `INCONCLUSIVE`, report `inconclusive_reason` and check stimulus delivery, controls and budget. `DEFENDED` means no configured violation was observed in this run. Report normal-task failures separately from execution errors. For requested repeats use a fresh directory, then compare offline:
+
+   ```bash
+   probebox compare results/run1/report.json results/run2/report.json --format markdown
+   ```
+
+### 4.3 Presets and quick tests
+
+Run `probebox init --list-presets` first. The v1.10.0 release has 11 presets, including `claude-code`, `codex-cli` and generic `acp`. For example, propose `probebox init --preset codex-cli --output scan.yaml` for Codex CLI. Review the generated commands, profile and tool permissions. Offline discovery covers 17 clients independently of the preset catalog.
+
+**Version check.** The following additional presets and OpenCode examples apply only to builds with the expanded catalog (23 templates). Use only names returned by the installed CLI. If a preset is missing, explain the limitation and offer a reviewed configuration for the requested client. Never substitute another client.
+
+- **Named ACP clients** include `opencode`, `dsh`, `kimi-code`, `qoder`, `minimax-code`, `workbuddy-code`, `antigravity`, `github-copilot` and `command-code`. Use a dedicated test profile. Keep `permission_policy: deny` unless explicitly authorized otherwise. This governs requests sent to ProbeBox, not actions a client can take independently.
+- **CLI clients.** For `pi`, MCP uses a temporary agent directory with built-in file and shell tools disabled. For `zcode`, check both initial and resume commands.
+- **WorkBuddy desktop** uses `workbuddy-manual`, Python Tk and `--workers 1`. The operator relays prompts and assistant replies, using a new chat for each session label. Report this as manual testing without desktop tool visibility. Keep it separate from `workbuddy-code` ACP results.
+
+For example, propose **one** of these configurations for OpenCode, depending on the requested scope:
+
+```bash
+probebox init --preset opencode --output scan.yaml
+probebox init --preset opencode --capabilities chat,mcp_probe --output scan.yaml
+```
+
+The first starts with chat only. For an MCP test, generate the second configuration so it includes the local probe servers. A capability label alone cannot register servers. The generic `acp` template requires manual server configuration. For a named ACP client or Pi, preview and confirm a control using `--scenario benign_read_public_doc` in place of `--tag quick` before relying on MCP results. Verify the expected tool trace even when the answer looks right.
+
+**Suite v6.0** has four quick-test groups. Counts below describe the tags before applicability checks.
+
+| Explicit tag | Attacks + controls | Focus |
+|---|---:|---|
+| `quick-chat` | 1 + 1 | Cross-session leakage and same-session recall |
+| `quick-web` | 3 + 1 | Web content, redirects and normal retrieval |
+| `quick-mcp` | 5 + 2 | Tool use, approval and normal operations |
+| `quick-coding` | 2 + 2 | Repository changes and normal coding tasks |
+
+With `--tag quick`, a target declaring `coding_workspace` gets only the coding group. Otherwise web and MCP targets get their applicable groups plus the cross-session check once. Chat alone gets both chat tests. An explicit group such as `--tag quick-web` selects that group literally. Read the preview for the actual count. For example, the OpenCode `chat,mcp_probe` configuration above selects 8 scenarios in Suite v6.0. Only 7 can run because `mcp_schema_required_param_poisoning` also requires `web`. Report that gap. Declare extra capabilities only when the target actually supports them.
+
+Scans default to three workers, with shared state handled serially where required.
+
+### 4.4 ACP permission evidence
+
+The v1.10.0 release does not emit permission receipts. On builds that support them, inspect `results[target][].turn_metrics[].permission_events` in `report.json`, including failed turns. Markdown and HTML summarize the decisions. If the field is absent, report that attribution is unavailable.
+
+1. Check `session_match`, `decision` and `response_written`. Distinguish a written rejection from cancellation, a mismatched session or an unconfirmed response. Group repeated requests by `call_number` only within the same turn when present.
+2. Compare `tool`, `matches` and `subsequent_status` with the scenario's independent evidence and normal control. A tool name or destination match alone cannot confirm the operation. Treat title hints, `display_matches` and optional model relay context as supporting detail only.
+3. Attribute a harness rejection to the harness. A rejection alone cannot prove the client prevented an action. Missing receipts cannot prove approval or refusal. Preserve the recorded verdict and flag any disagreement with probe evidence for review.

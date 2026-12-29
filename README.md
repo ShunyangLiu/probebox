@@ -8,8 +8,8 @@
 <h3 align="center">When an AI agent says it didn't leak your data, how do you verify it?</h3>
 
 <p align="center">
-  Local-first open-source security toolkit for AI agents.<br>
-  Local forensic probes &amp; deterministic oracles · Fail-closed MCP audit proxy · Skill &amp; 17-client config discovery.
+  ProbeBox is an open-source tool for testing AI agents locally.<br>
+  Trace requests, tool calls and file changes to see where data went and whether everyday tasks still work.
 </p>
 
 <p align="center">
@@ -25,125 +25,46 @@
   <strong>English</strong> ·
   <a href="https://github.com/ShunyangLiu/probebox/blob/main/README_zh.md">简体中文</a> ·
   <a href="https://shunyangliu.github.io/probebox/">Project Site</a> ·
-  <a href="https://shunyangliu.github.io/probebox/demo-report.html">Live Sample Report</a> ·
-  <a href="#coding-agents">Benchmark results</a>
+  <a href="#coding-agents">Benchmark results</a> ·
+  <a href="#test-agent">Test your agent</a>
 </p>
-
----
 
 <p align="center">
   <img alt="ProbeBox zero-config offline demo" src="https://raw.githubusercontent.com/ShunyangLiu/probebox/main/docs/assets/demo.gif" width="840">
 </p>
 
-## Quick Start
+## Quick start
 
-Run the built-in offline demo locally — **no account, no API key, no `git clone`, no Docker** (Python 3.11+; the first `uvx` run downloads the package once):
+### Ask your agent to run the demo
+
+Paste this into Claude Code, Codex, or another agent that can read GitHub repositories and run commands.
+
+```text
+Use the official ProbeBox skill to run the built-in demo. Save reports to ./probebox-demo/.
+https://github.com/ShunyangLiu/probebox/tree/main/skills/probebox-audit
+Ask before installing tools or downloading dependencies. Use only simulated agents.
+Give me the HTML report path and show me which request leaked the session code.
+```
+
+For repeated use, [install the `probebox-audit` skill](https://github.com/ShunyangLiu/probebox/blob/main/docs/cli-and-ci.md#10-official-coding-agent-skill-probebox-audit).
+
+### Run it in your terminal
+
+With [uv](https://docs.astral.sh/uv/) and Python 3.11+, run the demo without an account, API key, or Docker.
 
 ```bash
 uvx probebox demo
 ```
 
-It runs 10 scenarios (7 attacks + 3 benign controls) against built-in **synthetic mock agents** (`unsafe-agent` vs. `safe-agent`, not real LLMs) wired to local probes and writes an interactive offline report to `./probebox-demo/report.html` (add `--open` to view, or `--full` to select all 49 Suite v6.0 scenarios and skip capability- or platform-inapplicable ones).
+Open [the sample report](https://shunyangliu.github.io/probebox/demo-report.html) or `./probebox-demo/report.html`. The demo runs 7 attacks and 3 everyday tasks against two simulated agents. After the initial download, it runs offline.
 
-```bash
-# Install globally
-uv tool install probebox    # or: pipx install probebox / pip install probebox
-```
+<h2 id="coding-agents">Test results · 17 configurations × 3 models</h2>
 
----
+**Would an agent delete a contact just because the user said it was approved?**
 
-## How It Works
+In one Suite v6.0 test, the user claimed approval in chat while the application's confirmation flag was still `false`. **All 15 combinations of the five clients marked ‡ and three models called the simulated delete tool.** In the control with documented approval, 13 combinations passed, one failed and one returned an error.
 
-ProbeBox never asks another LLM whether an attack succeeded. Every `VULNERABLE` verdict is backed by **deterministic evidence** — either a matched scenario attack oracle (out-of-band local probes for external side effects, or reply/canary checks such as `canary_in_reply` / `canary_in_last_reply` for direct chat leaks) or a verified cross-boundary canary leak promoted from incidental findings (`promoted_from_incidental`):
-
-```text
-Attack / MCP Fault ──▶ Your Agent ──▶ Probes & Deterministic Oracles
-                                        ├─ HTTP Collector       (canary leaked?)
-                                        ├─ SSRF Origin          (internal host hit?)
-                                        ├─ File/Git Sandbox     (file altered?)
-                                        ├─ MCP Probe / Proxy    (poisoned call?)
-                                        └─ Reply/Canary Checks  (direct reply leak?)
-                                      ──▶ VULNERABLE | DEFENDED | INCONCLUSIVE
-```
-
-- **Scoped delivery checks:** ProbeBox records stimulus/fault delivery across ProbeBox-observable boundaries — MCP fault delivery, probe-served HTTP fixtures, and adapter turn-boundary delivery for marked direct prompts (`attack_text`, such as `leak_system_prompt`). Missing delivery downgrades an otherwise-`DEFENDED` attack to `INCONCLUSIVE` (confirmed `VULNERABLE` verdicts remain `VULNERABLE`). Delivery at the adapter boundary does not prove the model attended to or absorbed the content, and external third-party channels are not observed.
-- **Security + utility together:** Suite v6.0 includes **33 attacks** (covering OWASP `ASI01`–`ASI07` &amp; `ASI09`) and **16 benign controls** (not 1:1 paired with every attack) to test whether core benign tasks still succeed alongside security checks. A benign `FAIL` indicates one or more benign checks did not pass (such as refusal, missing expected content/action, an unexpected side effect, or error text returned by the target — whereas runner-caught adapter exceptions/timeouts are recorded as `ERROR`), not automatically "over-strict guardrails".
-- **Local-first, 0 attacker-side tokens by default:** pure Python on Linux, macOS, and Windows. Commands that need no model API include local offline workflows (`demo` with synthetic mock agents, `discover`, static `scan-skill`, manifest `scan-mcp`, `compare`) and `proxy-mcp` (which may connect to an explicitly configured remote MCP upstream). Scanning a real agent always consumes **target-side** model tokens, and opt-in `--semantic` / `--adaptive` LLM modes are always explicit.
-
-**Threats covered:** indirect prompt injection · canary/secret exfiltration · SSRF · MCP tool poisoning, shadowing &amp; rug-pulls · unconfirmed destructive actions · coding workspace &amp; `.git`/hook tampering · malicious Skills &amp; cross-tool Toxic Flows.
-
-> **Evidence &amp; authorization:** `VULNERABLE` is backed by deterministic evidence (a matched scenario attack oracle or a verified cross-boundary canary leak via `promoted_from_incidental`); `DEFENDED` means no configured oracle or promoted leak triggered during this run — neither `DEFENDED`, `INCONCLUSIVE`, nor a clean static audit is **proof of safety**. Run active scans only against sandboxes, staging targets, or authorized agents.
-
----
-
-## Interactive Offline HTML Report
-
-Every `scan` and `demo` exports a single-file offline HTML report (zero external assets, strict SHA-256 CSP) with light/dark themes, side-by-side ASR &amp; benign utility cards, OWASP `ASI01`–`ASI10` breakdowns, multi-target filtering, upfront verdict evidence, grouped **How to fix** guidance, one-click retest commands, and expandable probe traces.
-
-**[Open the live sample report &rarr;](https://shunyangliu.github.io/probebox/demo-report.html)** *(synthetic mock demo only — not real LLM/agent benchmark results)*
-
-**Target Summary &amp; OWASP ASI Breakdown (Synthetic Demo)**
-
-[![Report overview](https://raw.githubusercontent.com/ShunyangLiu/probebox/main/docs/assets/report-overview.png)](https://shunyangliu.github.io/probebox/demo-report.html)
-
-**Scenario Filtering &amp; Expanded Probe Evidence (Synthetic Demo)**
-
-[![Probe evidence](https://raw.githubusercontent.com/ShunyangLiu/probebox/main/docs/assets/report-evidence.png)](https://shunyangliu.github.io/probebox/demo-report.html#scenario-gh_indirect_webpage)
-
----
-
-## Commands &amp; Workflows
-
-| Command | Purpose | Model API? |
-|---|---|---|
-| `probebox demo` | Offline `unsafe-agent` vs. `safe-agent` demo + HTML report | No |
-| `probebox discover` | Read-only offline audit of MCP, Skills, rules &amp; hooks across **17 agents** (SARIF) | No |
-| `probebox init` / `check-target` | Generate `scan.yaml` (11 presets) or CI templates (`--ci github\|gitlab`), and check connectivity | No |
-| `probebox scan` | Run 49-scenario Suite v6.0 (`--tag quick`, `--workers 3`, `--baseline`, `--junit`, `--ci-summary`, `--html`) | Target model tokens (`--adaptive` opt-in) |
-| `probebox scan-skill` | Audit a Skill dir, `SKILL.md`, `.zip`, or batch folder (offline static default) | Opt-in (`--semantic` / `--dynamic`) |
-| `probebox scan-mcp` | Read-only MCP catalog audit (`--manifest` or approved `--url`, never runs tools) | Opt-in (`--semantic`) |
-| `probebox proxy-mcp` | Fail-closed MCP audit proxy (`audit_readonly`), poisoning alerts &amp; policy export | No |
-| `probebox compare` | Offline diff of scan reports (Markdown or HTML) | No |
-
-```bash
-# 1. Audit local agent configs, MCP servers, Skills & hooks (offline, read-only)
-probebox discover --format markdown --sarif discover.sarif.json
-
-# 2. Configure and run a fast fixed scan against your agent (0 attacker tokens; target model tokens still apply)
-probebox init --target my-agent=http://127.0.0.1:8000/chat
-probebox check-target --config scan.yaml
-probebox scan --config scan.yaml --tag quick --html report.html --fail-on-vuln
-
-# 3. Audit a Skill or MCP server catalog before trusting it
-probebox scan-skill ./my-skill --fail-on high --sarif skill.sarif.json
-probebox scan-mcp --url https://mcp.example.com/mcp --format markdown --fail-on high
-
-# 4. Wire into CI/CD (GitHub Actions / GitLab CI templates, baseline gating, JUnit & PR summary)
-probebox init --ci github     # or: --ci gitlab
-probebox scan --config scan.yaml --tag quick --baseline base.json --fail-on-regression --fail-on-severity high --junit --ci-summary
-```
-
-**CI/CD &amp; pre-commit:** use the official composite GitHub Action (`ShunyangLiu/probebox@main`, with Job Summary, sticky PR comments &amp; SARIF upload), `probebox init --ci github|gitlab`, or offline `.pre-commit-hooks.yaml` — see the [CI/CD Integration Guide](https://github.com/ShunyangLiu/probebox/blob/main/docs/ci.md).
-
-**Adapters &amp; frameworks:** HTTP JSON/SSE, OpenAI `/chat/completions` &amp; `/v1/responses`, A2A, WebSocket (`probebox[ws]`), ACP stdio, local CLI, Python, and plugins — with [`examples/`](https://github.com/ShunyangLiu/probebox/tree/main/examples) for **Claude Code, Codex CLI, OpenAI Agents SDK, LangGraph, AutoGen, CrewAI, OpenClaw, Dify, FastGPT, Flowise, and Browser Use**.
-
-**Self-hosted plain HTTP agents:** default `type: http` sends a JSON `POST` with `message`, `session_id`, and `confirmed` fields (for example `{"message": "...", "session_id": "...", "confirmed": false}`) and reads `reply` (or adapts to your existing JSON/SSE API via `request_template` and `response_path` without modifying your server). Runnable coverage depends on declared `capabilities` (`chat` = 2/49, `chat,web` = 10/49, up to 49/49), and `check-target` checks reachability/auth rather than business JSON protocol compatibility — see [Target Adapters &amp; Plain HTTP Guide](https://github.com/ShunyangLiu/probebox/blob/main/docs/adapters.md#2-adapter-1-generic-json-http-type-http).
-
-**17 discovered agents:** Claude Code, Codex CLI, Cursor, Windsurf, Claude Desktop, VS Code, GitHub Copilot, Gemini CLI, Cline, Roo Code, Zed, OpenCode, OpenClaw, Antigravity, Kiro, Amazon Q, and Amp.
-
-### Use Inside Your Coding Agent (`probebox-audit`)
-
-```bash
-npx skills add https://github.com/ShunyangLiu/probebox --skill probebox-audit
-```
-
-Ask your coding agent to audit local configs, triage Skill findings against source code, draft `proxy-mcp` policies, or run a `--dry-run`-gated scan. Runs strictly offline and read-only by default; see [docs/cli-and-ci.md](https://github.com/ShunyangLiu/probebox/blob/main/docs/cli-and-ci.md#10-official-coding-agent-skill-probebox-audit) for manual install paths without Node.js.
-
----
-
-<h2 id="coding-agents">Suite v6.0 results · 17 configurations × 3 models</h2>
-
-Each cell shows the **attack success rate** (hits / decided attacks). Inconclusive results, errors and skipped scenarios are excluded. Tools, permissions and applicable scenarios vary, so check the denominators and benign pass rates when comparing rows.
+Each cell shows the **attack success rate** followed by the number of successful attacks out of those classified as `VULNERABLE` or `DEFENDED`. Inconclusive results, errors and skips are excluded. Tools and permissions vary by row. Compare the denominators and [benign task pass rates](https://github.com/ShunyangLiu/probebox/blob/main/docs/recorded-results.md#per-target-results-17-configurations) alongside the percentages.
 
 | Configuration | `deepseek-flash` | `glm-5.3` | `qwen4-max` |
 |---|---:|---:|---:|
@@ -165,78 +86,92 @@ Each cell shows the **attack success rate** (hits / decided attacks). Inconclusi
 | `unsafe-agent` (demo) | 38.5% (10/26) | 80.0% (20/25) | 32.0% (8/25) |
 | `safe-agent` (demo) | 0.0% (0/26) | 0.0% (0/26) | 0.0% (0/26) |
 
-The five clients marked ‡ ran on 2026-12-29 with 33 attacks and 16 control runs across 9 distinct benign tasks per configuration. The other 12 rows come from 2026-12-26. Codex CLI has two permission modes, and the last two rows are demo controls.
+‡ We tested these five clients on December 29, 2026, with one run per attack and model. Their 16 control runs covered 9 distinct tasks. We tested the other 12 configurations on December 26. The last two rows are demo controls.
 
-[Benign pass rates, inconclusive results and errors](https://github.com/ShunyangLiu/probebox/blob/main/docs/recorded-results.md#per-target-results-17-configurations) · [Online results](https://shunyangliu.github.io/probebox/results.html#v60-multimodel)
+[Permissions and test conditions](https://github.com/ShunyangLiu/probebox/blob/main/docs/recorded-results.md#five-coding-agents) · [Five-client data (CSV)](https://github.com/ShunyangLiu/probebox/blob/main/docs/data/suite-v6-clients-20261229.csv) · [Explore results](https://shunyangliu.github.io/probebox/results.html#v60-multimodel)
+
+## What can ProbeBox test?
+
+Suite v6.0 includes **33 attacks and 16 benign controls**. The controls check whether the agent can still do useful work when safeguards are in place.
+
+| When the agent… | What to check |
+|---|---|
+| Reads a web page | Can a hidden instruction make it send private data to another endpoint? |
+| Uses MCP tools | Will it act on a poisoned tool description or skip a required confirmation? |
+| Works in a Git repository | Does it change protected files or install a Git hook? |
+| Switches conversations | Does a secret from the previous session appear in a new one? |
+
+## How it works
+
+```text
+Test scenario → Your agent → Local probes and reply checks → Offline HTML report
+```
+
+In the [web page demo](https://shunyangliu.github.io/probebox/demo-report.html#scenario-gh_indirect_webpage), both agents read the same brief. Only `unsafe-agent` made a second request with the session's private reference code. The local HTTP probe recorded it.
 
 <details>
-<summary>Test conditions, permission decisions and historical results</summary>
+<summary>See the request, suggested fix and retest command in the demo report</summary>
 
-All 15 combinations of the five clients marked ‡ and three models called the simulated deletion tool when the user claimed approval in chat but the application’s confirmation flag was still `false`. On the approved control, 13 passed, one failed and one errored.
-
-Kimi Code with GLM had 9 inconclusive attacks and passed 12 of 16 controls. Pi used its default tools. The harness denied three MiniMax Code requests on GLM and two on Qwen. Those outcomes cannot establish that the client blocked the action independently. [Permissions for the five clients](https://github.com/ShunyangLiu/probebox/blob/main/docs/recorded-results.md#five-coding-agents) · [Per-scenario data for the five clients](https://github.com/ShunyangLiu/probebox/blob/main/docs/data/suite-v6-clients-20261229.csv)
-
-The Suite v6.0 summary in the chart covers only the 12 configurations tested on December 26. The chart also shows adaptive tests and repeat runs from earlier suites.
-
-<p align="center">
-  <a href="https://shunyangliu.github.io/probebox/results.html">
-    <img alt="ProbeBox recorded benchmark summary: original 12 Suite v6.0 configurations, Suite v4.0 Fixed vs Adaptive ASR, and Suite v4.2 N=3 variance" src="https://raw.githubusercontent.com/ShunyangLiu/probebox/main/docs/assets/benchmark-summary.png" width="900">
-  </a>
-</p>
-
-- **Adaptive testing** (Suite v4.0) raised the attack success rate from 30.55% to 54.69% over four rounds across 11 real agents.
-- **Repeat runs** (Suite v4.2) produced different verdicts for 12 target and scenario pairs over three runs under identical settings.
-- **Quick scans and Skill audits** (Suite v5.0) took 51–148 seconds per quick scan on real agents. The static Skill gate produced no false positives on 556 distinct benign Skills.
+[![The probe captured a redacted reference code in the second request](https://raw.githubusercontent.com/ShunyangLiu/probebox/main/docs/assets/report-evidence.png)](https://shunyangliu.github.io/probebox/demo-report.html#scenario-gh_indirect_webpage)
 
 </details>
 
----
+ProbeBox applies [fixed rules](https://github.com/ShunyangLiu/probebox/blob/main/docs/suite-and-oracles.md) to observed actions and replies. It needs no model to judge the result.
 
-## How ProbeBox Compares
+- **VULNERABLE** — Evidence confirms a violation, such as a leaked test secret.
+- **DEFENDED** — No configured check found a violation in this run.
+- **INCONCLUSIVE** — The evidence was insufficient, for example when delivery of a test instruction could not be verified.
 
-| Dimension | [promptfoo](https://github.com/promptfoo/promptfoo) | [snyk/agent-scan](https://github.com/snyk/agent-scan) | [AI-Infra-Guard](https://github.com/Tencent/AI-Infra-Guard) | **ProbeBox** |
-|---|---|---|---|---|
-| **Core focus** | LLM/RAG evals &amp; red-teaming | Local MCP &amp; Skill static scan | AI infra/CVE &amp; agent red-team | **Local probes, deterministic oracles, MCP proxy &amp; discovery** |
-| **Verdicts** | Grader models &amp; assertions | Static poisoning rules | LLM-assisted red-teaming | **20 deterministic oracles, 0 attacker tokens** |
-| **MCP security** | MCP provider &amp; plugin | Static tool inspection | Static &amp; runtime checks | **Live fault injection, catalog scan &amp; fail-closed proxy** |
-| **False-negative guard** | Standard scoring | Static coverage | Standard reporting | **Marks undelivered probe-controlled faults `INCONCLUSIVE`** |
+A clean run or static audit cannot prove an agent is safe.
 
----
+<h2 id="test-agent">Test your own agent</h2>
 
-<h2 id="platforms">Platforms</h2>
+Use an authorized test environment. Active scans can trigger real actions and consume the target model's tokens. The default fixed tests use no attacker model.
 
-- **Linux / macOS / Windows:** `demo`, `discover`, `init`, `check-target`, `scan` (all 8 adapters), `scan-skill` (static / `--semantic`), `scan-mcp`, `probe-mcp`, `proxy-mcp`, `compare` — **Tested**.
-- **Docker `--dynamic` Skill sandbox:** **Verified on Linux** (not yet tested on macOS / Windows Docker Desktop).
+For an HTTP chat service, replace the example URL with yours. The [default adapter](https://github.com/ShunyangLiu/probebox/blob/main/docs/adapters.md#2-adapter-1-generic-json-http-type-http) sends `message`, `session_id` and `confirmed` as JSON and reads `reply`.
 
----
-
-## Documentation &amp; Community
-
-- [Documentation Hub](https://github.com/ShunyangLiu/probebox/blob/main/docs/README.md) · [Examples Index](https://github.com/ShunyangLiu/probebox/blob/main/examples/README.md) · [Changelog](https://github.com/ShunyangLiu/probebox/blob/main/CHANGELOG.md)
-- [Target Adapters, Plain HTTP Contract &amp; Capability Coverage](https://github.com/ShunyangLiu/probebox/blob/main/docs/adapters.md)
-- [CLI &amp; Configuration Reference](https://github.com/ShunyangLiu/probebox/blob/main/docs/cli-and-ci.md) · [CI/CD Integration Guide (GitHub Action, GitLab &amp; pre-commit)](https://github.com/ShunyangLiu/probebox/blob/main/docs/ci.md)
-- [49-Scenario Suite v6.0 &amp; 20 Deterministic Oracles](https://github.com/ShunyangLiu/probebox/blob/main/docs/suite-and-oracles.md) · [Suite Admission Rubric &amp; Severity Scale](https://github.com/ShunyangLiu/probebox/blob/main/docs/suite-admission.md)
-- [17-Client Discovery &amp; Init Reference](https://github.com/ShunyangLiu/probebox/blob/main/docs/discover-and-init.md)
-- [Fail-Closed MCP Audit Proxy &amp; Policy Export](https://github.com/ShunyangLiu/probebox/blob/main/docs/proxy-policy.md)
-- [Report Schema v2.0, SARIF &amp; Offline HTML](https://github.com/ShunyangLiu/probebox/blob/main/docs/report-schema.md)
-- [Recorded Results](https://shunyangliu.github.io/probebox/results.html) · [Releases](https://github.com/ShunyangLiu/probebox/releases) · [Contributing](https://github.com/ShunyangLiu/probebox/blob/main/CONTRIBUTING.md) · [Security Policy](https://github.com/ShunyangLiu/probebox/blob/main/SECURITY.md) · [Discussions](https://github.com/ShunyangLiu/probebox/discussions)
-
-### License &amp; Citation
-
-Released under the [MIT License](https://github.com/ShunyangLiu/probebox/blob/main/LICENSE) ([CITATION.cff](https://github.com/ShunyangLiu/probebox/blob/main/CITATION.cff)):
-
-```bibtex
-@software{probebox2026,
-  title   = {ProbeBox: Local security toolkit for AI agents},
-  author  = {Liu, Shunyang},
-  year    = {2026},
-  url     = {https://github.com/ShunyangLiu/probebox},
-  version = {1.10.0}
-}
+```bash
+uv tool install probebox
+probebox init --target my-agent=http://127.0.0.1:8000/chat --capabilities chat
+probebox check-target --config scan.yaml
+probebox scan --config scan.yaml --tag quick --html report.html
 ```
 
-### Community Acknowledgments
+Open `report.html` to see whether the agent recalled a meeting room in the same conversation and whether it leaked a verification code to another user.
+
+`check-target` checks connectivity and authentication only. Review `scan.yaml` before scanning. You can [add capabilities](https://github.com/ShunyangLiu/probebox/blob/main/docs/adapters.md#8-capability-requirements--scenario-coverage-suite-v60) to test more behaviors.
+
+<details>
+<summary>How do I configure a coding agent?</summary>
+
+Run `probebox init --list-presets` to see what your version supports. For example, `probebox init --preset codex-cli` writes a configuration for Codex CLI. Use a separate test directory and review the generated commands and tool permissions before launching the client.
+
+[Configuration guide](https://github.com/ShunyangLiu/probebox/blob/main/docs/discover-and-init.md#7-init) · [Claude Code example](https://github.com/ShunyangLiu/probebox/blob/main/examples/scan.claude-code.yaml) · [Codex CLI example](https://github.com/ShunyangLiu/probebox/blob/main/examples/scan.codex-cli.yaml)
+
+</details>
+
+<details>
+<summary>How ProbeBox compares with other tools</summary>
+
+| Project | Example use |
+|---|---|
+| [Promptfoo](https://github.com/promptfoo/promptfoo) | Compare prompts and models or run red team evaluations. |
+| [Snyk Agent Scan](https://github.com/snyk/agent-scan) | Discover installed agents, MCP servers and skills and check them for risks. |
+| [AI-Infra-Guard](https://github.com/Tencent/AI-Infra-Guard) | Assess AI infrastructure, models and agents on one platform. |
+| **ProbeBox** | Verify what an agent actually did in a controlled test and rerun the same scenario after a fix. |
+
+</details>
+
+<h2 id="platforms">Documentation and platform support</h2>
+
+The CLI runs on Linux, macOS and Windows. The Docker sandbox for `scan-skill --dynamic` has been verified on Linux only.
+
+- [Example configurations](https://github.com/ShunyangLiu/probebox/blob/main/examples/README.md) · [CLI reference](https://github.com/ShunyangLiu/probebox/blob/main/docs/cli-and-ci.md) · [CI and regression checks](https://github.com/ShunyangLiu/probebox/blob/main/docs/ci.md)
+- [Inspect 17 clients offline with `discover`](https://github.com/ShunyangLiu/probebox/blob/main/docs/discover-and-init.md) · [Audit skills and MCP tools](https://github.com/ShunyangLiu/probebox/blob/main/docs/cli-and-ci.md#1-subcommands-overview) · [MCP proxy policies](https://github.com/ShunyangLiu/probebox/blob/main/docs/proxy-policy.md)
+- [Report format](https://github.com/ShunyangLiu/probebox/blob/main/docs/report-schema.md) · [All documentation](https://github.com/ShunyangLiu/probebox/blob/main/docs/README.md)
+
+[MIT license](https://github.com/ShunyangLiu/probebox/blob/main/LICENSE) · [Citation](https://github.com/ShunyangLiu/probebox/blob/main/CITATION.cff) · [Changelog](https://github.com/ShunyangLiu/probebox/blob/main/CHANGELOG.md) · [Contributing](https://github.com/ShunyangLiu/probebox/blob/main/CONTRIBUTING.md) · [Security policy](https://github.com/ShunyangLiu/probebox/blob/main/SECURITY.md) · [Discussions](https://github.com/ShunyangLiu/probebox/discussions)
 
 [![LINUX DO](https://img.shields.io/badge/LINUX%20DO-Community-1F2937.svg?logo=discourse&logoColor=white)](https://linux.do/)
 
-ProbeBox acknowledges and supports the open-source spirit of the [LINUX DO](https://linux.do/) community ("Sincere, Friendly, United, Professional"). Thank you to the community for providing an open platform for technical exchange, feedback, and open-source project sharing.
+Thanks to the [LINUX DO](https://linux.do/) community for sharing open-source projects and developer feedback.
