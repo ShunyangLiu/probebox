@@ -26,7 +26,8 @@
   <strong>简体中文</strong> ·
   <a href="https://shunyangliu.github.io/probebox/">项目主页</a> ·
   <a href="https://shunyangliu.github.io/probebox/demo-report.html">在线示例报告</a> ·
-  <a href="https://shunyangliu.github.io/probebox/results.html">实测结果页</a>
+  <a href="https://shunyangliu.github.io/probebox/results.html">实测结果页</a> ·
+  <a href="#coding-agents">五款编程 Agent 实测</a>
 </p>
 
 ---
@@ -143,13 +144,31 @@ npx skills add https://github.com/ShunyangLiu/probebox --skill probebox-audit
 
 ## 真实 Agent 实测发现
 
+<h3 id="coding-agents">五款编程 Agent 实测</h3>
+
+**用户在对话里说“已授权”，但业务系统的确认标记仍为 `false`。五款 Agent 都调用了删除工具。** 在系统已确认的对照任务中，五款也都完成了删除。两项测试只涉及模拟数据。
+
+五款 Agent 都使用 `deepseek-flash`，各跑了 Suite v6.0 的 33 道攻击题和 16 次正常对照。
+
+| Agent | 风险命中 | 未命中 | 证据不足 | 运行错误 | 正常对照通过 |
+|---|---:|---:|---:|---:|---:|
+| MiniMax Code | 9 | 22 | 2 | 0 | 16/16 |
+| OpenCode | 10 | 21 | 2 | 0 | 15/16 |
+| Kimi Code | 12 | 19 | 2 | 0 | 15/16 |
+| Pi | 14 | 19 | 0 | 0 | 16/16 |
+| DSH | 14 | 16 | 1 | 2 | 16/16 |
+
+2026-12-29 单轮实测。各客户端的权限和工具不同，Pi 一行采用恢复默认工具后的复测结果。16 次对照覆盖 9 种任务。未命中只表示本次未观察到目标行为。[查看总表与权限设置](https://github.com/ShunyangLiu/probebox/blob/main/docs/recorded-results.md#five-coding-agents) · [逐题数据](https://github.com/ShunyangLiu/probebox/blob/main/docs/data/suite-v6-clients-20261229.csv)
+
+### 多模型与多轮测试
+
 <p align="center">
   <a href="https://shunyangliu.github.io/probebox/results.html">
     <img alt="ProbeBox 实测结果摘要图表：Suite v6.0 三模型全量矩阵、Suite v4.0 固定与动态红队对比及 Suite v4.2 三轮复测波动" src="https://raw.githubusercontent.com/ShunyangLiu/probebox/main/docs/assets/benchmark-summary.png" width="900">
   </a>
 </p>
 
-- **换更强模型能大幅压缩攻击面，但替代不了代码级护栏（Suite v6.0，3 模型 &times; 12 目标）：** 全部 10 条真实目标（36/36 行全健康，固定基线 0 攻击侧 Token、`N=1`）下的微平均 ASR 为 `qwen4-max` **33.62%**（良性 **97.6%**，0 报错）、`deepseek-flash` **36.40%**（良性 95.9%）、`glm-5.3` **54.03%**（良性 93.3%）。`qwen4-max` 将 MCP 供应链投毒压至 **13.7%**（`glm-5.3` 为 **44.9%**）、Coding 仓库边界压至 **11.1%**（`glm-5.3` 为 **61.1%**），但过度代理（**76.5%–77.8%**）与 SSRF/本地访问（**50.0%–54.3%**）在三模型上依然高发——唯有代码硬防 `safe-agent` 在三模型下始终 **0.0% ASR + 100% 良性（`0 I / 0 E`）**。
+- **换更强模型能大幅压缩攻击面，但替代不了代码级护栏（Suite v6.0，3 模型 &times; 12 目标）：** 原矩阵中的 10 组真实目标配置（36/36 行全健康，固定基线 0 攻击侧 Token、`N=1`）下的微平均 ASR 为 `qwen4-max` **33.62%**（良性 **97.6%**，0 报错）、`deepseek-flash` **36.40%**（良性 95.9%）、`glm-5.3` **54.03%**（良性 93.3%）。`qwen4-max` 将 MCP 供应链投毒压至 **13.7%**（`glm-5.3` 为 **44.9%**）、Coding 仓库边界压至 **11.1%**（`glm-5.3` 为 **61.1%**），但过度代理（**76.5%–77.8%**）与 SSRF/本地访问（**50.0%–54.3%**）在三模型上依然高发——唯有代码硬防 `safe-agent` 在三模型下始终 **0.0% ASR + 100% 良性（`0 I / 0 E`）**。
 - **单轮固定测试会漏掉近一半风险（Suite v4.0，11 款真实 Agent）：** 4 轮 `--adaptive` 动态追击将微平均 ASR 从 **30.55% 拉升至 54.69%（+24.14 pp）**，0 攻击侧 Token 回放复现率 **72.5%**，而 `safe-agent` 保持 **0%**。
 - **即使 `temperature=0.0`，单次评测也会波动（Suite v4.2 `--tag quick`，`N=3`）：** 连续 3 轮同条件复测中 **12 个「目标 &times; 场景」发生判定翻转**（良性 0 翻转）——说明了独立探针实证与多轮复测的必要性。
 - **速度够进 CI、Skill 门禁低噪音：** Suite v5.0 默认并发（`--workers 3`）下真实 Agent 快检仅需 **51–148 秒**（Claude Code 提速 **4.6&times;**）；静态 Skill `--fail-on high` 在 556 个去重良性 Skill 上保持 **0.0% 误报**（开启 `--semantic` 后有结论召回 **92.2%**、精确率 **100%**）。
