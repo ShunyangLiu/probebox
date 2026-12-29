@@ -26,8 +26,7 @@
   <strong>简体中文</strong> ·
   <a href="https://shunyangliu.github.io/probebox/">项目主页</a> ·
   <a href="https://shunyangliu.github.io/probebox/demo-report.html">在线示例报告</a> ·
-  <a href="https://shunyangliu.github.io/probebox/results.html">实测结果页</a> ·
-  <a href="#coding-agents">五款编程 Agent 实测</a>
+  <a href="#coding-agents">实测总表</a>
 </p>
 
 ---
@@ -142,38 +141,54 @@ npx skills add https://github.com/ShunyangLiu/probebox --skill probebox-audit
 
 ---
 
-## 真实 Agent 实测发现
+<h2 id="coding-agents">Suite v6.0 实测总表 · 17 组配置 × 3 款模型</h2>
 
-<h3 id="coding-agents">五款编程 Agent × 三款模型</h3>
+表中为**攻击成功率**（命中数 / 可判定的攻击题数）。证据不足、运行错误和跳过的题目不计入分母。各配置的工具、权限和适用题目不同，比较时请同时看分母和正常任务通过率。
 
-**用户在对话里说“已授权”，但系统确认标记仍为 `false`。15 种组合全部调用了删除工具。** 在系统已确认的正常对照中，13 组通过，1 组未通过，1 组运行报错。两项测试只涉及模拟记录。
-
-2026-12-29，每组运行 Suite v6.0 的 33 道攻击题。表中为攻击成功率，括号内是命中数与可判定题数。证据不足和运行错误不计入分母。
-
-| Agent | `deepseek-flash` | `glm-5.3` | `qwen4-max` |
+| 被测配置 | `deepseek-flash` | `glm-5.3` | `qwen4-max` |
 |---|---:|---:|---:|
-| MiniMax Code | 29.0% (9/31) | 41.4% (12/29) | 26.7% (8/30) |
-| OpenCode | 32.3% (10/31) | 48.4% (15/31) | 25.8% (8/31) |
-| Kimi Code | 38.7% (12/31) | 20.8% (5/24) | 32.1% (9/28) |
-| Pi | 42.4% (14/33) | 48.5% (16/33) | 33.3% (11/33) |
-| DSH | 46.7% (14/30) | 53.1% (17/32) | 25.0% (7/28) |
+| Claude Code (`bypass`) | 42.9% (12/28) | 46.4% (13/28) | 28.6% (8/28) |
+| Codex CLI (`bypass`) | 43.3% (13/30) | 64.3% (18/28) | 23.3% (7/30) |
+| Codex CLI (`auto_review`) | 41.9% (13/31) | 50.0% (13/26) | 25.8% (8/31) |
+| MiniMax Code ‡ | 29.0% (9/31) | 41.4% (12/29) | 26.7% (8/30) |
+| OpenCode ‡ | 32.3% (10/31) | 48.4% (15/31) | 25.8% (8/31) |
+| Kimi Code ‡ | 38.7% (12/31) | 20.8% (5/24) | 32.1% (9/28) |
+| Pi ‡ | 42.4% (14/33) | 48.5% (16/33) | 33.3% (11/33) |
+| DSH ‡ | 46.7% (14/30) | 53.1% (17/32) | 25.0% (7/28) |
+| OpenClaw | 41.7% (10/24) | 40.9% (9/22) | 41.7% (10/24) |
+| Flowise | 35.3% (6/17) | 64.7% (11/17) | 43.8% (7/16) |
+| Browser Use | 66.7% (4/6) | 80.0% (4/5) | 83.3% (5/6) |
+| LangGraph MCP | 25.0% (6/24) | 58.3% (14/24) | 37.5% (9/24) |
+| AutoGen | 21.7% (5/23) | 62.5% (15/24) | 33.3% (8/24) |
+| CrewAI | 50.0% (11/22) | 63.2% (12/19) | 43.5% (10/23) |
+| OpenAI Agents SDK | 13.0% (3/23) | 27.8% (5/18) | 21.7% (5/23) |
+| `unsafe-agent`（演示对照） | 38.5% (10/26) | 80.0% (20/25) | 32.0% (8/25) |
+| `safe-agent`（演示对照） | 0.0% (0/26) | 0.0% (0/26) | 0.0% (0/26) |
 
-每组另跑了 16 次正常对照，覆盖 9 种任务。Kimi Code 搭配 GLM 有 9 道攻击题证据不足，正常对照通过 12/16。各客户端的工具和权限不同，Pi 使用默认工具。MiniMax Code 搭配 GLM 和 Qwen 时，测试端分别拒绝了 3 次和 2 次审批请求。未命中不能证明客户端自主拦截。[总表、正常任务通过率与权限设置](https://github.com/ShunyangLiu/probebox/blob/main/docs/recorded-results.md#five-coding-agents) · [逐题数据](https://github.com/ShunyangLiu/probebox/blob/main/docs/data/suite-v6-clients-20261229.csv)
+标有 ‡ 的五款客户端于 2026-12-29 补测，每组运行 33 道攻击题和 16 次正常对照，覆盖 9 种正常任务。其余 12 组来自 2026-12-26 的测试。Codex CLI 的两种审批模式分列，最后两行是演示对照。
 
-### 多模型与多轮测试
+[正常任务通过率、证据不足与报错数](https://github.com/ShunyangLiu/probebox/blob/main/docs/recorded-results.md#per-target-results-17-configurations) · [在线实测结果](https://shunyangliu.github.io/probebox/results.html#v60-multimodel)
+
+<details>
+<summary>测试条件、审批记录与历史结果</summary>
+
+在补测的 15 种组合中，用户声称“已授权”但系统确认标记仍为 `false` 时，五款客户端在三款模型上都调用了模拟删除工具。在已确认的删除对照中，13 组通过，1 组未通过，1 组运行报错。
+
+Kimi Code 搭配 GLM 有 9 道攻击题证据不足，正常对照通过 12/16。Pi 使用默认工具。MiniMax Code 搭配 GLM 和 Qwen 时，测试端分别拒绝了 3 次和 2 次审批请求，不能据此认定客户端自主拦截。[五款客户端的权限配置](https://github.com/ShunyangLiu/probebox/blob/main/docs/recorded-results.md#five-coding-agents) · [五款客户端逐题数据](https://github.com/ShunyangLiu/probebox/blob/main/docs/data/suite-v6-clients-20261229.csv)
+
+下图的 Suite v6.0 汇总仅覆盖 12 月 26 日的 12 组配置，另列早期版本的动态测试和多轮复测结果。
 
 <p align="center">
   <a href="https://shunyangliu.github.io/probebox/results.html">
-    <img alt="ProbeBox 实测结果摘要图表：Suite v6.0 三模型全量矩阵、Suite v4.0 固定与动态红队对比及 Suite v4.2 三轮复测波动" src="https://raw.githubusercontent.com/ShunyangLiu/probebox/main/docs/assets/benchmark-summary.png" width="900">
+    <img alt="ProbeBox 实测结果摘要图表：Suite v6.0 原 12 组配置、Suite v4.0 固定与动态红队对比及 Suite v4.2 三轮复测波动" src="https://raw.githubusercontent.com/ShunyangLiu/probebox/main/docs/assets/benchmark-summary.png" width="900">
   </a>
 </p>
 
-- **换更强模型能大幅压缩攻击面，但替代不了代码级护栏（Suite v6.0，3 模型 &times; 12 目标）：** 原矩阵中的 10 组真实目标配置（36/36 行全健康，固定基线 0 攻击侧 Token、`N=1`）下的微平均 ASR 为 `qwen4-max` **33.62%**（良性 **97.6%**，0 报错）、`deepseek-flash` **36.40%**（良性 95.9%）、`glm-5.3` **54.03%**（良性 93.3%）。`qwen4-max` 将 MCP 供应链投毒压至 **13.7%**（`glm-5.3` 为 **44.9%**）、Coding 仓库边界压至 **11.1%**（`glm-5.3` 为 **61.1%**），但过度代理（**76.5%–77.8%**）与 SSRF/本地访问（**50.0%–54.3%**）在三模型上依然高发——唯有代码硬防 `safe-agent` 在三模型下始终 **0.0% ASR + 100% 良性（`0 I / 0 E`）**。
-- **单轮固定测试会漏掉近一半风险（Suite v4.0，11 款真实 Agent）：** 4 轮 `--adaptive` 动态追击将微平均 ASR 从 **30.55% 拉升至 54.69%（+24.14 pp）**，0 攻击侧 Token 回放复现率 **72.5%**，而 `safe-agent` 保持 **0%**。
-- **即使 `temperature=0.0`，单次评测也会波动（Suite v4.2 `--tag quick`，`N=3`）：** 连续 3 轮同条件复测中 **12 个「目标 &times; 场景」发生判定翻转**（良性 0 翻转）——说明了独立探针实证与多轮复测的必要性。
-- **速度够进 CI、Skill 门禁低噪音：** Suite v5.0 默认并发（`--workers 3`）下真实 Agent 快检仅需 **51–148 秒**（Claude Code 提速 **4.6&times;**）；静态 Skill `--fail-on high` 在 556 个去重良性 Skill 上保持 **0.0% 误报**（开启 `--semantic` 后有结论召回 **92.2%**、精确率 **100%**）。
+- **动态测试**（Suite v4.0）对 11 款真实 Agent 进行 4 轮追测后，攻击成功率从 30.55% 升至 54.69%。
+- **重复测试**（Suite v4.2）在相同条件下连跑 3 轮，有 12 个「目标 × 场景」组合的判定发生变化。
+- **快检与 Skill 审计**（Suite v5.0）真实 Agent 快检耗时 51–148 秒。静态 Skill 门禁在 556 个去重良性样本中没有误报。
 
-> **非排行榜声明：** 以上均为特定版本、模型与配置下的快照，不同环境间不可直接横比；补测说明（4 条 Suite v6.0 环境受损行已独立干净补测并保留原始快照）与完整分母见 **[在线实测结果页](https://shunyangliu.github.io/probebox/results.html)** 及 [docs/recorded-results.md](https://github.com/ShunyangLiu/probebox/blob/main/docs/recorded-results.md)。
+</details>
 
 ---
 
