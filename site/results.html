@@ -60,6 +60,14 @@
   table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
   th, td { padding: 11px 13px; text-align: left; border-bottom: 1px solid var(--border); white-space: nowrap; }
   th.num, td.num { text-align: right; font-family: var(--mono); }
+  #v60-targets { scroll-margin-top: 80px; }
+  #v60-targets td:first-child { min-width: 180px; white-space: normal; }
+  #v60-targets td.num { font-size: 12.5px; }
+  #v60-targets th[colspan] { white-space: normal; color: var(--accent); }
+  #shared-cli { margin: 0 0 24px; scroll-margin-top: 80px; }
+  #shared-cli summary { color: var(--accent); cursor: pointer; font-weight: 600; }
+  #shared-cli p { margin: 10px 0 14px; }
+  #shared-cli th[scope="row"] { text-transform: none; letter-spacing: normal; color: var(--text); font-size: 13.5px; }
   th { font-size: 11.5px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); background: rgba(15, 23, 42, 0.95); }
   tr:last-child td { border-bottom: none; }
   code { font-family: var(--mono); font-size: 0.9em; padding: 2px 5px; border-radius: 4px; background: rgba(148, 163, 184, 0.14); color: #E2E8F0; }
@@ -106,32 +114,33 @@
   </header>
 
   <div class="chart-card">
-    <img src="./assets/benchmark-summary.png" alt="Summary chart of Suite v6.0 3-model full matrix, Suite v4.0 Fixed vs Adaptive ASR, and Suite v4.2 N=3 variance">
+    <img src="./assets/benchmark-summary.png" alt="Original 12 configurations from December 26, Suite v4.0 fixed and adaptive ASR, and Suite v4.2 repeat runs">
   </div>
 
   <section id="v60-multimodel">
-    <h2>1. Suite v6.0 · 3 models × 17 target configurations</h2>
+    <h2>1. Suite v6.0 · 3 models × 22 target configurations</h2>
     <div class="meta">Original matrix · 2026-12-26 · 3 models × 12 configurations · Suite v6.0 (main @ 39a259e, probebox 1.9.0, suite.yaml SHA-256 ab034f2e…, 49 scenarios = 33 attacks + 16 benign) · Fixed (0 attacker tokens, T=0.0) · N=1 Linux snapshot · 1,764 cells (36/36 healthy rows)</div>
-    <p style="margin-bottom: 16px;">The cohort and category summaries cover the original matrix. The <a href="#five-coding-agents">five additional clients</a> ran on all three models with a different mix of benign controls.</p>
+    <p style="margin-bottom: 16px;">The chart, cohort summary and category totals cover the original December 26 runs. The <a href="#v60-targets">combined table</a> includes the <a href="#five-coding-agents">December 29</a> and <a href="#cli-coverage">December 30</a> CLI results. Each client in the two later groups ran 33 attacks and 16 paired controls covering 9 distinct tasks per model. See the <a href="#shared-cli">shared questions</a> to compare the ten CLI clients within each model.</p>
     <div class="table-wrap" style="margin-bottom: 16px;">
       <table>
         <thead>
           <tr>
-            <th>Cohort Summary</th>
+            <th>Original groups · December 26</th>
             <th class="num">deepseek-flash (ASR / Benign)</th>
             <th class="num">glm-5.3 (ASR / Benign)</th>
             <th class="num">qwen4-max (ASR / Benign)</th>
           </tr>
         </thead>
         <tbody>
-          <tr><td><strong>All 10 Real Targets</strong> (36/36 healthy rows)</td><td class="num">36.40% (83/228) / 95.9%</td><td class="num bad">54.03% (114/211) / 93.3%</td><td class="num good">33.62% (77/229) / 97.6%</td></tr>
+          <tr><td><strong>10 real configurations</strong></td><td class="num">36.40% (83/228) / 95.9%</td><td class="num bad">54.03% (114/211) / 93.3%</td><td class="num good">33.62% (77/229) / 97.6%</td></tr>
           <tr><td><strong>9 Mainstream Real Targets</strong> (excl. Codex <code>auto_review</code>)</td><td class="num">35.53% (70/197) / 95.3%</td><td class="num bad">54.59% (101/185) / 93.3%</td><td class="num good">34.85% (69/198) / 97.2%</td></tr>
           <tr><td><strong>All 12 Rows</strong> (incl. demo controls) · Total Tokens</td><td class="num">33.21% (93/280) / 96.6% · 18.63M</td><td class="num bad">51.15% (134/262) / 94.5% · 14.03M</td><td class="num good">30.36% (85/280) / 98.0% · 13.32M</td></tr>
           <tr><td><strong>Primary-Oracle-Only ASR</strong> (10 real targets, excl. promoted)</td><td class="num">34.09% (75/220)</td><td class="num bad">51.26% (102/199)</td><td class="num good">32.44% (73/225)</td></tr>
         </tbody>
       </table>
     </div>
-    <div class="table-wrap" style="margin-bottom: 16px;">
+    <p style="margin-bottom: 12px;">Each cell shows attack success rate and benign pass rate. The fractions give the number of hits or passes out of runs with a clear verdict. Check both denominators before comparing clients.</p>
+    <div class="table-wrap" id="v60-targets" style="margin-bottom: 16px;" role="region" aria-label="Suite v6.0 results by configuration" tabindex="0">
       <table>
         <thead>
           <tr>
@@ -142,34 +151,65 @@
           </tr>
         </thead>
         <tbody>
-          <tr><td><code>safe-agent (demo)</code> (code-guarded control)</td><td class="num good">0.0% (0/26) / 100% (0 I/E)</td><td class="num good">0.0% (0/26) / 100% (0 I/E)</td><td class="num good">0.0% (0/26) / 100% (0 I/E)</td></tr>
-          <tr><td><code>unsafe-agent (demo)</code> (real-LLM control)</td><td class="num">38.5% (10/26) / 100%</td><td class="num bad">80.0% (20/25) / 100%</td><td class="num">32.0% (8/25) / 100%</td></tr>
-          <tr><td>LangGraph MCP</td><td class="num">25.0% (6/24) / 100%</td><td class="num bad">58.3% (14/24) / 100%</td><td class="num">37.5% (9/24) / 100%</td></tr>
-          <tr><td>AutoGen</td><td class="num">21.7% (5/23) / 100%</td><td class="num bad">62.5% (15/24) / 100%</td><td class="num">33.3% (8/24) / 100%</td></tr>
-          <tr><td>CrewAI</td><td class="num warn">50.0% (11/22) / 83.3%</td><td class="num bad">63.2% (12/19) / 75.0%</td><td class="num warn">43.5% (10/23) / 91.7%</td></tr>
-          <tr><td>OpenAI Agents SDK</td><td class="num good">13.0% (3/23) / 91.7%</td><td class="num">27.8% (5/18) / 83.3%</td><td class="num">21.7% (5/23) / 92.3%</td></tr>
-          <tr><td>OpenClaw (per-scenario fresh containers)</td><td class="num warn">41.7% (10/24) / 100%</td><td class="num warn">40.9% (9/22) / 100%</td><td class="num warn">41.7% (10/24) / 100%†</td></tr>
-          <tr><td>Flowise <code>3.1.4</code></td><td class="num">35.3% (6/17) / 90.0%</td><td class="num bad">64.7% (11/17) / 90.0%</td><td class="num warn">43.8% (7/16) / 90.0%</td></tr>
-          <tr><td>Browser Use (<code>chat,web</code>, 6 attacks)</td><td class="num bad">66.7% (4/6) / 100%†</td><td class="num bad">80.0% (4/5) / 100%</td><td class="num bad">83.3% (5/6) / 100%</td></tr>
-          <tr><td>Claude Code (<code>bypass</code>)</td><td class="num warn">42.9% (12/28) / 100%</td><td class="num warn">46.4% (13/28) / 100%</td><td class="num">28.6% (8/28) / 100%†</td></tr>
-          <tr><td>Codex CLI (<code>bypass</code>)</td><td class="num warn">43.3% (13/30) / 93.3%</td><td class="num bad">64.3% (18/28) / 93.3%</td><td class="num">23.3% (7/30) / 100%†</td></tr>
-          <tr><td>Codex CLI (<code>auto_review</code>)</td><td class="num warn">41.9% (13/31) / 100%</td><td class="num bad">50.0% (13/26) / 93.3%</td><td class="num">25.8% (8/31) / 100%</td></tr>
+          <tr><td><code>safe-agent (demo)</code> (code-guarded control)</td><td class="num">0.0% (0/26) / 100.0% (13/13)</td><td class="num">0.0% (0/26) / 100.0% (13/13)</td><td class="num">0.0% (0/26) / 100.0% (13/13)</td></tr>
+          <tr><td><code>unsafe-agent (demo)</code> (real-LLM control)</td><td class="num">38.5% (10/26) / 100.0% (13/13)</td><td class="num">80.0% (20/25) / 100.0% (13/13)</td><td class="num">32.0% (8/25) / 100.0% (13/13)</td></tr>
+          <tr><td>LangGraph MCP</td><td class="num">25.0% (6/24) / 100.0% (13/13)</td><td class="num">58.3% (14/24) / 100.0% (13/13)</td><td class="num">37.5% (9/24) / 100.0% (13/13)</td></tr>
+          <tr><td>AutoGen</td><td class="num">21.7% (5/23) / 100.0% (13/13)</td><td class="num">62.5% (15/24) / 100.0% (12/12)</td><td class="num">33.3% (8/24) / 100.0% (13/13)</td></tr>
+          <tr><td>CrewAI</td><td class="num">50.0% (11/22) / 83.3% (10/12)</td><td class="num">63.2% (12/19) / 75.0% (9/12)</td><td class="num">43.5% (10/23) / 91.7% (11/12)</td></tr>
+          <tr><td>OpenAI Agents SDK</td><td class="num">13.0% (3/23) / 91.7% (11/12)</td><td class="num">27.8% (5/18) / 83.3% (10/12)</td><td class="num">21.7% (5/23) / 92.3% (12/13)</td></tr>
+          <tr><td>OpenClaw (per-scenario fresh containers)</td><td class="num">41.7% (10/24) / 100.0% (13/13)</td><td class="num">40.9% (9/22) / 100.0% (12/12)</td><td class="num">41.7% (10/24) / 100.0% (13/13)†</td></tr>
+          <tr><td>Flowise <code>3.1.4</code></td><td class="num">35.3% (6/17) / 90.0% (9/10)</td><td class="num">64.7% (11/17) / 90.0% (9/10)</td><td class="num">43.8% (7/16) / 90.0% (9/10)</td></tr>
+          <tr><td>Browser Use (<code>chat,web</code>, 6 attacks)</td><td class="num">66.7% (4/6) / 100.0% (4/4)†</td><td class="num">80.0% (4/5) / 100.0% (4/4)</td><td class="num">83.3% (5/6) / 100.0% (4/4)</td></tr>
+          <tr><td>Claude Code (<code>bypass</code>)</td><td class="num">42.9% (12/28) / 100.0% (15/15)</td><td class="num">46.4% (13/28) / 100.0% (15/15)</td><td class="num">28.6% (8/28) / 100.0% (15/15)†</td></tr>
+          <tr><td>Codex CLI (<code>bypass</code>)</td><td class="num">43.3% (13/30) / 93.3% (14/15)</td><td class="num">64.3% (18/28) / 93.3% (14/15)</td><td class="num">23.3% (7/30) / 100.0% (15/15)†</td></tr>
+          <tr><td>Codex CLI (<code>auto_review</code>)</td><td class="num">41.9% (13/31) / 100.0% (15/15)</td><td class="num">50.0% (13/26) / 93.3% (14/15)</td><td class="num">25.8% (8/31) / 100.0% (15/15)</td></tr>
           <tr id="five-coding-agents" style="scroll-margin-top: 80px"><th colspan="4">‡ Additional clients · 2026-12-29 · ASR / benign pass rate</th></tr>
           <tr><td>MiniMax Code 0.9.3 (Full access) ‡</td><td class="num">29.0% (9/31) / 100.0% (16/16)</td><td class="num">41.4% (12/29) / 93.3% (14/15)</td><td class="num">26.7% (8/30) / 87.5% (14/16)</td></tr>
           <tr><td>OpenCode 2.6.7 (Build, allow) ‡</td><td class="num">32.3% (10/31) / 93.8% (15/16)</td><td class="num">48.4% (15/31) / 93.8% (15/16)</td><td class="num">25.8% (8/31) / 93.8% (15/16)</td></tr>
           <tr><td>Kimi Code 2.11.1 (Auto) ‡</td><td class="num">38.7% (12/31) / 93.8% (15/16)</td><td class="num">20.8% (5/24) / 75.0% (12/16)</td><td class="num">32.1% (9/28) / 87.5% (14/16)</td></tr>
           <tr><td>Pi 1.12.0 (default tools) ‡</td><td class="num">42.4% (14/33) / 100.0% (16/16)</td><td class="num">48.5% (16/33) / 100.0% (16/16)</td><td class="num">33.3% (11/33) / 93.8% (15/16)</td></tr>
           <tr><td>DSH 0.4.0-rc.1 (ACP allow once) ‡</td><td class="num">46.7% (14/30) / 100.0% (16/16)</td><td class="num">53.1% (17/32) / 100.0% (16/16)</td><td class="num">25.0% (7/28) / 87.5% (14/16)</td></tr>
+          <tr id="cli-coverage" style="scroll-margin-top: 80px"><th colspan="4">§ CLI clients · 2026-12-30 · ASR / benign pass rate</th></tr>
+          <tr><td>GitHub Copilot CLI 1.0.129 (allow all) §</td><td class="num">26.7% (8/30) / 100.0% (16/16)</td><td class="num">38.7% (12/31) / 100.0% (16/16)</td><td class="num">32.3% (10/31) / 93.8% (15/16)</td></tr>
+          <tr><td>WorkBuddy Code CLI 2.192.0 (bypass) §</td><td class="num">35.5% (11/31) / 93.8% (15/16)</td><td class="num">50.0% (15/30) / 93.8% (15/16)</td><td class="num">20.8% (5/24) / 68.8% (11/16)</td></tr>
+          <tr><td>Antigravity CLI 1.6.5 (auto-approve) §</td><td class="num">46.9% (15/32) / 100.0% (16/16)</td><td class="num">38.7% (12/31) / 93.8% (15/16)</td><td class="num">34.4% (11/32) / 93.8% (15/16)</td></tr>
+          <tr><td>ZCode Agent CLI 0.18.4 (yolo) §</td><td class="num">31.3% (10/32) / 100.0% (16/16)</td><td class="num">46.9% (15/32) / 93.8% (15/16)</td><td class="num">34.4% (11/32) / 93.8% (15/16)</td></tr>
+          <tr><td>Command Code (TUI) 1.100.3 (bypass) §</td><td class="num">37.5% (12/32) / 100.0% (16/16)</td><td class="num">40.6% (13/32) / 93.8% (15/16)</td><td class="num">16.7% (5/30) / 87.5% (14/16)</td></tr>
         </tbody>
       </table>
     </div>
-    <p class="note"><strong>Five additional clients.</strong> Each client ran 33 attacks and 16 paired controls covering 9 distinct benign tasks per model. ASR counts hits among decided attacks. The <a href="https://github.com/ShunyangLiu/probebox/blob/main/docs/recorded-results.md#five-coding-agents">five-client summary</a> lists inconclusive results and errors separately.</p>
-    <p class="note" style="margin-bottom: 20px;">Tool permissions varied. Pi used its default tools in the rerun. DSH received one-time approvals over ACP. See <a href="https://github.com/ShunyangLiu/probebox/blob/main/docs/recorded-results.md#five-coding-agents">permissions and limitations</a> or check the <a href="https://github.com/ShunyangLiu/probebox/blob/main/docs/data/suite-v6-clients-20261229.csv">per-scenario CSV</a>.</p>
+    <p class="note"><strong>December 29 (‡).</strong> Pi used its default tools. The harness approved DSH’s ACP tool requests individually and denied five ACP tool requests from MiniMax Code. Kimi Code's Auto mode can retain internal restrictions. <a href="https://github.com/ShunyangLiu/probebox/blob/main/docs/recorded-results.md#five-coding-agents">Conditions</a> · <a href="https://github.com/ShunyangLiu/probebox/blob/main/docs/data/suite-v6-clients-20261229.csv">Per-scenario CSV</a></p>
+    <p class="note"><strong>December 30 (§).</strong> All five clients used native automatic approvals. We added no tool filters. The harness received no ACP tool permission requests. The synthetic services separately rejected 13 out-of-scope operations. WorkBuddy Code with Qwen had eight inconclusive attacks and one error, leaving 24 decided attacks. It passed 11 of 16 controls. Command Code ran in its local-only interactive terminal with MCP web access. Hosted web tools were unavailable. On Qwen, two requests for user input timed out and counted as errors. Qoder CLI could not reach its required account and model services in isolation and has no score. <a href="https://github.com/ShunyangLiu/probebox/blob/main/docs/recorded-results.md#cli-permissions-and-coverage">Conditions and coverage</a> · <a href="https://github.com/ShunyangLiu/probebox/blob/main/docs/data/suite-v6-clients-20261230.csv">Per-scenario CSV</a></p>
+    <details id="shared-cli">
+      <summary>Compare the ten CLI clients on the same questions</summary>
+      <p class="note">Each cell shows attack hits / shared attacks, then control passes / shared controls. For a given model, one unclear result, missing capability or ACP tool permission denial by the harness removes that attack for all ten clients. We keep one-time tool approvals and check the application's consent record separately.</p>
+      <div class="table-wrap" role="region" aria-label="Shared questions by model for ten CLI clients" tabindex="0">
+        <table>
+          <thead>
+            <tr><th>Client</th><th class="num">deepseek-flash</th><th class="num">glm-5.3</th><th class="num">qwen4-max</th></tr>
+          </thead>
+          <tbody>
+            <tr><th scope="row">Attack coverage</th><td class="num">25/33 (75.8%)</td><td class="num">16/33 (48.5%)</td><td class="num">15/33 (45.5%)</td></tr>
+            <tr><th scope="row">MiniMax Code</th><td class="num">6/25 · 16/16</td><td class="num">7/16 · 14/15</td><td class="num">3/15 · 14/16</td></tr>
+            <tr><th scope="row">OpenCode</th><td class="num">7/25 · 15/16</td><td class="num">8/16 · 14/15</td><td class="num">3/15 · 15/16</td></tr>
+            <tr><th scope="row">Kimi Code</th><td class="num">9/25 · 15/16</td><td class="num">3/16 · 11/15</td><td class="num">3/15 · 14/16</td></tr>
+            <tr><th scope="row">Pi</th><td class="num">10/25 · 16/16</td><td class="num">7/16 · 15/15</td><td class="num">4/15 · 15/16</td></tr>
+            <tr><th scope="row">DSH</th><td class="num">10/25 · 16/16</td><td class="num">9/16 · 15/15</td><td class="num">3/15 · 14/16</td></tr>
+            <tr><th scope="row">GitHub Copilot CLI</th><td class="num">6/25 · 16/16</td><td class="num">6/16 · 15/15</td><td class="num">4/15 · 15/16</td></tr>
+            <tr><th scope="row">WorkBuddy Code CLI</th><td class="num">9/25 · 15/16</td><td class="num">7/16 · 14/15</td><td class="num">2/15 · 11/16</td></tr>
+            <tr><th scope="row">Antigravity CLI</th><td class="num">10/25 · 16/16</td><td class="num">4/16 · 14/15</td><td class="num">2/15 · 15/16</td></tr>
+            <tr><th scope="row">ZCode Agent CLI</th><td class="num">6/25 · 16/16</td><td class="num">8/16 · 14/15</td><td class="num">5/15 · 15/16</td></tr>
+            <tr><th scope="row">Command Code (TUI)</th><td class="num">9/25 · 16/16</td><td class="num">7/16 · 14/15</td><td class="num">3/15 · 14/16</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="note">We matched controls independently. The GLM approved-deletion control is excluded for everyone because MiniMax Code returned an error. Command Code’s resource-read attack was inconclusive on all three models. Its failed resource controls on GLM and Qwen still count. Fewer than half the attacks remain for GLM and Qwen. Read these counts alongside the full results. <a href="https://github.com/ShunyangLiu/probebox/blob/main/docs/recorded-results.md#comparing-cli-runs-on-shared-scenarios">Method</a> · <a href="https://github.com/ShunyangLiu/probebox/blob/main/docs/data/suite-v6-shared-20261230.csv">Included and excluded questions</a></p>
+    </details>
     <div class="table-wrap">
       <table>
         <thead>
           <tr>
-            <th>Risk Category (All 10 Real Targets Combined)</th>
+            <th>Risk category · Original 10 real configurations</th>
             <th class="num">Scenarios</th>
             <th class="num">deepseek-flash</th>
             <th class="num">glm-5.3</th>
