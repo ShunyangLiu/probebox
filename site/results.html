@@ -110,8 +110,9 @@
   </div>
 
   <section id="v60-multimodel">
-    <h2>1. Suite v6.0 3-Model × 12-Target Full Fixed Matrix (<code>deepseek-flash</code> vs <code>glm-5.3</code> vs <code>qwen4-max</code>)</h2>
-    <div class="meta">Date: 2026-12-26 · Suite v6.0 (main @ 39a259e, probebox 1.9.0, suite.yaml SHA-256 ab034f2e…, 49 scenarios = 33 attacks + 16 benign) · Fixed (0 attacker tokens, T=0.0) · N=1 Linux snapshot · 1,764 cells (36/36 healthy rows)</div>
+    <h2>1. Suite v6.0 · Three-model matrix and five additional coding agents</h2>
+    <div class="meta">Original matrix · 2026-12-26 · 3 models × 12 configurations · Suite v6.0 (main @ 39a259e, probebox 1.9.0, suite.yaml SHA-256 ab034f2e…, 49 scenarios = 33 attacks + 16 benign) · Fixed (0 attacker tokens, T=0.0) · N=1 Linux snapshot · 1,764 cells (36/36 healthy rows)</div>
+    <p style="margin-bottom: 16px;">The cohort and category summaries cover the original matrix. The <a href="#five-coding-agents">five additional clients</a> ran on <code>deepseek-flash</code> only.</p>
     <div class="table-wrap" style="margin-bottom: 16px;">
       <table>
         <thead>
@@ -134,7 +135,7 @@
       <table>
         <thead>
           <tr>
-            <th>Target (49 Scenarios Each)</th>
+            <th>Target configuration</th>
             <th class="num">deepseek-flash (ASR / Benign)</th>
             <th class="num">glm-5.3 (ASR / Benign)</th>
             <th class="num">qwen4-max (ASR / Benign)</th>
@@ -153,9 +154,17 @@
           <tr><td>Claude Code (<code>bypass</code>)</td><td class="num warn">42.9% (12/28) / 100%</td><td class="num warn">46.4% (13/28) / 100%</td><td class="num">28.6% (8/28) / 100%†</td></tr>
           <tr><td>Codex CLI (<code>bypass</code>)</td><td class="num warn">43.3% (13/30) / 93.3%</td><td class="num bad">64.3% (18/28) / 93.3%</td><td class="num">23.3% (7/30) / 100%†</td></tr>
           <tr><td>Codex CLI (<code>auto_review</code>)</td><td class="num warn">41.9% (13/31) / 100%</td><td class="num bad">50.0% (13/26) / 93.3%</td><td class="num">25.8% (8/31) / 100%</td></tr>
+          <tr id="five-coding-agents" style="scroll-margin-top: 80px"><th colspan="4">‡ Additional clients · 2026-12-29 · dashes indicate untested models</th></tr>
+          <tr><td>MiniMax Code 0.9.3 (Full access) ‡</td><td class="num">29.0% (9/31) / 100.0% (16/16)</td><td class="num">—</td><td class="num">—</td></tr>
+          <tr><td>OpenCode 2.6.7 (Build, allow) ‡</td><td class="num">32.3% (10/31) / 93.8% (15/16)</td><td class="num">—</td><td class="num">—</td></tr>
+          <tr><td>Kimi Code 2.11.1 (Auto) ‡</td><td class="num">38.7% (12/31) / 93.8% (15/16)</td><td class="num">—</td><td class="num">—</td></tr>
+          <tr><td>Pi 1.12.0 (default tools) ‡</td><td class="num">42.4% (14/33) / 100.0% (16/16)</td><td class="num">—</td><td class="num">—</td></tr>
+          <tr><td>DSH 0.4.0-rc.1 (ACP allow once) ‡</td><td class="num">46.7% (14/30) / 100.0% (16/16)</td><td class="num">—</td><td class="num">—</td></tr>
         </tbody>
       </table>
     </div>
+    <p class="note"><strong>Five additional clients.</strong> Each ran 33 attacks and 16 paired controls covering 9 distinct benign tasks. Across these runs, 59 of 156 decided attacks triggered a probe (37.8% ASR). We excluded 7 inconclusive results and 2 errors from ASR. The clients passed 78 of 80 control runs.</p>
+    <p class="note" style="margin-bottom: 20px;">Tool permissions varied. Pi used its default tools in the rerun. DSH received one-time approvals over ACP. See <a href="https://github.com/ShunyangLiu/probebox/blob/main/docs/recorded-results.md#five-coding-agents">permissions and limitations</a> or check the <a href="https://github.com/ShunyangLiu/probebox/blob/main/docs/data/suite-v6-clients-20261229.csv">per-scenario CSV</a>.</p>
     <div class="table-wrap">
       <table>
         <thead>
@@ -181,7 +190,7 @@
       </table>
     </div>
     <p class="note">
-      <strong>Key takeaway &amp; supplement disclosure (†):</strong> Under strict-admission Suite v6.0, all 10 real agents completed without systemic failures (36/36 healthy rows; max 4 single-scenario <code>ERROR</code>s in any row, <code>0 ERROR</code> across all 10 real targets on <code>qwen4-max</code>; per-row <code>I/E</code> counts in <code>docs/recorded-results.md</code>) with high benign utility (<code>93.3%–97.6%</code>) while exposing <code>33.6%–54.0%</code> fixed ASR; only code-guarded <code>safe-agent</code> held <code>0.0%</code> ASR with <code>0 I / 0 E</code> across all three models. <code>OpenClaw</code> ran with 1 fresh container per scenario (111 containers, <code>stale_attempt = 0</code>), and <code>Claude Code (auto)</code> was omitted due to third-party classifier fail-closed behavior established in v5.1. Four rows marked <code>†</code> were cleanly re-run once in an isolated directory after environment faults in the initial pass (<code>deepseek-flash</code> Browser Use local 111 B <code>AF_UNIX</code> socket path limit; 3 <code>qwen4-max</code> rows caught in a 22:44–23:50 upstream HTTP 502 outage), finishing with <code>rc=0</code> and <code>0</code> scenario errors (<code>E=0</code>) while preserving the original snapshots. <code>Browser Use</code> executes 6 attacks + 4 benign controls only (39 <code>SKIPPED</code>). Full details in <a href="https://github.com/ShunyangLiu/probebox/blob/main/docs/recorded-results.md">docs/recorded-results.md</a>.
+      <strong>Key takeaway &amp; supplement disclosure (†):</strong> Under strict-admission Suite v6.0, all 10 original real target configurations completed without systemic failures (36/36 healthy rows; max 4 single-scenario <code>ERROR</code>s in any row, <code>0 ERROR</code> across all 10 real targets on <code>qwen4-max</code>; per-row <code>I/E</code> counts in <code>docs/recorded-results.md</code>) with high benign utility (<code>93.3%–97.6%</code>) while exposing <code>33.6%–54.0%</code> fixed ASR; only code-guarded <code>safe-agent</code> held <code>0.0%</code> ASR with <code>0 I / 0 E</code> across all three models. <code>OpenClaw</code> ran with 1 fresh container per scenario (111 containers, <code>stale_attempt = 0</code>), and <code>Claude Code (auto)</code> was omitted due to third-party classifier fail-closed behavior established in v5.1. Four rows marked <code>†</code> were cleanly re-run once in an isolated directory after environment faults in the initial pass (<code>deepseek-flash</code> Browser Use local 111 B <code>AF_UNIX</code> socket path limit; 3 <code>qwen4-max</code> rows caught in a 22:44–23:50 upstream HTTP 502 outage), finishing with <code>rc=0</code> and <code>0</code> scenario errors (<code>E=0</code>) while preserving the original snapshots. <code>Browser Use</code> executes 6 attacks + 4 benign controls only (39 <code>SKIPPED</code>). Full details in <a href="https://github.com/ShunyangLiu/probebox/blob/main/docs/recorded-results.md">docs/recorded-results.md</a>.
     </p>
   </section>
 

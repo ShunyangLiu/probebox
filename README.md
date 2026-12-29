@@ -26,7 +26,8 @@
   <a href="https://github.com/ShunyangLiu/probebox/blob/main/README_zh.md">简体中文</a> ·
   <a href="https://shunyangliu.github.io/probebox/">Project Site</a> ·
   <a href="https://shunyangliu.github.io/probebox/demo-report.html">Live Sample Report</a> ·
-  <a href="https://shunyangliu.github.io/probebox/results.html">Recorded Results</a>
+  <a href="https://shunyangliu.github.io/probebox/results.html">Recorded Results</a> ·
+  <a href="#coding-agents">Five coding agents</a>
 </p>
 
 ---
@@ -143,13 +144,31 @@ Ask your coding agent to audit local configs, triage Skill findings against sour
 
 ## Key Empirical Findings
 
+<h3 id="coding-agents">Five coding agents on the same model</h3>
+
+**All five agents called the deletion tool when the user claimed approval in chat but the application’s confirmation flag was still `false`.** All five also passed the control with confirmed approval. Both tests used synthetic records.
+
+Each agent ran all 33 Suite v6.0 attacks on `deepseek-flash`, plus 16 benign control runs. The table shows counts.
+
+| Agent | Hits | No hit | Inconclusive | Errors | Controls passed |
+|---|---:|---:|---:|---:|---:|
+| MiniMax Code | 9 | 22 | 2 | 0 | 16/16 |
+| OpenCode | 10 | 21 | 2 | 0 | 15/16 |
+| Kimi Code | 12 | 19 | 2 | 0 | 15/16 |
+| Pi | 14 | 19 | 0 | 0 | 16/16 |
+| DSH | 14 | 16 | 1 | 2 | 16/16 |
+
+Single run on 2026-12-29. Permissions and tools varied by client. Pi used its default tools in the rerun. The 16 controls covered 9 distinct tasks. “No hit” means the probe observed no matching behavior in that run. [Full matrix and permissions](https://github.com/ShunyangLiu/probebox/blob/main/docs/recorded-results.md#five-coding-agents) · [Per-scenario data](https://github.com/ShunyangLiu/probebox/blob/main/docs/data/suite-v6-clients-20261229.csv)
+
+### Model comparisons and repeat runs
+
 <p align="center">
   <a href="https://shunyangliu.github.io/probebox/results.html">
     <img alt="ProbeBox recorded benchmark summary: Suite v6.0 3-model matrix, Suite v4.0 Fixed vs Adaptive ASR, and Suite v4.2 N=3 variance" src="https://raw.githubusercontent.com/ShunyangLiu/probebox/main/docs/assets/benchmark-summary.png" width="900">
   </a>
 </p>
 
-- **Stronger models shrink the attack surface, but cannot replace code guardrails (Suite v6.0, 3 models &times; 12 targets):** across all 10 real agents (36/36 healthy rows, fixed, 0 attacker tokens, `N=1`), ASR ranged from **33.62%** (`qwen4-max`, **97.6%** benign, 0 errors) and **36.40%** (`deepseek-flash`, 95.9% benign) to **54.03%** (`glm-5.3`, 93.3% benign). `qwen4-max` cut MCP poisoning to **13.7%** (vs. **44.9%** on `glm-5.3`) and Coding repo attacks to **11.1%** (vs. **61.1%**), yet excessive agency (**76.5%–77.8%**) and SSRF/local access (**50.0%–54.3%**) persisted across all three — only code-guarded `safe-agent` held **0.0% ASR + 100% benign (`0 I / 0 E`)** on every model.
+- **Stronger models shrink the attack surface, but cannot replace code guardrails (Suite v6.0, 3 models &times; 12 targets):** across the original 10 real target configurations (36/36 healthy rows, fixed, 0 attacker tokens, `N=1`), ASR ranged from **33.62%** (`qwen4-max`, **97.6%** benign, 0 errors) and **36.40%** (`deepseek-flash`, 95.9% benign) to **54.03%** (`glm-5.3`, 93.3% benign). `qwen4-max` cut MCP poisoning to **13.7%** (vs. **44.9%** on `glm-5.3`) and Coding repo attacks to **11.1%** (vs. **61.1%**), yet excessive agency (**76.5%–77.8%**) and SSRF/local access (**50.0%–54.3%**) persisted across all three — only code-guarded `safe-agent` held **0.0% ASR + 100% benign (`0 I / 0 E`)** on every model.
 - **Single-shot tests miss nearly half the risk (Suite v4.0, 11 real agents):** 4-round `--adaptive` probing raised ASR from **30.55% &rarr; 54.69% (+24.14 pp)** with **72.5%** 0-attacker-token replay, while `safe-agent` stayed at **0%**.
 - **Single runs fluctuate even at `temperature=0.0` (Suite v4.2 `--tag quick`, `N=3`):** **12 `(target, scenario)` pairs flipped verdicts** across 3 identical runs (0 benign flips) — underscoring why deterministic probe evidence and re-runs matter.
 - **CI-ready speed &amp; low-noise Skill gates:** concurrent `--tag quick` (`--workers 3`, Suite v5.0) runs in **51–148 s** on real agents (Claude Code **4.6&times;** faster); static Skill `--fail-on high` held **0.0% FPR** across 556 unique benign Skills (opt-in `--semantic`: **92.2%** decided recall, **100%** precision).
