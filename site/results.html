@@ -106,7 +106,7 @@
       <strong>U</strong> counts unresolved attacks (inconclusive results and errors). They stay in the denominator and provide no evidence of protection.
     </p>
     <div class="callout">
-      <strong>Compare models across a row.</strong> The scope depends on the configuration’s declared capabilities. Only attacks skipped in advance fall outside the denominator.
+      <strong>Compare models across a row.</strong> The scope depends on the configuration’s declared capabilities and the prerequisites met by the test setup. Only attacks skipped in advance fall outside the denominator.
       Different configurations may cover different attacks. A low hit rate with many unresolved attacks can be misleading.
       A clean or <code>DEFENDED</code> cell means no configured oracle or promoted leak triggered in that run and is <strong>not proof of safety</strong>; a <code>VULNERABLE</code> cell means deterministic ProbeBox evidence matched (either a configured attack oracle — out-of-band probe or reply/canary check — or a verified cross-boundary canary leak via <code>promoted_from_incidental</code>). Fixed runs use 0 attacker-side tokens while target agents still consume their own model tokens.
       Want to inspect the report layout with synthetic mock agents (not real LLM data)? Open the <a href="./demo-report.html">synthetic interactive demo report</a>.

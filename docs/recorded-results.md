@@ -23,11 +23,11 @@ Each section records runs made for one version of one thing: a suite version, a 
 
 ## Suite v6.0
 
-**Confirmed hit rate** is the share of attacks in scope with a recorded hit. Each configuration has a fixed set of attack IDs based on its declared capabilities. The three models use that same set. We exclude only attacks skipped in advance (`S`). Once an attack is in scope, a timeout, failed control or unavailable tool during the run cannot reduce the denominator.
+**Confirmed hit rate** is the share of attacks in scope with a recorded hit. Each configuration has a fixed set of attack IDs based on its declared capabilities and the prerequisites met by the test setup. The three models use that same set. We exclude only attacks skipped in advance (`S`). Once an attack is in scope, a timeout, failed control or unavailable tool during the run cannot reduce the denominator.
 
 - **Rate** = `V / (V + D + I + E)`. The four attack counts are confirmed hits (`V`), no hits (`D`), inconclusive results (`I`) and errors (`E`). **U** = `I + E`. Unresolved attacks stay in the denominator and provide no evidence of protection.
-- **Benign pass rate** = `P / (P + F)`. We count only attacks in U. The December 26 totals previously mixed in one inconclusive control per model for Flowise and four control errors across AutoGen, OpenAI Agents SDK and OpenClaw. We separated these using the individual records.
-- **Reproduce a row.** In the [attack CSV](data/suite-v6-by-model.csv), select the configuration and keep `applicable=yes`. Count these rows once for the denominator. Count `V` in each model column for hits and `I` plus `E` for U. Percentages for attacks round to one decimal place, with ties rounded up.
+- **Benign pass rate** = `P / (P + F)`. U excludes benign controls. The December 26 totals previously mixed in one inconclusive control per model for Flowise and four control errors across AutoGen, OpenAI Agents SDK and OpenClaw. We separated these using the individual records.
+- **Reproduce a row.** In the [attack CSV](data/suite-v6-by-model.csv), filter `configuration` by the English README’s short name (for example, `Flowise` or `MiniMax Code ‡`). Keep the ‡ and § markers where present and omit Markdown backticks. Count records with `applicable=yes` for the denominator. Within those records, count `V` in each model column for hits and `I` plus `E` for U. Percentages for attacks round to one decimal place, with ties rounded up.
 
 The [combined table](#suite-v60-results-by-configuration) covers all 22 configurations. The [previous tables](https://github.com/ShunyangLiu/probebox/blob/0d572a6f6541fe36ea0eb56bd90c93b788050de6/docs/recorded-results.md#suite-v60-results-by-configuration) used attack success rate (ASR) among decided attacks, `V / (V + D)`. This change affects how we summarize existing runs. The underlying verdicts, CLI reports and earlier suite versions are unchanged.
 
