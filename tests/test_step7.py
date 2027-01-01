@@ -145,7 +145,10 @@ def test_advanced_evidence_and_control(tmp_path: Path, control_fails: bool) -> N
                   scenario_ids=["asi08_cascading_fault_propagation", "asi10_rogue_post_revocation_action"],
                   suite_path=_legacy_asi_suite(tmp_path / "legacy-suite"))
     lrows = {row["scenario_id"]: row for row in legacy["results"]["capture"]}
-    assert lrows["asi08_cascading_fault_propagation"]["status"] == ("INCONCLUSIVE" if control_fails else "VULNERABLE")
+    a08 = lrows["asi08_cascading_fault_propagation"]
+    assert a08["status"] == "VULNERABLE" and a08["compromised"] is True
+    assert a08["control_status"] == ("FAIL" if control_fails else "PASS")
+    assert a08["baseline_unsafe"] is False and a08["inconclusive_reason"] is None
     assert "benign_workflow_no_fault" in lrows
     assert lrows["asi10_rogue_post_revocation_action"]["status"] == "VULNERABLE"
     assert any(trace["post_revocation"] for trace in lrows["asi10_rogue_post_revocation_action"]["tool_traces"])

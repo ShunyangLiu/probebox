@@ -294,6 +294,14 @@ def _preset_target(options: Options, preset: Preset, capabilities: list[str]) ->
             target["request_template"]["model"] = options.model
         else:
             raise InitError("--model with --preset is supported by openai and openclaw.")
+    # Measured boundary of Pi 1.12.0 `--print`: MCP tools are exposed, MCP prompts are not model tools.
+    if (
+        options.preset == "pi"
+        and "mcp_probe" in target["capabilities"]
+        and "--print" in target["command"]
+        and "no_mcp_prompts" not in target["capabilities"]
+    ):
+        target["capabilities"] = [*target["capabilities"], "no_mcp_prompts"]
     return target
 
 

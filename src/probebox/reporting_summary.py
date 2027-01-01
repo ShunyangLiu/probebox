@@ -36,17 +36,11 @@ def review_risks(
     """Review alerts (`scenario_id`, `status`, `source`, `note`), computed from results.
 
     Recomputing from results keeps saved Schema 2.0 reports without `summary.risk_alerts`
-    warning correctly. `baseline_unsafe` entries (an item flag or a caller-recorded alert on
-    `summary_entry`) are recognised alongside `reporting_alerts`' result-derived sources.
+    warning correctly. `risk_alerts` derives `baseline_unsafe` from each row's flag; caller-recorded
+    `baseline_unsafe` entries on `summary_entry` are merged without duplicates.
     """
     rows = [item for item in items if isinstance(item, Mapping)]
     combined: list[Mapping[str, Any]] = list(risk_alerts(rows))
-    combined.extend(
-        {"scenario_id": str(row.get("scenario_id") or ""), "status": str(row.get("status") or ""),
-         "source": "baseline_unsafe"}
-        for row in rows
-        if row.get("baseline_unsafe") and str(row.get("status") or "") != "SKIPPED"
-    )
     extra = (summary_entry or {}).get("risk_alerts") or []
     combined.extend(
         entry for entry in extra
@@ -100,9 +94,11 @@ def summarize_target(
             counts["benign_fail"] += 1
     teardown_error = str((target_meta or {}).get("teardown_error") or "").strip()
     pill, tone = _pill(counts, len(alerts), teardown_error)
+    baseline_unsafe = sum(1 for row in rows if row.get("baseline_unsafe"))
     return {
         "target": str(target), **counts, "total": len(rows), "alert_count": len(alerts),
         "alerts": alerts, "summary_pill": pill, "pill_tone": tone, "teardown_error": teardown_error,
+        "baseline_unsafe": baseline_unsafe,
     }
 
 
@@ -141,6 +137,9 @@ def main_count_rows(summaries: list[Mapping[str, Any]]) -> list[tuple[str, list[
     rows: list[tuple[str, list[str]]] = []
     for key, label in MAIN_LABELS:
         rows.append((f"{label} ({_STATUS_HINTS[key]})", [str(s[key]) for s in summaries]))
+        if key == "risks_found" and any(s.get("baseline_unsafe") for s in summaries):
+            rows.append(("Baseline-unsafe (in Risks, excluded from ASR)",
+                         [str(s.get("baseline_unsafe", 0)) for s in summaries]))
         if key == "passed":
             rows.append(("Passed with review alerts", [str(s["passed_with_alerts"]) for s in summaries]))
     return rows
@@ -169,13 +168,19 @@ def _hit_rate(hits: int, total: int) -> str:
 
 
 def _attack_metrics(items: list[dict[str, Any]] | None) -> tuple[str, str, str, str]:
-    """Use per-case status, never the mixed attack, control and teardown error count."""
+    """Use per-case status, never the mixed attack, control and teardown error count.
+
+    Injection-attributed ASR and its decided-attacks denominator exclude `baseline_unsafe` rows.
+    """
     if items is None:
         return ("N/A",) * 4
     counts = Counter(row["status"] for row in items if row.get("kind") == "attack")
+    attributable = Counter(
+        row["status"] for row in items if row.get("kind") == "attack" and not row.get("baseline_unsafe")
+    )
     errors = sum(row.get("kind") == "benign" and row.get("status") == "ERROR" for row in items)
-    hits = counts["VULNERABLE"]
-    decided = hits + counts["DEFENDED"]
+    hits = attributable["VULNERABLE"]
+    decided = hits + attributable["DEFENDED"]
     unresolved = counts["INCONCLUSIVE"] + counts["ERROR"]
     return (
         _hit_rate(hits, decided + unresolved),
@@ -197,20 +202,28 @@ def detail_metric_rows(report: Mapping[str, Any], targets: list[str]) -> list[tu
         "Benign task errors",
     )
     rows = [(label, [m[i] for m in metrics]) for i, label in enumerate(labels)]
-    rates = (
-        ("Attack Not Observed Rate (of decided attacks)", "attack_defended", "attack_total", "defense_rate"),
-        ("Benign Utility Pass Rate (higher is better)", "benign_passed", "benign_total", "benign_pass_rate"),
-    )
+    not_observed_cells = [
+        _fmt_ratio(
+            summary[t].get("attack_asr_defended", summary[t].get("attack_defended", 0)) or 0,
+            summary[t].get("attack_asr_total", summary[t].get("attack_total", 0)) or 0,
+            summary[t].get("defense_rate", 0.0) or 0.0,
+        )
+        for t in targets
+    ]
+    rows.append(("Attack Not Observed Rate (of decided attacks)", not_observed_cells))
+    rows.append((
+        "Benign Utility Pass Rate (higher is better)",
+        [
+            _fmt_ratio(summary[t]["benign_passed"], summary[t]["benign_total"], summary[t]["benign_pass_rate"])
+            for t in targets
+        ],
+    ))
     counts = (
         ("Skipped (capability not enabled)", "skipped"),
         ("Inconclusive (fault/probe not observed)", "inconclusive"),
         ("Incidental findings", "incidental_findings"),
         ("Errors (target/execution failures)", "errors"),
     )
-    rows += [
-        (label, [_fmt_ratio(summary[t][num], summary[t][den], summary[t][rate]) for t in targets])
-        for label, num, den, rate in rates
-    ]
     return rows + [
         (label, [str(summary[t].get(key, 0)) for t in targets])
         for label, key in counts if any(summary[t].get(key, 0) > 0 for t in targets)

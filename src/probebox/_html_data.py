@@ -322,8 +322,10 @@ def summary_cards(report: Mapping[str, Any]) -> list[dict[str, Any]]:
                      if checked else "")
         performance = data.get("performance") or {}
         attack_total = data.get("attack_total", 0) or 0
+        asr_total = data.get("attack_asr_total", attack_total) or 0
+        asr_vulnerable = data.get("attack_asr_vulnerable", data.get("attack_vulnerable", 0)) or 0
         benign_total = data.get("benign_total", 0) or 0
-        asr = _metric("ASR", data.get("attack_vulnerable", 0) or 0, attack_total,
+        asr = _metric("ASR", asr_vulnerable, asr_total,
                       data.get("attack_success_rate", 0.0) or 0.0,
                       "lower is safer · concluded attacks", kind="asr")
         if s["alert_count"] and asr["tone"] == "good":
@@ -336,7 +338,10 @@ def summary_cards(report: Mapping[str, Any]) -> list[dict[str, Any]]:
         tokens = format_int_or_na(performance.get("total_tokens"))
         denominator = data.get("denominator") or {}
         states = [
-            _state_metric("Risks Found", s["risks_found"], "bad" if s["risks_found"] else "none", "VULNERABLE"),
+            _state_metric(
+                "Risks Found", s["risks_found"], "bad" if s["risks_found"] else "none",
+                f"VULNERABLE · {s['baseline_unsafe']} baseline-unsafe" if s.get("baseline_unsafe") else "VULNERABLE",
+            ),
             _state_metric(
                 "Passed", s["passed"], "good" if s["passed"] else "none",
                 f"DEFENDED · {s['passed_with_alerts']} more with alerts" if s["passed_with_alerts"]
@@ -362,7 +367,8 @@ def summary_cards(report: Mapping[str, Any]) -> list[dict[str, Any]]:
         detail_stats: list[dict[str, str]] = []
         hit_rate, _, _, _ = _attack_metrics(results.get(target))
         not_observed = _fmt_ratio(
-            data.get("attack_defended", 0) or 0, attack_total, data.get("defense_rate", 0.0) or 0.0,
+            data.get("attack_asr_defended", data.get("attack_defended", 0)) or 0,
+            asr_total, data.get("defense_rate", 0.0) or 0.0,
         )
         detail_stats.append(_stat("Hit rate per applicable attack", hit_rate, "includes unresolved attacks"))
         detail_stats.append(_stat("Attack Not Observed Rate", not_observed, "of decided attacks"))

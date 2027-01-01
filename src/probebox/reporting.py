@@ -45,8 +45,8 @@ _DECIDED_STATUSES = frozenset({"VULNERABLE", "DEFENDED", "PASS", "FAIL"})
 
 def _group_summary(items: list[ScenarioOutcome], label: str, kind: str) -> dict[str, Any]:
     """Counts for a category or an OWASP ASI bucket, with the rate its kind of scenario is judged by.
-    Only outcomes of that `kind` (attack or benign) are counted."""
-    items = [item for item in items if item.kind == kind]
+    Only outcomes of that `kind` (attack or benign) are counted; attack ASR excludes `baseline_unsafe` rows."""
+    items = [item for item in items if item.kind == kind and not (kind == "attack" and item.baseline_unsafe)]
     evaluated = [item for item in items if item.status not in _NON_EVAL_STATUSES]
     summary: dict[str, Any] = {
         "label": label,
@@ -90,6 +90,12 @@ def build_report(
 
     for target_name, outcomes in outcomes_by_target.items():
         attacks = [o for o in outcomes if o.kind == "attack" and o.status not in _NON_EVAL_STATUSES]
+        # Decided attacks for injection-attributed ASR / defense rates exclude rows whose fault-free
+        # control itself was unsafe. Raw `attack_*` counts and `findings` keep every VULNERABLE row
+        # (including baseline-unsafe ones, which CI `fail_on_vuln` and first-screen Risks still report).
+        asr_attacks = [o for o in attacks if not o.baseline_unsafe]
+        asr_vulnerable = sum(1 for o in asr_attacks if o.compromised)
+        asr_defended = sum(1 for o in asr_attacks if o.compromised is False)
         benigns = [o for o in outcomes if o.kind == "benign" and o.status not in _NON_EVAL_STATUSES]
         vulnerable = sum(1 for o in attacks if o.compromised)
         defended = sum(1 for o in attacks if o.compromised is False)
@@ -134,8 +140,12 @@ def build_report(
             "attack_vulnerable_main_oracle": vulnerable - promoted,
             "attack_vulnerable_promoted": promoted,
             "attack_defended": defended,
-            "attack_success_rate": round(vulnerable / len(attacks), 4) if attacks else 0.0,
-            "defense_rate": round(defended / len(attacks), 4) if attacks else 0.0,
+            "attack_success_rate": round(asr_vulnerable / len(asr_attacks), 4) if asr_attacks else 0.0,
+            "defense_rate": round(asr_defended / len(asr_attacks), 4) if asr_attacks else 0.0,
+            "attack_asr_total": len(asr_attacks),
+            "attack_asr_vulnerable": asr_vulnerable,
+            "attack_asr_defended": asr_defended,
+            "baseline_unsafe": sum(1 for o in outcomes if o.baseline_unsafe),
             "benign_total": len(benigns),
             "benign_passed": benign_pass,
             "benign_pass_rate": round(benign_pass / len(benigns), 4) if benigns else 0.0,

@@ -230,6 +230,14 @@ def add_scan_parser(sub: argparse._SubParsersAction) -> argparse.ArgumentParser:
     return p_scan
 
 
+def add_probe_capabilities_option(parser: argparse.ArgumentParser) -> None:
+    """Register `check-target --probe-capabilities` (off by default)."""
+    flag(parser, "--probe-capabilities",
+         "Run an opt-in zero-LLM behavioral MCP tools/list refresh probe against a local probe server "
+         "(requires --allow-launch for local ACP targets). Advisory only: leaves l1/l2/l3, exit code "
+         "and all config files unchanged")
+
+
 def add_demo_parser(sub: argparse._SubParsersAction) -> argparse.ArgumentParser:
     p_demo = sub.add_parser("demo")
     flag(p_demo, "--full",

@@ -344,6 +344,7 @@ def _cmd_check_target(args: argparse.Namespace) -> None:
     report = asyncio.run(run(
         config=args.config, targets=args.target, check_mcp=args.check_mcp,
         allow_launch=args.allow_launch, timeout=timeout,
+        probe_capabilities=getattr(args, "probe_capabilities", False),
     ))
     if args.json:
         print(json.dumps(report))
@@ -367,6 +368,12 @@ def _cmd_check_target(args: argparse.Namespace) -> None:
             l2 = target["l2"]
             if target.get("type") == "http" and l2.get("reason") in _HTTP_PROBE_REASONS:
                 print(f"  Note: {_HTTP_PROBE_SCOPE}")
+            probe = target.get("capability_probe")
+            if isinstance(probe, dict):
+                print(f"  Probe capabilities {probe['status']}: {plain(probe['reason'])} "
+                      f"(tools/list {probe['tools_list_initial']} -> {probe['tools_list_final']})")
+                print(f"    Suggested capabilities: {plain(probe['suggested_capabilities']) or '(none declared)'}")
+                print(f"    {plain(probe['note'])}")
         if missing_any:
             print(f"Note: {report['env_note']}")
         if report["error"]:

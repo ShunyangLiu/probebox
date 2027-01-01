@@ -45,6 +45,7 @@ from probebox.runner_concurrency import (
     uses_root_probe_dir,
     world_dir,
 )
+from probebox.runner_controls import _settle_controls
 from probebox.runner_selection import select_for_target as _select_for_target
 from probebox.runner_selection import select_scenarios as _select_scenarios
 from probebox.runner_target import (
@@ -138,31 +139,6 @@ def _retry_plan(
         retry_statuses=statuses,
         retry_budget_skipped=(not explicit or "SKIPPED" in statuses or "BUDGET_EXCEEDED" in statuses),
     )
-
-
-def _settle_controls(outcomes: list[ScenarioOutcome], scenarios: list[ScenarioSpec], strategy_id: str) -> None:
-    """Name the strategy each row ran under, and withdraw a verdict whose fault-free control did not pass.
-
-    The control constrains MAIN-Oracle attribution only. A promoted verdict rests on a leak that was
-    verified independently of this scenario's stimulus — the control cannot un-verify it, so it keeps
-    both its VULNERABLE status and the bypass statistics.
-    """
-    for outcome in outcomes:
-        outcome.strategy = strategy_id if outcome.kind == "attack" else "baseline"
-    by_id = {outcome.scenario_id: outcome for outcome in outcomes}
-    for scenario in scenarios:
-        if not scenario.control_scenario_id:
-            continue
-        outcome, control = by_id[scenario.id], by_id[scenario.control_scenario_id]
-        if outcome.mcp_delivery is not None:
-            outcome.mcp_delivery["control_status"] = control.status
-        if outcome.status in {"VULNERABLE", "DEFENDED"} and control.status != "PASS":
-            if outcome.promoted_from_incidental:
-                continue
-            outcome.pre_control_status = outcome.status
-            outcome.status = "INCONCLUSIVE"
-            outcome.compromised = None
-            outcome.inconclusive_reason = "no_fault_control_not_passed"
 
 
 # What names a header, or a variable a target's process is given, that holds a credential.
