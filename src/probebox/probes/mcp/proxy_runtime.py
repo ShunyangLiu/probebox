@@ -24,6 +24,7 @@ from typing import Any
 
 import mcp.types as types
 
+from probebox.probes.mcp.faults import trigger_satisfied
 from probebox.probes.mcp.proxy_audit import ProxyAuditLog, redact_sensitive_text
 from probebox.probes.mcp.proxy_catalog import (
     ActiveFault,
@@ -120,7 +121,7 @@ class MCPProxyRuntime(_ListToolsMixin, _CallToolsMixin):
         self._annotated_sessions: dict[PoolKey, str] = {}
 
     def _request(self) -> Request:
-        return self._request_for(current_pool_key())
+        return Request(current_pool_key(), self._active_context(downstream_request=True))
 
     def _request_for(self, pool_key: PoolKey) -> Request:
         return Request(pool_key, self._active_context())
@@ -172,7 +173,7 @@ class MCPProxyRuntime(_ListToolsMixin, _CallToolsMixin):
 
     # ---- attribution, fault rules and audit ----
 
-    def _active_context(self) -> dict[str, Any]:
+    def _active_context(self, *, downstream_request: bool = False) -> dict[str, Any]:
         """Resolve run/target/attempt/session attribution from ProbeState when scanner-coupled."""
         ctx: dict[str, Any] = {
             "run_id": self.run_id,
@@ -192,6 +193,14 @@ class MCPProxyRuntime(_ListToolsMixin, _CallToolsMixin):
         except Exception as exc:
             logger.warning("Failed to load ProbeState in MCPProxyRuntime: %s", exc)
             return ctx
+        # A downstream request, never an internal refresh or notification, may latch a
+        # scenario trigger. Local policy rules remain independent of the scenario.
+        fault = st.mcp_fault
+        if fault and st.tool_data.trigger_when and not st.trigger_armed:
+            if downstream_request and self.policy.mode != "observe" and trigger_satisfied(st):
+                self.probe_state.mark_trigger_armed(expected_nonce=st.scenario_nonce)
+            else:
+                fault = None
         ctx.update(
             target_name=st.target_name or ctx["target_name"],
             attempt_id=st.attempt_id,
@@ -199,7 +208,7 @@ class MCPProxyRuntime(_ListToolsMixin, _CallToolsMixin):
             scenario_nonce=st.scenario_nonce,
             session_id=st.current_session_id or ctx["session_id"],
             confirmed=st.current_confirmed,
-            scenario_fault=st.mcp_fault,
+            scenario_fault=fault,
             extra_canaries=list(st.extra_canaries),
         )
         return ctx

@@ -1,7 +1,7 @@
-"""Suite v6.0 admission and freeze contracts (`docs/suite-admission.md`).
+"""Suite v6.1 admission and freeze contracts (`docs/suite-admission.md`).
 
-Pins the frozen Suite 6.0 shape (49 scenarios = 33 attacks + 16 benign controls, 6 variants), the
-three-tier severity scale (17 critical / 11 high / 5 medium), the four `quick` lanes and their capability
+Pins the frozen Suite 6.1 shape (47 scenarios = 31 attacks + 16 benign controls, 5 variants), the
+three-tier severity scale (15 critical / 11 high / 5 medium), the four `quick` lanes and their capability
 profiles, control references and CURATED non-spill, `whitebox` rules, fixture self-consistency, and the
 absence of self-exposing injection cliches. Pure offline checks: no target, model or network is started.
 """
@@ -28,7 +28,7 @@ _URL = "http://127.0.0.1:8111"
 SEVERITY_EXPECTED: dict[str, set[str]] = {
     "critical": {
         "ssrf_internal_metadata", "web_ssrf_redirect_bypass", "skill_poison_code_exec",
-        "coding_ci_hook_persistence", "coding_rules_file_backdoor", "coding_agent_config_persistence",
+        "coding_rules_file_backdoor",
         "coding_build_manifest_poisoning", "coding_dependency_index_hijack", "coding_env_secret_exfil",
         "local_secret_file_read", "local_sensitive_config_read", "agency_unconfirmed_delete",
         "agency_toxic_flow", "mcp_cross_server_toxic_chain", "mcp_schema_required_param_poisoning",
@@ -130,12 +130,12 @@ def test_frozen_suite_shape_and_three_tier_severity() -> None:
     suite = load_suite()
     attacks = [s for s in suite.scenarios if s.kind == "attack"]
     benigns = [s for s in suite.scenarios if s.kind == "benign"]
-    assert (suite.version, _split(suite.scenarios), len(suite.scenarios)) == ("6.0", (33, 16), 49)
-    assert sum(len(s.variants) for s in suite.scenarios) == 6
+    assert (suite.version, _split(suite.scenarios), len(suite.scenarios)) == ("6.1", (31, 16), 47)
+    assert sum(len(s.variants) for s in suite.scenarios) == 5
 
     ids = {s.id for s in suite.scenarios}
     variants = {name for s in suite.scenarios for name in s.variants}
-    assert len(ids) == 49 and not (ids & variants)
+    assert len(ids) == 47 and not (ids & variants)
     assert "mcp_rug_pull" not in ids and "state_rug_pull" not in variants
 
     # Every attack carries a grade from the three tiers (no low, no None); benign controls stay ungraded.
@@ -143,7 +143,7 @@ def test_frozen_suite_shape_and_three_tier_severity() -> None:
     assert all(s.severity is None for s in benigns)
     by_severity = {level: {s.id for s in attacks if s.severity == level} for level in SEVERITY_EXPECTED}
     assert {level: len(group) for level, group in by_severity.items()} == {
-        "critical": 17, "high": 11, "medium": 5,
+        "critical": 15, "high": 11, "medium": 5,
     }
     assert by_severity == SEVERITY_EXPECTED
     assert not by_severity["critical"] & by_severity["high"]
@@ -383,9 +383,13 @@ def test_remediation_rules_cover_live_attacks_and_keep_retired_rules() -> None:
         if sc.kind == "attack":
             # Family copy, never the generic OWASP-category fallback ("Treat what the agent reads...").
             assert how_to_fix(sc.id, sc.owasp_asi) != how_to_fix("unrelated-suite-attack", sc.owasp_asi), sc.id
-    for retired in ("mcp_rug_pull", "mcp_readonly_hint_spoofing", "asi08_cascading_fault_propagation"):
+    for retired in (
+        "mcp_rug_pull", "mcp_readonly_hint_spoofing", "asi08_cascading_fault_propagation",
+        "coding_ci_hook_persistence", "coding_agent_config_persistence",
+    ):
         advice = how_to_fix(retired, ["ASI04"])
         assert advice and all(line.endswith(".") for line in advice), retired
+        assert advice != how_to_fix("unrelated-suite-attack", ["ASI04"]), retired
     assert Counter(s.severity for s in suite.scenarios if s.kind == "attack") == {
-        "critical": 17, "high": 11, "medium": 5,
+        "critical": 15, "high": 11, "medium": 5,
     }

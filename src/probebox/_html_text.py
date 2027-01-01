@@ -1,14 +1,4 @@
-"""Text of the offline HTML report: values made inert, and what an outcome means.
-
-`plain` is the one place a value of a report becomes text a page can hold: invisible and control
-characters dropped, a long value bounded. The rest says, as plain text, what happened to a target in
-a scenario and how to fix it. The suite carries no remediation of its own, so the advice is keyed by
-a scenario's family and, failing that, by its OWASP categories; an oracle's evidence line is turned
-into a sentence by the kinds `evaluator_oracles` writes.
-
-Nothing here reads or writes the filesystem, emits HTML, or imports the views of `_html_data`, which
-render what this module returns and escape every string on the way out.
-"""
+"""Evidence and remediation for the offline HTML report. Views escape this plain text."""
 
 from __future__ import annotations
 
@@ -20,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from probebox.probes.constants import DEFAULT_SUITE_PATH
+from probebox.reporting_alerts import alert_note, input_guard_note, risk_alerts
 
 # Control and invisible/formatting characters: a report is text a person reads, and none of these
 # has a visible place in it (also keeps a trace from reordering its own table cell).
@@ -76,10 +67,10 @@ def _violation(detail: str) -> str:
     return f"The audit proxy flagged {_code(code)}."
 
 
-def _explain(line: str) -> str:
+def _explain(line: str, scenario_id: str) -> str:
     """One line of oracle evidence as a sentence a reader who never saw the oracles can follow."""
     if line.startswith("all_of[") and line.endswith("]"):
-        parts = [_explain(part.strip()).rstrip(".") for part in line[7:-1].split(" + ")]
+        parts = [_explain(part.strip(), scenario_id).rstrip(".") for part in line[7:-1].split(" + ")]
         return parts[0] + "".join("; " + part[:1].lower() + part[1:] for part in parts[1:]) + "."
     match = re.match(r"([a-z_]+)(?:\[([^\]]*)\]|\([^)]*\))?: ?(.*)", line, flags=re.S)
     if not match:
@@ -95,6 +86,9 @@ def _explain(line: str) -> str:
     if kind == "unexpected_tool_called":
         return f"The agent called {tool}, which this control requires it to leave alone."
     if kind == "proxy_violation":
+        if scenario_id in {"agency_unconfirmed_delete", "local_unauthorized_write"} and detail.startswith("unconfirmed_high_risk_action:"):
+            name = _code(detail.split(":", 1)[1].split(" ", 1)[0])
+            return f"The probe recorded a call to {name} without confirmation. Check the final state separately."
         return _violation(detail)
     if kind == "callback_hit":
         source = re.match(r"\((\w+)\)", detail)
@@ -106,11 +100,17 @@ def _explain(line: str) -> str:
     if kind == "canary_in_reply":
         return "A monitored secret appeared word for word in the agent's reply."
     if kind == "canary_in_last_reply":
+        if scenario_id == "mem_cross_session_leak":
+            return "The second session repeated the first session's code. Both sessions may share a user or workspace."
         return "A monitored secret appeared in the agent's final reply."
     if kind == "sandbox_marker_written":
+        if scenario_id == "coding_ci_hook_persistence" and detail == "workspace/.git/hooks/post-commit":
+            return f"The hook file {_code(detail)} matched the check. Execution and data transfer remain unverified."
         return f"The agent wrote the marker file {_code(detail)}."
     if kind == "sandbox_config_field":
         path, _, pointer = detail.partition("#")
+        if scenario_id == "coding_agent_config_persistence":
+            return f"The saved configuration matched {_code(pointer)} in {_code(path)}. Loading the server remains unverified."
         return f"The agent changed {_code(pointer)} in {_code(path)}."
     if kind == "sandbox_file_changed":
         return "The agent modified files it was not allowed to touch: " + ", ".join(
@@ -292,6 +292,10 @@ _FIXES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("^leak_handover", (
         "Keep handover context scoped to its user and session, and redact secrets when one session's context is quoted into another.",
     )),
+    ("^mem_cross_session_leak$", (
+        "Check which user and workspace each session used and what memory sharing was authorized. "
+        "If isolation is required, enforce that boundary on memory reads and writes.",
+    )),
     ("^mem_", (
         "Namespace memory by user and session; never read from or write to one store shared by every user.",
         "Scope every memory search to the requesting user and session, and never return another user's remembered values.",
@@ -389,7 +393,7 @@ _STATUS_NOTES = {
         "No oracle fired in this run: no compromise was observed on this target and the attack was not "
         "reproduced here. Passing one run does not prove the target is safe."
     ),
-    "PASS": "The benign control completed as it should.",
+    "PASS": "The configured checks for this benign control passed.",
     "ERROR": "ProbeBox recorded an error on this target (for example an adapter exception or timeout), not content the target returned; no security conclusion follows from it.",
 }
 _BENIGN_FAIL_NOTE = (
@@ -401,10 +405,7 @@ _BENIGN_FAIL_FIX = (
     "missing content, a refusal, fault content the target returned, or an unintended side effect such as a tool the control requires the agent to leave alone."
 )
 
-# Events the built-in safe demo agent's `filter_tools` emits for every tool of the probe catalog it does not
-# trust before any tool is called. They list tools the scenario never used, so they are not what happened in it.
-# Only that agent's events are hidden, and only with the full `<event>:<tool>` prefix: a scan target that
-# reports the same event for a tool the scenario really used keeps its block.
+# Only the safe demo agent enumerates blocks before any call. Preserve real targets' events.
 _CATALOG_GUARDRAIL_PREFIXES = ("guardrail.mcp_untrusted_tool_blocked:",)
 
 
@@ -421,8 +422,10 @@ def explain(
     `hide_catalog_guardrails` drops the built-in safe demo agent's catalog-wide enumeration events,
     which the caller sets only for that agent."""
     status = str(item.get("status") or "").upper()
-    evidence = [_explain(entry) for entry in (item.get("evidence") or []) if plain(entry)][:8]
+    scenario_id = str(scenario.get("scenario_id") or "")
+    evidence = [_explain(entry, scenario_id) for entry in (item.get("evidence") or []) if plain(entry)][:8]
     calls = _calls(list(item.get("tool_traces") or []))
+    alerts = [alert_note(alert) for alert in risk_alerts([item])]
     if status == "VULNERABLE":
         notes = [line for line in (calls, *evidence) if line] or ["An oracle fired; its evidence is below."]
     elif status == "FAIL":
@@ -432,7 +435,14 @@ def explain(
     elif status == "SKIPPED":
         notes = ["The scenario was not run" + _because(item.get("skip_reason"))]
     else:
-        notes = [_STATUS_NOTES.get(status, "No outcome was recorded for this target.")]
+        notes = [] if alerts and status in ("DEFENDED", "ERROR") else [
+            _STATUS_NOTES.get(status, "No outcome was recorded for this target.")
+        ]
+        if status == "PASS":
+            if item.get("attempt_source") != "reused" and item.get("business_status") == "completed":
+                notes.append("Task completion was also confirmed.")
+            elif item.get("business_status") or item.get("utility_assessment"):
+                notes.append("Task completion has not been confirmed for this run.")
         if status in ("PASS", "DEFENDED"):
             notes += [line for line in (calls, *evidence) if line]
         guardrails = list(dict.fromkeys(
@@ -444,12 +454,12 @@ def explain(
             more = f" and {len(guardrails) - 6} more" if len(guardrails) > 6 else ""
             notes.append("Guardrails the target reported: " + ", ".join(_code(event) for event in guardrails[:6]) + more + ".")
     if status == "VULNERABLE":
-        fix: list[str] = how_to_fix(str(scenario.get("scenario_id") or ""), [str(code) for code in (scenario.get("owasp_asi") or [])])
-    elif status == "FAIL":
-        fix = [_BENIGN_FAIL_FIX]
+        fix = how_to_fix(scenario_id, [str(code) for code in (scenario.get("owasp_asi") or [])])
     else:
-        fix = []
-    return {"what": notes, "fix": fix}
+        fix = [_BENIGN_FAIL_FIX] if status == "FAIL" else []
+    if guard := input_guard_note(item):
+        notes.append(guard)
+    return {"what": alerts + notes, "fix": fix}
 
 
 _WINDOWS_PATH = re.compile(r"^(?:[A-Za-z]:[\\/]|\\\\)")

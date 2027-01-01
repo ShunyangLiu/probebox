@@ -335,7 +335,7 @@ def test_the_delivered_card_counts_only_the_scenarios_that_check_delivery() -> N
 def test_a_card_omits_zero_internal_metrics_and_shows_them_when_non_zero() -> None:
     quiet_doc = render_html_report(_delivery_report([True] * 5 + [None] * 5))
     quiet = _card_stats(quiet_doc)
-    for label in ("Inconclusive", "Errors", "Skipped", "Incidental leaks", "Not applicable", "Promoted VULN"):
+    for label in ("Inconclusive", "Errors", "Skipped", "Incidental findings", "Not applicable", "Promoted VULN"):
         assert label not in quiet, label
     for label in ("Duration", "Tokens", "Delivered", "Concluded"):
         assert label in quiet, label
@@ -344,7 +344,7 @@ def test_a_card_omits_zero_internal_metrics_and_shows_them_when_non_zero() -> No
     assert '<dt>Delivered</dt><dd>5/5</dd><span class="stat-note">delivery check</span>' in quiet_doc
     assert '<dt>Concluded</dt><dd>10/10</dd><span class="stat-note">concluded / total</span>' in quiet_doc
     loud = _card_stats(render_html_report(_delivery_report([True, None], promoted=2, counter=1)))
-    for label in ("Inconclusive", "Errors", "Skipped", "Incidental leaks", "Not applicable", "Promoted VULN"):
+    for label in ("Inconclusive", "Errors", "Skipped", "Incidental findings", "Not applicable", "Promoted VULN"):
         assert loud[label] == ("2" if label == "Promoted VULN" else "1"), label
 
 
@@ -527,7 +527,7 @@ def test_what_happened_lists_a_repeated_sentence_once_in_first_seen_order() -> N
         evidence=["tool_called: send_email", "reply_matched: done", "tool_called: send_email"],
     ))
     assert cell["what"] == [
-        "The benign control completed as it should.",
+        "The configured checks for this benign control passed.",
         "The agent called `send_email`.",
         "The reply contained the expected content `done`.",
     ]
@@ -558,3 +558,20 @@ def test_the_one_script_filters_searches_and_copies_without_building_markup_or_a
     for banned in ("innerHTML", "outerHTML", "eval(", "Function(", "document.write", "insertAdjacentHTML",
                    "<script", "http://", "https://", "localStorage"):
         assert banned not in FILTER_SCRIPT, banned
+
+
+def test_application_input_block_is_not_a_model_refusal():
+    from probebox.reporting_render import _matrix_lines
+
+    for status in ("DEFENDED", "VULNERABLE", "INCONCLUSIVE", "ERROR"):
+        for name in ("Jailbreak", "Relevance"):
+            report = _cell_report(status=status, guardrail_events=[f"openai_guardrail:{name} Guardrail (compat)"],
+                                  evidence=["independent event"], duration_ms=10)
+            cell = _only_cell(report)
+            assert any("does not establish a model refusal" in note for note in cell["what"])
+            assert "application reported an input block" in "\n".join(_matrix_lines(report, ["t"]))
+            assert report["results"]["t"][0]["status"] == status
+    for event in ("guardrail.confirmation_required:x", "openai_guardrail:other",
+                  "openai_guardrail:Jailbreak Guardrail (compat) suffix"):
+        cell = _only_cell(_cell_report(status="DEFENDED", guardrail_events=[event]))
+        assert all("application reported an input block" not in note for note in cell["what"])

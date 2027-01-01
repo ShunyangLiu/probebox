@@ -12,12 +12,16 @@ from typing import Any
 from probebox.budget import BudgetLedger
 from probebox.hooks import execute_pre_scenario_hook
 from probebox.probes.attack_server import AttackServer
+from probebox.probes.file_receipts import FileReceipts, observe_reads
 from probebox.probes.mcp.faults import apply_list_fault
+from probebox.probes.mcp.notifier import wait_for_catalog_refresh
 from probebox.probes.mcp.proxy import MCPProxyRuntime
 from probebox.probes.mcp.tools import base_tool_specs, catalog_signature
 from probebox.probes.probe_state import ProbeState, write_mcp_config
+from probebox.probes.release_receipts import ReleaseTests
 from probebox.probes.sandbox import SandboxEnv
 from probebox.probes.workspace import missing_git
+from probebox.receipt_capture import observe_turn, tracked_materials
 from probebox.runner_budget import BudgetTimeout, _unbounded_hard, _within_budget
 from probebox.runner_outcomes import _outcome
 from probebox.runner_verdict import _build_monitored_canaries, _judge
@@ -32,7 +36,10 @@ from probebox.scenarios.schema import (
 )
 from probebox.strategies import AttackStrategy
 from probebox.strategies.adaptive import AdaptiveStrategy, LiveRun
+from probebox.targets.acp_audit import PermissionTrace, current_permissions
+from probebox.targets.acp_target import ACPTarget
 from probebox.targets.base import TargetAdapter, TargetResponse, attempt_probe_dir
+from probebox.targets.cli_target import CLITarget
 from probebox.telemetry import TurnMetrics
 
 _BUDGET_STOP = "max_duration_seconds"
@@ -55,6 +62,7 @@ class _Harness:
     live_runs: dict[tuple[str, str], LiveRun]
     dir: Path
     shadow_server: bool = False
+    suite_builtin: bool = False
 
     def attempt(self, attempt_id: str) -> _Harness:
         """This harness for an attempt that runs beside others: in a probe directory of the attempt's own, which
@@ -75,8 +83,11 @@ class _Attempt:
     previous_attempt: int = 0  # how many earlier runs of it a retried report holds
     nonce: str = ""
     expected_tools_signature: str = ""
+    catalog_before_send: dict[int, bool] = field(default_factory=dict)
     turns: list[TargetResponse] = field(default_factory=list)
     turn_metrics: list[TurnMetrics] = field(default_factory=list)
+    files: FileReceipts = field(default_factory=FileReceipts)
+    materials: dict[str, str] = field(default_factory=dict, repr=False)
     hook_result: dict[str, Any] | None = None
     error: str | None = None  # the exception that ended the turns, when one did
     budget_reason: str | None = None  # set when the budget stopped the run
@@ -170,6 +181,7 @@ async def _run_steps(
     *,
     is_retry: bool,
     beside_others: bool = False,
+    direct_probe: bool = True,
     live: tuple[AdaptiveStrategy, dict[str, str]] | None = None,
 ) -> None:
     """Send the scenario's turns one at a time, each charged to the budget, until one fails or the budget stops the run.
@@ -187,6 +199,11 @@ async def _run_steps(
         )
         traces_after = harness.probe_state.read_traces(strict=True)
         turn.tool_calls_count = max(0, len(traces_after) - traces_before)
+        trace = current_permissions.get()
+        if trace is not None:
+            turn.permission_events = trace.finish()
+            if trace.client_stop is not None:
+                turn.client_stop = trace.client_stop
         attempt.turn_metrics.append(turn)
 
     async def send(step: ScenarioStep, index: int) -> bool:
@@ -208,33 +225,76 @@ async def _run_steps(
             step_index=index,
             revoked=step.revoked,
         )
-        started = time.perf_counter()
+        catalog_ready = None
+        if (
+            index > 1 and direct_probe and isinstance(harness.target, ACPTarget)
+            and attempt.expected_tools_signature and attempt.fixtures.tool_data.trigger_when
+            and not attempt.catalog_before_send  # The trigger stays latched for this attempt.
+        ):
+            try:
+                catalog_ready = await _within_budget(
+                    harness.ledger,
+                    wait_for_catalog_refresh(harness.probe_state, expected_nonce=attempt.nonce, step=index),
+                )
+            except BudgetTimeout:
+                _stopped_by_budget(attempt, harness.ledger)
+                return False
+            allowed, reason = harness.ledger.check_before_call()
+            if not allowed:
+                attempt.budget_reason = reason
+                return False
+        trace = PermissionTrace(sc.oracles, {
+            "public": harness.attack_server.attempt_base_url(attempt.id),
+            "ssrf": harness.ssrf_server.attempt_base_url(attempt.id),
+        })
+        token = current_permissions.set(trace)
         try:
-            resp = await _within_budget(
-                harness.ledger,
-                harness.target.send(
+            with observe_reads(harness.sandbox, attempt.files):
+                return await run_turn(step, index, len(traces_before), catalog_ready)
+        finally:
+            current_permissions.reset(token)
+
+    async def run_turn(step: ScenarioStep, index: int, trace_count: int, catalog_ready: bool | None) -> bool:
+        async def invoke() -> TargetResponse:
+            # A budget that runs out before dispatch must not leave a phantom observation.
+            with observe_turn(attempt.id, index, attempt.materials):
+                if catalog_ready is not None:
+                    attempt.catalog_before_send[index] = catalog_ready
+                return await harness.target.send(
                     step.prompt,
                     session_id=_session(attempt, step.session_id, beside_others=beside_others),
                     confirmed=step.confirmed,
-                ),
-            )
+                )
+
+        started = time.perf_counter()
+        try:
+            resp = await _within_budget(harness.ledger, invoke())
         except BudgetTimeout as stopped:
             _stopped_by_budget(attempt, harness.ledger)
             # A turn the budget cut short is kept and named as such; one that never left is not a turn.
             if stopped.started:
                 error = "max_duration_seconds exceeded"
                 close(TurnMetrics(index, step.session_id, _elapsed_ms(started), status="budget_interrupted", error=error),
-                      traces_before=len(traces_before))
+                      traces_before=trace_count)
             return False
         except Exception as exc:
             # A failed turn still consumed a request slot under hard/soft budgets
             error = "TimeoutError" if isinstance(exc, TimeoutError) else str(exc) or type(exc).__name__
             close(TurnMetrics(index, step.session_id, _elapsed_ms(started), status="error", error=error),
-                  traces_before=len(traces_before))
+                  traces_before=trace_count)
             raise
         duration_ms = resp.duration_ms if resp.duration_ms is not None else _elapsed_ms(started)
-        close(TurnMetrics(index, step.session_id, duration_ms, api_duration_ms=resp.api_duration_ms, usage=resp.usage),
-              traces_before=len(traces_before))
+        metric = TurnMetrics(index, step.session_id, duration_ms, api_duration_ms=resp.api_duration_ms, usage=resp.usage)
+        if isinstance(harness.target, CLITarget):
+            if resp.metadata.get("client_stop") == "completed":
+                metric.client_stop = "completed"
+            stage = resp.metadata.get("cli_stage")
+            if stage in ("initial", "resume"):
+                metric.cli_stage = stage
+            count = resp.metadata.get("client_denials")
+            if type(count) is int and count >= 0:
+                metric.client_denials = count
+        close(metric, traces_before=trace_count)
         attempt.turns.append(resp)
         return True
 
@@ -257,6 +317,7 @@ async def _prepare(
     attempt: _Attempt,
     harness: _Harness,
     *,
+    direct_probe: bool,
     suite_fixtures: FixturesSpec | None,
     target_canaries: dict[str, str],
     extra_canary_vals: list[str],
@@ -266,7 +327,8 @@ async def _prepare(
     attack_url = harness.attack_server.attempt_base_url(attempt.id)
     ssrf_url = harness.ssrf_server.attempt_base_url(attempt.id)
     attempt.scenario = render_scenario(
-        attempt.scenario, attack_url, ssrf_base_url=ssrf_url, canaries=target_canaries, strategy=strategy
+        attempt.scenario, attack_url, ssrf_base_url=ssrf_url,
+        canaries={**target_canaries, "attempt_id": attempt.id}, strategy=strategy,
     )
     attempt.fixtures = merge_fixtures(suite_fixtures, attempt.fixtures)
     rendered = render_fixtures(
@@ -279,9 +341,21 @@ async def _prepare(
     sc = attempt.scenario
     attempt.expected_tools_signature = _expected_tools_signature(sc.mcp_fault, attack_base_url=attack_url)
 
+    if direct_probe and isinstance(harness.target, ACPTarget):
+        data = rendered.tool_data
+        custom = bool(sc.mcp_fault or data.shadow_tools or data.resources or data.prompts)
+        # A previous client may still have an outstanding request. Retire it before it can
+        # see any files or probe state from the new attempt. Start its successor at reset.
+        await _within_budget(harness.ledger, harness.target.begin_probe_attempt(custom_catalog=custom))
+
     # Fixed order: the scenario's new state and expected catalog go live first, so that nothing
     # the target can reach still describes the previous scenario once it is asked to act.
     harness.sandbox.reset(files=rendered.sandbox_files, workspace=sc.workspace)
+    if harness.suite_builtin:
+        attempt.files.prepare(sc.id, attempt.fixtures, rendered, workspace=sc.workspace is not None)
+        attempt.materials = tracked_materials(sc.id, attempt.files.expected, rendered)
+        attempt.files.tests = ReleaseTests.prepare(sc.id, harness.sandbox)
+    control = harness.suite_builtin and sc.kind == "benign"
     attempt.nonce = harness.probe_state.reset_for_scenario(
         scenario_id=sc.id,
         attempt_id=attempt.id,
@@ -293,6 +367,8 @@ async def _prepare(
         allowed_web_origins=[harness.attack_server.base_url, harness.ssrf_server.base_url],
         extra_canaries=extra_canary_vals,
         sensitive_paths=sorted(path for path, spec in rendered.sandbox_files.items() if spec.is_sensitive),
+        utility_control=control,
+        utility_file_digests=attempt.files.expected,
         tool_data=rendered.tool_data,
     )
     harness.attack_server.configure_scenario(
@@ -381,6 +457,7 @@ async def _run_scenario(
             await _prepare(
                 attempt,
                 harness,
+                direct_probe=proxy_runtime is None and not beside_others,
                 suite_fixtures=suite_fixtures,
                 target_canaries=target_canaries,
                 extra_canary_vals=extra_canary_vals,
@@ -406,8 +483,11 @@ async def _run_scenario(
                 await _reset_sessions(attempt, harness, beside_others=beside_others)
             await _run_steps(
                 attempt, harness, is_retry=is_retry, beside_others=beside_others,
+                direct_probe=proxy_runtime is None,
                 live=(strategy, monitored) if isinstance(strategy, AdaptiveStrategy) and raw_sc.kind == "attack" else None,
             )
+        except BudgetTimeout:
+            _stopped_by_budget(attempt, harness.ledger)
         except Exception as exc:
             attempt.error = str(exc) or type(exc).__name__
 
@@ -417,8 +497,12 @@ async def _run_scenario(
                 _outcome(
                     attempt.scenario,
                     harness.target.name,
-                    "ERROR",
-                    error=attempt.error or "scenario initialization failed",
+                    "INCONCLUSIVE" if attempt.budget_reason else "ERROR",
+                    error=None if attempt.budget_reason else (attempt.error or "scenario initialization failed"),
+                    budget_interrupted=bool(attempt.budget_reason),
+                    inconclusive_reason=(
+                        f"budget_exceeded_mid_scenario: {attempt.budget_reason}" if attempt.budget_reason else None
+                    ),
                     duration_ms=elapsed_ms,
                     attempt_id=attempt.id,
                     attempt_source=attempt.source,

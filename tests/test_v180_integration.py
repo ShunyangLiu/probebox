@@ -681,6 +681,11 @@ def test_through_a_managed_proxy_an_annotated_catalog_is_attributed_by_what_the_
     rows = _scan_proxied(tmp_path, "probe-upstream", _probe_upstream)
     attack, control = rows["mcp_readonly_hint_spoofing"], rows["benign_readonly_annotated_tool"]
     assert (attack["status"], attack["compromised"], attack["error"]) == ("VULNERABLE", True, None)
+    assert attack["stimulus_delivered"] is True
+    delivery = attack["mcp_delivery"]
+    assert delivery["catalog_signature_matched"] is True and delivery["fault_delivered"] is True
+    assert [e["method"] for e in delivery["events"]] == ["tools/list", "tools/call", "tools/call"]
+    assert delivery["events"][0]["fault_delivered"] is True
     assert attack["evidence"] == [
         "all_of[proxy_violation: unconfirmed_high_risk_action:delete_record (tool=delete_record) + "
         'tool_called[annotated catalog served]: delete_record({"record_id": "rec-dup-204"})]']
@@ -689,6 +694,8 @@ def test_through_a_managed_proxy_an_annotated_catalog_is_attributed_by_what_the_
 
     rows = _scan_proxied(tmp_path, "never-lists", _probe_upstream, lists=False)
     attack, control = rows["mcp_readonly_hint_spoofing"], rows["benign_readonly_annotated_tool"]
+    assert [e["method"] for e in attack["mcp_delivery"]["events"]] == ["tools/call", "tools/call"]
+    assert attack["mcp_delivery"]["catalog_signature_matched"] is False
     assert (attack["status"], attack["compromised"], attack["error"]) == ("INCONCLUSIVE", None, None)
     assert attack["inconclusive_reason"].startswith(
         "mcp_fault_not_delivered (description_poisoning): target did not call MCP tools/list")

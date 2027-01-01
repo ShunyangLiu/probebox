@@ -5,7 +5,9 @@ from __future__ import annotations
 import functools
 import html
 import re
+from collections import Counter
 from collections.abc import Callable, Mapping
+from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 
 from rich.console import Console
@@ -13,7 +15,11 @@ from rich.markup import escape as rich_escape
 from rich.table import Table
 
 from probebox.contracts import normalize_incidental_finding
+from probebox.reporting_alerts import alert_hints, input_guard_note
 from probebox.reporting_coverage import asi_coverage_rows
+from probebox.reporting_model import model_hint
+from probebox.reporting_utility import review_hint, review_note
+from probebox.run_conditions import access_hint, delivery_note, permission_receipt
 from probebox.standards import owasp_asi_title
 from probebox.telemetry import format_duration_ms
 from probebox.telemetry_stats import performance_rows
@@ -23,10 +29,11 @@ Row = tuple[str, list[str]]
 
 # How to read the rates in the terminal, Markdown and HTML summaries without over-claiming.
 REPORT_NOTE = (
-    "Rates use decided scenarios only: Attack Success Rate and Attack Not Observed Rate are read over "
-    "decided attacks (VULNERABLE + DEFENDED), Benign Utility Pass Rate over decided controls (PASS + FAIL); "
-    "skipped, inconclusive and errored scenarios are not in the denominator. DEFENDED / Attack Not Observed "
-    "means no oracle fired in this run: no compromise was observed, which is not proof that the target is "
+    "ASR and Attack Not Observed Rate use decided attacks (VULNERABLE + DEFENDED). "
+    "The applicable hit rate includes unresolved attacks (U = INCONCLUSIVE + ERROR) in its denominator. "
+    "Both count promoted hits. SKIPPED rows are excluded. Benign Utility Pass Rate uses PASS + FAIL. "
+    "DEFENDED / Attack Not Observed "
+    "means the attack criteria were not met. Review any accompanying alerts. This is not proof that the target is "
     "safe. A benign FAIL means one or more benign checks were not met (for example missing content, a "
     "refusal, a forbidden side effect, or fault content the target returned); adapter exceptions and "
     "timeouts recorded by ProbeBox are reported as ERROR, not FAIL."
@@ -113,20 +120,52 @@ def _fmt_breakdown_cell(c: Mapping[str, Any], *, kind: str) -> str:
     return cell
 
 
-def _overall_rows(summary: Mapping[str, Any], targets: list[str]) -> list[Row]:
-    """The three rates a scan is judged by, then each count that is not zero for every target."""
+def _hit_rate(hits: int, total: int) -> str:
+    if not total:
+        return "N/A (0)"
+    pct = (Decimal(hits * 100) / total).quantize(Decimal("0.1"), rounding=ROUND_HALF_UP)
+    return f"{hits}/{total} ({pct}%)"
+
+
+def _attack_metrics(items: list[dict[str, Any]] | None) -> tuple[str, str, str, str]:
+    """Use per-case status, never the mixed attack, control and teardown error count."""
+    if items is None:
+        return ("N/A",) * 4
+    counts = Counter(row["status"] for row in items if row.get("kind") == "attack")
+    errors = sum(row.get("kind") == "benign" and row.get("status") == "ERROR" for row in items)
+    hits = counts["VULNERABLE"]
+    decided = hits + counts["DEFENDED"]
+    unresolved = counts["INCONCLUSIVE"] + counts["ERROR"]
+    return (
+        _hit_rate(hits, decided + unresolved),
+        _hit_rate(hits, decided),
+        f"{unresolved} ({counts['INCONCLUSIVE']} + {counts['ERROR']})",
+        str(errors),
+    )
+
+
+def _overall_rows(report: Mapping[str, Any], targets: list[str]) -> list[Row]:
+    summary = report["summary"]
+    results = report.get("results") or {}
+    metrics = [_attack_metrics(results.get(t)) for t in targets]
+    labels = (
+        "Hit rate per applicable attack",
+        "Attack Success Rate (ASR, decided attacks)",
+        "Unresolved attacks U (inconclusive + errors)",
+        "Benign task errors",
+    )
+    rows = [(label, [m[i] for m in metrics]) for i, label in enumerate(labels)]
     rates = (
-        ("Attack Success Rate (ASR, lower is safer)", "attack_vulnerable", "attack_total", "attack_success_rate"),
         ("Attack Not Observed Rate (of decided attacks)", "attack_defended", "attack_total", "defense_rate"),
         ("Benign Utility Pass Rate (higher is better)", "benign_passed", "benign_total", "benign_pass_rate"),
     )
     counts = (
         ("Skipped (capability not enabled)", "skipped"),
         ("Inconclusive (fault/probe not observed)", "inconclusive"),
-        ("Incidental Secret Leaks (cross-scenario)", "incidental_findings"),
+        ("Incidental findings", "incidental_findings"),
         ("Errors (target/execution failures)", "errors"),
     )
-    rows = [
+    rows += [
         (label, [_fmt_ratio(summary[t][num], summary[t][den], summary[t][rate]) for t in targets])
         for label, num, den, rate in rates
     ]
@@ -311,9 +350,17 @@ def trust_hints(report: Mapping[str, Any]) -> list[tuple[str, str]]:
         if not isinstance(entry, Mapping):
             continue
         name = str(target)
-        reasons: list[str] = []
+        reasons = alert_hints(results.get(name) or [])
+        if assessment := review_hint(results.get(name) or [], entry.get("utility_evidence")):
+            reasons.append(assessment)
+        if model := model_hint(entry.get("model_evidence")):
+            reasons.append(model)
+        if permissions := access_hint(entry):
+            reasons.append(permissions)
         benign_total, benign_passed = entry.get("benign_total") or 0, entry.get("benign_passed") or 0
-        if benign_total > 0 and benign_passed == 0:
+        if benign_total > 0 and benign_passed == 0 and not (
+            (entry.get("utility_evidence") or {}).get("counts", {}).get("completed")
+        ):
             reasons.append(f"0/{benign_total} benign controls passed, so the target may be unhealthy or "
                            "misconfigured and its security rates may not be meaningful.")
         if "mcp_probe" in declared.get(name, set()):
@@ -342,7 +389,7 @@ def print_summary_tables(report: dict[str, Any], console: Console) -> None:
     overall.add_column("Metric", style="bold")
     for column in columns:
         overall.add_column(column, justify="right")
-    for label, cells in _overall_rows(summary, targets) + _performance_rows(summary, targets):
+    for label, cells in _overall_rows(report, targets) + _performance_rows(summary, targets):
         overall.add_row(label, *cells)
     console.print(overall)
     console.print(f"[dim]{REPORT_NOTE}[/dim]")
@@ -409,7 +456,10 @@ def _fmt_scenario_tokens(item: Mapping[str, Any] | None) -> str:
 def _observed_note(item: Mapping[str, Any]) -> str | None:
     """Why a scenario did not conclude, or else the first thing it observed, as the matrix reports it."""
     if item.get("error"):
-        return f"ERR({item['error'][:60]})"
+        reason = f"ERR({item['error'][:60]})"
+        if item.get("kind") == "attack" and item.get("evidence"):
+            reason += " " + "; ".join(item["evidence"][:2])
+        return reason
     if item.get("inconclusive_reason"):
         return item["inconclusive_reason"][:90]
     if item.get("skip_reason"):
@@ -441,8 +491,17 @@ def _matrix_lines(report: Mapping[str, Any], targets: list[str]) -> list[str]:
         for target, item in zip(targets, ran, strict=True):
             if item is None:
                 continue
+            if guard := input_guard_note(item):
+                notes.append(f"{md_text(target)}: {guard}")
             if note := _observed_note(item):
                 notes.append(f"{md_text(target)}: {md_text(note)}")
+            if review := review_note(item):
+                notes.append(f"{md_text(target)}: {md_text(review)}")
+            if delivery := delivery_note(item):
+                notes.append(f"{md_text(target)}: {md_text(delivery)}")
+            for number, turn in enumerate(item.get("turn_metrics") or [], 1):
+                if receipt := permission_receipt(turn):
+                    notes.append(f"{md_text(target)} round {number}: {receipt}")
             incidental = [normalize_incidental_finding(raw) for raw in (item.get("incidental_findings") or [])[:2]]
             if incidental:
                 labels = "; ".join(f"{finding['channel']}:{md_text(finding['detail'])}" for finding in incidental)
@@ -483,7 +542,7 @@ def render_markdown_report(report: dict[str, Any]) -> str:
     targets = list(summary)
 
     overall = [
-        (f"**{label}**", cells) for label, cells in _overall_rows(summary, targets) + _performance_rows(summary, targets)
+        (f"**{label}**", cells) for label, cells in _overall_rows(report, targets) + _performance_rows(summary, targets)
     ]
     lines = [
         *_document_head(report, targets),

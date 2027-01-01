@@ -152,6 +152,7 @@ h4 { margin: 0 0 6px; font-size: 11px; font-weight: 700; text-transform: upperca
 .target-pill::before { content: ""; width: 6px; height: 6px; border-radius: 999px; background: currentColor; }
 .target-pill.tone-bad { color: var(--red); background: var(--red-dim); border-color: var(--red-border); }
 .target-pill.tone-good { color: var(--green); background: var(--green-dim); border-color: var(--green-border); }
+.target-pill.tone-warn { color: var(--yellow); background: var(--yellow-soft); border-color: var(--yellow-border); }
 .target-pill.tone-none { color: var(--faint); }
 .card-value { margin-top: 4px; font-size: 24px; font-weight: 700; font-variant-numeric: tabular-nums; }
 .card-value small { font-size: 12px; font-weight: 600; color: var(--muted); }

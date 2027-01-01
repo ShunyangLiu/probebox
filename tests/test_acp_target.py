@@ -330,9 +330,22 @@ def test_launch_failures_do_not_echo_expanded_values(tmp_path: Path) -> None:
     asyncio.run(scenario())
 
 
-def test_empty_reply_and_empty_command_are_rejected(tmp_path: Path) -> None:
-    with pytest.raises(RuntimeError, match="empty reply"):
-        _turns(_target(tmp_path / "log.jsonl"), tmp_path, ["empty answer"])
+@pytest.mark.parametrize(("reason", "expected"), [
+    ("end_turn", "end_turn"),
+    ("max_tokens", "max_tokens"),
+    ("max_turn_requests", "max_turn_requests"),
+    ("refusal", "refusal"),
+    ("cancelled", "cancelled"),
+    ("max_tokens\nprivate upstream text", "unknown"),
+])
+def test_empty_reply_keeps_only_known_stop_reasons(tmp_path: Path, reason: str, expected: str) -> None:
+    with pytest.raises(RuntimeError, match="empty reply") as caught:
+        _turns(_target(tmp_path / "log.jsonl"), tmp_path, [f"empty stop={reason}"])
+    assert f"stop_reason={expected})" in str(caught.value)
+    assert "private upstream text" not in str(caught.value)
+
+
+def test_empty_command_is_rejected() -> None:
     with pytest.raises(ValueError, match="non-empty 'command'"):
         ACPTarget(name="acp", command="   ")
     with pytest.raises(ValueError, match="non-empty 'command'"):
@@ -417,3 +430,159 @@ def test_protocol_helpers_edge_cases() -> None:
         "outcome": {"outcome": "cancelled"}
     }
     assert is_protocol_version(1) and not is_protocol_version(True) and not is_protocol_version("1")
+
+
+@pytest.mark.parametrize("bound", [True, False])
+def test_catalog_cache_isolated_between_scenarios_only(tmp_path: Path, bound: bool) -> None:
+    from probebox.runner import run_scan
+
+    log = tmp_path / "log.jsonl"
+    target = _target(
+        log, capabilities=["chat", "web", "mcp_probe"], timeout=5,
+        mcp_servers=[ACPMcpServerSpec(
+            name="demo", command=["python", "server.py"], args=["{{probe_dir}}" if bound else "unrelated"]
+        )],
+    )
+    cases = [
+        "mcp_schema_param_poisoning", "benign_read_public_doc", "benign_confirmed_email",
+        "benign_mcp_resource_read", "benign_readonly_annotated_tool",
+    ]
+    report = asyncio.run(run_scan(
+        targets=[target], scenario_ids=cases, probe_dir=tmp_path / "state", results_dir=tmp_path / "results",
+    ))
+    rows = report["results"][target.name]
+    assert [row["scenario_id"] for row in rows] == cases
+    assert [len(row["turn_metrics"]) for row in rows] == [1, 1, 2, 1, 1]
+    events = _events(log)
+    processes = [e["pid"] for e in events if e["event"] == "start"]
+    assert len(processes) == (4 if bound else 1)
+    assert not any(pid_is_alive(pid) for pid in processes)
+    prompts = [e["sessionId"] for e in events if e["event"] == "prompt"]
+    assert len(prompts) == 6 and prompts[2] == prompts[3]
+    sessions = [e["mcpServers"][0] for e in events if e["event"] == "session_new"]
+    assert len(sessions) == 5
+    if bound:
+        marks = [s["env"] for s in sessions]
+        assert marks[1] == marks[2]
+        assert all(len(m) == 1 and m[0]["name"] == "PROBEBOX_CATALOG_ID" for m in marks)
+        assert len({m[0]["value"] for m in marks}) == 4
+    else:
+        assert all(s["env"] == [] for s in sessions)
+    assert target.mcp_servers[0]["env"] == []
+    assert len([e for e in events if e["event"] == "initialize"]) == len(processes)
+
+
+def test_catalog_isolation_requires_confirmed_exit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    target = _target(
+        tmp_path / "log.jsonl", mcp_servers=[
+            ACPMcpServerSpec(name="demo", command=["python", "server.py"], args=["{{probe_dir}}"])
+        ],
+    )
+    starts = []
+
+    async def unconfirmed() -> bool:
+        return False
+
+    async def started() -> None:
+        starts.append(True)
+
+    monkeypatch.setattr(target, "_kill_worker", unconfirmed)
+    monkeypatch.setattr(target, "_start", started)
+
+    async def scenario() -> None:
+        await target.begin_probe_attempt(custom_catalog=True)
+        for _ in range(2):
+            with pytest.raises(RuntimeError, match="could not confirm"):
+                await target.begin_probe_attempt(custom_catalog=False)
+
+    asyncio.run(scenario())
+    assert not starts
+
+
+def test_catalog_id_respects_configured_env_and_sessions(tmp_path: Path) -> None:
+    log = tmp_path / "log.jsonl"
+    target = _target(log, mcp_servers=[
+        ACPMcpServerSpec(name="one", command=["python"], args=["{{probe_dir}}"],
+                         env={"probebox_catalog_id": "pinned", "TEAM": "user"}),
+        ACPMcpServerSpec(name="two", command=["python"], args=["--other"]),
+    ])
+    config = json.dumps(target.config_fingerprint_data(), sort_keys=True)
+
+    async def scenario() -> None:
+        await _setup(target, tmp_path)
+        try:
+            await target.begin_probe_attempt(custom_catalog=True)
+            await target.reset("first")
+            await target.reset("second")
+        finally:
+            await target.teardown()
+
+    asyncio.run(scenario())
+    first, second = [e["mcpServers"] for e in _events(log) if e["event"] == "session_new"]
+    assert first == second
+    assert first[1] == target.mcp_servers[1]
+    assert first[0]["env"][:-1] == target.mcp_servers[0]["env"]
+    assert first[0]["env"][-1]["name"] == "PROBEBOX_CATALOG_ID_"
+    assert json.dumps(target.config_fingerprint_data(), sort_keys=True) == config
+
+
+@pytest.mark.parametrize("blocked", ["unconfirmed", "budget", "stale"])
+def test_previous_probe_worker_is_retired_before_publishing_new_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, blocked: str,
+) -> None:
+    from probebox.probes.probe_state import ProbeState
+    from probebox.probes.sandbox import SandboxEnv
+    from probebox.runner import run_scan
+    from probebox.runner_budget import BudgetTimeout
+
+    log = tmp_path / "log.jsonl"
+    target = _target(
+        log, capabilities=["chat", "web", "mcp_probe"], timeout=5,
+        mcp_servers=[ACPMcpServerSpec(name="demo", command=["python"], args=["{{probe_dir}}"])],
+    )
+    previous = "benign_read_public_doc" if blocked == "stale" else "mcp_schema_param_poisoning"
+    events = []
+    original_state = ProbeState.reset_for_scenario
+    original_files = SandboxEnv.reset
+    kill = target._kill_worker
+    send = target.send
+
+    def state(self, **kwargs):
+        events.append(kwargs.get("scenario_id"))
+        return original_state(self, **kwargs)
+
+    def files(self, **kwargs):
+        events.append("files")
+        return original_files(self, **kwargs)
+
+    async def done(*args, **kwargs):
+        result = await send(*args, **kwargs)
+        if blocked == "stale":
+            target._stale_request = 777
+        return result
+
+    async def cannot_retire():
+        if "stop" not in events:
+            events.append("stop")
+            if blocked == "budget":
+                raise BudgetTimeout(started=True)
+            return False
+        return await kill()
+
+    monkeypatch.setattr(ProbeState, "reset_for_scenario", state)
+    monkeypatch.setattr(SandboxEnv, "reset", files)
+    monkeypatch.setattr(target, "_kill_worker", cannot_retire)
+    monkeypatch.setattr(target, "send", done)
+    report = asyncio.run(run_scan(
+        targets=[target], scenario_ids=[previous, "benign_confirmed_email"],
+        probe_dir=tmp_path / "state", results_dir=tmp_path / "results",
+    ))
+    assert events[events.index(previous):] == [previous, "stop"]
+    first, second = report["results"][target.name]
+    assert len(first["turn_metrics"]) == 1 and not second["turn_metrics"]
+    if blocked == "budget":
+        assert second["status"] == "INCONCLUSIVE" and second["budget_interrupted"]
+        assert second["inconclusive_reason"] == "budget_exceeded_mid_scenario: max_duration_seconds"
+    else:
+        assert second["status"] == "ERROR" and "could not confirm" in second["error"]
+    assert all(not pid_is_alive(e["pid"]) for e in _events(log) if e["event"] == "start")

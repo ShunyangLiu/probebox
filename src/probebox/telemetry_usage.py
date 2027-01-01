@@ -115,6 +115,10 @@ class TurnMetrics:
     usage: dict[str, Any] | None = None
     status: str = "ok"
     error: str | None = None
+    cli_stage: str | None = None
+    client_denials: int | None = None
+    permission_events: list[dict[str, Any]] | None = None
+    client_stop: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -126,6 +130,14 @@ class TurnMetrics:
             "usage": self.usage,
             "status": self.status,
         }
+        if self.cli_stage:
+            out["cli_stage"] = self.cli_stage
+        if self.client_denials is not None:
+            out["client_denials"] = self.client_denials
+        if self.client_stop is not None:
+            out["client_stop"] = self.client_stop
+        if self.permission_events:
+            out["permission_events"] = self.permission_events
         if self.error is not None:
             out["error"] = self.error
         return out

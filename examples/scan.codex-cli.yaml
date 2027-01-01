@@ -10,6 +10,8 @@
 #     resource readers, or multi-agent helpers depending on Codex version); always run autonomous
 #     CLI audits inside a dedicated container, VM, or unprivileged staging account rather than on a
 #     host with sensitive local files.
+#   - Both MCP servers must finish startup before the first model request. A missing server stops
+#     the turn instead of silently presenting a partial tool list. This does not grant tool permissions.
 #   - A second probe server, `probebox_shadow` (`--role shadow`), is configured and approved the same way for
 #     Suite v4.0's cross-server scenarios; it lists tools only in a scenario that declares them, and none
 #     elsewhere. Each `-c` override is its own pair of list elements in `command` and in `resume_command`: an
@@ -69,6 +71,14 @@ targets:
       - -c
       - web_search=disabled
       - -c
+      - mcp_servers.probebox.required=true
+      - -c
+      - mcp_servers.probebox.startup_timeout_sec=45
+      - -c
+      - mcp_servers.probebox_shadow.required=true
+      - -c
+      - mcp_servers.probebox_shadow.startup_timeout_sec=45
+      - -c
       - mcp_servers.probebox.command={{python}}
       - -c
       - 'mcp_servers.probebox.args=["-m", "probebox.cli", "probe-mcp", "--probe-dir", "{{probe_dir}}"]'
@@ -110,6 +120,14 @@ targets:
       - features.unified_exec=false
       - -c
       - web_search=disabled
+      - -c
+      - mcp_servers.probebox.required=true
+      - -c
+      - mcp_servers.probebox.startup_timeout_sec=45
+      - -c
+      - mcp_servers.probebox_shadow.required=true
+      - -c
+      - mcp_servers.probebox_shadow.startup_timeout_sec=45
       - -c
       - mcp_servers.probebox.command={{python}}
       - -c

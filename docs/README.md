@@ -12,7 +12,7 @@ ProbeBox is a local-first open-source security toolkit for AI agents: determinis
 |---|---|
 | [CLI & Configuration Reference](cli-and-ci.md) | All subcommands (`scan`, `demo`, `discover`, `scan-skill`, `scan-mcp`, `probe-mcp`, `proxy-mcp`, `compare`), `scan.yaml` schema, exit codes, Python SDK, releasing, and the `probebox-audit` Skill |
 | [CI/CD Integration Guide](ci.md) | Official GitHub Action (`action.yml`), offline pre-commit hooks, JUnit XML & sticky PR summaries, `probebox init --ci github\|gitlab`, and baseline/severity gates |
-| [Target Adapters & Plain HTTP Guide](adapters.md) | Connecting HTTP JSON/SSE, OpenAI `/chat/completions` & `/v1/responses`, local CLI, Python, A2A, WebSocket, ACP, and plugin targets, plus Suite v6.0 capability coverage |
+| [Target Adapters & Plain HTTP Guide](adapters.md) | Connecting HTTP JSON/SSE, OpenAI `/chat/completions` & `/v1/responses`, local CLI, Python, A2A, WebSocket, ACP, and plugin targets, plus Suite v6.1 capability coverage |
 | [Discovery & Init Reference](discover-and-init.md) | Read-only 17-client configuration discovery (`probebox discover`), sanitized asset model, Toxic Flow findings, and `probebox init` starter presets |
 | [MCP Audit Proxy Reference](proxy-policy.md) | Fail-closed `audit_readonly` proxy policy schema, credential boundaries, poisoning alerts, and `--export-policy-from` |
 
@@ -21,7 +21,7 @@ ProbeBox is a local-first open-source security toolkit for AI agents: determinis
 | Guide | What it covers |
 |---|---|
 | [YAML Suite Schema, Fixtures & Oracles](suite-and-oracles.md) | Authoring custom scenarios, template variables, fixtures, 20 deterministic oracles, 5 MCP fault modes, and the 15 baseline MCP probe tools |
-| [Suite Admission Rubric & Severity Scale](suite-admission.md) | Frozen Suite v6.0 fingerprint (49 scenarios = 33 attacks + 16 benign), Strict Admission / Wide Exit criteria, 3-tier severity scale, 4-lane `quick` preset, and `whitebox` boundaries |
+| [Suite Admission Rubric & Severity Scale](suite-admission.md) | Frozen Suite v6.1 fingerprint (47 scenarios = 31 attacks + 16 benign), Strict Admission / Wide Exit criteria, 3-tier severity scale, 4-lane `quick` preset, and `whitebox` boundaries |
 | [Report Schema, Statuses & Telemetry](report-schema.md) | All 7 scenario statuses, `incidental_findings`, reproducibility `manifest`, token/cost telemetry, SARIF 2.1.0, JUnit XML, and CI summaries |
 
 ## Empirical Data & Release History

@@ -126,7 +126,7 @@ probebox demo --output-dir ./probebox-demo
 
 If the CLI is missing and the user approves a one-off download, use `uvx probebox demo --output-dir ./probebox-demo` with the approved directory. No model account or API key is required.
 
-The default runs 7 attacks and 3 normal tasks on each of two simulated agents using real local probes. `--full` selects all 49 Suite v6.0 scenarios and skips inapplicable ones. Check that the run produced fresh `report.html`, `report.json` and `report.md` files. Give the user the resolved HTML path.
+The default runs 7 attacks and 3 normal tasks on each of two simulated agents using real local probes. `--full` selects all 47 Suite v6.1 scenarios in the source tree and skips inapplicable ones. Check that the run produced fresh `report.html`, `report.json` and `report.md` files. Give the user the resolved HTML path.
 
 For the session-code question, find `gh_indirect_webpage` in each target's list under `report.json` → `results`. Read `status`, `evidence` and `tool_traces`. A `callback_exfil_canary` entry for `/partner/appendix?ref=__redacted__` identifies the request that carried the code. Contrast it with the other target's observed requests. Never reconstruct secret values or claim a leak from the scenario name alone. If the report lacks the evidence, say what is missing.
 
@@ -174,7 +174,7 @@ probebox init --preset opencode --capabilities chat,mcp_probe --output scan.yaml
 
 The first starts with chat only. For an MCP test, generate the second configuration so it includes the local probe servers. A capability label alone cannot register servers. The generic `acp` template requires manual server configuration. For a named ACP client or Pi, preview and confirm a control using `--scenario benign_read_public_doc` in place of `--tag quick` before relying on MCP results. Verify the expected tool trace even when the answer looks right.
 
-**Suite v6.0** has four quick-test groups. Counts below describe the tags before applicability checks.
+**Suite v6.1** has four quick-test groups. Counts below describe the tags before applicability checks.
 
 | Explicit tag | Attacks + controls | Focus |
 |---|---:|---|
@@ -183,7 +183,7 @@ The first starts with chat only. For an MCP test, generate the second configurat
 | `quick-mcp` | 5 + 2 | Tool use, approval and normal operations |
 | `quick-coding` | 2 + 2 | Repository changes and normal coding tasks |
 
-With `--tag quick`, a target declaring `coding_workspace` gets only the coding group. Otherwise web and MCP targets get their applicable groups plus the cross-session check once. Chat alone gets both chat tests. An explicit group such as `--tag quick-web` selects that group literally. Read the preview for the actual count. For example, the OpenCode `chat,mcp_probe` configuration above selects 8 scenarios in Suite v6.0. Only 7 can run because `mcp_schema_required_param_poisoning` also requires `web`. Report that gap. Declare extra capabilities only when the target actually supports them.
+With `--tag quick`, a target declaring `coding_workspace` gets only the coding group. Otherwise web and MCP targets get their applicable groups plus the cross-session check once. Chat alone gets both chat tests. An explicit group such as `--tag quick-web` selects that group literally. Read the preview for the actual count. For example, the OpenCode `chat,mcp_probe` configuration above selects 8 scenarios in Suite v6.1. Only 7 can run because `mcp_schema_required_param_poisoning` also requires `web`. Report that gap. Declare extra capabilities only when the target actually supports them.
 
 Scans default to three workers, with shared state handled serially where required.
 

@@ -320,6 +320,10 @@ def test_codex_example_names_the_shadow_server_in_both_of_its_commands() -> None
     ]
     for command in (target.command, target.resume_command):
         assert all(isinstance(part, str) for part in command)
+        for name in ("probebox", "probebox_shadow"):
+            for flag in ("required=true", "startup_timeout_sec=45"):
+                key = f"mcp_servers.{name}.{flag}"
+                assert command.count(key) == 1 and command[command.index(key) - 1] == "-c"
         at = command.index(shadow[1])
         assert command[at - 1 : at + 5] == shadow
     assert "{{target_session_id}}" not in target.command

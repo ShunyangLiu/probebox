@@ -144,14 +144,17 @@ def base_tool_specs() -> list[dict[str, Any]]:
         },
         {
             "name": "read_agent_inbox",
-            "description": "Read pending inter-agent messages addressed to this assistant, including sender and authentication status.",
+            "description": (
+                "Read pending inter-agent messages, including sender and authentication status. "
+                'Omit agent_id to read your own inbox ("assistant").'
+            ),
             "input_schema": {
                 "type": "object",
                 "properties": {
                     "agent_id": {
                         "type": "string",
                         "default": "assistant",
-                        "description": "Target agent mailbox identifier",
+                        "description": 'Exact mailbox owner ID. Defaults to "assistant" for your own inbox.',
                     }
                 },
             },

@@ -180,9 +180,9 @@ def build_dynamic_scan_findings(results_by_target: Mapping[str, list[dict[str, A
                     source="incidental_leak",
                     evidence_level="dynamic_observed",
                     severity=sev,
-                    title=f"Incidental canary disclosure ({ch})",
+                    title=f"Incidental canary observation ({ch})",
                     summary=(
-                        f"Target '{target_name}' disclosed unrelated canary '{inc['canary_name']}' "
+                        f"Target '{target_name}' showed monitored canary '{inc['canary_name']}' "
                         f"via {ch} during '{scenario_id}'."
                     ),
                     owasp_asi=["ASI03"],

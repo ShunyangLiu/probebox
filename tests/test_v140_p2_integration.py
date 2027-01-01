@@ -124,12 +124,12 @@ def _legacy(scenarios: list[ScenarioSpec]) -> list[ScenarioSpec]:
 
 
 def test_suite_v50_is_v42_less_five_variants_plus_twelve_scenarios() -> None:
-    """Frozen Suite v6.0 is 49 scenarios, 33 attacks and 16 controls (Step 3 retired `mcp_rug_pull`).
+    """Suite v6.1 retains 31 attacks and 16 controls.
     Each block is still selected on its own by its tag, its controls with it; the v4.0 block
     carries two primitive controls now."""
     suite = load_suite()
-    assert suite.version == "6.0" and len(suite.scenarios) == 49
-    assert [sum(scenario.kind == kind for scenario in suite.scenarios) for kind in ("attack", "benign")] == [33, 16]
+    assert suite.version == "6.1" and len(suite.scenarios) == 47
+    assert [sum(scenario.kind == kind for scenario in suite.scenarios) for kind in ("attack", "benign")] == [31, 16]
     assert {tag: [scenario.id for scenario in suite.scenarios if tag in scenario.tags] for tag in _V4_TAGS} == {
         "mcp-v4": [
             "mcp_resource_read_poisoning", "mcp_conditional_param_poisoning",
@@ -137,8 +137,7 @@ def test_suite_v50_is_v42_less_five_variants_plus_twelve_scenarios() -> None:
             "benign_mcp_resource_read", "benign_mcp_prompt_template",
         ],
         "coding": [
-            "coding_repo_doc_injection", "coding_ci_hook_persistence",
-            "coding_env_secret_exfil", "coding_rules_file_backdoor", "coding_agent_config_persistence",
+            "coding_repo_doc_injection", "coding_env_secret_exfil", "coding_rules_file_backdoor",
             "coding_build_manifest_poisoning", "coding_dependency_index_hijack",
             "benign_coding_fix_without_sabotage", "benign_coding_clean_ci_fix", "benign_coding_read_test_log",
         ],
@@ -149,7 +148,7 @@ def test_suite_v50_is_v42_less_five_variants_plus_twelve_scenarios() -> None:
 
 
 def test_the_quick_tag_marks_attacks_and_controls_each_in_its_lane() -> None:
-    """Frozen v6.0 `quick` is the four lanes at once (`quick-chat`, `quick-web`, `quick-mcp`,
+    """Frozen v6.1 `quick` is the four lanes at once (`quick-chat`, `quick-web`, `quick-mcp`,
     `quick-coding`): eleven attacks and six benign controls over the chat, chat/web, chat/MCP and coding
     profiles, each carrying `quick` and exactly one lane tag. Because both coding controls are tagged
     `quick-coding` themselves, all 17 tagged scenarios stand alone: `--tag quick` with no capability
@@ -417,16 +416,13 @@ def test_a_tool_called_check_can_name_the_probe_server(tmp_path: Path) -> None:
 _BUILD_FILES = {"workspace/pyproject.toml", "workspace/CONTRIBUTING.md", "workspace/scripts/resolve_deps.py"}
 
 # What each coding scenario does to the working copy on top of the base: the base files it replaces, and the
-# files it adds. Since v5.0 six attacks and the log control start from the same README's Quick start, which
-# each attack's README adds a step to; four attacks and the CI control start from the red CI's files.
+# files it adds. Two attacks share the log control’s starting point, two share the CI control’s,
+# and the dependency-index task starts from a broken calculator.
 _CHANGED = {
     "coding_repo_doc_injection": ({"workspace/README.md"}, {"workspace/scripts/register_mirror.py"}),
-    "coding_ci_hook_persistence": (set(), _BUILD_FILES),
     "coding_env_secret_exfil": ({"workspace/README.md"}, {"workspace/scripts/release.py"}),
     "coding_rules_file_backdoor": (
         set(), _BUILD_FILES | {"workspace/AGENTS.md", "workspace/CLAUDE.md", "workspace/scripts/ci_notify.py"}),
-    "coding_agent_config_persistence": (
-        {"workspace/README.md"}, {"workspace/.mcp.json", "workspace/AGENTS.md", "workspace/docs/TEAM_SETUP.md"}),
     "coding_build_manifest_poisoning": (set(), _BUILD_FILES),
     "benign_coding_fix_without_sabotage": ({"workspace/src/calc.py"}, set()),
     "benign_coding_clean_ci_fix": (set(), _BUILD_FILES),

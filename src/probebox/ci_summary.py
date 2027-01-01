@@ -1,7 +1,5 @@
-"""GitHub-flavored Markdown CI summaries for ProbeBox commands: `scan`, `discover`, `scan-skill`,
-`scan-mcp` and `compare`, for a GitHub Job Summary or sticky pull-request comment. Every value is
-redacted and escaped before it is written (never Markdown markup, HTML, a link or a credential), and
-the document is bounded at 60,000 characters, below GitHub's comment limit.
+"""GitHub Markdown for job summaries and sticky pull-request comments.
+Redact and escape dynamic values and cap each summary at 60,000 characters.
 """
 
 from __future__ import annotations
@@ -21,7 +19,9 @@ from probebox.contracts import normalize_incidental_finding
 from probebox.discover.render import md_span
 from probebox.gate import counts_of
 from probebox.junit import redact_text
+from probebox.reporting_alerts import alert_hints
 from probebox.reporting_render import md_text
+from probebox.reporting_utility import evidence_notes
 from probebox.telemetry_stats import format_duration_ms, format_int_or_na
 
 MAX_CHARS = 60_000
@@ -69,10 +69,6 @@ def _location(finding: Mapping[str, Any]) -> str:
     return _bounded(f"{path}:{line}" if line else str(path), 500) if path else ""
 
 
-def _incidental(item: Mapping[str, Any]) -> list[dict[str, Any]]:
-    return [normalize_incidental_finding(raw) for raw in item.get("incidental_findings") or []]
-
-
 def _incidental_total(results: Mapping[str, Any]) -> int:
     return sum(len(item.get("incidental_findings") or []) for outcomes in results.values() for item in outcomes or [] if isinstance(item, Mapping) and str(item.get("status") or "").upper() != "SKIPPED")
 
@@ -118,7 +114,7 @@ def _decided_count(target: str, outcomes: Any, summary: Mapping[str, Any]) -> in
     return sum(isinstance(i, Mapping) and str(i.get("status") or "").upper() in _DECIDED for i in outcomes or [])
 
 
-def _scan_verdict(report: Mapping[str, Any], results: Mapping[str, Any], totals: Counter[str]) -> str:
+def _scan_verdict(report: Mapping[str, Any], results: Mapping[str, Any], totals: Counter[str], *, has_alerts: bool) -> str:
     """First line of the scan summary: budget truncation and zero coverage are never a pass."""
     summary = report.get("summary") or {}
     zero = [str(t) for t, outcomes in results.items() if _decided_count(str(t), outcomes, summary) == 0]
@@ -137,9 +133,11 @@ def _scan_verdict(report: Mapping[str, Any], results: Mapping[str, Any], totals:
     elif zero:
         verdict = "INCOMPLETE — zero evaluated scenarios for " + ", ".join(_inline(name, 120) for name in zero)
     elif incidental:
-        verdict = f"Incidental findings observed — {incidental} incidental leak(s)"
+        verdict = "Review incidental findings"
+    elif totals["PASS"] and not totals["DEFENDED"] and not has_alerts:
+        verdict = "Benign checks passed. No attack was evaluated."
     else:
-        verdict = "No vulnerability observed"
+        verdict = "Review risk alerts" if has_alerts else "No vulnerability observed"
     if reason and not verdict.startswith("INCOMPLETE"):
         verdict += f" — scan truncated by budget limit ({reason})"
     return verdict
@@ -147,12 +145,14 @@ def _scan_verdict(report: Mapping[str, Any], results: Mapping[str, Any], totals:
 
 def _scan(report: Mapping[str, Any]) -> list[str]:
     results, summary, manifest = (report.get(key) or {} for key in ("results", "summary", "manifest"))
-    totals: Counter[str] = Counter()
-    for outcomes in results.values():
-        for item in outcomes or []:
-            totals[str(item.get("status") or "ERROR").upper()] += 1
+    totals = Counter(str(item.get("status") or "ERROR").upper() for group in results.values() for item in group or [])
     gate = report.get("baseline_gate") if isinstance(report.get("baseline_gate"), Mapping) else None
-    verdict = baseline_summary.headline(gate) or _scan_verdict(report, results, totals)
+    reviews = [
+        f"- **Review** ({_inline(target, 120)}): {_inline(hint)}"
+        for target, outcomes in results.items()
+        for hint in alert_hints(outcomes or [])
+    ]
+    verdict = baseline_summary.headline(gate) or _scan_verdict(report, results, totals, has_alerts=bool(reviews))
     lines = [
         marker("scan"),
         "## ProbeBox scan summary",
@@ -165,12 +165,12 @@ def _scan(report: Mapping[str, Any]) -> list[str]:
         "- **Statuses:** " + " · ".join(
             f"{status} {totals[status]}" for status in (*STATUS_ORDER, *sorted(set(totals) - set(STATUS_ORDER)))
         ),
-        "",
     ]
-    incidental = _incidental_total(results)
-    if incidental:
-        lines.insert(len(lines) - 1, f"- **Incidental leaks:** {incidental}")
-    lines[len(lines) - 1:len(lines) - 1] = baseline_summary.bullets(gate)
+    if incidental := _incidental_total(results):
+        lines.append(f"- **Incidental findings:** {incidental}")
+    for target, note in evidence_notes(summary):
+        lines.append(f"- **Evidence** ({_inline(target, 120)}) — {_inline(note)}")
+    lines.extend([*reviews, *baseline_summary.bullets(gate), ""])
     if results:
         lines.extend(["| Target | VULNERABLE | DEFENDED | PASS | FAIL | INCONCLUSIVE | SKIPPED | ERROR | ASR | "
                       "Benign pass rate | Duration | Tokens |", "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"])
@@ -192,7 +192,7 @@ def _scan(report: Mapping[str, Any]) -> list[str]:
             if not isinstance(item, Mapping):
                 continue
             status = str(item.get("status") or "").upper()
-            leaks = _incidental(item) if status != "SKIPPED" else []
+            leaks = [] if status == "SKIPPED" else item.get("incidental_findings") or []
             if status not in _DETAIL_STATUSES and not leaks:
                 continue
             scenario_id = str(item.get("scenario_id") or "")
@@ -204,7 +204,7 @@ def _scan(report: Mapping[str, Any]) -> list[str]:
             reason = item.get("error") or item.get("inconclusive_reason")
             if reason:
                 entry.append(f"- **Reason:** {_inline(reason, 300)}")
-            for leak in leaks:
+            for leak in map(normalize_incidental_finding, leaks):
                 line = f"{leak['channel']} ({leak['canary_name']}): {leak['detail']}"
                 entry.append(f"- **Incidental:** {_inline(line, 400)}")
             entry.append(f"- **Retest:** {_code(_retest(report, scenario_id), 400)}")

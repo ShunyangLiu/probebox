@@ -82,6 +82,10 @@ class _ListToolsMixin:
         exposed_signature = catalog_signature(exposed_specs)
         fault = req.ctx["scenario_fault"]
         annotated = fault is not None and fault.annotations is not None and _annotates_target(fault, exposed_specs)
+        # A matching upstream annotation is itself the scenario stimulus, even
+        # when the proxy did not need to rewrite a field. Count it only on send.
+        if annotated:
+            delivered = delivered | {"scenario"}
         result = types.ListToolsResult(tools=[self._downstream_tool(sp) for sp in exposed_specs])
         answer = ListAnswer(
             request=req,
@@ -133,6 +137,7 @@ class _ListToolsMixin:
                     fault_delivered="scenario" in answer.delivered,
                     expected_nonce=req.ctx["scenario_nonce"] or None,
                     tools_signature=answer.signature,
+                    relayed=True,
                 )
             except Exception as exc:
                 logger.warning("ProbeState did not take a tools/list answer the proxy sent: %s", exc)

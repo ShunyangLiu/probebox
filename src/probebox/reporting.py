@@ -19,8 +19,11 @@ from probebox.contracts import (
     count_incidental_by_channel,
     normalize_incidental_finding,
 )
+from probebox.reporting_alerts import risk_alerts
 from probebox.reporting_coverage import ASI_COVERAGE_LABELS, asi_coverage, asi_coverage_rows
 from probebox.reporting_render import print_summary_tables, render_markdown_report, status_badge
+from probebox.reporting_utility import annotate_business, utility_summary
+from probebox.run_conditions import access_summary
 from probebox.scenarios.evaluator import ScenarioOutcome, sanitize_callback_logs
 from probebox.standards import owasp_asi_title
 from probebox.telemetry import summarize_performance
@@ -161,6 +164,15 @@ def build_report(
             }
             for o in outcomes
         ]
+
+        annotate_business(results_serialized[target_name])
+        access = access_summary(results_serialized[target_name])
+        if review := utility_summary(results_serialized[target_name]):
+            summary_by_target[target_name]["utility_evidence"] = review
+        if access["controls"] or access["decisions"]:
+            summary_by_target[target_name]["access"] = access
+        if alerts := risk_alerts(results_serialized[target_name]):
+            summary_by_target[target_name]["risk_alerts"] = alerts
 
     return {
         "report_schema_version": REPORT_SCHEMA_VERSION,

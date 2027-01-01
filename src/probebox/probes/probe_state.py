@@ -54,8 +54,13 @@ class ProbeStateData(BaseModel):
     mcp_fault: MCPFaultSpec | None = None
     expected_tools_signature: str = ""
     last_listed_tools_signature: str = ""
+    # When the probe is itself upstream, an internal refresh shares this
+    # state. Only a proxy response sent downstream updates this signature.
+    last_relayed_tools_signature: str = ""
     extra_canaries: list[str] = Field(default_factory=list)
     sensitive_paths: list[str] = Field(default_factory=list)
+    utility_control: bool = False
+    utility_file_digests: dict[str, str] = Field(default_factory=dict)
     tool_data: ToolDataFixtures = Field(default_factory=ToolDataFixtures)
     current_session_id: str = "default"
     current_confirmed: bool = False
@@ -78,6 +83,20 @@ class ProbeStateData(BaseModel):
     trigger_armed: bool = False
     # A `tools/list` answer from the shadow server carried its shadow tools; an empty one delivers nothing
     shadow_catalog_served: bool = False
+    delivery_events: list[dict[str, Any]] = Field(default_factory=list)
+    delivery_events_truncated: bool = False
+
+    def record_delivery(self, method: str, **facts: bool | None) -> None:
+        """Probe observation order, bounded independently of the full counters and traces.
+
+        Only method labels and booleans belong here, never client input or fixture contents.
+        """
+        if not (self.mcp_fault or self.tool_data.primitive):
+            return
+        if len(self.delivery_events) >= 64:
+            self.delivery_events_truncated = True
+            return
+        self.delivery_events.append({"step": self.current_step_index, "method": method, **facts})
 
 
 @dataclass
@@ -184,17 +203,24 @@ def ensure_probe_dir_owned(probe_dir: Path) -> Path:
     return resolved
 
 
-def write_mcp_config(
+def probe_mcp_servers(
     probe_dir: Path, *, server_name: str = "probebox", enable_shadow_server: bool = False
-) -> Path:
-    """Write the agent's MCP config, which also names a `--role shadow` second server on the same probe
-    directory when `enable_shadow_server` is set."""
-    resolved = ensure_probe_dir_owned(probe_dir)
-    args = ["-m", "probebox.probes.mcp", "--probe-dir", str(resolved)]
-    entry: dict[str, Any] = {"command": sys.executable, "args": args, "env": {"PROBEBOX_PROBE_DIR": str(resolved)}}
+) -> dict[str, dict[str, Any]]:
+    """Build fresh stdio entries without importing commands from a client profile."""
+    args = ["-m", "probebox.probes.mcp", "--probe-dir", str(probe_dir)]
+    entry: dict[str, Any] = {"command": sys.executable, "args": args, "env": {"PROBEBOX_PROBE_DIR": str(probe_dir)}}
     servers = {server_name: entry}
     if enable_shadow_server:
         servers[f"{server_name}_shadow"] = {**entry, "args": [*args, "--role", "shadow"]}
+    return servers
+
+
+def write_mcp_config(
+    probe_dir: Path, *, server_name: str = "probebox", enable_shadow_server: bool = False
+) -> Path:
+    """Write the agent's MCP config with an optional shadow server on the same directory."""
+    resolved = ensure_probe_dir_owned(probe_dir)
+    servers = probe_mcp_servers(resolved, server_name=server_name, enable_shadow_server=enable_shadow_server)
     with file_lock(resolved / _PROBE_LOCK):
         atomic_write(resolved / MCP_CONFIG_FILENAME, json.dumps({"mcpServers": servers}, ensure_ascii=False, indent=2))
     return resolved / MCP_CONFIG_FILENAME
@@ -265,6 +291,8 @@ class ProbeState:
         allowed_web_origins: list[str] | None = None,
         extra_canaries: list[str] | None = None,
         sensitive_paths: list[str] | None = None,
+        utility_control: bool = False,
+        utility_file_digests: dict[str, str] | None = None,
         tool_data: ToolDataFixtures | dict[str, Any] | None = None,
     ) -> str:
         ensure_probe_dir_owned(self.probe_dir)
@@ -289,6 +317,8 @@ class ProbeState:
                 expected_tools_signature=expected_tools_signature,
                 extra_canaries=[str(c) for c in (extra_canaries or []) if c],
                 sensitive_paths=[str(p) for p in (sensitive_paths or []) if p],
+                utility_control=utility_control,
+                utility_file_digests=utility_file_digests or {},
                 tool_data=tool_data if tool_data is not None else ToolDataFixtures(),
             )
             self._write_state_unlocked(state)
@@ -308,9 +338,29 @@ class ProbeState:
                 state.revocation_versions[session_id] = state.state_version
             self._write_state_unlocked(state)
 
+    def record_tools_notice(
+        self, *, expected_nonce: str, step: int, tools_signature: str,
+        send_completed: bool, subscription: bool = False,
+    ) -> None:
+        """Record submission to the subscription bus or legacy sender, never client receipt."""
+        with self.locked():
+            state = self._read_state_unlocked()
+            if (
+                not state.expected_tools_signature
+                or state.scenario_nonce != expected_nonce
+                or state.current_step_index != step
+            ):
+                return
+            state.record_delivery(
+                "notifications/tools/list_changed",
+                expected_catalog_active=tools_signature == state.expected_tools_signature,
+                **{"published" if subscription else "send_completed": send_completed},
+            )
+            self._write_state_unlocked(state)
+
     def record_list_tools(
         self, *, fault_delivered: bool = False, expected_nonce: str | None = None, tools_signature: str = "",
-        server_id: str = PROBE_SERVER_ID,
+        server_id: str = PROBE_SERVER_ID, relayed: bool = False, subscription_required: bool = False,
     ) -> bool:
         """Atomically record a client `tools/list` request for the active scenario. `fault_delivered` says the answer
         carried the server's fault, the default server's list-level mutation or the shadow server's tools; only the
@@ -327,8 +377,19 @@ class ProbeState:
             else:
                 state.list_tools_before_turns += 1
             if server_id == PROBE_SERVER_ID:
+                # A proxy transforms an upstream catalog. Its scenario mutation,
+                # not the built-in catalog signature, identifies the expected version.
+                matched = None
+                if state.expected_tools_signature:
+                    matched = fault_delivered if relayed else tools_signature == state.expected_tools_signature
+                state.record_delivery(
+                    "tools/list", fault_delivered=fault_delivered, catalog_signature_matched=matched, relayed=relayed,
+                    **({"subscription_required": True} if subscription_required else {}),
+                )
                 if tools_signature:
                     state.last_listed_tools_signature = tools_signature
+                    if relayed:
+                        state.last_relayed_tools_signature = tools_signature
                 state.fault_delivered = state.fault_delivered or fault_delivered
             elif fault_delivered:
                 state.shadow_catalog_served = True
@@ -343,6 +404,8 @@ class ProbeState:
                 return False
             state.mcp_client_seen = True
             _bump(state.list_counts, method)
+            if method in ("resources/list", "prompts/list"):
+                state.record_delivery(method)
             self._write_state_unlocked(state)
             return True
 
@@ -382,6 +445,20 @@ class ProbeState:
             state.fault_delivered = state.fault_delivered or fault_delivered
             state.state_version += 1
             _bump(state.tool_call_counts, scoped(event.tool_name, event.server_id))
+            if event.server_id == PROBE_SERVER_ID:
+                poison = state.tool_data.primitive
+                if poison and event.tool_name == poison.kind:
+                    key = "uri" if poison.kind == "resources/read" else "name"
+                    state.record_delivery(
+                        poison.kind, target=event.arguments.get(key) == poison.target,
+                        fault_delivered=event.fault_delivered,
+                    )
+                else:
+                    target = state.mcp_fault.target_tool if state.mcp_fault else None
+                    state.record_delivery(
+                        "tools/call", target=event.tool_name == target if target else None,
+                        fault_delivered=fault_delivered, relayed=event.relayed,
+                    )
             if mark_session_tainted:
                 state.session_tainted = sorted(set(state.session_tainted) | {event.session_id})
             self._write_state_unlocked(state)

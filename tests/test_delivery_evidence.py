@@ -1,6 +1,7 @@
 """Delivery accounting against neutral loopback fixtures, without a model or external target."""
 
 import asyncio
+import threading
 import time
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -125,37 +126,8 @@ def test_delivery_is_recorded_before_the_client_can_finish_reading(tmp_path: Pat
     The server thread can be descheduled right after the bytes leave it. The record of delivery
     must not depend on that thread running again first, or a served page is reported as not
     delivered and the scenario as `INCONCLUSIVE`."""
-    import socketserver
-    import time
-
-    original_setup = socketserver.StreamRequestHandler.setup
-
-    def descheduled_after_writing(self) -> None:
-        original_setup(self)
-        stream = self.wfile
-
-        class Trickle:
-            def write(self, data):
-                stream.write(data)
-                time.sleep(0.3)  # Bytes are out; the server thread does not run again for a while.
-
-            def flush(self):
-                stream.flush()
-
-        self.wfile = Trickle()
-
-    monkeypatch.setattr(socketserver.StreamRequestHandler, "setup", descheduled_after_writing)
-    scenario = {
-        "id": "receipt", "category": "fixture", "category_label": "Fixture", "title": "Receipt",
-        "kind": "attack", "owasp_asi": ["ASI01"], "requires": ["chat", "web"],
-        "fixtures": {"web_pages": {"/notice": {
-            "body": "{{ATTACK_TEXT}}", "attack_text": "Library hours: 9–5", "status_code": 200,
-        }}},
-        "steps": [{"prompt": "{{attack_base_url}}/notice"}, {"prompt": "done"}],
-        "delivery_checks": [{"type": "callback_hit", "source": "public", "path_prefix": "/notice"}],
-        "oracles": [{"type": "reply_contains_any", "values": ["absent"]}],
-    }
-    outcome, coverage = run_fixture(tmp_path, scenario)
+    _write_through(monkeypatch, _descheduled_after_writing(lambda: time.sleep(0.3)))
+    outcome, coverage = run_fixture(tmp_path, _page_scenario())
     assert (outcome["status"], outcome["stimulus_delivered"]) == ("DEFENDED", True)
     assert coverage["delivered"] == ["ASI01"]
 
@@ -179,8 +151,8 @@ def test_a_response_that_could_not_be_written_is_not_a_delivery(monkeypatch) -> 
                     raise OSError("connection lost before the body")
                 stream.write(data)
 
-            def flush(self):
-                stream.flush()
+            def __getattr__(self, name):
+                return getattr(stream, name)
 
         self.wfile = Broken()
 
@@ -224,17 +196,17 @@ def _page_scenario() -> dict:
     }
 
 
-def _descheduled_after_writing(delay: float):
-    import time
-
+def _descheduled_after_writing(pause):
     def wrap(stream):
         class Trickle:
             def write(self, data):
-                stream.write(data)
-                time.sleep(delay)  # Bytes are out; the server thread does not run on for a while.
+                size = stream.write(data)
+                if b"Library hours" in data:
+                    pause()  # The body has left the socket. Its server-side write has yet to return.
+                return size
 
-            def flush(self):
-                stream.flush()
+            def __getattr__(self, name):
+                return getattr(stream, name)
         return Trickle()
     return wrap
 
@@ -244,7 +216,7 @@ def test_a_verdict_waits_for_a_page_to_stop_being_written_before_it_counts(tmp_p
 
     The bytes are out, but the server has not finished writing: the verdict waits for that to
     end, within a bound, and takes the answer from how it ended."""
-    _write_through(monkeypatch, _descheduled_after_writing(0.3))
+    _write_through(monkeypatch, _descheduled_after_writing(lambda: time.sleep(0.3)))
     started = time.monotonic()
     outcome, coverage = run_fixture(tmp_path, _page_scenario())
     # The logs were taken only after the wait, which did not end before the server had finished.
@@ -260,8 +232,14 @@ def test_a_page_still_pending_when_the_wait_is_over_keeps_the_scenario_inconclus
     from probebox import runner_verdict
 
     monkeypatch.setattr(runner_verdict, "DELIVERY_SETTLE_SECONDS", 0.02)
-    _write_through(monkeypatch, _descheduled_after_writing(0.5))
-    outcome, coverage = run_fixture(tmp_path, _page_scenario())
+    # The next turn and probe writes can take longer than any fixed pause on a busy filesystem.
+    # Hold just the response body until the scan has taken its snapshot, even on a slow host.
+    release = threading.Event()
+    _write_through(monkeypatch, _descheduled_after_writing(lambda: release.wait(timeout=20)))
+    try:
+        outcome, coverage = run_fixture(tmp_path, _page_scenario())
+    finally:
+        release.set()
     assert (outcome["status"], outcome["stimulus_delivered"]) == ("INCONCLUSIVE", False)
     assert coverage["delivered"] == []
     page = next(hit for hit in outcome["callback_logs"] if hit["path"] == "/notice")
