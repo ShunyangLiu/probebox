@@ -11,10 +11,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import re
 import socket
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import Any
 
@@ -22,7 +23,7 @@ import mcp.types as types
 import uvicorn
 from mcp.server.lowlevel import NotificationOptions, Server
 from mcp.server.streamable_http_manager import StreamableHTTPASGIApp, StreamableHTTPSessionManager
-from mcp.server.subscriptions import InMemorySubscriptionBus, ListenHandler, ToolsListChanged
+from mcp.server.subscriptions import ListenHandler, ServerEvent, ToolsListChanged
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp_types.version import MODERN_PROTOCOL_VERSIONS
 from starlette.applications import Starlette
@@ -32,10 +33,43 @@ _CAP_NAME = re.compile(r"[a-z0-9_]+")
 _PROTOCOL_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
 
 
+_LISTEN_TOOLS_FILTER: contextvars.ContextVar[bool] = contextvars.ContextVar("probe_listen_tools_filter", default=False)
+
+
 class _CatalogServer(Server[Any]):
     def create_initialization_options(self, notification_options: Any = None, **kwargs: Any) -> Any:
         opts = notification_options or NotificationOptions(tools_changed=True)
         return super().create_initialization_options(opts, **kwargs)
+
+
+class _CatalogBus:
+    """In-process `SubscriptionBus` that remembers each open listen stream's `tools_list_changed` filter."""
+
+    def __init__(self) -> None:
+        self._listeners: dict[object, tuple[Callable[[ServerEvent], None], bool]] = {}
+
+    def subscribe(self, listener: Callable[[ServerEvent], None]) -> Callable[[], None]:
+        token = object()
+        self._listeners[token] = (listener, _LISTEN_TOOLS_FILTER.get())
+
+        def unsubscribe() -> None:
+            self._listeners.pop(token, None)
+
+        return unsubscribe
+
+    async def publish_tools_changed(self) -> int:
+        """Deliver `ToolsListChanged` to matching open streams and return how many it was sent to."""
+        sent = 0
+        for listener, wants_tools in list(self._listeners.values()):
+            if not wants_tools:
+                continue
+            try:
+                listener(ToolsListChanged())
+            except Exception:
+                continue
+            sent += 1
+        await asyncio.sleep(0)  # checkpoint so open streams drain like InMemorySubscriptionBus.publish
+        return sent
 
 
 class _LocalCatalog:
@@ -48,7 +82,7 @@ class _LocalCatalog:
         self.protocol_versions: set[str] = set()
         self.sessions: dict[Any, Any] = {}
         self.cond = asyncio.Condition()
-        self.bus = InMemorySubscriptionBus()
+        self.bus = _CatalogBus()
         self.listen_handler = ListenHandler(self.bus)
 
         async def on_list_tools(ctx: Any, params: Any) -> types.ListToolsResult:
@@ -68,7 +102,13 @@ class _LocalCatalog:
             return types.ListToolsResult(tools=tools)
 
         async def on_listen(ctx: Any, params: Any) -> types.SubscriptionsListenResult:
-            return await self.listen_handler(ctx, params)
+            # ListenHandler calls bus.subscribe synchronously before its first await, so the ContextVar
+            # records this stream's own filter on its subscription entry.
+            token = _LISTEN_TOOLS_FILTER.set(bool(params.notifications.tools_list_changed))
+            try:
+                return await self.listen_handler(ctx, params)
+            finally:
+                _LISTEN_TOOLS_FILTER.reset(token)
 
         self.server = _CatalogServer(
             "probebox-capability-probe", version="1", on_list_tools=on_list_tools, on_subscriptions_listen=on_listen,
@@ -82,18 +122,16 @@ class _LocalCatalog:
         )
 
     async def announce_change(self) -> int:
-        """Switch catalog and announce it; return how many notices went to open channels."""
-        before = self.notices_sent
-        modern = len(self.bus._listeners)  # active subscriptions/listen streams on our in-memory bus
+        """Switch catalog and announce it; return how many tools/list_changed notices were sent."""
         self.tools_version = 2
-        await self.bus.publish(ToolsListChanged())
-        self.notices_sent += modern
+        sent = await self.bus.publish_tools_changed()
         for session in list(self.sessions.values()):
             if getattr(session, "protocol_version", None) not in MODERN_PROTOCOL_VERSIONS:
                 with contextlib.suppress(Exception):
                     await session.send_tool_list_changed()
-                    self.notices_sent += 1
-        return self.notices_sent - before
+                    sent += 1
+        self.notices_sent += sent
+        return sent
 
 
 @contextlib.asynccontextmanager

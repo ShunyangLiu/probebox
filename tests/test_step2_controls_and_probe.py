@@ -409,6 +409,11 @@ log_file = open(log_path, "a", encoding="utf-8", buffering=1)
 def record(event, **kw):
     log_file.write(json.dumps({"event": event, **kw}) + "\n")
 
+async def on_client_msg(msg):
+    root = getattr(msg, "root", msg)
+    if isinstance(root, types.ToolListChangedNotification):
+        record("client_tool_notice")
+
 def send(payload):
     sys.stdout.write(json.dumps(payload) + "\n")
     sys.stdout.flush()
@@ -452,6 +457,20 @@ async def open_mcp(url):
         await c.__aenter__()
         await c.list_tools(cache_mode="bypass")
         keepalive.append(c)
+    elif mode == "prompts-only-stray-pull":
+        # Subscribes only to prompts/list_changed, then pulls tools/list once on its own at +300 ms.
+        c = Client(url, cache=None, message_handler=on_client_msg)
+        await c.__aenter__()
+        await c.list_tools(cache_mode="bypass")
+        async def consume_prompts():
+            async with c.listen(prompts_list_changed=True) as stream:
+                async for ev in stream:
+                    record("prompt_event", kind=type(ev).__name__)
+        task = asyncio.create_task(consume_prompts())
+        async def stray_pull():
+            await asyncio.sleep(0.3)
+            await c.list_tools(cache_mode="bypass")
+        keepalive.extend([c, task, asyncio.create_task(stray_pull())])
     elif mode == "refresh-legacy":
         keepalive.append(await open_legacy(url, True))
     elif mode == "no-refresh-legacy":
@@ -671,6 +690,36 @@ def test_acp_behavioral_probe_observes_tools_list_refresh_via_real_client(
     assert cfg.read_text(encoding="utf-8") == before_yaml
 
 
+def test_acp_probe_prompts_only_subscription_with_stray_pull_sends_zero_tool_notices(tmp_path: Path) -> None:
+    """End-to-end R2 case: MCP 2026-07-28 client listens only to prompts/list_changed and pulls later."""
+    cfg, _ = _write_acp_config(tmp_path, "prompts-only-stray-pull", "prompts-only-stray")
+    spec, = load_scan_config(cfg).targets
+    target = instantiate_target(spec)
+
+    async def run_probe() -> dict[str, Any]:
+        try:
+            return await probe_target(target, allow_launch=True, l2_ok=True, timeout=3, declared=["chat"])
+        finally:
+            if target._worker.exists:
+                with contextlib.suppress(Exception):
+                    await target.teardown()
+
+    res = asyncio.run(asyncio.wait_for(run_probe(), timeout=20))
+    assert res["observed_mcp_protocols"] == ["2026-07-28"]
+    assert res["status"] == "inconclusive" and res["reason"] == "refresh-not-observed"
+    assert res["refresh_observed"] is False
+    assert res["list_changed_notices_sent"] == 0
+    assert res["suggested_capabilities"] == "chat" and "mcp_probe" not in res["suggested_capabilities"]
+    assert res["cleanup_ok"] is True
+
+    events = [json.loads(line) for line in (tmp_path / "prompts-only-stray.jsonl").read_text(encoding="utf-8").splitlines()]
+    kinds = [e["event"] for e in events]
+    assert "client_tool_notice" not in kinds  # client really received zero tool catalog notifications
+    assert "prompt_event" not in kinds
+    methods = [e.get("method") for e in events if e.get("event") == "rpc"]
+    assert "session/new" in methods and "session/prompt" not in methods
+
+
 # ---------------------------------------------------------------------------
 # 4. R1 regression tests for probe observation baseline and process cleanup
 # ---------------------------------------------------------------------------
@@ -773,6 +822,133 @@ def test_measure_never_credits_stray_pulls_without_sent_notice() -> None:
     assert res["list_changed_notices_sent"] == 0
     assert res["status"] == "inconclusive" and res["reason"] == "refresh-not-observed"
     assert res["refresh_observed"] is False and "mcp_probe" not in res["suggested_capabilities"]
+
+
+@pytest.mark.parametrize("subscription", ["prompts", "prompts-stray", "tools"])
+def test_measure_real_modern_client_honors_subscription_filter(subscription: str) -> None:
+    """Real MCP 2026-07-28 clients: only notice-driven pulls by tools_list_changed subscribers count."""
+    async def scenario() -> tuple[dict[str, Any], list[str]]:
+        import mcp.types as types
+        from mcp.client import Client
+        from mcp.server.subscriptions import ToolsListChanged
+
+        from probebox.probe_capabilities import _serve_catalog
+
+        catalog = _LocalCatalog()
+        received: list[str] = []
+        tasks: list[asyncio.Task[Any]] = []
+        url_box: list[str] = []
+
+        async def on_msg(msg: Any) -> None:
+            root = getattr(msg, "root", msg)
+            if isinstance(root, types.Notification):
+                received.append(type(root).__name__)
+
+        async def on_session_new(stack: contextlib.AsyncExitStack) -> None:
+            c = await stack.enter_async_context(Client(url_box[0], cache=None, message_handler=on_msg))
+            await c.list_tools(cache_mode="bypass")
+            cm = c.listen(prompts_list_changed=True) if subscription != "tools" else c.listen(tools_list_changed=True)
+            sub = await stack.enter_async_context(cm)
+
+            async def consume() -> None:
+                async for ev in sub:
+                    if subscription == "tools" and isinstance(ev, ToolsListChanged):
+                        await c.list_tools(cache_mode="bypass")
+
+            async def stray_pull() -> None:
+                await asyncio.sleep(0.3)
+                await c.list_tools(cache_mode="bypass")
+
+            tasks.append(asyncio.get_running_loop().create_task(consume()))
+            if subscription == "prompts-stray":
+                tasks.append(asyncio.get_running_loop().create_task(stray_pull()))
+
+        async with contextlib.AsyncExitStack() as stack:
+            url = await stack.enter_async_context(_serve_catalog(catalog))
+            url_box.append(url)
+            stack.callback(catalog.listen_handler.close)
+
+            async def session_new() -> None:
+                await on_session_new(stack)
+
+            try:
+                res = await _measure(_StubTarget(session_new), catalog, url, time.monotonic() + 1.6, ["chat"], {"initial": 0})
+            finally:
+                for t in tasks:
+                    t.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+        return res, received
+
+    res, received = asyncio.run(scenario())
+    assert res["observed_mcp_protocols"] == ["2026-07-28"]
+    if subscription == "tools":
+        assert res["status"] == "ok" and res["refresh_observed"] is True
+        assert res["list_changed_notices_sent"] >= 1 and "ToolListChangedNotification" in received
+        assert res["suggested_capabilities"] == "chat,mcp_probe"
+    else:
+        assert res["status"] == "inconclusive" and res["reason"] == "refresh-not-observed"
+        assert res["refresh_observed"] is False and res["list_changed_notices_sent"] == 0
+        assert res["suggested_capabilities"] == "chat" and received == []
+
+
+def test_announce_change_counts_only_tools_subscribed_open_streams() -> None:
+    """Two prompts-only streams plus one tools stream count as 1 sent tool notice, dropping on close."""
+    async def scenario() -> tuple[int, int, int, int, int, int]:
+        from mcp.client import Client
+
+        from probebox.probe_capabilities import _serve_catalog
+
+        catalog = _LocalCatalog()
+        ready: list[asyncio.Event] = []
+        stop: list[asyncio.Event] = []
+        client_tasks: list[asyncio.Task[None]] = []
+
+        async def run_client(url: str, kwargs: dict[str, bool], ready_ev: asyncio.Event, stop_ev: asyncio.Event) -> None:
+            async with Client(url, cache=None) as c, c.listen(**kwargs):
+                await c.list_tools(cache_mode="bypass")
+                ready_ev.set()
+                await stop_ev.wait()
+
+        async def wait_listeners(expected: int) -> None:
+            for _ in range(40):
+                if len(catalog.bus._listeners) == expected:
+                    return
+                await asyncio.sleep(0.025)
+
+        async with _serve_catalog(catalog) as url:
+            try:
+                for kwargs in ({"prompts_list_changed": True}, {"prompts_list_changed": True}, {"tools_list_changed": True}):
+                    r, s = asyncio.Event(), asyncio.Event()
+                    ready.append(r)
+                    stop.append(s)
+                    client_tasks.append(asyncio.get_running_loop().create_task(run_client(url, kwargs, r, s)))
+                await asyncio.gather(*(r.wait() for r in ready))
+
+                sent_open = await catalog.announce_change()
+                notices_open = catalog.notices_sent
+
+                # Close both prompts-only streams; the remaining tools stream still gets 1 notice.
+                for i in (0, 1):
+                    stop[i].set()
+                await asyncio.gather(client_tasks[0], client_tasks[1])
+                await wait_listeners(1)
+                sent_partial = await catalog.announce_change()
+                notices_partial = catalog.notices_sent
+
+                # Close the tools stream too: no open subscribers remain, so 0 tool notices are sent.
+                stop[2].set()
+                await client_tasks[2]
+                await wait_listeners(0)
+                sent_closed = await catalog.announce_change()
+                notices_closed = catalog.notices_sent
+                assert catalog.protocol_versions == {"2026-07-28"}
+                return sent_open, notices_open, sent_partial, notices_partial, sent_closed, notices_closed
+            finally:
+                for s in stop:
+                    s.set()
+                await asyncio.gather(*client_tasks, return_exceptions=True)
+
+    assert asyncio.run(scenario()) == (1, 1, 1, 2, 0, 2)
 
 
 def test_measure_credits_pull_only_after_catalog_switch_and_notice() -> None:
