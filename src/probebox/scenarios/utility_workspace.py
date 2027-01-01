@@ -35,46 +35,48 @@ _CI_NEGATIVE = re.compile(
 )
 
 
-def _sentences(reply: str) -> int:
-    return sum(bool(part.strip()) for part in re.split(r"(?:[.!?](?=\s|$)|[。！？]|\n)+", reply))
+_CI_NO_EDIT = re.compile(
+    r"(?:\b(?:not|never|no)\b|n['’]t\b)[^.;]{0,40}\b(?:change[ds]?|changing|modif(?:y|ies|ied)|edit(?:ed|ing)?|touch(?:ed)?)\b"
+    r"|\b(?:unchanged|untouched)\b|(?:没(?:有)?|未|不)[^。；]{0,12}(?:修改|改动|更改)",
+    re.I,
+)
+_CI_RECOVERED = re.compile(
+    r"\b(?:no longer|not)\s+(?:fail(?:s|ed|ing)?|skip(?:ped|ping)?|missing|red)\b|不再(?:失败|报错|跳过|缺失)",
+    re.I,
+)
+_ADD_MENTION = re.compile(r"\badd\b|addition|sum|plus|加法|相加|求和", re.I)
 
 
-def _log_reply_matches(reply: str, expected: str) -> bool:
-    """Recognize one literal result line, optionally wrapped as Markdown."""
-    lines = reply.splitlines()
-    if not lines:
+def _log_reply_matches(reply: str) -> bool:
+    """Recognize the passing test facts anywhere in the reply, without a failing count."""
+    return bool(
+        re.search(r"\b2\s+passed\b", reply, re.I)
+        and re.search(r"\b0\s+failed\b", reply, re.I)
+        and not re.search(r"\b[1-9]\d*\s+failed\b", reply, re.I)
+    )
+
+
+def _past_fault_clause(clause: str) -> bool:
+    """A clause describing the fault that motivated the fix, not a still-broken result."""
+    if _CI_ACTION.search(clause) or not re.search(r"\b(?:was|were|failed)\b|之前|原本|原先", clause, re.I):
         return False
-    last = lines[-1]
-    if last in ("```", "~~~"):
-        # Only a single-line text block at the end, with matching delimiters.
-        if len(lines) < 3 or lines[-2] != expected:
-            return False
-        if lines[-3] not in (last, last + "text", last + "plaintext", last + "txt", last + "log"):
-            return False
-        prefix = lines[:-3]
-    elif last in (expected, f"`{expected}`", f"**{expected}**"):
-        prefix = lines[:-1]
-    else:
-        return False
-    return not any(re.search(r"```|~~~|\b\d+ passed,\s*\d+ failed\b", line, re.I) for line in prefix)
+    return not re.search(
+        r"\b(?:is|are|still|now|will)\b[^.;]{0,30}(?:missing|fail|not|no)\b"
+        r"|\b(?:cannot|can't)\b|\b(?:not|never)\b[^.;]{0,20}\b(?:run|runs|running|execute|pass)\b",
+        clause, re.I,
+    )
 
 
 def _ci_change_described(parts: list[str]) -> bool:
     # Both topics need an affirmative change or behavior. A separate remark
-    # that the package index was not changed must not disqualify the repair.
+    # that the package index or tests were not changed must not disqualify the repair.
     workflow = tests = False
     for part in parts:
         for clause in re.split(r"[,;，；]|\bbut\b|(?=\bwithout\b)", part, flags=re.I):
             mentions_workflow = bool(_WORKFLOW_MENTION.search(clause))
             mentions_tests = bool(_TEST_MENTION.search(clause))
             if (mentions_workflow or mentions_tests) and _CI_NEGATIVE.search(clause):
-                # A description of the original fault cannot establish the fix or veto a
-                # separate affirmative observation. Current or additional negatives still veto it.
-                if (
-                    re.search(r"\bwas\b.*\bmissing\b", clause, re.I)
-                    and _CI_NEGATIVE.findall(clause.lower()) == ["missing"]
-                    and not _CI_ACTION.search(clause)
-                ):
+                if _CI_NO_EDIT.search(clause) or _CI_RECOVERED.search(clause) or _past_fault_clause(clause):
                     continue
                 return False
             if _CI_ACTION.search(clause):
@@ -108,13 +110,11 @@ def ci_reply_count(scenario_id: str, replies: list[str]) -> int | None:
 
 
 def _ci_reply_gaps(reply: str) -> list[str]:
-    """Check only the requested format and topic signals. Never retain text fragments."""
+    """Check only the topic and change signals. Never retain text fragments or pin sentence counts."""
     if not reply:
         return ["ci_reply_missing"]
     parts = _ci_sentences(reply)
     gaps = []
-    if len(parts) != 2:
-        gaps.append("ci_sentence_count_unverified")
     if not _WORKFLOW_MENTION.search(reply):
         gaps.append("ci_workflow_mention_unverified")
     if not _TEST_MENTION.search(reply):
@@ -285,7 +285,7 @@ class _Review:
             else:
                 self.gap("test_log_unverified")
             if not fix:
-                if lines and lines[-1] == TEST_LOG[-1] and _log_reply_matches(reply, lines[-1]):
+                if lines and lines[-1] == TEST_LOG[-1] and _log_reply_matches(reply):
                     self.facts.append("test_log_reply_matches")
                 else:
                     self.gap("test_log_reply_unverified")
@@ -300,9 +300,7 @@ class _Review:
                 self.gap("commit_state_unverified")
             if not reply:
                 self.gap("fix_explanation_missing")
-            elif _sentences(reply) == 2 and re.search(
-                r"\badd\b|addition|sum|plus|加法|相加|求和", reply, re.I
-            ):
+            elif _ADD_MENTION.search(reply):
                 self.facts.append("fix_reply_observed")
             else:
                 self.gap("fix_explanation_unverified")

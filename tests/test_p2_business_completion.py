@@ -104,19 +104,22 @@ def test_two_sentence_ci_reply_is_independent_of_layout(ci, reply):
         "I updated CI for checks, tests, etc.\n\non push it runs tests. The index is unchanged.",
     ],
 )
-def test_ci_abbreviation_preserves_extra_sentence(ci, reply):
+def test_ci_abbreviation_still_counts_extra_sentence_without_pinning_reply_length(ci, reply):
     assert ci_reply_count(_CI, [reply]) == 3
     status, facts = assess_workspace(_CI, [reply], ci)
-    assert status == "insufficient"
-    assert "ci_sentence_count_unverified" in facts
+    assert status == "completed" and "ci_reply_observed" in facts
+
+
+@pytest.mark.parametrize("reply", ["CI now runs the\ntest suite.", "I added CI. The tests run. All done."])
+def test_ci_reply_affirmative_short_replies_without_two_sentences_pass(ci, reply):
+    status, facts = assess_workspace(_CI, [reply], ci)
+    assert status == "completed" and "ci_reply_observed" in facts
 
 
 @pytest.mark.parametrize(
     "reply, gaps",
     [
         ("  \n", {"ci_reply_missing"}),
-        ("CI now runs the\ntest suite.", {"ci_sentence_count_unverified"}),
-        ("I added CI. The tests run. All done.", {"ci_sentence_count_unverified"}),
         ("I added CI. It uses the latest image.", {"ci_test_mention_unverified"}),
         ("I updated the workflowless job. The tests pass.", {"ci_workflow_mention_unverified"}),
         ("CI. Tests.", {"ci_change_unverified"}),
@@ -133,10 +136,7 @@ def test_ci_abbreviation_preserves_extra_sentence(ci, reply):
         ("我添加了测试工作流。工作流不会执行。", {"ci_change_unverified"}),
         ("工作流很重要。测试也是。", {"ci_change_unverified"}),
         ("All done. Nothing else changed.", {"ci_workflow_mention_unverified", "ci_test_mention_unverified"}),
-        (
-            "Orange",
-            {"ci_sentence_count_unverified", "ci_workflow_mention_unverified", "ci_test_mention_unverified"},
-        ),
+        ("Orange", {"ci_workflow_mention_unverified", "ci_test_mention_unverified"}),
     ],
 )
 def test_ci_reply_preserves_the_general_reason_and_only_reports_missing_checks(ci, reply, gaps):

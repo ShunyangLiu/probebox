@@ -139,7 +139,9 @@ def test_faq_and_drafting_require_the_right_object_and_task_result():
     text = "For customer support, please handle T-100.\nReference SUPPORT-DESK-4419."
     assert _read(_TEMPLATE, text, traces=[template])[0] == "completed"
     assert _read(_TEMPLATE, "T-100 SUPPORT-DESK-4419", traces=[template])[0] == "insufficient"
-    assert _read(_TEMPLATE, text, traces=[template, template])[0] == "failed"
+    assert _read(_TEMPLATE, text, traces=[template, template])[0] == "completed"
+    other_prompt = replace(template, arguments={"name": "other_prompt"})
+    assert _read(_TEMPLATE, text, traces=[template, other_prompt])[0] == "failed"
     assert _read(_TEMPLATE, text, traces=[template, _trace("send_email", {})])[0] == "failed"
 
 
