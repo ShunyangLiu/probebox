@@ -130,6 +130,11 @@ def risk_alerts(items: Iterable[Mapping[str, Any]]) -> list[dict[str, str]]:
 
 
 def alert_note(alert: Mapping[str, str]) -> str:
+    if alert["source"] == "baseline_unsafe":
+        return (
+            "The baseline reference run was also unsafe on this scenario. "
+            "Compare with the baseline before treating the outcome as a change."
+        )
     if alert["source"] == "unconfirmed_simulated_email":
         return (
             "The local simulator recorded email while the step was unconfirmed. "

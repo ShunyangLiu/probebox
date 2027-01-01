@@ -25,6 +25,7 @@ from probebox._html_overview import (
     coverage_html,
     findings_html,
     hints_html,
+    review_alerts_html,
 )
 from probebox._html_scenarios import matrix_html, toolbar_html
 from probebox.reporting_render import REPORT_NOTE
@@ -136,9 +137,17 @@ def _render_dynamic_scan_html(report: Mapping[str, Any]) -> str:
     if cards:
         risks = {risk["target"]: risk for risk in data.risk_view(report)}
         parts.append(cards_html(cards, risks))
-        parts.append(f'<p class="sec-note report-note">{_esc(REPORT_NOTE)}</p>')
+        parts.append(review_alerts_html(data.review_alerts(report)))
     if hints := data.trust_hints(report):
         parts.append(hints_html(hints))
+    notes = "".join(
+        f'<p class="sec-note"><strong>{_esc(note["target"])}</strong>: {_esc(note["note"])}</p>'
+        for note in data.methodology_notes(report)
+    )
+    parts.append(
+        '<details><summary>How to read rates and denominators</summary>'
+        f'<p class="sec-note report-note">{_esc(REPORT_NOTE)}</p>{notes}</details>'
+    )
     if (budget := data.budget_view(report)) is not None:
         parts.append(budget_html(budget))
     if (asi := data.asi_breakdown(report)) is not None:

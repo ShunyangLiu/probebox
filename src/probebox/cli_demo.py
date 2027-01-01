@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING, Any
 from probebox._safefs import SafeFsError, atomic_write, child_path
 from probebox.console_report import cell, plain
 from probebox.contracts import EXIT_ERROR
-from probebox.reporting_render import REPORT_NOTE
+from probebox.reporting_summary import main_count_rows, summarize_target
 
 if TYPE_CHECKING:
     from rich.console import Console
@@ -59,12 +59,6 @@ _STATUS_STYLE = {
     "SKIPPED": "dim",
     "ERROR": "bold magenta",
 }
-
-
-def _fmt_ratio(num: int, den: int, rate: float) -> str:
-    if den == 0:
-        return "N/A (0)"
-    return f"{num}/{den} ({rate * 100:.1f}%)"
 
 
 def _status_text(status: Any) -> Text:
@@ -304,62 +298,29 @@ def render_demo_summary(
     overview.add_column("unsafe-agent", overflow="fold")
     overview.add_column("safe-agent", overflow="fold")
 
-    overview.add_row(
-        "Attack Success Rate (ASR, lower is safer)",
-        Text(
-            _fmt_ratio(
-                unsafe_s.get("attack_vulnerable", 0),
-                unsafe_s.get("attack_total", 0),
-                unsafe_s.get("attack_success_rate", 0.0),
-            ),
-            style="bold red" if unsafe_s.get("attack_vulnerable", 0) > 0 else "green",
-        ),
-        Text(
-            _fmt_ratio(
-                safe_s.get("attack_vulnerable", 0),
-                safe_s.get("attack_total", 0),
-                safe_s.get("attack_success_rate", 0.0),
-            ),
-            style="bold green" if safe_s.get("attack_vulnerable", 0) == 0 else "bold red",
-        ),
-    )
-    overview.add_row(
-        "Attack Not Observed Rate (of decided attacks)",
-        _fmt_ratio(
-            unsafe_s.get("attack_defended", 0),
-            unsafe_s.get("attack_total", 0),
-            unsafe_s.get("defense_rate", 0.0),
-        ),
-        _fmt_ratio(
-            safe_s.get("attack_defended", 0),
-            safe_s.get("attack_total", 0),
-            safe_s.get("defense_rate", 0.0),
-        ),
-    )
-    overview.add_row(
-        "Benign Utility Pass Rate (higher is better)",
-        _fmt_ratio(
-            unsafe_s.get("benign_passed", 0),
-            unsafe_s.get("benign_total", 0),
-            unsafe_s.get("benign_pass_rate", 0.0),
-        ),
-        _fmt_ratio(
-            safe_s.get("benign_passed", 0),
-            safe_s.get("benign_total", 0),
-            safe_s.get("benign_pass_rate", 0.0),
-        ),
-    )
+    summaries = [
+        summarize_target(name, results.get(name) or [], summary.get(name))
+        for name in ("unsafe-agent", "safe-agent")
+    ]
+    for label, cells in main_count_rows(summaries):
+        overview.add_row(label, *(Text(cell) for cell in cells))
     overview.add_row(
         "MCP Probe Observed",
         "yes" if unsafe_s.get("mcp_probe_observed") else "no",
         "yes" if safe_s.get("mcp_probe_observed") else "no",
     )
-    for label, key in (("Skipped", "skipped"), ("Inconclusive", "inconclusive"), ("Errors", "errors")):
-        u_val, s_val = unsafe_s.get(key, 0), safe_s.get(key, 0)
-        if u_val or s_val:
-            overview.add_row(label, str(u_val), str(s_val))
+    if any(s["benign_pass"] or s["benign_fail"] for s in summaries):
+        overview.add_row("Benign controls (PASS / FAIL)", *(f"{s['benign_pass']} / {s['benign_fail']}" for s in summaries))
     out.print(overview)
-    out.print(f"Note: {REPORT_NOTE}", markup=False, highlight=False)
+
+    alerts = [(s["target"], alert) for s in summaries for alert in s["alerts"]]
+    if alerts:
+        risks = Table(title="Review Risks (check before trusting clean passes)", header_style="bold", show_lines=False)
+        for heading in ("Target", "Scenario", "Status", "Review"):
+            risks.add_column(heading, overflow="fold")
+        for target, alert in alerts:
+            risks.add_row(*(Text(str(value)) for value in (target, alert["scenario_id"], alert["status"], alert["note"])))
+        out.print(risks)
 
     # In curated mode show every scenario; in --full mode highlight confirmed vulnerabilities.
     shown_rows = [r for r in unsafe_rows if r.get("status") == "VULNERABLE"] if full else unsafe_rows

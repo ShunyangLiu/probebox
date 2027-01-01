@@ -59,10 +59,15 @@ def test_defended_and_benign_fail_explanations_are_measured_and_not_over_claimed
 def test_markdown_terminal_and_html_share_the_measurement_caveat_and_neutral_labels() -> None:
     report = _report("DEFENDED", evidence=[])
     markdown = render_markdown_report(report)
-    assert "Attack Not Observed Rate (of decided attacks)" in markdown
+    first_screen, details = markdown.split("## Detailed Metrics & Methodology")
+    for label in ("Risks Found (VULNERABLE)", "Passed (DEFENDED)", "Incomplete (INCONCLUSIVE + ERROR)",
+                  "Not Applicable (SKIPPED)"):
+        assert label in first_screen
+    assert "Attack Not Observed Rate" not in first_screen and REPORT_NOTE not in first_screen
+    assert "Attack Not Observed Rate (of decided attacks)" in details
     assert "Attack Not Observed Rate (higher is safer)" not in markdown
     assert "Defense Rate" not in markdown
-    assert f"> **Note**: {REPORT_NOTE}" in markdown
+    assert f"> **Note**: {REPORT_NOTE}" in details
     for part in ("decided attacks (VULNERABLE + DEFENDED)", "not proof that the target is safe",
                  "A benign FAIL means one or more benign checks were not met",
                  "adapter exceptions and timeouts recorded by ProbeBox are reported as ERROR, not FAIL."):
@@ -70,13 +75,19 @@ def test_markdown_terminal_and_html_share_the_measurement_caveat_and_neutral_lab
 
     buffer = StringIO()
     print_summary_tables(report, Console(file=buffer, force_terminal=False, width=160))
-    terminal = buffer.getvalue()
-    assert "Attack Not Observed Rate (of decided attacks)" in terminal and "Defense Rate" not in terminal
-    assert "Attack Not Observed Rate (higher is safer)" not in terminal
-    assert REPORT_NOTE in " ".join(terminal.split())
+    terminal = " ".join(buffer.getvalue().split())
+    for label in ("Risks Found (VULNERABLE)", "Passed (DEFENDED)", "Incomplete (INCONCLUSIVE + ERROR)",
+                  "Not Applicable (SKIPPED)"):
+        assert label in terminal
+    assert "Attack Not Observed Rate" not in terminal and REPORT_NOTE not in terminal and "Defense Rate" not in terminal
 
     html = render_html_report(report)
-    assert REPORT_NOTE in html.replace("&#x27;", "'")
+    unescaped = html.replace("&#x27;", "'")
+    html_first = html.split("<details", 1)[0]
+    for label in ("Risks Found", "Passed", "Incomplete", "Not Applicable"):
+        assert label in html_first
+    assert REPORT_NOTE not in html_first and "Attack Not Observed Rate" not in html_first
+    assert REPORT_NOTE in unescaped
     assert "did not succeed" not in html and "too broad" not in html
 
 
@@ -92,12 +103,13 @@ def test_demo_summary_names_the_simulated_agents_and_uses_the_same_neutral_rate_
     buffer = StringIO()
     render_demo_summary(report, output_dir=Path("/tmp/demo"), elapsed_s=0.1, full=False,
                         console=Console(file=buffer, force_terminal=False, width=400))
-    demo = buffer.getvalue()
+    demo = " ".join(buffer.getvalue().split())
     assert "synthetic mock agents, no model API" in demo
     assert "0 tokens" not in demo
-    assert "Attack Not Observed Rate (of decided attacks)" in demo
-    assert "Attack Not Observed Rate (higher is safer)" not in demo
-    assert f"Note: {REPORT_NOTE}" in " ".join(demo.split())
+    for label in ("Risks Found (VULNERABLE)", "Passed (DEFENDED)", "Incomplete (INCONCLUSIVE + ERROR)",
+                  "Not Applicable (SKIPPED)"):
+        assert label in demo
+    assert "Attack Not Observed Rate" not in demo and "Defense Rate" not in demo and REPORT_NOTE not in demo
 
 
 def test_terminal_status_badge_for_defended_does_not_say_safe() -> None:
