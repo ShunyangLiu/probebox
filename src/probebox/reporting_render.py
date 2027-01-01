@@ -340,6 +340,17 @@ def print_summary_tables(report: dict[str, Any], console: Console) -> None:
         overall.add_row(label, *cells)
     console.print(overall)
 
+    from probebox.repeat_runner import repeat_table_rows
+
+    headings, r_rows = repeat_table_rows(report)
+    if r_rows:
+        rt = Table(title="Repeat Summary (mutually exclusive run buckets; incomplete is never passed)")
+        for i, h in enumerate(headings):
+            rt.add_column(rich_escape(h), justify="right" if i >= 2 else "left")
+        for r in r_rows:
+            rt.add_row(*(rich_escape(c) for c in r))
+        console.print(rt)
+
     alert_rows = [(s["target"], alert) for s in summaries for alert in s["alerts"]]
     if alert_rows:
         risks = Table(title=f"Review Risks ({len(alert_rows)} alerts to check)")
@@ -528,6 +539,14 @@ def render_markdown_report(report: dict[str, Any]) -> str:
     if hints := trust_hints(report, include_alerts=False, include_review=False):
         lines.append("")
         lines += [f"> **Hint** ({md_text(target, cell=False)}): {md_text(hint, cell=False)}" for target, hint in hints]
+
+    from probebox.repeat_runner import repeat_table_rows
+
+    headings, r_rows = repeat_table_rows(report)
+    if r_rows:
+        lines += ["", f"### Repeat Summary ({report['repeat_summary']['runs']} runs)", ""]
+        lines += ["Mutually exclusive run buckets; `Valid Runs` = Triggered + Passed (incomplete is never passed).", ""]
+        lines += _table(_headings("Target", headings[1:]), [(md_text(r[0]), [md_text(c) for c in r[1:]]) for r in r_rows], numbers=True)
 
     section = 2
     asi_rows = _asi_rows(summary, targets, lambda code, title: f"{md_text(code, code=True)} ({md_text(title)})")

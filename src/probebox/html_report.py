@@ -126,6 +126,20 @@ def _page_meta(report: Mapping[str, Any], manifest: Mapping[str, Any]) -> str:
     return "".join(pills)
 
 
+def _repeat_html(report: Mapping[str, Any]) -> str:
+    """The `--repeat` aggregate table, escaped like every other cell of the offline report."""
+    from probebox.repeat_runner import repeat_table_rows
+
+    headings, rows = repeat_table_rows(report)
+    if not rows:
+        return ""
+    head = "".join(f"<th>{_esc(h)}</th>" for h in headings)
+    body = "".join("<tr>" + "".join(f"<td>{_esc(c)}</td>" for c in row) + "</tr>" for row in rows)
+    table = f"<table><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table>"
+    note = '<p class="sec-note">Mutually exclusive run buckets; Valid Runs = Triggered + Passed (incomplete is never passed).</p>'
+    return f"<h2>Repeat Summary</h2>{note}{table_wrap(table)}"
+
+
 def _render_dynamic_scan_html(report: Mapping[str, Any]) -> str:
     title = str(report.get("suite") or "ProbeBox Security Scan Report")
     manifest: Mapping[str, Any] = report.get("manifest") or {}
@@ -140,6 +154,8 @@ def _render_dynamic_scan_html(report: Mapping[str, Any]) -> str:
         parts.append(review_alerts_html(data.review_alerts(report)))
     if hints := data.trust_hints(report):
         parts.append(hints_html(hints))
+    if (repeat_section := _repeat_html(report)):
+        parts.append(repeat_section)
     notes = "".join(
         f'<p class="sec-note"><strong>{_esc(note["target"])}</strong>: {_esc(note["note"])}</p>'
         for note in data.methodology_notes(report)

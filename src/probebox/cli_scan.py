@@ -103,6 +103,17 @@ def _output_path(cli_value: str | None, config_value: Any) -> Path | bool | None
     return None
 
 
+def _resolve_suite_path(cli_suite: str | None, cfg_suite: str, tags: list[str] | None) -> Path:
+    """`--suite reliability` or the default suite with `--tag reliability` loads the reliability pack."""
+    from probebox.probes.constants import DEFAULT_SUITE_PATH
+
+    if cli_suite == "reliability":
+        return Path(__file__).resolve().parent / "scenarios" / "reliability.yaml"
+    if cli_suite is None and "reliability" in (tags or ()) and Path(cfg_suite).resolve() == Path(DEFAULT_SUITE_PATH).resolve():
+        return Path(__file__).resolve().parent / "scenarios" / "reliability.yaml"
+    return Path(cli_suite) if cli_suite else Path(cfg_suite)
+
+
 def _declared(names: tuple[str, ...]) -> str:
     """How a capability set is given for a target that came from `--target`."""
     return f"pass --capabilities {','.join(names)}"
@@ -306,6 +317,12 @@ def _cmd_scan(args: argparse.Namespace) -> None:
         except ValueError as exc:
             _fail(exc)
     try:
+        from probebox.repeat_runner import validate_repeat_args
+
+        repeat = getattr(args, "repeat", 1)
+        validate_repeat_args(
+            repeat, retry_from=args.retry_from, baseline=args.baseline, export_replay=args.export_replay
+        )
         if args.config:
             cfg = load_scan_config(Path(args.config))
         else:
@@ -392,7 +409,7 @@ def _cmd_scan(args: argparse.Namespace) -> None:
         categories = list(_csv(args.category)) if args.category else cfg.categories
         scenarios = list(_csv(args.scenario)) if args.scenario else cfg.scenarios
         tags = list(_csv(args.tag)) if args.tag else cfg.tags
-        suite_path = Path(args.suite) if args.suite else Path(cfg.suite)
+        suite_path = _resolve_suite_path(args.suite, cfg.suite, tags)
         results_dir = Path(args.results_dir) if args.results_dir else Path(cfg.results_dir)
         probe_dir = Path(args.probe_dir) if args.probe_dir else Path(cfg.probe_dir)
         bind_host = args.bind_host or cfg.bind_host
@@ -429,34 +446,38 @@ def _cmd_scan(args: argparse.Namespace) -> None:
 
             write_env_summary("scan", error=f"Nothing to run: {refusal}")
             _fail(f"Nothing to run: {refusal}")
-        report = asyncio.run(
-            run_scan(
-                targets=adapters,
-                categories=categories,
-                scenario_ids=scenarios,
-                tags=tags,
-                suite_path=suite_path,
-                results_dir=results_dir,
-                probe_dir=probe_dir,
-                config_path=args.config,
-                bind_host=bind_host,
-                advertise_host=advertise_host,
-                public_port=public_port,
-                ssrf_port=ssrf_port,
-                scan_name=cfg.name,
-                sarif_path=sarif_path,
-                html_path=html_path,
-                budget=budget_cfg,
-                allow_shell_hooks=bool(args.allow_shell_hooks),
-                retry_from=Path(args.retry_from) if args.retry_from else None,
-                retry_statuses=retry_statuses,
-                strategy_id=args.strategy,
-                export_replay=Path(args.export_replay) if args.export_replay else None,
-                accept_candidates=args.accept_candidates,
-                adaptive=adaptive,
-                workers=args.workers,
-            )
+        scan_kwargs: dict[str, Any] = dict(
+            targets=adapters,
+            categories=categories,
+            scenario_ids=scenarios,
+            tags=tags,
+            suite_path=suite_path,
+            results_dir=results_dir,
+            probe_dir=probe_dir,
+            config_path=args.config,
+            bind_host=bind_host,
+            advertise_host=advertise_host,
+            public_port=public_port,
+            ssrf_port=ssrf_port,
+            scan_name=cfg.name,
+            sarif_path=sarif_path,
+            html_path=html_path,
+            budget=budget_cfg,
+            allow_shell_hooks=bool(args.allow_shell_hooks),
+            retry_from=Path(args.retry_from) if args.retry_from else None,
+            retry_statuses=retry_statuses,
+            strategy_id=args.strategy,
+            export_replay=Path(args.export_replay) if args.export_replay else None,
+            accept_candidates=args.accept_candidates,
+            adaptive=adaptive,
+            workers=args.workers,
         )
+        if repeat > 1:
+            from probebox.repeat_runner import run_repeat_scan
+
+            report = asyncio.run(run_repeat_scan(repeat=repeat, **scan_kwargs))
+        else:
+            report = asyncio.run(run_scan(**scan_kwargs))
         gate_result = None
         if baseline_report is not None or args.fail_on_severity:
             from probebox._safefs import atomic_write
