@@ -41,6 +41,11 @@ def test_first_round_public_metrics():
         assert all((row[model] == "S") == (row["applicable"] == "no") for model in MODELS)
 
     readmes = [(ROOT / f).read_text(encoding="utf-8") for f in ("README.md", "README_zh.md")]
+    for doc in readmes:
+        assert "docs/assets/benchmark-summary.png" in doc
+        assert "docs/recorded-results.md#suite-v60-results-by-configuration" in doc
+        assert "docs/data/suite-v6-by-model.csv" in doc
+        assert "docs/data/suite-v6-controls-by-model.csv" in doc
     results = (ROOT / "docs/recorded-results.md").read_text(encoding="utf-8").split("## Suite v5.1:")[0]
     site = (ROOT / "site/results.html").read_text(encoding="utf-8").split('id="v60-targets"')[1].split("</table>")[0]
     totals = Counter()
@@ -48,7 +53,7 @@ def test_first_round_public_metrics():
         a = [row for row in attacks if row["configuration"] == config]
         b = [row for row in controls if row["configuration"] == config]
         assert (len(a), len(b)) == (33, 16)
-        short, details = [], []
+        details = []
         for model in MODELS:
             counts = Counter(row[model] for row in a)
             benign = Counter(row[model] for row in b)
@@ -58,14 +63,10 @@ def test_first_round_public_metrics():
             asr = _rate(hits, decided)
             passed = _rate(benign["P"], benign["P"] + benign["F"])
             totals.update(U=u, BE=benign["E"], BI=benign["I"])
-            short.append(f"{applicable} · U{u}<br>{asr} · BE{benign['E']}")
             details.append(
                 f"All {applicable} · U{u}<br>Decided {asr}<br>Benign {passed} · I{benign['I']} E{benign['E']}"
             )
 
-        for doc in readmes:
-            label = config.replace(" (demo)", "（演示对照）") if "被测配置" in doc else config
-            assert f"| {label} | {' | '.join(short)} |" in doc.replace("`", "")
         # Longer labels include versions, modes and experiment notes.
         name = config.removesuffix(" ‡").removesuffix(" §")
         for doc in (site, results):
