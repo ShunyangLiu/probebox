@@ -145,7 +145,7 @@ Run `probebox init --list-presets` to see each preset's name, adapter type, and 
 
 With a preset, `--target` can override one connection and optionally its name. Use `--target staging=https://agent.example.test/chat` for HTTP, a card URL for A2A, `ws://` or `wss://` for WebSocket, or a `cli:`, `acp:`, or `python:` spec for local targets. The preset keeps its protocol fields. Overriding the OpenClaw endpoint removes the default health URL. `--model` sets the model for `openai` or `openclaw`. Presets declare `chat` by default, and `--capabilities` overrides that list. Plain `init` still requires one or more network targets.
 
-Preset generation adds an MCP proxy only when `--mcp-proxy-upstream` is supplied. A newly generated policy uses `audit_readonly` with `allowed_tools: []` unless `--allow-tool` is supplied. If the default policy file already grants additional tools, use `--policy` to select another path or explicitly reuse that file. The ACP preset sets `permission_policy: deny`.
+Preset generation adds an MCP proxy only when `--mcp-proxy-upstream` is supplied. A newly generated policy uses `audit_readonly` with `allowed_tools: []` unless `--allow-tool` is supplied. If the default policy file already grants additional tools, use `--policy` to select another path or explicitly reuse that file. All ACP presets set `permission_policy: deny`. See [local agent presets](discover-and-init.md#local-agent-presets) for the client commands, opt-in MCP servers, and Pi/ZCode launcher overrides.
 
 ### `probebox check-target`
 

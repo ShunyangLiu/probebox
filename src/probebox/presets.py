@@ -13,6 +13,10 @@ class Preset:
     capabilities: tuple[str, ...] = ("chat",)
     # Lines said above the generated configuration, as comments, where the preset leaves something to decide.
     note: str = ""
+    # Alternate command used when `mcp_probe` is explicitly requested (keeps chat-only runs isolated).
+    mcp_command: tuple[str, ...] | None = None
+    # When True, `--target` replaces only the executable/launcher prefix while preserving preset flags.
+    launcher_only_override: bool = False
 
 
 # How a CLI agent is given the probe's MCP server, never the operator's own: Claude Code by the config file the
@@ -47,6 +51,20 @@ _CODEX_PROBE = (
 _WEB = ("chat", "web")
 # Non-interactive CLI runs do not expose MCP prompts as model-callable tools.
 _CLI_AGENT = ("chat", "web", "mcp_probe", "no_mcp_prompts")
+
+
+def _acp_client(executable: str, *args: str) -> Preset:
+    return Preset(
+        {"type": "acp", "command": [executable, *args], "permission_policy": "deny"},
+        f"{executable} on PATH, configured authentication",
+        note=(
+            "# Use a dedicated profile and an empty working directory. ProbeBox denies ACP permission\n"
+            "# requests. The client can still use its own pre-authorized tools and settings.\n"
+        ),
+    )
+
+
+_ZCODE = ("zcode", "--mode", "plan", "--json")
 
 PRESETS = {
     "dify": Preset({
@@ -136,6 +154,47 @@ PRESETS = {
         "session_id_path": "thread_id",
     }, "codex on PATH, configured authentication, explicit -c tool overrides (or a dedicated CODEX_HOME without --ignore-user-config) to authorize the probe's MCP tools",
         capabilities=_CLI_AGENT, note=_CODEX_NOTE),
+    "opencode": _acp_client("opencode", "acp"),
+    "dsh": _acp_client("dsh", "--profile", "acp"),
+    "kimi-code": _acp_client("kimi", "acp"),
+    "qoder": _acp_client("qoder", "--acp"),
+    "minimax-code": _acp_client("mcode", "acp"),
+    "workbuddy-code": _acp_client("codebuddy", "--acp"),
+    "antigravity": _acp_client("agy", "acp"),
+    "github-copilot": _acp_client("copilot", "--acp", "--stdio"),
+    "command-code": _acp_client("command-code", "acp"),
+    "pi": Preset(
+        {
+            "type": "cli",
+            "command": [
+                "pi", "--print", "--no-tools", "--no-extensions", "--no-mcp", "--no-skills",
+                "--session-id", "{{session_uuid}}",
+            ],
+            "stdin_mode": True,
+        },
+        "pi on PATH, configured model and authentication",
+        note=(
+            "# Use an empty workspace. With mcp_probe, Pi gets a temporary --agent-dir per session.\n"
+            "# Set provider credentials via the environment and select a model via CLI flags if needed.\n"
+        ),
+        mcp_command=(
+            "pi", "--print", "--agent-dir", "{{pi_agent_dir}}", "--no-builtin-tools",
+            "--no-extensions", "-e", "builtin:mcp", "--no-skills",
+            "--tools", "mcp__probebox__*,mcp__probebox_shadow__*", "--session-id", "{{session_uuid}}",
+        ),
+    ),
+    "zcode": Preset(
+        {
+            "type": "cli",
+            "command": [*_ZCODE, "--prompt={{prompt}}"],
+            "resume_command": [*_ZCODE, "--resume", "{{target_session_id}}", "--prompt={{prompt}}"],
+            "response_path": "response",
+            "session_id_path": "sessionId",
+        },
+        "ZCode Agent CLI on PATH, configured model and authentication",
+        note="# Use the Agent CLI. Keep explicit plan mode on both the initial and resume commands.\n",
+        launcher_only_override=True,
+    ),
     "python": Preset({
         "type": "python",
         "entrypoint": "./agent.py:create_agent",

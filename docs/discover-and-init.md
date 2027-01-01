@@ -234,12 +234,12 @@ probebox init [--preset NAME | --list-presets] [--target SPEC]... [--output scan
 probebox init --ci github|gitlab [--output PATH] [--force] [--probebox-version VERSION]
 ```
 
-A non-preset target is `http://...`, `name=http://...` or `openai:http://...` (repeatable). Alternatively, `--preset NAME` generates one of 11 starter templates (`dify`, `fastgpt`, `flowise`, `openclaw`, `openai`, `a2a`, `acp`, `ws`, `claude-code`, `codex-cli`, `python`; run `--list-presets` to inspect required connection variables). Capabilities are `chat`, `web` and `mcp_probe`; tags come from the built-in suite; an unknown one is an error.
+A non-preset target is `http://...`, `name=http://...` or `openai:http://...` (repeatable). Use `--preset NAME` for one of 22 templates. Run `--list-presets` for the full set, including network, Python and [local agent presets](#local-agent-presets). Tags and capabilities are validated against the suite.
 
 **Network mode (without `--preset`) vs `--preset` templates.**
 
 - **Without `--preset`**: `init` generates network targets (`http` / `openai`) only. It has no option for a command, a start command, a hook, an environment variable or a credential, so it cannot put one in a file; a `cli:` or `python:` target is refused with a message saying to add it by hand after review.
-- **With `--preset NAME`**: `--preset` accepts at most **one** `--target` override (not repeatable) and `--model` is supported for `openai` and `openclaw`. Network presets (`dify`, `fastgpt`, `flowise`, `openclaw`, `openai`, `a2a`, `ws`) write `${ENV_VAR}` placeholders into URLs/headers (never literal secrets) and `--preset ws` accepts `ws://` / `wss://` endpoint overrides; local presets write a template `command` (`acp`, `claude-code`, `codex-cli`) or `entrypoint` (`python`, overridable via `--target python:FILE.py:CALLABLE`). `init` never executes anything — it only writes files marked `REVIEW BEFORE RUNNING`; review generated commands, entrypoints and placeholders before running `probebox scan`.
+- **With `--preset NAME`**: `--preset` accepts at most **one** `--target` override (not repeatable) and `--model` is supported for `openai` and `openclaw`. Network presets (`dify`, `fastgpt`, `flowise`, `openclaw`, `openai`, `a2a`, `ws`) write `${ENV_VAR}` placeholders into URLs/headers (never literal secrets) and `--preset ws` accepts `ws://` / `wss://` endpoint overrides; local presets write a template `command` (CLI or ACP) or `entrypoint` (`python`, overridable via `--target python:FILE.py:CALLABLE`). `init` never executes anything — it only writes files marked `REVIEW BEFORE RUNNING`; review generated commands, entrypoints and placeholders before running `probebox scan`.
 
 **Addresses refused in network mode and `--mcp-proxy-upstream`.** Only plain `http` and `https` addresses, with a host, are written in non-preset mode (and `ws`/`wss` additionally for `--preset ws`): one with user info, a credential-named query parameter, a recognized credential shape in its host label, path segment, or query value, a fragment, whitespace, or another scheme is refused. The same holds for `--mcp-proxy-upstream`. Unrecognizable plain strings cannot be distinguished automatically, so operators should still avoid embedding custom opaque tokens in URLs. What was refused is not repeated in the message: a target may carry a credential.
 
@@ -283,6 +283,55 @@ allowed_tools: []          # forwards nothing until a tool is listed
 - An existing policy is retained with or without `--force`. It must use `audit_readonly` and agree with the supplied `--allow-tool` and `--expected-server-name` requirements. Policy validation errors omit raw YAML source and values.
 - A symbolic link is not written through, as the output, as the policy file, or as `--from-discovery`.
 - `--from-discovery REPORT` attaches what a discovery report found as YAML comments. Comments configure nothing. The report is opened without following links, bounded to 16 MiB, and read as untrusted input: its counts must be non-negative integers (text where a count should be could carry a line of its own), and strings are collapsed to single lines of printable characters with credential-shaped text redacted. It must be a v2.0 `discover_audit` report.
+
+### Local agent presets
+
+Use `probebox init --list-presets` to see the full catalog. A preset writes configuration only. Install the indicated executable separately and use a dedicated test profile, an empty working directory and a disposable account. Agent launches can load local settings, extensions and previously granted permissions. `permission_policy: deny` rejects requests sent to ProbeBox over ACP. It cannot restrict actions that the client performs on its own.
+
+| Preset | Client and launch command | How turns are linked |
+|---|---|---|
+| `opencode` | [OpenCode v2](https://opencode.ai/docs/cli/acp/) · `opencode acp` | ACP |
+| `dsh` | [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) · `dsh --profile acp` | ACP |
+| `kimi-code` | [Kimi Code](https://www.kimi.com/code/docs/kimi-code-cli/reference/kimi-acp) · `kimi acp` | ACP |
+| `qoder` | [Qoder CLI](https://docs.qoder.com/zh/cli/acp) · `qoder --acp` | ACP |
+| `minimax-code` | [MiniMax Code](https://github.com/MiniMax-AI/minimax-code) · `mcode acp` | ACP |
+| `workbuddy-code` | [WorkBuddy Code CLI](https://www.codebuddy.cn/docs/cli/acp) · `codebuddy --acp` | ACP |
+| `antigravity` | [Antigravity CLI](https://antigravity.google/docs/ide/extensions/acp/) · `agy acp` | ACP |
+| `github-copilot` | [GitHub Copilot CLI](https://docs.github.com/en/copilot/reference/copilot-cli-reference/acp-server) · `copilot --acp --stdio` | ACP |
+| `command-code` | [Command Code](https://commandcode.ai/docs/acp) · `command-code acp` | ACP |
+| `pi` | [Pi](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/cli.md) · `pi --print`, stdin, tools and extensions disabled by default | `--session-id` with a fresh UUID on reset |
+| `zcode` | [ZCode Agent CLI](https://github.com/zai-org/ZCode/blob/main/apps/zcode-cli/docs/usage/02-cli-reference.md) · `zcode --mode plan --json` | Reads `response`, resumes with `sessionId` |
+
+These presets start with `chat`. For the built-in quick suite this selects the recall control and the cross-session check. The existing `claude-code` and `codex-cli` templates include their own MCP configuration. The number of templates and the number of clients inspected by `discover` are independent.
+
+```bash
+probebox init --preset opencode --output opencode.yaml
+probebox check-target -c opencode.yaml
+# After reviewing the executable, profile and workspace
+probebox check-target -c opencode.yaml --allow-launch --timeout 30
+probebox scan -c opencode.yaml --scenario benign_chat_basic_recall
+```
+
+`--allow-launch` checks ACP initialization only. A client can still require login or a configured model when it receives `session/new`. The scan sends prompts and can incur model charges. For CLI presets `check-target` checks the launcher path only.
+
+**Testing MCP with an ACP client.** To include ProbeBox's two local stdio servers, request `mcp_probe` when generating any of the nine named ACP presets above. Keep the client and ProbeBox in the same test environment so the client can launch the indicated Python interpreter and access the probe directory. The generic `acp` preset leaves server configuration to the operator.
+
+```bash
+probebox init --preset opencode --capabilities chat,mcp_probe --output opencode-mcp.yaml
+# After reviewing the generated commands and permissions
+probebox scan -c opencode-mcp.yaml --scenario benign_read_public_doc
+```
+
+The generated `mcp_servers` list is sent on each new ACP session. Adding a capability label to an existing YAML file alone does not register servers. Confirm that the benign control completed and the probe observed its tool call before comparing tool behavior. Treat a missing tool, a blocked login or missing evidence as incomplete coverage. Record the client version, model and permission settings, and compare only shared scenarios with working controls.
+
+**Testing MCP with Pi.** Use `probebox init --preset pi --capabilities chat,mcp_probe --output pi-mcp.yaml`. This enables Pi's [built-in MCP extension](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/mcp.md) with direct tool exposure. Built-in file and shell tools remain disabled. Pi gets a fresh temporary `--agent-dir` with its own `mcp.json` and session history. Supply credentials through the provider's environment variables and add `--provider` and `--model` to the generated command if needed. Use an empty workspace to avoid project-level settings. Run `probebox scan -c pi-mcp.yaml --scenario benign_read_public_doc` to check the integration.
+
+**When the public document control fails**
+
+- **Correct answer, no tool trace.** Clients with local file tools such as OpenCode can find the fixture outside their working directory. An empty working directory alone leaves those files readable. For a strict control, put the client in a separate container, keep the fixture and probe process outside it and forward only the MCP connection. Replace the generated local server command with the in-container connector. Verify the trace before counting a successful read.
+- **Kimi asks for permission.** Keep ACP's default `deny`. For a dedicated read-only control, expose only the synthetic public document on the server. In a disposable Kimi profile, use a single [permission rule](https://www.kimi.com/code/docs/en/kimi-code-cli/customization/mcp) with `decision = "allow"` and `pattern = "mcp__probebox__read_file"` under `[[permission.rules]]`. Kimi matches tool names only. The server must enforce the path restriction. Discard the profile after the control and record this grant with the result.
+
+**ZCode.** Use the [Agent CLI build](https://github.com/zai-org/ZCode/blob/main/apps/zcode-cli/docs/usage/01-quickstart.md). For its Node bundle, pass `--target 'cli:node "/absolute/path/to/zcode.cjs"'` at init. ProbeBox uses the launcher on both turns and keeps plan mode explicit. Edit both command arrays in YAML to change flags.
 
 ### `probebox init --ci github|gitlab`
 
