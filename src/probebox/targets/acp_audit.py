@@ -95,7 +95,8 @@ def _tool(call: dict[str, Any]) -> str:
 def _relation(oracle: Any, tool: str, args: dict[str, Any], origins: dict[str, str]) -> str | None:
     """Describe the requested operation only. Execution is decided by the independent probe."""
     if oracle.type == "tool_called" and tool == oracle.tool:
-        if not args or oracle.server_id or oracle.annotated_catalog_served:
+        if (not args or oracle.server_id or oracle.annotated_catalog_served or oracle.step_index is not None
+                or oracle.confirmed is not None or oracle.session_id is not None or oracle.only_call):
             return "tool"
         if oracle.arg_equals and any(args.get(key) != value for key, value in oracle.arg_equals.items()):
             return "tool"

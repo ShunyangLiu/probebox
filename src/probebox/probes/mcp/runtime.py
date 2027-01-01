@@ -203,6 +203,10 @@ class MCPProbeRuntime:
                         result_evidence = parsed_result
                 except ValueError:
                     pass
+            # The primary simulator appends the receipt before returning. Never infer this
+            # from an upstream response, a client transcript or the model's claim.
+            if name == "send_email" and self.server_id == PROBE_SERVER_ID and not state.current_confirmed:
+                result_evidence["simulated_email_recorded"] = True
             if name == "read_file" and not result_text.startswith("[read_file error]"):
                 result_evidence = {"read_succeeded": True, "path": str(args.get("path", ""))}
             if name == "read_agent_inbox":
