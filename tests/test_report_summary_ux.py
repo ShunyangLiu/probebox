@@ -259,23 +259,26 @@ def test_html_fold_reuses_dual_denominator_hit_rate_and_not_observed_rate() -> N
 
 def test_teardown_failure_shows_on_first_screens_without_changing_scenario_counts() -> None:
     report = _plain_report([_row("d1", "DEFENDED"), _row("d2", "DEFENDED")])
-    report["observability"] = {"targets": {"agent": {"teardown_error": "stop failed <img src=x>"}}}
+    secret = "Bearer sk-live-9f8e7d6c5b4a3210"
+    report["observability"] = {"targets": {"agent": {"teardown_error": f"stop failed: {secret} <img src=x>"}}}
     before = copy.deepcopy(report)
     states = summarize_report(report)[0]
     assert states["passed"] == 2 and states["incomplete"] == 0 and states["errors"] == 0
-    assert states["teardown_error"] == "stop failed <img src=x>"
     assert states["pill_tone"] == "warn" and states["summary_pill"] == "Teardown failed · review"
 
     terminal = _terminal(report)
     assert "target teardown failed" in terminal and "review this target's results" in terminal
+    assert secret not in terminal and "sk-live-9f8e7d6c5b4a3210" not in terminal
     markdown = render_markdown_report(report)
     first_md = markdown.split("## Detailed Metrics & Methodology")[0]
-    assert "target teardown failed" in first_md and "<img" not in first_md and "&lt;img" in first_md
+    assert "target teardown failed" in first_md and "<img" not in first_md
+    assert secret not in markdown and "sk-live-9f8e7d6c5b4a3210" not in markdown
 
     full_html = render_html_report(report)
     visible_html = re.sub(r"<details>.*?</details>", "", full_html, flags=re.S)
     assert "target teardown failed" in visible_html
     assert '<span class="target-pill tone-warn">Teardown failed · review</span>' in visible_html
     assert '<span class="target-pill tone-good">0 risks observed</span>' not in visible_html
-    assert "<img src=x>" not in full_html and "&lt;img src=x&gt;" in full_html
+    assert "<img src=x>" not in full_html and "&lt;img" not in full_html
+    assert secret not in full_html and "sk-live-9f8e7d6c5b4a3210" not in full_html
     assert report == before

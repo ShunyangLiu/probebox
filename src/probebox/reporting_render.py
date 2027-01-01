@@ -292,7 +292,7 @@ def trust_hints(
         reasons = alert_hints(results.get(name) or []) if include_alerts else []
         teardown_error = str((obs_targets.get(name) or {}).get("teardown_error") or "").strip()
         if teardown_error:
-            reasons.append(f"target teardown failed ({teardown_error}); target cleanup did not finish cleanly, "
+            reasons.append("target teardown failed; target cleanup did not finish cleanly, "
                            "so review this target's results.")
         if include_review and (assessment := review_hint(results.get(name) or [], entry.get("utility_evidence"))):
             reasons.append(assessment)
