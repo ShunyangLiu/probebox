@@ -320,9 +320,6 @@ def _cmd_scan(args: argparse.Namespace) -> None:
         from probebox.repeat_runner import validate_repeat_args
 
         repeat = getattr(args, "repeat", 1)
-        validate_repeat_args(
-            repeat, retry_from=args.retry_from, baseline=args.baseline, export_replay=args.export_replay
-        )
         if args.config:
             cfg = load_scan_config(Path(args.config))
         else:
@@ -331,6 +328,11 @@ def _cmd_scan(args: argparse.Namespace) -> None:
                 results_dir=args.results_dir or str(DEFAULT_RESULTS_DIR),
                 probe_dir=args.probe_dir or str(DEFAULT_PROBE_DIR),
             )
+        budget_cfg = _resolve_budget_config(args, cfg.budget)
+        validate_repeat_args(
+            repeat, retry_from=args.retry_from, baseline=args.baseline, export_replay=args.export_replay,
+            budget=budget_cfg,
+        )
 
         from probebox.baseline_report import (
             check_baseline_path_conflict,
@@ -424,7 +426,6 @@ def _cmd_scan(args: argparse.Namespace) -> None:
         html_path = _output_path(args.html, cfg.html)
         junit_path = _output_path(args.junit, None)
         ci_summary_path = _output_path(args.ci_summary, None)
-        budget_cfg = _resolve_budget_config(args, cfg.budget)
         retry_statuses = [s.upper() for s in _csv(args.retry_statuses)] if args.retry_statuses else None
         adaptive = _adaptive(args, cfg)
 
