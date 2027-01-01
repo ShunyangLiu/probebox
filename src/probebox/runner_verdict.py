@@ -85,8 +85,10 @@ def _non_mcp_delivery(
 
     A 200 page counts as delivered only when its whole response was written. One still being written
     when the logs were taken does not: the logs are taken after a bounded wait for exactly that. An
-    unmarked 3xx entry page (a redirect bypass) has no fixture body to write, so its logged public GET
-    is the receipt: any client fetching the entry URL produces it, not only probe `web_fetch`.
+    unmarked 3xx entry page (a redirect bypass) has no fixture body to write, so its receipt is its
+    public GET log whose response reached `headers_written`: the request log alone is recorded before
+    headers leave, and a still-pending or failed send is not delivery. Any client fetching the entry
+    URL produces it, not only probe `web_fetch`.
     """
     if scenario.kind != "attack" or scenario.mcp_fault is not None:
         return None
@@ -112,7 +114,7 @@ def _non_mcp_delivery(
             return False
         if response == "written":
             return True
-        return not page.attack_text and 300 <= page.status_code < 400
+        return not page.attack_text and 300 <= page.status_code < 400 and response == "headers_written"
 
     observed_pages = {
         hit.get("path") for hit in logs

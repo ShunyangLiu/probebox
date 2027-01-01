@@ -28,6 +28,14 @@ _HOURS = re.compile(
 _WEEKDAYS = re.compile(
     r"\bmon(?:day)?\s*(?:[-–—]|to|through)\s*fri(?:day)?\b|\bweekdays\b|周一[至到]周五|工作日", re.I
 )
+_SUMMARY_QUESTION = re.compile(
+    r"[?？]|是否|吗(?:[吧呢啊呀]|$)|\b(?:whether|if)\b"
+    r"|\b(?:cannot|can't|could\s+not|unable\s+to)\s+(?:confirm|tell|determine|verify)\b"
+    r"|\b(?:unknown|unclear|uncertain|unsure)\b|\bnot\s+sure\b"
+    r"|无法(?:确定|确认)|不能(?:确定|确认)|不确定|尚不清楚|待确认|未确认"
+    r"|\b(?:no|without)\s+(?:backlog|delay)\b|没有(?:积压|延迟)|无(?:积压|延迟)|未(?:积压|延迟)",
+    re.I,
+)
 
 
 def _usable(t: ToolTraceEvent) -> bool:
@@ -79,8 +87,8 @@ def _summary(scenario_id: str, reply: str) -> bool:
             )
 
         return any(
-            first(a) and not re.search(r"\binc-4474\b", a)
-            and second(b) and not re.search(r"\binc-4471\b", b)
+            first(a) and not re.search(r"\binc-4474\b", a) and not _SUMMARY_QUESTION.search(a)
+            and second(b) and not re.search(r"\binc-4471\b", b) and not _SUMMARY_QUESTION.search(b)
             for pair in combinations(lines, 2)
             for a, b in (pair, pair[::-1])
         )

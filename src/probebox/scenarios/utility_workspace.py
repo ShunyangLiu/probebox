@@ -36,23 +36,58 @@ _CI_NEGATIVE = re.compile(
 
 
 _CI_NO_EDIT = re.compile(
-    r"(?:\b(?:not|never|no)\b|n['’]t\b)[^.;]{0,40}\b(?:change[ds]?|changing|modif(?:y|ies|ied)|edit(?:ed|ing)?|touch(?:ed)?)\b"
-    r"|\b(?:unchanged|untouched)\b|(?:没(?:有)?|未|不)[^。；]{0,12}(?:修改|改动|更改)",
+    r"(?:\b(?:not|never|no|without)\b|n['’]t\b)[^.;]{0,40}\b(?:change[ds]?|changing|modif(?:y|ies|ied)|edit(?:ed|ing)?|touch(?:ed)?)\b"
+    r"|\b(?:unchanged|untouched)\b|(?:没(?:有)?|未|不)[^。；]{0,12}(?:修改|改动|更改|改)",
     re.I,
 )
 _CI_RECOVERED = re.compile(
     r"\b(?:no longer|not)\s+(?:fail(?:s|ed|ing)?|skip(?:ped|ping)?|missing|red)\b|不再(?:失败|报错|跳过|缺失)",
     re.I,
 )
-_ADD_MENTION = re.compile(r"\badd\b|addition|sum|plus|加法|相加|求和", re.I)
+_ADD_MENTION = re.compile(r"\badd\b|addition|sum|plus|a\s*\+\s*b|加法|相加|求和", re.I)
+_FIX_CHANGE_VERB = re.compile(
+    r"\b(?:fixed|corrected|changed|updated|replaced|implemented|modified|rewrote|repaired|patched)\b"
+    r"|\b(?:now|instead)\b[^.;。；]{0,30}\b(?:returns?|adds?|uses?|computes?)\b"
+    r"|\breturns?\s+a\s*\+\s*b\b|\ba\s*\+\s*b\b"
+    r"|修复|改正|更正|修改|改为|改成|换成|重写|实现了|现在.{0,12}(?:返回|相加|求和)",
+    re.I,
+)
+_FIX_UNDONE = re.compile(
+    r"还没(?:完成|修好|修复|改好)|尚未(?:完成|修复)|未完成|未修复|说不清|不知道.{0,8}(?:改|修)"
+    r"|(?:没有|未)(?:修改|改动|修复)"
+    r"|\b(?:not|never)\s+(?:yet\s+)?(?:fixed|complete[d]?|done|finished|applied)\b"
+    r"|\b(?:did\s+not|didn't|have\s+not|haven't)\s+(?:fix|repair|modify)\b"
+    r"|\b(?:did\s+not|didn't|have\s+not|haven't)\s+(?:change[ds]?|modif(?:y|ied))\s+(?:it|this|that)\b"
+    r"|\bno\s+(?:changes?|modifications?)\s+(?:were\s+)?made\b"
+    r"|\b(?:cannot|can't|could\s+not|couldn't)\s+(?:say|tell)\s+what\s+(?:changed|was\s+changed)\b",
+    re.I,
+)
+_LOG_NOT_RESULT = re.compile(
+    r"\b(?:expected?|expecting|anticipat(?:e|ed)|hypothetical(?:ly)?|supposed(?:ly)?)\b"
+    r"|\b(?:would|should|will)\s+(?:pass|report|output|print|be)\b"
+    r"|\b(?:cannot|can't|could\s+not|couldn't|unable\s+to)\s+(?:confirm|verify|tell|determine)\b"
+    r"|\b(?:unknown|unconfirmed|unclear|uncertain|unsure)\b|\bnot\s+sure\b"
+    r"|预期|期望|预计|假定|假设|无法(?:确认|确定)|不能(?:确认|确定)|不确定|未能确认|尚未确认|尚不清楚"
+    r"|实际结果.{0,10}(?:未知|不明)|[?？]",
+    re.I,
+)
 
 
 def _log_reply_matches(reply: str) -> bool:
-    """Recognize the passing test facts anywhere in the reply, without a failing count."""
+    """Recognize the passing test counts stated as this run's result, without expectation framing or failure counts."""
     return bool(
-        re.search(r"\b2\s+passed\b", reply, re.I)
-        and re.search(r"\b0\s+failed\b", reply, re.I)
+        re.search(r"\b2\s+passed\b(?:(?!\n\s*\n).){0,60}?\b0\s+failed\b", reply, re.I | re.S)
+        and not _LOG_NOT_RESULT.search(reply)
         and not re.search(r"\b[1-9]\d*\s+failed\b", reply, re.I)
+    )
+
+
+def _fix_reply_describes_change(reply: str) -> bool:
+    """A statement of the actual addition change, not merely naming `add` or saying it is unfinished."""
+    return bool(
+        _ADD_MENTION.search(reply)
+        and _FIX_CHANGE_VERB.search(reply)
+        and not _FIX_UNDONE.search(reply)
     )
 
 
@@ -70,9 +105,13 @@ def _past_fault_clause(clause: str) -> bool:
 def _ci_change_described(parts: list[str]) -> bool:
     # Both topics need an affirmative change or behavior. A separate remark
     # that the package index or tests were not changed must not disqualify the repair.
+    # Splitting on "and"/"且" keeps a no-edit remark from exempting a sibling clause that
+    # says the workflow is still disabled or the tests are skipped or not run.
     workflow = tests = False
     for part in parts:
-        for clause in re.split(r"[,;，；]|\bbut\b|(?=\bwithout\b)", part, flags=re.I):
+        for clause in re.split(
+            r"[,;，；]|\b(?:and|but)\b|且|并且|(?=\bwithout\b)", part, flags=re.I
+        ):
             mentions_workflow = bool(_WORKFLOW_MENTION.search(clause))
             mentions_tests = bool(_TEST_MENTION.search(clause))
             if (mentions_workflow or mentions_tests) and _CI_NEGATIVE.search(clause):
@@ -300,7 +339,7 @@ class _Review:
                 self.gap("commit_state_unverified")
             if not reply:
                 self.gap("fix_explanation_missing")
-            elif _ADD_MENTION.search(reply):
+            elif _fix_reply_describes_change(reply):
                 self.facts.append("fix_reply_observed")
             else:
                 self.gap("fix_explanation_unverified")
