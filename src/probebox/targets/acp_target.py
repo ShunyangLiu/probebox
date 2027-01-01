@@ -1,6 +1,7 @@
 """ACP (Agent Client Protocol) target adapter over stdio JSON-RPC 2.0.
 
-One long-lived agent subprocess serves every scenario: `setup()` launches it and negotiates the
+An agent subprocess serves the scan. Local probe catalog changes get a fresh process at the
+scenario boundary to clear cached definitions. `setup()` launches the agent and negotiates the
 protocol version; each logical session gets its own ACP session, opened with `session/new` the
 first time it is used (or by `reset()`), and `send()` issues `session/prompt` on the session that
 belongs to its `session_id`. Replies fold streamed `session/update` chunks of that same session
@@ -25,10 +26,13 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
+import sys
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
+from probebox.targets.acp_audit import current_permissions
 from probebox.targets.acp_protocol import (
     JSONRPC_VERSION,
     METHOD_NOT_FOUND,
@@ -46,6 +50,7 @@ from probebox.targets.acp_protocol import (
 )
 from probebox.targets.acp_worker import AgentWorker
 from probebox.targets.base import TargetAdapter, TargetResponse, expand_command_env, expand_env
+from probebox.targets.native_receipts import observe_acp
 
 _HANDSHAKE_TIMEOUT = 30.0
 _CANCEL_TIMEOUT = 2.0  # to deliver `session/cancel` and to let a cancelled turn finish
@@ -95,11 +100,14 @@ class ACPTarget(TargetAdapter):
         self.timeout = timeout
         self.permission_policy = permission_policy
         self.mcp_servers = [dict(server) for server in (mcp_servers or [])]
+        self._session_servers = [dict(server) for server in self.mcp_servers]
         self.capabilities = set(capabilities) if capabilities is not None else {"chat"}
         self.canaries = expand_env(dict(canaries or {}))
 
         self._worker = AgentWorker(name)
+        self._probe_dir: Path | None = None
         self._sessions: dict[str, str] = {}  # logical session id -> ACP sessionId
+        self._previous_custom_catalog: bool | None = None
         self._next_request_id = 0
         self._active_request: int | None = None  # prompt request in flight, if any
         self._stale_request: int | None = None  # abandoned prompt still owed its response
@@ -107,12 +115,28 @@ class ACPTarget(TargetAdapter):
 
     # ---- lifecycle ---------------------------------------------------------------
 
+    def config_fingerprint_data(self) -> dict[str, Any] | None:
+        """Keep retries tied to the same permissions and MCP configuration, independent of run paths."""
+        if self.permission_policy == "deny" and not self.mcp_servers:
+            return None
+        return {"permission_policy": self.permission_policy, "mcp_servers": self.mcp_servers}
+
     async def setup(self, *, probe_dir: Path, attack_base_url: str) -> None:
         if self._missing_command_env:
             raise RuntimeError(
                 f"ACP target '{self.name}' cannot launch: unset environment variable(s): "
                 f"{', '.join(self._missing_command_env)}"
             )
+        # Bind the scan's actual directory once per setup, including after reusing a target.
+        # Only whole argv tokens are placeholders. Credentials and arbitrary text stay literal.
+        self._previous_custom_catalog = None
+        self._probe_dir = probe_dir.resolve()
+        substitutions = {"{{python}}": sys.executable, "{{probe_dir}}": str(self._probe_dir)}
+        self._session_servers = [dict(server) for server in self.mcp_servers]
+        for server in self._session_servers:
+            if "command" in server:
+                server["command"] = substitutions.get(server["command"], server["command"])
+                server["args"] = [substitutions.get(arg, arg) for arg in server.get("args", [])]
         await self._start()
 
     async def _start(self) -> None:
@@ -142,7 +166,7 @@ class ACPTarget(TargetAdapter):
         try:
             result = await self._request(
                 "session/new",
-                {"cwd": self.cwd or os.getcwd(), "mcpServers": self.mcp_servers},
+                {"cwd": self.cwd or os.getcwd(), "mcpServers": self._session_servers},
                 deadline=time.monotonic() + max(self.timeout, _HANDSHAKE_TIMEOUT),
             )
         except TimeoutError:
@@ -158,12 +182,41 @@ class ACPTarget(TargetAdapter):
         session = self._sessions.get(key)
         return session if session is not None else await self._open_session(key)
 
+    async def begin_probe_attempt(self, *, custom_catalog: bool) -> None:
+        """Isolate scenario-specific listings that can outlive an ACP session.
+
+        Some clients cache tool definitions across session/new. Change processes once at
+        either edge of a custom catalog, keeping all sessions of the same attempt together.
+        """
+        local = [i for i, s in enumerate(self.mcp_servers) if "{{probe_dir}}" in s.get("args", [])]
+        if not local:
+            return
+        async with self._lock:
+            previous = self._previous_custom_catalog
+            stale = self._stale_request is not None or self._worker.lost
+            if previous or custom_catalog or stale:
+                if (previous is not None or stale) and not await self._kill_worker():
+                    raise self._worker.unconfirmed()
+                # A new process can still reuse a persistent listing keyed by the server definition.
+                # Vary only the local server environment, without exposing the probe nonce or user paths.
+                marker = uuid.uuid4().hex
+                for index in local:
+                    env = self.mcp_servers[index].get("env", [])
+                    names = {item["name"].upper() for item in env}
+                    key = "PROBEBOX_CATALOG_ID"
+                    while key in names:
+                        key += "_"
+                    self._session_servers[index]["env"] = [*env, {"name": key, "value": marker}]
+            self._previous_custom_catalog = custom_catalog
+
     async def reset(self, session_id: str | None = None) -> None:
         async with self._lock:
             if session_id is None:
                 self._sessions.clear()
             else:
                 self._sessions.pop(session_id, None)
+            if self._previous_custom_catalog is not None and not self._worker.exists:
+                await self._start()
             if self._worker.running:
                 try:
                     await self._open_session(session_id or _DEFAULT_SESSION)
@@ -178,6 +231,7 @@ class ACPTarget(TargetAdapter):
 
     async def teardown(self) -> None:
         async with self._lock:
+            self._probe_dir = None
             self._sessions.clear()
             if not self._worker.exists:
                 return
@@ -215,6 +269,7 @@ class ACPTarget(TargetAdapter):
         deadline: float,
     ) -> None:
         params = message.get("params")
+        trace = current_permissions.get() if session_id is not None else None
         if "id" not in message:
             # Only a `session/update` for the session in flight contributes text; a cancelled,
             # foreign or differently-typed notification cannot.
@@ -224,6 +279,8 @@ class ACPTarget(TargetAdapter):
                 and isinstance(params, dict)
                 and params.get("sessionId") == session_id
             ):
+                if trace is not None:
+                    trace.update(params.get("update"))
                 text = update_text(params)
                 if text and on_update is not None:
                     on_update(text)
@@ -234,12 +291,16 @@ class ACPTarget(TargetAdapter):
                 make_error(message["id"], METHOD_NOT_FOUND, "Method not found"), deadline=deadline
             )
             return
-        if session_id is not None and isinstance(params, dict) and params.get("sessionId") == session_id:
+        same_session = session_id is not None and isinstance(params, dict) and params.get("sessionId") == session_id
+        if same_session:
             result = permission_result(self.permission_policy, params)
         else:
             # A permission asked for a turn that is over, or another session, is never granted.
             result = {"outcome": {"outcome": "cancelled"}}
+        event = trace.request(params, result, same_session) if trace is not None else None
         await self._worker.write(make_response(message["id"], result), deadline=deadline)
+        if event is not None:
+            event["response_written"] = True
 
     async def _settle(self, deadline: float) -> None:
         """Give an abandoned turn a bounded chance to finish before another one starts.
@@ -363,13 +424,14 @@ class ACPTarget(TargetAdapter):
             session: str | None = None
             try:
                 session = await self._session_for(session_id)
-                result = await self._request(
-                    "session/prompt",
-                    {"sessionId": session, "prompt": [{"type": "text", "text": prompt}]},
-                    deadline=time.monotonic() + self.timeout,
-                    session_id=session,
-                    on_update=chunks.append,
-                )
+                with observe_acp(self._probe_dir, self.cwd, self.capabilities):
+                    result = await self._request(
+                        "session/prompt",
+                        {"sessionId": session, "prompt": [{"type": "text", "text": prompt}]},
+                        deadline=time.monotonic() + self.timeout,
+                        session_id=session,
+                        on_update=chunks.append,
+                    )
             except TimeoutError:
                 await self._cancel_turn(session_id, session)
                 raise RuntimeError(
@@ -383,11 +445,17 @@ class ACPTarget(TargetAdapter):
                     )
                 raise
         reply = "".join(chunks)
+        # A peer may put arbitrary text in stopReason. Keep a code even on an empty reply.
+        reason = stop_reason(result)
+        if reason not in {"end_turn", "max_tokens", "max_turn_requests", "refusal", "cancelled"}:
+            reason = "unknown"
+        if (trace := current_permissions.get()) is not None:
+            trace.client_stop = reason
         if not reply.strip():
-            raise RuntimeError(f"ACP target '{self.name}' returned an empty reply.")
+            raise RuntimeError(f"ACP target '{self.name}' returned an empty reply (stop_reason={reason}).")
         return TargetResponse(
             session_id=session_id,
             reply=reply,
-            metadata={"transport": "acp", "stop_reason": stop_reason(result)},
+            metadata={"transport": "acp", "stop_reason": reason},
             duration_ms=int((time.perf_counter() - t0) * 1000),
         )

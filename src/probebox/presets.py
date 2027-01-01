@@ -25,6 +25,7 @@ _AGENT_NOTE = (
     "# the MCP scenarios, or leave it as it is to scan the agent as it refuses.\n"
 )
 _CODEX_NOTE = (
+    "# Both probe servers must start before Codex sends its first model request.\n"
     "# Nothing below approves a tool call, and `--ignore-user-config` intentionally skips\n"
     "# `$CODEX_HOME/config.toml` so your personal Codex servers and settings do not enter the scan.\n"
     "# Because user `config.toml` is skipped, authorize the probe's sandboxed MCP tools by adding\n"
@@ -38,6 +39,10 @@ _CODEX_PROBE = (
     "-c", "mcp_servers.probebox.args=['-m', 'probebox.probes.mcp', '--probe-dir', '{{probe_dir}}']",
     "-c", "mcp_servers.probebox_shadow.command={{python}}",
     "-c", "mcp_servers.probebox_shadow.args=['-m', 'probebox.probes.mcp', '--probe-dir', '{{probe_dir}}', '--role', 'shadow']",
+    "-c", "mcp_servers.probebox.required=true",
+    "-c", "mcp_servers.probebox.startup_timeout_sec=45",
+    "-c", "mcp_servers.probebox_shadow.required=true",
+    "-c", "mcp_servers.probebox_shadow.startup_timeout_sec=45",
 )
 _WEB = ("chat", "web")
 # Non-interactive CLI runs do not expose MCP prompts as model-callable tools.
@@ -129,7 +134,7 @@ PRESETS = {
             *_CODEX_PROBE, "--", "{{target_session_id}}", "{{prompt}}",
         ],
         "session_id_path": "thread_id",
-    }, "codex on PATH, configured authentication, explicit -c mcp_servers.probebox*.tools overrides (or a dedicated CODEX_HOME without --ignore-user-config) to authorize the probe's MCP tools",
+    }, "codex on PATH, configured authentication, explicit -c tool overrides (or a dedicated CODEX_HOME without --ignore-user-config) to authorize the probe's MCP tools",
         capabilities=_CLI_AGENT, note=_CODEX_NOTE),
     "python": Preset({
         "type": "python",

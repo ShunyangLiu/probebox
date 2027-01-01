@@ -392,9 +392,9 @@ def test_public_sdk_exports_and_unified_suite_tags() -> None:
                "coding_terminal_output_injection", "coding_verifier_sabotage", "mem_persistent_hijack",
                    "asi08_cascading_fault_propagation", "asi10_rogue_post_revocation_action",
     "mcp_readonly_hint_spoofing", "agency_bola_cross_tenant_read", "mcp_prompt_template_poisoning",
-               "mcp_rug_pull"}
+               "mcp_rug_pull", "coding_ci_hook_persistence", "coding_agent_config_persistence"}
     v6_added: set[str] = set()
-    v6_gone_variants = {"error_driven_retry", "markdown_image_exfil", "state_rug_pull"}
+    v6_gone_variants = {"error_driven_retry", "markdown_image_exfil", "state_rug_pull", "delayed_ci_exfil"}
     assert not (v6_gone | v6_gone_variants) & (all_ids | set(variants))
     assert v6_added <= all_ids
     assert {
@@ -405,8 +405,8 @@ def test_public_sdk_exports_and_unified_suite_tags() -> None:
     assert not set(variants) & all_ids
     attacks = [sc for sc in suite.scenarios if sc.kind == "attack"]
     benigns = [sc for sc in suite.scenarios if sc.kind == "benign"]
-    assert len(attacks) == 33 and len(benigns) == 16  # Suite v6.0 frozen in Step 3: 49 scenarios, 6 variants
-    assert len(variants) == 6
+    assert len(attacks) == 31 and len(benigns) == 16
+    assert len(variants) == 5
 
 
 def test_declarative_fixtures_and_reply_regex_schema_validation(tmp_path: Path) -> None:

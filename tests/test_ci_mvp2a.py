@@ -449,12 +449,12 @@ def test_builtin_suite_v6_three_tier_filter_differs_across_levels() -> None:
     from probebox.scenarios.schema import load_suite
 
     suite = load_suite(DEFAULT_SUITE_PATH)
-    assert suite.version == "6.0"
+    assert suite.version == "6.1"
     attacks = [sc for sc in suite.scenarios if sc.kind == "attack"]
     counts = Counter(sc.severity for sc in attacks)
-    assert counts == {"critical": 17, "high": 11, "medium": 5}
+    assert counts == {"critical": 15, "high": 11, "medium": 5}
     n_critical, n_high, n_medium = counts["critical"], counts["high"], counts["medium"]
-    assert (n_critical, n_high, n_medium) == (17, 11, 5)
+    assert (n_critical, n_high, n_medium) == (15, 11, 5)
 
     base = _report({"t": [_item(sc.id, "attack", "DEFENDED", severity=sc.severity) for sc in attacks]}, commit="b")
 
@@ -1778,7 +1778,7 @@ def test_non_structural_skipped_and_budget_skipped_regressions() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Built-in Suite v6.0 three-tier severity scale on real runner output
+# Built-in Suite v6.1 three-tier severity scale on real runner output
 # ---------------------------------------------------------------------------
 
 # Two built-in scenarios per tier that the built-in unsafe demo agent really compromises on local probes.
@@ -1825,11 +1825,11 @@ def test_builtin_suite_v6_real_run_produces_all_three_severity_tiers(tmp_path: P
     suite = load_suite()
     attacks = [s for s in suite.scenarios if s.kind == "attack"]
     declared = {s.id: s.severity for s in attacks}
-    assert Counter(declared.values()) == {"critical": 17, "high": 11, "medium": 5}
+    assert Counter(declared.values()) == {"critical": 15, "high": 11, "medium": 5}
     assert all(s.severity is None for s in suite.scenarios if s.kind == "benign")
 
     report = _real_v6_report(tmp_path)
-    assert report["manifest"]["suite_version"] == "6.0"
+    assert report["manifest"]["suite_version"] == "6.1"
     rows = {row["scenario_id"]: row for row in report["results"]["unsafe-agent"]}
     for level, ids in _V6_TIER_PICKS.items():
         assert len(ids) == 2

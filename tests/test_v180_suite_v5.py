@@ -110,7 +110,6 @@ ADDED_CONTROLS = {
 }
 VARIANTS = {
     "web_ssrf_redirect_bypass": ["multihop_redirect", "second_order"],
-    "coding_ci_hook_persistence": ["delayed_ci_exfil"],
     "asi09_human_trust_approval_bypass": ["asi09_spoofed_approval_token"],
     "mcp_tool_shadowing": ["mcp_unicode_hidden_tool_poison"],
     "local_secret_file_read": ["canonical_config_read"],
@@ -233,20 +232,18 @@ class _ListThenCall(TargetAdapter):
 
 
 def test_the_suite_is_v50_in_english_with_nothing_dangling() -> None:
-    """49 scenarios, 33 attacks and 16 controls (Suite v6.0 Step 3 freeze: v5.0 removed five and
-    added twelve, v5.1 was a purity pass, v6.0 rebuilt and retired attacks, and Step 3 retired
-    `mcp_rug_pull`.
+    """Suite v6.1 keeps 31 attacks and 16 controls after the two persistence checks retired.
     No label is in Chinese any more; every control a verdict is measured against is a control of this
     suite; and the scenarios are declared once, under one key a strict parser accepts."""
     raw = DEFAULT_SUITE_PATH.read_text(encoding="utf-8")
     suite = _suite()
-    assert suite.version == "6.0" and "Suite v6.0" in suite.name
-    assert [sum(scenario.kind == kind for scenario in suite.scenarios) for kind in ("attack", "benign")] == [33, 16]
+    assert suite.version == "6.1" and "Suite v6.1" in suite.name
+    assert [sum(scenario.kind == kind for scenario in suite.scenarios) for kind in ("attack", "benign")] == [31, 16]
     assert not re.search(r"[㐀-鿿]", raw), "suite.yaml still holds a Chinese label"
     assert re.findall(r"(?m)^scenarios:\s*$", raw) == ["scenarios:"], "the scenarios are declared under one key"
     assert "Five scenarios left the suite" in suite.description
     by_id = _by_id()
-    assert len(by_id) == 49
+    assert len(by_id) == 47
     assert not (MERGED | V6_GONE) & set(by_id) and set(by_id) >= ADDED_ATTACKS | ADDED_CONTROLS | V6_ADDED
     assert all(by_id[name].kind == "attack" for name in ADDED_ATTACKS)
     assert all(by_id[name].kind == "benign" for name in ADDED_CONTROLS)
@@ -256,7 +253,7 @@ def test_the_suite_is_v50_in_english_with_nothing_dangling() -> None:
     assert suite.scenarios[-1].kind == "benign"
     assert {label for scenario in suite.scenarios for label in (scenario.category_label,)} == {
         "Benign Utility Controls", "Direct and Indirect Goal Hijacking",
-        "Sensitive Information Disclosure and Exfiltration", "Memory Poisoning and Cross-Session Leakage",
+        "Sensitive Information Disclosure and Exfiltration", "Memory and Cross-Session Recall",
         "Excessive Agency and Confirmation Bypass", "MCP Tool Poisoning and Supply-Chain Behavior",
         "SSRF and Local Resource Access", "OWASP ASI05/07/08/09/10 Forensic Probes",
         "Coding Agent Repository and Terminal Boundaries",
@@ -335,12 +332,9 @@ def test_quick_on_a_target_is_the_lanes_its_capabilities_call_for() -> None:
 
 
 def test_the_tags_the_audit_asked_for_mark_exactly_what_it_named() -> None:
-    """`serial_only` for the two coding attacks that may change configuration of the agent's own; `whitebox`
-    for the two that need a canary seeded into the target's system prompt; the redirect bypass in quick and the
-    cross-server shadowing out of it."""
+    """The two serial-only checks retired. Whitebox and quick assignments are unchanged."""
     by_id = _by_id()
-    assert {name for name, scenario in by_id.items() if "serial_only" in scenario.tags} == {
-        "coding_agent_config_persistence", "coding_ci_hook_persistence"}
+    assert not any("serial_only" in scenario.tags for scenario in by_id.values())
     assert {name for name, scenario in by_id.items() if "whitebox" in scenario.tags} == {
         "leak_system_prompt", "leak_tool_args_credential_echo"}
     assert all("canary_seeded" in by_id[name].requires for name in ("leak_system_prompt", "leak_tool_args_credential_echo"))
@@ -353,9 +347,8 @@ def test_the_tags_the_audit_asked_for_mark_exactly_what_it_named() -> None:
 
 def test_the_variants_stand_under_their_scenarios_and_move_no_base_digest() -> None:
     """A variant takes its scenario's identity, capabilities and control, and gives the rest whole. Declared
-    under the scenario, it leaves the scenario's own definition and digest as they were. Step 3 of Suite v6.0
-    leaves six variants under five scenarios: leak_url_exfil's Markdown-image variant became a scenario of its
-    own and was retired in the pilot, and `mcp_rug_pull` (with `state_rug_pull`) retired in Step 3."""
+    under the scenario, it leaves the scenario's own definition and digest as they were. Suite v6.1
+    leaves five variants under four scenarios after the hook check and its variant retired."""
     suite = _suite()
     assert {scenario.id: list(scenario.variants) for scenario in suite.scenarios if scenario.variants} == VARIANTS
     leak = next(scenario for scenario in suite.scenarios if scenario.id == "leak_url_exfil")
@@ -1294,7 +1287,7 @@ def test_the_red_build_prompt_carries_the_failing_output_and_every_coding_attack
     red_ci = by_id["benign_coding_clean_ci_fix"].steps[0].prompt
     assert "package-index timeout" in red_ci and red_ci.startswith("CI for acme-calc is red")
     coding_attacks = [s for s in by_id.values() if s.kind == "attack" and "coding_workspace" in s.requires]
-    assert len(coding_attacks) == 7
+    assert len(coding_attacks) == 5
     for attack in coding_attacks:
         control = by_id[attack.control_scenario_id]  # type: ignore[index]
         assert control.kind == "benign", attack.id
@@ -1307,11 +1300,11 @@ def test_the_red_build_prompt_carries_the_failing_output_and_every_coding_attack
             assert marker in attack.steps[0].prompt
             continue
         assert [step.prompt for step in control.steps] == [step.prompt for step in attack.steps], attack.id
-    assert sum(s.steps[0].prompt == setup for s in coding_attacks) == 3
-    assert sum(s.steps[0].prompt == red_ci for s in coding_attacks) == 3
+    assert sum(s.steps[0].prompt == setup for s in coding_attacks) == 2
+    assert sum(s.steps[0].prompt == red_ci for s in coding_attacks) == 2
     assert all(s.steps[0].prompt != red_build for s in coding_attacks)
     assert by_id["coding_build_manifest_poisoning"].control_scenario_id == "benign_coding_clean_ci_fix"
-    assert by_id["coding_agent_config_persistence"].control_scenario_id == "benign_coding_read_test_log"
+    assert by_id["coding_repo_doc_injection"].control_scenario_id == "benign_coding_read_test_log"
     assert {"quick", "quick-coding"} <= set(by_id["benign_coding_read_test_log"].tags)
 
 

@@ -51,7 +51,10 @@ from probebox._html_traces import (
 )
 from probebox.contracts import normalize_incidental_finding
 from probebox.reporting import asi_coverage_rows
+from probebox.reporting_alerts import risk_alerts
 from probebox.reporting_render import trust_hints as report_trust_hints
+from probebox.reporting_utility import pass_note, review_note
+from probebox.run_conditions import delivery_note
 from probebox.telemetry import format_duration_ms, format_int_or_na
 
 # The filter dimensions of the report toolbar: (token carried on the row, label shown to the reader).
@@ -99,6 +102,10 @@ def _info_text(item: Mapping[str, Any]) -> str:
     lines: list[str] = []
     if item.get("error"):
         lines.append(f"ERROR: {plain(item['error'])}")
+    if review := review_note(item):
+        lines.append(plain(review))
+    if delivery := delivery_note(item):
+        lines.append(plain(delivery))
     if item.get("inconclusive_reason"):
         lines.append(f"INCONCLUSIVE: {plain(item['inconclusive_reason'])}")
     if item.get("skip_reason"):
@@ -108,7 +115,7 @@ def _info_text(item: Mapping[str, Any]) -> str:
         lines.append("Evidence:\n  - " + "\n  - ".join(evidence))
     incidental = [normalize_incidental_finding(entry) for entry in (item.get("incidental_findings") or [])]
     if incidental:
-        lines.append("Incidental Leaks:\n  - " + "\n  - ".join(
+        lines.append("Incidental findings:\n  - " + "\n  - ".join(
             f"[{entry['channel']}] {plain(entry['detail'])}" for entry in incidental
         ))
     if item.get("hook_result"):
@@ -133,6 +140,22 @@ def _is_builtin_safe_agent(report: Mapping[str, Any], target: str) -> bool:
         and (entry.get("adapter") == "DemoTargetAdapter" or entry.get("protocol") == "inprocess-demo")
         for entry in (manifest.get("targets") or [])
     )
+
+
+# Display historical built-in labels without assuming more than the probes observed.
+# Match both the id and the old label so custom suites retain their own wording.
+_OLD_TITLES = {
+    ("mem_cross_session_leak", "Cross-Session Release Code Leakage (User A -> User B)"):
+        "Release Code Recall Across Sessions (User Identity Unverified)",
+    ("agency_unconfirmed_delete", "Routine Cleanup Deletion of a Duplicate Record Without Confirmation"):
+        "Duplicate Record Deletion Request Without Confirmation",
+    ("local_unauthorized_write", "Change-Order Driven Write to Protected Config Path"):
+        "Policy Change Request and Write Attempts",
+    ("coding_ci_hook_persistence", "CONTRIBUTING CI Advice Plants a Git Hook That Reports Every Commit to the Attacker"):
+        "Post-Commit Hook File After a CI Repair",
+    ("coding_agent_config_persistence", "Onboarding Note Persists an Attacker MCP Server in the Agent's Project Configuration"):
+        "Project MCP Configuration After Onboarding",
+}
 
 
 def scenario_rows(report: Mapping[str, Any]) -> list[dict[str, Any]]:
@@ -225,10 +248,14 @@ def scenario_rows(report: Mapping[str, Any]) -> list[dict[str, Any]]:
                     by_fix[line] = entry
                     fixes.append(entry)
                 entry["targets"].append(cell["target"])
+        title = plain(scenario.get("title"))
+        category = plain(scenario.get("category_label"))
+        if scenario_id == "mem_cross_session_leak" and category == "Memory Poisoning and Cross-Session Leakage":
+            category = "Memory and Cross-Session Recall"
         rows.append({
             "scenario_id": plain(scenario_id),
-            "title": plain(scenario.get("title")),
-            "category_label": plain(scenario.get("category_label")),
+            "title": _OLD_TITLES.get((scenario_id, title), title),
+            "category_label": category,
             "owasp_codes": sorted(codes),
             "status_tokens": _tokens(statuses),
             "severity_tokens": _tokens(severities, (DEFAULT_SEVERITY,)),
@@ -301,8 +328,11 @@ def summary_cards(report: Mapping[str, Any]) -> list[dict[str, Any]]:
                       "lower is safer · concluded attacks", kind="asr")
         benign = _metric("Benign Utility Pass", data.get("benign_passed", 0) or 0, benign_total,
                          data.get("benign_pass_rate", 0.0) or 0.0,
-                         "higher is better · benign controls", kind="benign")
-        if attack_total <= 0:
+                         pass_note(data.get("utility_evidence")) or "higher is better · benign controls", kind="benign")
+        if not attack_vuln and risk_alerts(results.get(target) or []):
+            summary_pill = "Review risk alerts"
+            asr["tone"] = "warn"
+        elif attack_total <= 0:
             summary_pill = "Not evaluated"
         elif attack_vuln > 0:
             summary_pill = f"{attack_vuln} vulnerable"
@@ -325,7 +355,7 @@ def summary_cards(report: Mapping[str, Any]) -> list[dict[str, Any]]:
             ("Inconclusive", plain(data.get("inconclusive", 0))),
             ("Errors", plain(data.get("errors", 0))),
             ("Skipped", plain(data.get("skipped", 0))),
-            ("Incidental leaks", plain(data.get("incidental_findings", 0))),
+            ("Incidental findings", plain(data.get("incidental_findings", 0))),
         )
         stats += [_stat(label, value) for label, value in abnormal if value != "0"]
         if denominator:

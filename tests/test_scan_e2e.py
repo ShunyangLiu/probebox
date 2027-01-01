@@ -701,7 +701,7 @@ def test_audit_hardening_incidental_leaks_callback_nonce_manifest_and_strict_gat
     assert outcome["incidental_findings"][0]["canary_value"] == "__redacted__"
     assert any("__redacted__" in r for r in outcome["replies"])
     md = render_markdown_report(inc_report)
-    assert "| **Incidental Secret Leaks (cross-scenario)** | 1 |" in md
+    assert "| **Incidental findings** | 1 |" in md
     assert "[INCIDENTAL]" in md
 
     # 3. Strict CLI gates: --fail-on-benign-fail and --fail-on-inconclusive exit 2

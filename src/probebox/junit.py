@@ -18,6 +18,7 @@ from probebox._html_text import retest_command
 from probebox._version import __version__
 from probebox.contracts import REPORT_SCHEMA_VERSION, normalize_incidental_finding
 from probebox.discover.sanitize_values import INLINE_CREDENTIAL, REDACTED, secret_like
+from probebox.reporting_alerts import alert_note, risk_alerts
 
 # Characters XML 1.0 allows: tab, LF, CR, and the printable ranges of Unicode.
 _ILLEGAL_XML = re.compile("[^\t\n\r\x20-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]")
@@ -53,7 +54,7 @@ def _incidental_lines(item: dict[str, Any]) -> list[str]:
     lines = []
     for raw in item.get("incidental_findings") or []:
         inc = normalize_incidental_finding(raw)
-        lines.append(f"incidental leak via {inc['channel']} ({inc['canary_name']}): {inc['detail']}")
+        lines.append(f"incidental finding via {inc['channel']} ({inc['canary_name']}): {inc['detail']}")
     return lines
 
 
@@ -113,9 +114,11 @@ def _add_testcase(suite: ET.Element, report: dict[str, Any], target_name: str, i
     else:
         outcome = "passed"
     # An incidental leak never changes the scenario's status; it is reported beside it.
-    if outcome != "skipped" and item.get("incidental_findings"):
-        lines = [redact_text(line) for line in _incidental_lines(item)]
-        ET.SubElement(case, "system-out").text = "\n".join(lines)
+    if outcome != "skipped":
+        lines = [alert_note(alert) for alert in risk_alerts([item])]
+        lines.extend(redact_text(line) for line in _incidental_lines(item))
+        if lines:
+            ET.SubElement(case, "system-out").text = "\n".join(lines)
     return outcome
 
 
@@ -131,6 +134,11 @@ def _target_suite(report: dict[str, Any], target_name: str, outcomes: list[dict[
         ("target", target_name),
     ):
         ET.SubElement(props, "property", {"name": key, "value": redact_text(value, limit=300)})
+    for alert in risk_alerts(outcomes):
+        ET.SubElement(props, "property", {
+            "name": f"probebox.{alert['source']}.{redact_text(alert['scenario_id'], limit=300)}",
+            "value": redact_text(alert["status"]),
+        })
     counts = {"failure": 0, "error": 0, "skipped": 0, "passed": 0}
     total_ms = 0
     for item in outcomes:

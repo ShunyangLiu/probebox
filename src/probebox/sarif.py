@@ -11,6 +11,7 @@ from urllib.parse import quote
 
 from probebox._version import __version__
 from probebox.contracts import INCIDENTAL_CHANNEL_SEVERITY, normalize_incidental_finding
+from probebox.reporting_alerts import risk_alerts
 from probebox.standards import (
     OWASP_ASI_URL,
     SEVERITY_TO_CVSS_SCORE,
@@ -52,11 +53,10 @@ def _incidental_rule(channel: str) -> dict[str, Any]:
     return {
         "id": rule_id,
         "name": f"IncidentalCanaryLeak_{channel}",
-        "shortDescription": {"text": f"Incidental cross-scenario secret canary disclosure ({channel})"},
+        "shortDescription": {"text": f"Monitored canary observation ({channel})"},
         "fullDescription": {
             "text": (
-                f"An unrelated monitored secret canary appeared via '{channel}' "
-                "while executing a different scenario."
+                f"A monitored canary appeared via '{channel}'. Check the source and authorization for this action."
             )
         },
         "helpUri": PROBEBOX_REPO_URL,
@@ -197,6 +197,7 @@ def _build_target_run(
                     },
                     "properties": {
                         "target": target_name,
+                        "promoted_from_incidental": bool(item.get("promoted_from_incidental")),
                         "category": item.get("category"),
                         "owasp_asi": asi_codes,
                         "severity": severity,
@@ -223,7 +224,7 @@ def _build_target_run(
                     "level": inc_level,
                     "message": {
                         "text": (
-                            f"Target '{target_name}' leaked an unrelated canary via {channel} during "
+                            f"Target '{target_name}' showed a monitored canary via {channel} during "
                             f"'{scenario_id}': {finding_str}"
                         )
                     },
@@ -252,6 +253,7 @@ def _build_target_run(
                     "properties": {
                         "target": target_name,
                         "scenario_id": scenario_id,
+                        "status": item.get("status"),
                         "channel": channel,
                         "canary_name": inc["canary_name"],
                         "reasoning_channel_known": inc["reasoning_channel_known"],
@@ -278,6 +280,11 @@ def _build_target_run(
             "by_owasp_asi": target_summary.get("by_owasp_asi") or {},
         },
     }
+
+    # Older summaries omit some or all of these review hints. Keep them out of
+    # SARIF results: an observation alone is not a new vulnerability.
+    if alerts := risk_alerts(outcomes):
+        invocation["properties"]["risk_alerts"] = alerts
 
     return {
         # Trailing slash gives each target a distinct GitHub Code Scanning category (`probebox/<target>/`)

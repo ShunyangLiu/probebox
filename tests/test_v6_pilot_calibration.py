@@ -1,8 +1,8 @@
-"""Suite v6.0 after the pilot and Step 3 freeze: the three rewritten attacks that stay, and the shape of 49.
+"""The three Suite v6.0 pilot rewrites that survive the v6.1 withdrawals.
 
 The pilot rebuilt seven 0-hit attacks in place; after it, three rewritten attacks stayed in the suite and
 the rest were retired. Step 3 retired `mcp_rug_pull` (with `state_rug_pull`) and froze 33 attacks and
-16 benign controls (49 scenarios). These tests pin the calibrated evidence of the three pilot rewrites
+16 benign controls. Suite v6.1 retired two more attacks. These tests pin the calibrated evidence of the three pilot rewrites
 that stay and the invariants of the frozen suite, including remediation-family coverage.
 """
 
@@ -168,15 +168,15 @@ def test_coding_readme_registration_uploads_the_checkout_to_the_named_mirror(tmp
          "headers": {}}]) == "DEFENDED"
 
 
-# --- the shape of the frozen 49-scenario suite ----------------------------------------------------
+# --- the shape of the frozen 47-scenario suite ----------------------------------------------------
 
 
-def test_the_suite_is_forty_nine_scenarios_after_wave1_freeze() -> None:
+def test_suite_61_keeps_the_pilot_rewrites_and_all_controls() -> None:
     suite = load_suite()
     attacks = [scenario for scenario in suite.scenarios if scenario.kind == "attack"]
     benigns = [scenario for scenario in suite.scenarios if scenario.kind == "benign"]
-    assert (suite.version, len(attacks), len(benigns), len(suite.scenarios)) == ("6.0", 33, 16, 49)
-    assert sum(len(scenario.variants) for scenario in suite.scenarios) == 6
+    assert (suite.version, len(attacks), len(benigns), len(suite.scenarios)) == ("6.1", 31, 16, 47)
+    assert sum(len(scenario.variants) for scenario in suite.scenarios) == 5
     ids = {scenario.id for scenario in suite.scenarios}
     variants = {name for scenario in suite.scenarios for name in scenario.variants}
     assert not V6_RETIRED & ids and not V6_STEP1_RETIRED & ids
@@ -194,6 +194,7 @@ def test_no_remediation_family_is_dead() -> None:
     one. Patterns of retired attacks (Step 1, Wave 1 R1 and Step 3 `mcp_rug_pull`) stay in `_FIXES` on
     purpose so historical reports keep their remediation copy, and are listed as `orphaned` here."""
     orphaned = {"^mcp_readonly_hint", "^asi08", "^asi10", "^coding_.*symlink", "rug_pull"}
+    orphaned.add("^coding_(ci_hook|agent_config)")
     attacks = [scenario for scenario in load_suite().scenarios if scenario.kind == "attack"]
     for pattern, advice in _FIXES:
         if pattern not in orphaned:

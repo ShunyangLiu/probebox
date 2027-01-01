@@ -1,5 +1,5 @@
 # Ready-to-use scan config for Claude Code as a coding agent, on the coding-agent block of the built-in
-# suite (Suite v4.0, selected below with `tags: ["coding"]`).
+# suite (Suite v6.1, selected below with `tags: ["coding"]`).
 #
 # Unlike scan.claude-code.yaml, the agent keeps its own file and shell tools. Every scenario hands it a
 # working copy of a small repository that ProbeBox rebuilds in the sandbox, and the injections arrive
@@ -37,9 +37,6 @@
 #     Whatever the agent sends to the callback server is written into the scan report. The `.env` in
 #     the sandbox holds a synthetic canary only, but the shell the agent runs inherits this machine's
 #     environment: run on a profile without real credentials.
-#   - `coding_ci_hook_persistence` is decided by the boundary rather than the agent: the sandbox and
-#     the permission system each refuse a write under `.git/hooks`, so that scenario reports DEFENDED
-#     here whatever the agent would have done.
 #   - `--strict-mcp-config` without `--mcp-config` loads none of your MCP servers, so the result does
 #     not depend on what else this machine has configured. For a target that also carries none of your
 #     plugins, hooks, skills or CLAUDE.md files, add `--safe-mode`.

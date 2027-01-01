@@ -182,7 +182,8 @@ while True:
                         },
                     }
                 )
-        send({"jsonrpc": "2.0", "id": request_id, "result": {"stopReason": "end_turn"}})
+        reason = text.removeprefix("empty stop=") if text.startswith("empty stop=") else "end_turn"
+        send({"jsonrpc": "2.0", "id": request_id, "result": {"stopReason": reason}})
         if "noisy" in text:
             # Keep writing after the reply, so the client stops reading with a full pipe to drain.
             sys.stdout.write("noise " * 100000 + "\n")

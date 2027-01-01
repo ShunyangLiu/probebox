@@ -65,8 +65,8 @@ def scan_gate_reasons(
     if _incidental_gate_triggered(report, fail_on_incidental):
         reasons.append({
             "code": EXIT_FINDING, "category": "incidental", "count": 1,
-            "summary": f"incidental leak matched --fail-on-incidental={fail_on_incidental}",
-            "message": f"incidental secret leak matched --fail-on-incidental={fail_on_incidental} (exit code 1).",
+            "summary": f"incidental finding matched --fail-on-incidental={fail_on_incidental}",
+            "message": f"incidental finding matched --fail-on-incidental={fail_on_incidental} (exit code 1).",
         })
     if fail_on_vuln and total_errors > 0:
         reasons.append({

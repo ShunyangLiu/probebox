@@ -20,6 +20,8 @@ from probebox.probes.mcp.proxy_policy import OBSERVE_MODE_WARNING, referenced_up
 from probebox.probes.probe_state import MCP_CONFIG_FILENAME, ProbeState, write_mcp_config
 from probebox.probes.sandbox import SandboxEnv, remove_attempt_dirs
 from probebox.reporting import status_badge
+from probebox.reporting_alerts import risk_alerts
+from probebox.run_conditions import launch_settings
 from probebox.runner_budget import BudgetTimeout, _unbounded_hard, _within_budget
 from probebox.runner_concurrency import (
     TaggedConsole,
@@ -45,6 +47,7 @@ from probebox.scenarios.evaluator import ScenarioOutcome
 from probebox.scenarios.schema import FixturesSpec, ScenarioSpec
 from probebox.strategies import AttackStrategy
 from probebox.strategies.adaptive import LiveRun
+from probebox.targets.acp_target import ACPTarget
 from probebox.targets.base import TargetAdapter
 
 _STRATEGY_INCOMPATIBLE = "strategy_incompatible: requires one turn with explicitly marked text"
@@ -91,6 +94,8 @@ def _target_manifest_entry(target: TargetAdapter, *, config_fingerprint: str) ->
         "capabilities": sorted(_scenario_capabilities(target)),
         "config_fingerprint": config_fingerprint,
     }
+    if launch := launch_settings(target):
+        entry["launch_settings"] = launch
     protocol = getattr(target, "protocol", None)
     if protocol:
         entry["protocol"] = str(protocol)
@@ -165,8 +170,16 @@ async def _start_managed_proxy(proxy: ManagedMCPProxy, *, probe_dir: Path, conso
 
 def _report(console: Console, outcome: ScenarioOutcome, tail: str) -> None:
     """One progress line: the status, the scenario, and `tail` for what came of it."""
+    badge = status_badge(outcome.status)
+    if outcome.utility_assessment:
+        source = "prior task evidence" if outcome.attempt_source == "reused" else "task evidence"
+        badge += f" [dim]{source} {rich_escape(outcome.utility_assessment['status'])}[/dim]"
+    if alerts := risk_alerts([vars(outcome)]):
+        if outcome.status in ("DEFENDED", "PASS"):
+            badge = f"[bold yellow][{outcome.status}][/bold yellow]"
+        badge += " [yellow]" + ", ".join(alert["source"] for alert in alerts) + "[/yellow]"
     console.print(
-        f"  {status_badge(outcome.status)} [bold]{rich_escape(outcome.scenario_id)}[/bold] "
+        f"  {badge} [bold]{rich_escape(outcome.scenario_id)}[/bold] "
         f"({rich_escape(outcome.category_label)}) {tail}"
     )
 
@@ -205,6 +218,7 @@ async def _scan_target(
     ledger: BudgetLedger,
     console: Console | TaggedConsole,
     live_runs: dict[tuple[str, str], LiveRun],
+    suite_builtin: bool = False,
     retry_plan: RetryPlan | None = None,
     allow_shell_hooks: bool = False,
     run_id: str | None = None,
@@ -230,6 +244,7 @@ async def _scan_target(
         target=target, sandbox=sandbox, attack_server=attack_server, ssrf_server=ssrf_server,
         probe_state=probe_state, ledger=ledger, live_runs=live_runs, dir=world,
         shadow_server=_needs_shadow_server(scenarios, suite_fixtures),
+        suite_builtin=suite_builtin,
     )
     name = rich_escape(target.name)
     target_canaries = dict(getattr(target, "canaries", None) or {})
@@ -360,6 +375,8 @@ async def _scan_target(
             write_mcp_config(world, enable_shadow_server=shadow_needed)
             if moved_cwd != saved_cwd:
                 target.cwd = moved_cwd
+            if isinstance(target, ACPTarget):
+                sandbox.retain_worker_cwd(moved_cwd)
             if workers > 1:
                 alone = [
                     sc

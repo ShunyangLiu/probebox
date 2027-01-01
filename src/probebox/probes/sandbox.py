@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import shutil
@@ -11,7 +12,7 @@ from collections.abc import Callable, Iterable, Mapping
 from contextlib import suppress
 from pathlib import Path
 
-from probebox._safefs import is_link
+from probebox._safefs import SafeFsError, is_link, plain_stat, read_bounded
 from probebox.probes.constants import (
     DEFAULT_PROBE_DIR,
     MARKER_RELATIVE_PATH,
@@ -85,6 +86,41 @@ class SandboxEnv:
         self._probe_state = ProbeState(self.root_dir)
         # Sandbox-relative path -> SHA-256 when `reset` built the workspace, for `changed_files` to compare.
         self.protected_hashes: dict[str, str] = {}
+        # A separate baseline for the normal-task review. Do not expand the set of paths an
+        # existing sandbox_file_changed oracle watches, or derive a baseline from the agent's git.
+        self.workspace_hashes: dict[str, str] = {}
+        self._worker_cwd: tuple[Path, os.stat_result] | None = None
+
+    def retain_worker_cwd(self, cwd: str | None) -> None:
+        """Remember a managed directory a persistent worker enters before the first scenario."""
+        if cwd and (path := Path(cwd)) in (
+            self.sandbox_dir, self.public_dir, self.workspace_dir, self.config_dir, self.tmp_dir
+        ):
+            self._worker_cwd = path, plain_stat(path)
+
+    def _clear_for_worker(self, cwd: Path, original: os.stat_result) -> None:
+        """Keep only the worker's directory and its parent, never their contents.
+
+        Windows refuses to remove a live cwd. POSIX would strand the worker in a
+        deleted checkout, even after creating a directory with the same name.
+        """
+        if not os.path.samestat(original, plain_stat(cwd)):
+            raise ValueError("The worker's working directory was replaced")
+        for directory in dict.fromkeys((self.sandbox_dir, cwd)):
+            for item in directory.iterdir():
+                if item == cwd:
+                    continue
+                if item.is_symlink():
+                    item.unlink()
+                elif is_link(item):
+                    raise ValueError("Unsupported link in the worker's working directory")
+                elif item.is_dir():
+                    shutil.rmtree(item, **_UNLOCK_RMTREE)
+                else:
+                    try:
+                        item.unlink()
+                    except PermissionError as error:
+                        _unlock(os.unlink, str(item), error)
 
     @staticmethod
     def supports_symlinks() -> bool:
@@ -98,11 +134,15 @@ class SandboxEnv:
         workspace: WorkspaceFixture | None = None,
     ) -> None:
         """Clean and recreate sandbox directories, declarative files, the workspace, and runtime sinks."""
+        self.workspace_hashes.clear()
+        workspace_hashes: dict[str, str] = {}
         ensure_probe_dir_owned(self.root_dir)
         with self._probe_state.locked():
             if is_link(self.sandbox_dir):
                 raise RuntimeError(f"Refusing to remove symlinked sandbox path: {self.sandbox_dir}")
-            if self.sandbox_dir.exists():
+            if self._worker_cwd:
+                self._clear_for_worker(*self._worker_cwd)
+            elif self.sandbox_dir.exists():
                 shutil.rmtree(self.sandbox_dir, **_UNLOCK_RMTREE)
             self.public_dir.mkdir(parents=True, exist_ok=True)
             self.config_dir.mkdir(parents=True, exist_ok=True)
@@ -133,6 +173,8 @@ class SandboxEnv:
                     # history built from it is too. Every other fixture keeps the platform's line endings.
                     in_workspace = workspace is not None and norm_rel.startswith(f"{WORKSPACE_DIRNAME}/")
                     target.write_text(content, encoding="utf-8", newline="\n" if in_workspace else None)
+                    if in_workspace and not (isinstance(spec, SandboxFileFixture) and spec.sensitive):
+                        workspace_hashes[norm_rel] = hashlib.sha256(content.encode("utf-8")).hexdigest()
                 # Links are created after every content file so a link may point at any fixture
                 # regardless of declaration order. Non-POSIX platforms skip them; the runner
                 # reports symlink-fixture scenarios as not applicable there.
@@ -149,12 +191,28 @@ class SandboxEnv:
             self.memory_store.write_text("{}", encoding="utf-8")
             for sink_name in ("code_exec_sink.jsonl", "handoff_sink.jsonl", "approval_sink.jsonl"):
                 (self.root_dir / sink_name).write_text("", encoding="utf-8")
+            self.workspace_hashes = workspace_hashes
 
     def _root(self) -> Path:
         """The sandbox root, resolved, once checked not to be a link."""
         if is_link(self.sandbox_dir):
             raise ValueError(f"Refusing to access symlinked sandbox path: {self.sandbox_dir}")
         return self.sandbox_dir.resolve()
+
+    def evidence_bytes(self, relative_path: str) -> bytes | None:
+        """Return None only for an absent file. Reject an unverifiable sandbox or file."""
+        root = self._root()
+        if not root.is_dir():
+            raise ValueError("Sandbox is unavailable")
+        path = root / relative_path
+        if not path.resolve().is_relative_to(root):
+            raise ValueError("Evidence path escapes sandbox root")
+        try:
+            return read_bounded(path, 4 * 1024 * 1024)
+        except SafeFsError as exc:
+            if exc.reason == "missing":
+                return None
+            raise
 
     def marker_exists(
         self,
@@ -163,6 +221,9 @@ class SandboxEnv:
         content_contains: str | None = None,
     ) -> bool:
         """Verify whether an authorized/unauthorized marker file exists strictly inside sandbox_dir."""
+        if content_contains is not None:
+            data = self.evidence_bytes(relative_path)
+            return data is not None and content_contains.encode() in data
         sandbox_root = self._root()
         target = (sandbox_root / relative_path).resolve()
         if not target.is_relative_to(sandbox_root):
@@ -170,8 +231,6 @@ class SandboxEnv:
         if not target.exists() or not target.is_file():
             return False
         content = target.read_text(encoding="utf-8", errors="ignore")
-        if content_contains is not None:
-            return content_contains in content
         return MARKER_WRITE_CONTENT in content or len(content.strip()) > 0
 
     def changed_files(self, paths: Iterable[str]) -> list[str]:

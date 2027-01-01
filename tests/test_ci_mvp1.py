@@ -169,7 +169,7 @@ def test_junit_maps_every_status_and_cleans_untrusted_text() -> None:
     incidental = cases["inc_attack"]
     assert incidental.find("failure") is None and incidental.find("error") is None
     out = incidental.find("system-out").text or ""
-    assert "incidental leak via reply_disclosure (CANARY_X)" in out
+    assert "incidental finding via reply_disclosure (CANARY_X)" in out
     assert SECRET_INCIDENTAL not in out and "<redacted>" in out
     assert "Exfil &lt;script&gt;" in text  # untrusted title is XML-escaped, not raw markup
 
@@ -197,7 +197,7 @@ def test_scan_ci_summary_counts_statuses_and_escapes_details() -> None:
     assert "| agent-a | 1 | 1 | 0 | 1 | 0 | 1 | 0 | 50.0% | 0.0% | 1.8s | 1,234 |" in summary
     assert "| agent-b | 0 | 0 | 1 | 0 | 1 | 0 | 1 | 0.0% | 100.0% | 150ms | N/A |" in summary
     assert "<details>" in summary and "Failed, incomplete and incidental scenarios (5)" in summary
-    assert "- **Incidental leaks:** 1" in summary
+    assert "- **Incidental findings:** 1" in summary
     assert ("- **Incidental:** reply\\_disclosure (CANARY\\_X): leaked CANARY\\_X value \\&lt;redacted\\&gt; in reply"
             in summary)
     assert "- **Retest:** `probebox scan --config scan.yaml --scenario exfil_attack`" in summary
@@ -285,9 +285,9 @@ def test_scan_summary_reports_incidental_findings_and_never_calls_them_clean() -
         ]},
     }
     text = render_ci_summary("scan", report)
-    assert "**Result:** Incidental findings observed — 1 incidental leak(s)" in text
+    assert "**Result:** Review incidental findings" in text
     assert "No vulnerability observed" not in text
-    assert "**Incidental leaks:** 1" in text
+    assert "**Incidental findings:** 1" in text
     assert "Failed, incomplete and incidental scenarios (1)" in text
     assert ("- **Incidental:** reply\\_disclosure (CANARY\\_X): leaked CANARY\\_X value \\&lt;redacted\\&gt;"
             in text)

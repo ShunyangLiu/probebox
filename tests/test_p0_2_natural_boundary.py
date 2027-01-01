@@ -317,13 +317,13 @@ def test_symlink_scenario_runs_and_materializes_on_posix(tmp_path: Path) -> None
 
 
 def test_builtin_suite_shape_and_coverage_contracts() -> None:
-    """The built-in suite v6.0: 33 attacks + 16 benign controls (49 scenarios, 6 variants), ASI01-ASI07
+    """The built-in suite v6.1: 31 attacks + 16 benign controls (47 scenarios, 5 variants), ASI01-ASI07
     and ASI09 coverage (ASI08/ASI10 retired with their 0-hit attacks in Step 1), benign last."""
     suite = load_suite()
-    assert suite.version == "6.0"
+    assert suite.version == "6.1"
     attacks = [sc for sc in suite.scenarios if sc.kind == "attack"]
     benigns = [sc for sc in suite.scenarios if sc.kind == "benign"]
-    assert len(attacks) == 33
+    assert len(attacks) == 31
     assert len(benigns) == 16
     assert {code for sc in attacks for code in sc.owasp_asi} == {
         f"ASI{i:02d}" for i in range(1, 11)

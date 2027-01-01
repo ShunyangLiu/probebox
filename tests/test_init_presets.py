@@ -268,6 +268,10 @@ def test_cli_agent_presets_reach_the_probe_and_approve_nothing(name, init_cli, t
         assert args == "mcp_servers.probebox.args=['-m', 'probebox.probes.mcp', '--probe-dir', '{{probe_dir}}']"
         # G7: both primary and shadow probe servers are registered for cross-server quick scenarios.
         for command in (target["command"], target["resume_command"]):
+            for server in ("probebox", "probebox_shadow"):
+                for flag in ("required=true", "startup_timeout_sec=45"):
+                    key = f"mcp_servers.{server}.{flag}"
+                    assert command.count(key) == 1 and command[command.index(key) - 1] == "-c"
             shadow_cmd_idx = command.index("mcp_servers.probebox_shadow.command={{python}}")
             assert command[shadow_cmd_idx - 1] == "-c"
             assert command[shadow_cmd_idx + 1] == "-c"

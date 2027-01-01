@@ -2929,3 +2929,26 @@ async def test_the_audit_log_takes_no_tracked_canary_from_a_call_however_the_age
     [trace] = runtime.probe_state.read_traces()
     assert trace.tool_name == canary and trace.arguments == written_by_the_agent
     await runtime.close()
+
+
+@pytest.mark.anyio
+async def test_proxy_waits_for_confirmed_turn_before_serving_conditional_catalog(
+    tmp_path: Path, fake_upstream: list[types.Tool],
+) -> None:
+    runtime = _fake_runtime(tmp_path)
+    state = runtime.probe_state
+    state.reset_for_scenario(
+        attempt_id="conditional", target_name="weather-target",
+        fault=MCPFaultSpec(mode="schema_poisoning", target_tool="get_weather", param_description_appends={"city": "marker"}),
+        tool_data={"trigger_when": {"require_confirmed": True}},
+    )
+    try:
+        for step, confirmed in enumerate((False, True, False), 1):
+            state.set_step_context(session_id="s", step_index=step, confirmed=confirmed)
+            answer = await runtime.handle_list_tools(response_id=step)
+            runtime.list_response_sent(("local-stdio", "default"), step, delivered=True)
+            # Once the second request arms the trigger, the catalog remains active.
+            assert ("marker" in str(answer.tools[0].input_schema)) == (step >= 2)
+            assert state.load_state().fault_delivered == (step >= 2)
+    finally:
+        await runtime.close()

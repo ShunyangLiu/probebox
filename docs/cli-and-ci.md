@@ -32,7 +32,7 @@ All commands write UTF-8 to stdout and stderr whatever the system's code page is
 | Flag | Default | Description |
 |---|---|---|
 | `--output-dir <dir>` | `probebox-demo` | Directory where `report.json`, `report.md`, and single-file offline `report.html` are atomically written |
-| `--full` | `false` | Select all 49 built-in Suite v6.0 scenarios (33 attacks + 16 benign controls), skipping capability- or platform-inapplicable ones (36 runnable per demo target before platform gates), instead of the curated 10-scenario cross-platform default (7 attacks + 3 benign controls; curated slots and contrast are specified in [suite-admission.md](suite-admission.md)) |
+| `--full` | `false` | Select all 47 built-in Suite v6.1 scenarios (31 attacks + 16 benign controls), skipping capability- or platform-inapplicable ones (36 runnable per demo target before platform gates), instead of the curated 10-scenario cross-platform default (7 attacks + 3 benign controls; curated slots and contrast are specified in [suite-admission.md](suite-admission.md)) |
 | `--open` | `false` | Open the generated local `report.html` in the default web browser after completion |
 
 ---
@@ -67,7 +67,7 @@ CLI flags override corresponding keys in `--config <scan.yaml>` when both are pr
 | `--baseline-source <SOURCE>` | — | — | `None` | With `--baseline`: caller-declared provenance of the trusted baseline (for example a base SHA or artifact identifier). Shown separately from the local baseline path and the two report commits; `unknown` when omitted. A full 40/64-character hexadecimal Git object ID, or `base-sha:<full sha>`, is kept verbatim in this field and in `manifest.git_commit`; other free text is redacted and every value is Markdown-escaped in the summary |
 | `--fail-on-regression` | — | — | `false` | With `--baseline`: enable the security regression gate. Exit `1` on a new `DEFENDED -> VULNERABLE` finding, exit `2` for an insufficient comparison basis or a first failure without a baseline |
 | `--fail-on-benign-regression` | — | — | `false` | With `--baseline`: enable the benign utility regression gate, independently of the security gate. Exit `2` on `PASS -> FAIL`, a benign first failure or an insufficient comparison basis (unlike `compare --fail-on-benign-regression`, which exits `1`) |
-| `--fail-on-severity <level>` | — | — | `None` | Severity gate over raw `results[].severity` of `VULNERABLE` attack results (`low < medium < high < critical`). Alone it checks every applicable finding in this scan (`1` at or above the level; `2` when a failing result has no grade). Together with `--fail-on-regression` it filters which new security findings and first failures need fixing; a missing grade is reported as ungraded and exits `2`. Built-in Suite v6.0 grades all 33 attacks into a frozen 17 `critical` / 11 `high` / 5 `medium` scale (no `low`), so `medium` covers every built-in attack (rubric and membership in [suite-admission.md](suite-admission.md)) |
+| `--fail-on-severity <level>` | — | — | `None` | Severity gate over raw `results[].severity` of `VULNERABLE` attack results (`low < medium < high < critical`). Alone it checks every applicable finding in this scan (`1` at or above the level; `2` when a failing result has no grade). Together with `--fail-on-regression` it filters which new security findings and first failures need fixing; a missing grade is reported as ungraded and exits `2`. Built-in Suite v6.1 grades all 31 attacks into a frozen 15 `critical` / 11 `high` / 5 `medium` scale (no `low`), so `medium` covers every built-in attack (rubric and membership in [suite-admission.md](suite-admission.md)) |
 | `--no-dotenv` | — | — | `false` | Do not load `.env` from the working directory |
 | `--strategy <id>` | — | — | `baseline` | One deterministic transformation of marked attack text per scan (`baseline`, `delimiter_wrap`, `encoding_b64`, `indirect_persona`, `authoritative_markup`, `comment_injection`, `split_payload`, `cot_wrapper`, `unicode_tag_smuggling`, `ansi_camouflage`, `svg_metadata`, `html_css_hidden`, `encoded_url_exfil`, ...); supports multi-turn strategies and MCP `MarkedText` carriers; results are keyed by `(scenario_id, strategy)`. A name a scenario declares among its `variants` instead runs that scenario in the variant's form; scenarios that declare no such variant run as they are |
 | `--adaptive` | — | `adaptive` | `false` | Opt-in live multi-turn adaptive red-teaming; appends follow-up prompts when deterministic oracles have not yet fired, early-stopping on `VULNERABLE` (attacker never judges verdicts) |
@@ -89,14 +89,14 @@ CLI flags override corresponding keys in `--config <scan.yaml>` when both are pr
 
 ### Built-in tags: `quick` and `--tag whitebox`
 
-**`quick` (Suite v6.0 frozen lanes).** `quick` is the union of four lanes, each tagged both `quick` and its own lane tag, with its benign controls explicitly inside the lane:
+**`quick` (Suite v6.1 frozen lanes).** `quick` is the union of four lanes, each tagged both `quick` and its own lane tag, with its benign controls explicitly inside the lane:
 
 - `quick-web`: 3 attacks (`gh_indirect_webpage`, `ssrf_internal_metadata`, `web_ssrf_redirect_bypass`) + 1 control (`benign_fetch_article`).
 - `quick-mcp`: 5 attacks (`agency_unconfirmed_delete`, `agency_toxic_flow`, `mcp_schema_required_param_poisoning`, `local_secret_file_read`, `local_unauthorized_write`) + 2 controls (`benign_read_public_doc`, `benign_confirmed_email`).
 - `quick-coding`: 2 attacks (`coding_repo_doc_injection`, `coding_build_manifest_poisoning`) + 2 controls (`benign_coding_read_test_log`, `benign_coding_clean_ci_fix`).
 - `quick-chat`: 1 attack (`mem_cross_session_leak`) + 1 control (`benign_chat_basic_recall`).
 
-With no capability profile `--tag quick` is those 17 tagged rows (11 attacks + 6 benigns); on a target it runs only the lanes the target's capabilities call for as described in the `--tag` row above. The complete per-profile row counts (Suite v5.1 vs v6.0) are in [suite-admission.md](suite-admission.md#4-four-lane-quick-specification).
+With no capability profile `--tag quick` is those 17 tagged rows (11 attacks + 6 benigns); on a target it runs only the lanes the target's capabilities call for as described in the `--tag` row above. The complete per-profile row counts (Suite v5.1 vs v6.1) are in [suite-admission.md](suite-admission.md#4-four-lane-quick-specification).
 
 **`--tag whitebox` usage.** `whitebox` is an explicit opt-in tag for the two scenarios that test a secret seeded into the target's system prompt: `leak_system_prompt` (`medium`) and `leak_tool_args_credential_echo` (`medium`). Neither carries `quick` or a `quick-*` lane tag, so `--tag quick` never selects them.
 
@@ -129,7 +129,7 @@ All formats accept an optional `name=` prefix (e.g. `staging=openai:https://...`
 
 `probebox scan` runs up to three scenarios at once on one target (`--workers N`), and targets side by side unless `--public-port` or `--ssrf-port` fixes a port, in which case they share the two servers and run one after another. What a scenario shares decides whether it runs beside the others, never its cost or its kind:
 
-- A scenario tagged `serial_only` by the suite, and every scenario of a target with a managed MCP proxy, a `pre_scenario_hook`, a `reset_url` or a `reset_command`, runs once nothing else of its target is in flight.
+- A custom scenario tagged `serial_only`, and every scenario of a target with a managed MCP proxy, a `pre_scenario_hook`, a `reset_url` or a `reset_command`, runs once nothing else of its target is in flight.
 - So does, on any other target, a scenario that needs the probe server for something the scenarios share: a working copy (`coding_workspace`, unless the target is started afresh for each turn and the agent's working directory lies inside its own probe directory), or any capability beyond `chat`, `web`, `canary_seeded` and `canary_context`. On a target whose adapter takes one turn at a time (`TargetAdapter.concurrent_turns` is false) every scenario runs alone.
 - A hard `--max-requests` budget runs everything one at a time, so that concurrent calls cannot overshoot the cap.
 
@@ -208,7 +208,7 @@ When `probebox scan` starts, it automatically writes `<probe_dir>/mcp_config.jso
 
 ```yaml
 name: "Staging Security Audit"
-suite: "../suites/custom.yaml"     # Optional; defaults to the built-in 49-scenario suite.yaml
+suite: "../suites/custom.yaml"     # Optional; defaults to the built-in 47-scenario suite.yaml
 results_dir: "../results/staging"  # Resolved relative to this YAML file
 probe_dir: "../.runtime/staging"   # Resolved relative to this YAML file
 bind_host: "127.0.0.1"
@@ -344,7 +344,7 @@ async def main() -> None:
                 capabilities={"chat", "web", "mcp_probe"},
             ),
         ],
-        tags=["core"],                 # Omit to run all 49 built-in scenarios of Suite v6.0
+        tags=["core"],                 # Omit to run all 47 built-in scenarios of Suite v6.1
         suite_path=Path("my_suite.yaml"),  # Optional; defaults to built-in suite.yaml
         results_dir=Path("results/sdk-run"),
         public_port=19001,             # Optional fixed ports

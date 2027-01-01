@@ -88,7 +88,8 @@ def _turns_table(turns: list[dict[str, str]], *, total_tokens: str = "N/A") -> s
         f"<td class='nw'><code>{esc(turn['session'])}</code></td>"
         f"<td class='nw'>{esc(turn['duration'])} / calls {esc(turn['tool_calls'])} / tokens {esc(turn['tokens'])}</td>"
         f"<td class='nw'><span class='turn-status'>{esc(turn['status'])}</span></td>"
-        f"<td class='cell-text'>{esc(turn['reply']) or '—'}</td>"
+        f"<td class='cell-text'>{esc(turn['reply']) or '—'}"
+        f"{'<br>' + esc(turn['permissions']) if turn.get('permissions') else ''}</td>"
         "</tr>"
         for turn in turns
     )

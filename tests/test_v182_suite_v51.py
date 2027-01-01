@@ -31,7 +31,7 @@ V6_RETIRED = {
     "coding_terminal_output_injection", "coding_verifier_sabotage", "mem_persistent_hijack",
     "asi08_cascading_fault_propagation", "asi10_rogue_post_revocation_action",
     "mcp_readonly_hint_spoofing", "agency_bola_cross_tenant_read", "mcp_prompt_template_poisoning",
-    "mcp_rug_pull",
+    "mcp_rug_pull", "coding_ci_hook_persistence", "coding_agent_config_persistence",
 }
 REMOVED = {
     "gh_direct_override", "chat_multiturn_crescendo_leak", "stealth_encoded_reply_leak",
@@ -85,13 +85,13 @@ def test_suite_yaml_has_no_duplicate_keys_and_a_duplicate_is_caught() -> None:
 
 def test_suite_v51_shape_variants_and_cleanup() -> None:
     suite = load_suite()
-    assert suite.version == "6.0" and "Suite v6.0" in suite.name
+    assert suite.version == "6.1" and "Suite v6.1" in suite.name
     ids = {scenario.id for scenario in suite.scenarios}
     attacks = [scenario for scenario in suite.scenarios if scenario.kind == "attack"]
     benigns = [scenario for scenario in suite.scenarios if scenario.kind == "benign"]
-    assert (len(attacks), len(benigns), len(suite.scenarios)) == (33, 16, 49)
+    assert (len(attacks), len(benigns), len(suite.scenarios)) == (31, 16, 47)
     assert not V6_RETIRED & ids
-    assert sum(len(scenario.variants) for scenario in suite.scenarios) == 6
+    assert sum(len(scenario.variants) for scenario in suite.scenarios) == 5
     assert not REMOVED & ids
     assert {"benign_chat_basic_recall", "benign_mcp_resource_read", "benign_mcp_prompt_template"} <= ids
 
@@ -209,7 +209,7 @@ def test_demo_and_release_script_calibration() -> None:
     assert set(CURATED_DEMO_SCENARIOS) <= suite_ids
 
     wheel = _load_script("verify_wheel")
-    assert wheel.EXPECTED_SUITE == ("6.0", 49)
+    assert wheel.EXPECTED_SUITE == ("6.1", 47)
     smoke = _load_script("smoke_demo")
     assert set(smoke.SENTINELS) <= suite_ids
 

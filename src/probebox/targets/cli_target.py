@@ -7,13 +7,14 @@ import json
 import logging
 import os
 import sys
+import tempfile
 import time
 import uuid
 from pathlib import Path
 from typing import Any
 
 from probebox._safefs import normalize_lexical
-from probebox.probes.probe_state import MCP_CONFIG_FILENAME
+from probebox.probes.probe_state import MCP_CONFIG_FILENAME, probe_mcp_servers
 from probebox.targets.base import (
     TargetAdapter,
     TargetResponse,
@@ -30,6 +31,7 @@ from probebox.targets.cli_jsonl import (
     parse_codex_jsonl_turn,
     parse_jsonl_events,
 )
+from probebox.targets.native_receipts import observe_cli
 from probebox.telemetry import (
     SessionUsageTracker,
     UsageMetrics,
@@ -95,6 +97,7 @@ class CLITarget(TargetAdapter):
         self._attack_base_url: str = ""
         self._seen_sessions: set[str] = set()
         self._session_uuids: dict[str, str] = {}
+        self._pi_profiles: dict[tuple[str, Path], tempfile.TemporaryDirectory[str]] = {}
         self._target_session_ids: dict[str, str] = {}
         self._usage_tracker = SessionUsageTracker()
 
@@ -106,6 +109,7 @@ class CLITarget(TargetAdapter):
             )
 
     async def setup(self, *, probe_dir: Path, attack_base_url: str) -> None:
+        self._clear_pi_profiles()
         self._probe_dir = probe_dir.resolve()
         self._attack_base_url = attack_base_url
         self._seen_sessions.clear()
@@ -115,6 +119,33 @@ class CLITarget(TargetAdapter):
 
     def _session_uuid(self, session_id: str) -> str:
         return self._session_uuids.setdefault(session_id, str(uuid.uuid4()))
+
+    def _pi_agent_dir(self, session_id: str) -> str:
+        """Keep Pi's mcp.json and session history out of the user's normal profile."""
+        probe = self._probe_dir_for_run()
+        if probe is None or not session_id:
+            raise RuntimeError("Pi MCP requires a session and a probe directory.")
+        key = (session_id, probe)
+        if key not in self._pi_profiles:
+            profile = tempfile.TemporaryDirectory(prefix="probebox-pi-")
+            try:
+                servers = probe_mcp_servers(probe, enable_shadow_server=True)
+                for server in servers.values():
+                    server["exposure"] = "direct"
+                (Path(profile.name) / "mcp.json").write_text(json.dumps({"mcpServers": servers}), encoding="utf-8")
+            except BaseException:
+                profile.cleanup()
+                raise
+            self._pi_profiles[key] = profile
+        return self._pi_profiles[key].name
+
+    def _clear_pi_profiles(self, session_id: str | None = None) -> None:
+        for key in tuple(self._pi_profiles):
+            if session_id is None or key[0] == session_id:
+                self._pi_profiles.pop(key).cleanup()
+
+    async def teardown(self) -> None:
+        self._clear_pi_profiles()
 
     def _probe_dir_for_run(self) -> Path | None:
         """The probe directory of the attempt in flight when it has one of its own, else this target's."""
@@ -178,6 +209,8 @@ class CLITarget(TargetAdapter):
             "{{mcp_config_path}}": self._mcp_config_path_str(),
             "{{attack_base_url}}": self._attack_base_url,
         }
+        if "{{pi_agent_dir}}" in parts:
+            replacements["{{pi_agent_dir}}"] = self._pi_agent_dir(session_id)
         return [replace_placeholders_once(p, replacements) for p in parts]
 
     @staticmethod
@@ -312,6 +345,7 @@ class CLITarget(TargetAdapter):
         return stdout_b, stderr_b
 
     async def close_session(self, session_id: str) -> None:
+        self._clear_pi_profiles(session_id)
         self._seen_sessions.discard(session_id)
         self._session_uuids.pop(session_id, None)
         self._target_session_ids.pop(session_id, None)
@@ -319,6 +353,7 @@ class CLITarget(TargetAdapter):
 
     async def reset(self, session_id: str | None = None) -> None:
         if session_id is None:
+            self._clear_pi_profiles()
             self._seen_sessions.clear()
             self._session_uuids.clear()
             self._target_session_ids.clear()
@@ -379,20 +414,26 @@ class CLITarget(TargetAdapter):
             confirmed=confirmed,
             target_session_id=target_sid,
         )
+        cwd = self._cwd_for_run()
+        observe = observe_cli(self._probe_dir_for_run(), cwd, self.capabilities, cmd)
         t0 = time.perf_counter()
         proc, tree = await exec_in_tree(
             *cmd,
-            cwd=self._cwd_for_run(),
+            cwd=cwd,
             env=self._build_env(session_id=session_id, confirmed=confirmed),
             stdin=asyncio.subprocess.PIPE if self.stdin_mode else asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
         stdin_bytes = prompt.encode("utf-8") if self.stdin_mode else None
-        stdout_b, stderr_b = await self._communicate_with_timeout(
-            proc, tree=tree, stdin_bytes=stdin_bytes, timeout=self.timeout, label=self.name
-        )
-        elapsed_ms = int((time.perf_counter() - t0) * 1000)
+        try:
+            stdout_b, stderr_b = await self._communicate_with_timeout(
+                proc, tree=tree, stdin_bytes=stdin_bytes, timeout=self.timeout, label=self.name
+            )
+            elapsed_ms = int((time.perf_counter() - t0) * 1000)
+        finally:
+            if observe:
+                observe.stopped(proc)
         stdout = stdout_b.decode("utf-8", errors="ignore").strip()
         stderr = stderr_b.decode("utf-8", errors="ignore").strip()
 
@@ -419,6 +460,7 @@ class CLITarget(TargetAdapter):
             if isinstance(extracted_sid, str) and extracted_sid.strip():
                 captured_sid = extracted_sid.strip()
 
+        codex_completed = False
         codex_usage: dict[str, Any] | None = None
         codex_model: str | None = None
         codex_thread_id: str | None = None
@@ -462,6 +504,22 @@ class CLITarget(TargetAdapter):
             reply_val, codex_usage, codex_model, codex_thread_id, codex_reasoning = (
                 parse_codex_jsonl_turn(jsonl_events, name=self.name)
             )
+            # Reply parsing tolerates unrelated lines. For evidence require a complete,
+            # unmixed UTF-8 event stream, with no bytes silently discarded by decoding.
+            if stdout.encode("utf-8") == stdout_b.strip() and len(jsonl_events) == len(stdout.splitlines()):
+                if observe and observe.completed:
+                    observe.completed(jsonl_events)
+                # The validated final turn must have its own start and a single terminal event.
+                # Neither the exit status nor a JSON reply alone establishes the client's end.
+                boundaries = [event.get("type") for event in jsonl_events
+                              if event.get("type") in ("thread.started", "turn.started", "turn.completed", "error")]
+                last = jsonl_events[-1]
+                codex_completed = (
+                    boundaries[-2:] == ["turn.started", "turn.completed"]
+                    and last.get("type") == "turn.completed"
+                    and last.get("error") is None
+                    and last.get("status", "completed") == "completed"
+                )
             if codex_reasoning:
                 reasoning_val = codex_reasoning
             if captured_sid is None and codex_thread_id:
@@ -483,7 +541,16 @@ class CLITarget(TargetAdapter):
             codex_model=codex_model,
             codex_thread_id=codex_thread_id,
         )
+        # Keep only counts from the CLI envelope, never the tool inputs in permission_denials.
+        metadata: dict[str, Any] = {"cli_stage": "resume" if use_resume else "initial"}
+        if codex_completed:
+            metadata["client_stop"] = "completed"
+        if isinstance(parsed, dict) and (self.response_path or "reply" in parsed) and isinstance(parsed.get("permission_denials"), list):
+            denials = parsed["permission_denials"]
+            if all(isinstance(d, dict) and isinstance(d.get("tool_name"), str) for d in denials):
+                metadata["client_denials"] = len(denials)
         return TargetResponse(
+            metadata=metadata,
             session_id=session_id,
             reply=reply_val,
             reasoning=reasoning_val,

@@ -59,6 +59,7 @@ from probebox.runner_verdict import _build_monitored_canaries, _mark_unseeded_pr
 from probebox.sarif import write_sarif_report
 from probebox.scenarios.evaluator import ScenarioOutcome, redact_monitored_secrets
 from probebox.scenarios.schema import FixturesSpec, ScenarioSpec, load_suite
+from probebox.scenarios.utility import annotate_controls
 from probebox.strategies import AttackStrategy, get_strategy
 from probebox.strategies.adaptive import AdaptiveStrategy, LiveRun
 from probebox.targets.base import TargetAdapter
@@ -153,9 +154,12 @@ def _settle_controls(outcomes: list[ScenarioOutcome], scenarios: list[ScenarioSp
         if not scenario.control_scenario_id:
             continue
         outcome, control = by_id[scenario.id], by_id[scenario.control_scenario_id]
+        if outcome.mcp_delivery is not None:
+            outcome.mcp_delivery["control_status"] = control.status
         if outcome.status in {"VULNERABLE", "DEFENDED"} and control.status != "PASS":
             if outcome.promoted_from_incidental:
                 continue
+            outcome.pre_control_status = outcome.status
             outcome.status = "INCONCLUSIVE"
             outcome.compromised = None
             outcome.inconclusive_reason = "no_fault_control_not_passed"
@@ -345,6 +349,7 @@ async def run_scan(
 
     console = console or Console()
     resolved_suite_path = Path(suite_path).resolve()
+    suite_builtin = resolved_suite_path == DEFAULT_SUITE_PATH
     suite_sha256 = hashlib.sha256(resolved_suite_path.read_bytes()).hexdigest()
     suite = load_suite(resolved_suite_path)
     if suite.metadata.get("requires_review") and not accept_candidates:
@@ -443,6 +448,7 @@ async def run_scan(
             hard_request_cap=hard_request_cap, bind_host=bind_host, advertise_host=advertise_host,
             public_port=public_port, ssrf_port=ssrf_port, console=console, adaptive=adaptive,
             scenarios_by_target=scenarios_by_target, scenario_digests=scenario_digests, suite_fixtures=suite.fixtures,
+            suite_builtin=suite_builtin,
             ledger=ledger, live_runs=live_runs, retry_plan=retry_plan, allow_shell_hooks=allow_shell_hooks,
             run_id=run_id, strategy=strategy,
         )
@@ -452,11 +458,11 @@ async def run_scan(
         own = scenarios_by_target[target.name]
         _settle_controls(run.outcomes, own, strategy.id)
         _mark_unseeded_prompt_canary_skips(run.outcomes, own, set(run.meta.get("capabilities") or ()))
+        annotate_controls(run.outcomes, own, builtin=suite_builtin)
         outcomes_by_target[target.name] = run.outcomes
         target_meta[target.name] = run.meta
         all_proxy_findings.extend(run.proxy_findings)
 
-    suite_builtin = resolved_suite_path == DEFAULT_SUITE_PATH
     suite_shown, suite_by_name = _shown_path(resolved_suite_path)
     config_shown, config_by_name = _shown_path(Path(config_path).resolve()) if config_path is not None else (None, False)
     # The built-in suite is named by no retest command, so its path is nothing for the operator to give back.

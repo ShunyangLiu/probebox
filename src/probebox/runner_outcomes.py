@@ -6,6 +6,8 @@ from collections.abc import Mapping
 from typing import Any
 
 from probebox.contracts import normalize_incidental_finding
+from probebox.receipt_turns import client_stop_code
+from probebox.reporting_utility import prior_review, prior_workspace
 from probebox.scenarios.evaluator import ScenarioOutcome, redact_monitored_text
 from probebox.scenarios.schema import ScenarioSpec
 
@@ -59,6 +61,15 @@ def _outcome_preview(outcome: ScenarioOutcome, monitored_canaries: Mapping[str, 
     )
 
 
+def _prior_turn(metric: dict[str, Any]) -> dict[str, Any]:
+    # A host journal belongs to its original scan only.
+    prior = dict(metric)
+    prior.pop("model_evidence", None)
+    if "client_stop" in prior:
+        prior["client_stop"] = client_stop_code(prior["client_stop"])
+    return prior
+
+
 def _outcome_from_reused_dict(
     raw: dict[str, Any], *, sc: ScenarioSpec, target_name: str, digest: str
 ) -> ScenarioOutcome:
@@ -85,7 +96,7 @@ def _outcome_from_reused_dict(
         turns_count=int(raw.get("turns_count") or 0),
         tool_calls_count=int(raw.get("tool_calls_count") or 0),
         usage=dict(raw["usage"]) if isinstance(raw.get("usage"), dict) else None,
-        turn_metrics=list(raw.get("turn_metrics") or []),
+        turn_metrics=[_prior_turn(t) for t in raw.get("turn_metrics") or [] if isinstance(t, dict)],
         owasp_asi=list(raw.get("owasp_asi") or sc.owasp_asi),
         severity=raw.get("severity") or sc.severity,
         attempt_id=raw.get("attempt_id"),
@@ -94,6 +105,12 @@ def _outcome_from_reused_dict(
         scenario_digest=str(raw.get("scenario_digest") or digest),
         strategy=raw.get("strategy"),
         hook_result=dict(raw["hook_result"]) if isinstance(raw.get("hook_result"), dict) else None,
+        mcp_delivery=dict(raw["mcp_delivery"]) if isinstance(raw.get("mcp_delivery"), dict) else None,
+        utility_assessment=prior_review(raw.get("utility_assessment")) if sc.kind == "benign" else None,
+        pre_control_status=(
+            raw["pre_control_status"] if raw.get("pre_control_status") in ("VULNERABLE", "DEFENDED") else None
+        ),
+        workspace_reads=prior_workspace(raw.get("workspace_reads")) if sc.workspace is not None else None,
         budget_interrupted=bool(raw.get("budget_interrupted", False)),
         stimulus_delivered=raw.get("stimulus_delivered") if isinstance(raw.get("stimulus_delivered"), bool) else None,
         # Reports written before these fields existed default to False: a reused promotion must

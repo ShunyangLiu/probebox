@@ -196,7 +196,7 @@ def test_markdown_report_keeps_what_it_quotes_as_text() -> None:
     assert "a\\\\\\|b next line" in markdown  # the backslash, then the pipe, then the line break as a space
     assert "``s`1`\\|x``" in markdown  # a code span fences off the backticks inside it
     # The document's own text stays readable.
-    assert "## 1. Overall Metrics" in markdown and "| **Attack Success Rate (ASR, lower is safer)** |" in markdown
+    assert "## 1. Overall Metrics" in markdown and "| **Attack Success Rate (ASR, decided attacks)** |" in markdown
     assert "probebox `` 1.0` ``" in markdown and "suite `v9</c>`" in markdown
     # What is quoted comes back out whole once parsed, with the backticks and the pipe the cell had.
     spans = [token.content for token in _parsed(markdown) if token.type == "code_inline"]

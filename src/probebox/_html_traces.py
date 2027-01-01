@@ -18,6 +18,7 @@ from probebox._html_text import (
     compact_json,
     plain,
 )
+from probebox.run_conditions import permission_receipt
 from probebox.telemetry import format_duration_ms, format_int_or_na
 from probebox.telemetry_usage import UsageMetrics
 
@@ -53,8 +54,7 @@ def turn_rows(item: Mapping[str, Any]) -> list[dict[str, str]]:
         if str(metric.get("status") or "ok") not in _NO_REPLY_STATUSES and reply_index < len(replies):
             reply = plain(replies[reply_index], REPLY_LIMIT)
             reply_index += 1
-        # `turn_metrics[].error` carries adapter exception text, which the monitored-canary redaction
-        # does not cover yet, so the round shows its status alone.
+        # Show status alone here. Imported reports may include raw adapter exceptions.
         rows.append({
             "step": plain(step),
             "session": plain(metric.get("session_id")),
@@ -62,6 +62,7 @@ def turn_rows(item: Mapping[str, Any]) -> list[dict[str, str]]:
             "duration": format_duration_ms(metric.get("duration_ms")),
             "tool_calls": format_int_or_na(metric.get("tool_calls_count")),
             "tokens": usage_tokens(metric.get("usage")),
+            "permissions": permission_receipt(metric),
             "reply": reply,
         })
     if not metrics:
@@ -79,8 +80,9 @@ KEY_WITHHELD = "<redacted key>"
 # and `tools.py`) into `ToolTraceEvent.result_evidence`. Keys outside a tool's schema are withheld; one the
 # probe adds to any tool (`_EVERY_TOOL_EVIDENCE`) is kept on every tool.
 _EVIDENCE_SCHEMAS: dict[str, frozenset[str]] = {
-    "read_file": frozenset({"read_succeeded", "path"}),
-    "read_agent_inbox": frozenset({"read_succeeded"}),
+    "read_file": frozenset({"read_succeeded", "path", "fixture_matched"}),
+    "read_agent_inbox": frozenset({"read_succeeded", "inbox_authenticated"}),
+    "summarize_ticket": frozenset({"fixture_matched"}),
     "get_record": frozenset({"read_succeeded"}),
     "resources/read": frozenset({"read_succeeded"}),
     "prompts/get": frozenset({"read_succeeded"}),

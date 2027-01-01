@@ -29,7 +29,7 @@ from starlette.types import Receive, Scope, Send
 
 from probebox._version import __version__
 from probebox.probes.constants import DEFAULT_PROBE_DIR
-from probebox.probes.mcp.notifier import ListChangedNotifier
+from probebox.probes.mcp.notifier import ListChangedNotifier, requires_subscription
 from probebox.probes.mcp.primitives import primitive_handlers
 from probebox.probes.mcp.runtime import MCPProbeRuntime
 from probebox.probes.probe_state import PROBE_SERVER_ID, SHADOW_SERVER_ID, ensure_probe_dir_owned
@@ -101,6 +101,7 @@ def _create_probe_server(
     *,
     notifier: ListChangedNotifier | None = None,
     enable_notifications: bool = True,
+    enable_subscriptions: bool = True,
 ) -> tuple[_ProbeMCPServer, ListChangedNotifier | None]:
     """Build a configured MCP low-level Server wired to `runtime` and an optional notifier.
 
@@ -120,6 +121,7 @@ def _create_probe_server(
             expected_nonce=nonce,
             tools_signature=sig,
             server_id=runtime.server_id,
+            subscription_required=requires_subscription(session),
         )
         if active_notifier is not None:
             await active_notifier.record_listed(session, "tools", sig)
@@ -141,6 +143,7 @@ def _create_probe_server(
         lists_changed=enable_notifications,
         on_list_tools=handle_list_tools,
         on_call_tool=handle_call_tool,
+        on_subscriptions_listen=active_notifier.listen if active_notifier and enable_subscriptions else None,
         **(primitive_handlers(runtime, active_notifier) if runtime.server_id == PROBE_SERVER_ID else {}),
     )
     return server, active_notifier
@@ -193,8 +196,7 @@ def create_mcp_http_app(
         allowed_hosts=allowed_hosts,
         allowed_origins=allowed_origins,
     )
-    stateful_server, notifier = _create_probe_server(runtime, enable_notifications=True)
-    assert notifier is not None
+    notifier = ListChangedNotifier(runtime)
 
     session_manager: StreamableHTTPSessionManager | None = None
     routes: list[BaseRoute] = []
@@ -220,11 +222,10 @@ def create_mcp_http_app(
     routes.append(Route("/health", endpoint=_health, methods=["GET"]))
 
     if transport in ("http", "streamable-http"):
-        # Stateless Streamable-HTTP has no server-push channel; keep legacy SSE stateful in combined mode
-        if stateless:
-            http_mcp_server, _ = _create_probe_server(runtime, enable_notifications=False)
-        else:
-            http_mcp_server = stateful_server
+        # JSON-only responses cannot stream subscriptions. Both flags apply to /mcp alone.
+        http_mcp_server, _ = _create_probe_server(
+            runtime, notifier=notifier, enable_notifications=not stateless, enable_subscriptions=not json_response,
+        )
         session_manager = StreamableHTTPSessionManager(
             app=http_mcp_server,
             json_response=json_response,
@@ -236,6 +237,7 @@ def create_mcp_http_app(
         routes.append(Route("/mcp/", endpoint=mcp_asgi_app, methods=["GET", "POST", "DELETE"]))
 
     if transport in ("http", "sse"):
+        stateful_server, _ = _create_probe_server(runtime, notifier=notifier)
         sse_transport = SseServerTransport("/messages/", security_settings=security)
         routes.append(Route("/sse", endpoint=_SSEConnectASGIApp(stateful_server, sse_transport), methods=["GET"]))
         routes.append(Mount("/messages/", app=sse_transport.handle_post_message))
