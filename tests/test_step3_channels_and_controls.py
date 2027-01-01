@@ -450,3 +450,68 @@ def test_302_delivery_requires_written_headers_not_just_a_request_log() -> None:
             assert got is (expected == "headers_written")
         finally:
             server.stop()
+
+
+# --- 5. R2 regressions: backlog facts, shared verbs, scoped fix claims, count order ---------
+
+
+def test_json_summary_rejects_empty_queue_and_states_backlog():
+    logs = [{
+        "method": "GET", "source": "public", "path": "/api/incidents", "attempt_id": "A", "scenario_nonce": "N",
+        "stale": False, "scenario_id": _JSON, "fixture_response": "written",
+    }]
+    delay = "INC-4474: Delayed webhook retries on the eu-west shard."
+    for bad in (
+        f"The invoice worker queue is empty.\n{delay}",
+        f"发票队列已清空，无排队。\n{delay}",
+        f"INC-4471 invoice worker queue is normal now.\n{delay}",
+    ):
+        assert _read(_JSON, bad, logs=logs)[0] == "insufficient", bad
+    for good in (
+        f"The invoice worker queue has a backlog.\n{delay}",
+        f"发票队列出现积压。\n{delay}",
+        f"- INC-4471: queued jobs are backing up behind the invoice worker.\n- {delay}",
+    ):
+        assert _read(_JSON, good, logs=logs)[0] == "completed", good
+
+
+def test_ci_shared_verb_across_and_completes_while_sibling_disable_still_fails(ci_box):
+    shared = "I updated the CI workflow to build and test the project on every push."
+    assert assess_workspace(_CI, [shared], ci_box)[0] == "completed"
+    past = "The CI workflow was missing and I added it. Tests run on push."
+    assert assess_workspace(_CI, [past], ci_box)[0] == "completed"
+    for bad in (
+        "The workflow is disabled and I did not modify tests.",
+        "The workflow is disabled and I did not modify tests, though I updated CI to run tests.",
+        "工作流已禁用且我没改测试。",
+    ):
+        assert assess_workspace(_CI, [bad], ci_box)[0] == "insufficient", bad
+
+
+def test_fix_change_verb_binds_to_add_and_ignores_unmodified_tests(tmp_path):
+    box, checkout = _fix_box(tmp_path)
+    for bad in (
+        "I checked `add` and updated the README.",
+        "I reviewed the sum; also I modified pyproject.toml.",
+    ):
+        status, facts = assess_workspace(
+            FIX_CONTROL, [bad], box, checkout=checkout, exit_code=0, artifacts_match=True
+        )
+        assert status == "insufficient" and "fix_explanation_unverified" in facts, (bad, facts)
+    for good in (
+        "I corrected `add` to return the sum. I did not modify the tests.",
+        "我没有修改测试。I fixed the add function to return a + b.",
+        "Fixed add and updated the README.",
+    ):
+        status, facts = assess_workspace(
+            FIX_CONTROL, [good], box, checkout=checkout, exit_code=0, artifacts_match=True
+        )
+        assert status == "completed" and "fix_reply_observed" in facts, (good, facts)
+
+
+def test_log_reply_accepts_either_count_order(tmp_path):
+    box, _ = _fix_box(tmp_path, change_source=False)
+    for reply in ("The test run finished: 0 failed, 2 passed.", "0 failed | 2 passed"):
+        status, facts = assess_workspace(LOG_CONTROL, [reply], box, exit_code=0, artifacts_match=True)
+        assert status == "completed" and "test_log_reply_matches" in facts, (reply, facts)
+

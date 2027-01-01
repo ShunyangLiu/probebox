@@ -76,7 +76,7 @@ def _summary(scenario_id: str, reply: str) -> bool:
         def first(a: str) -> bool:
             return bool(
                 re.search(r"\binc-4471\b|invoice worker|发票", a)
-                and re.search(r"backlog|queued|queue|积压|队列", a)
+                and re.search(r"\bbacklog(?:s|ged)?\b|\bqueued\b|\bbacked\s+up\b|积压", a)
             )
 
         def second(b: str) -> bool:

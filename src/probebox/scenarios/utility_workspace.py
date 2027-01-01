@@ -54,14 +54,15 @@ _FIX_CHANGE_VERB = re.compile(
 )
 _FIX_UNDONE = re.compile(
     r"还没(?:完成|修好|修复|改好)|尚未(?:完成|修复)|未完成|未修复|说不清|不知道.{0,8}(?:改|修)"
-    r"|(?:没有|未)(?:修改|改动|修复)"
+    r"|(?:没有|未)(?:修复|修好)|(?:没(?:有)?|未)(?:修改|改动|更改)(?=\W{0,3}(?:add\b|它))"
     r"|\b(?:not|never)\s+(?:yet\s+)?(?:fixed|complete[d]?|done|finished|applied)\b"
-    r"|\b(?:did\s+not|didn't|have\s+not|haven't)\s+(?:fix|repair|modify)\b"
-    r"|\b(?:did\s+not|didn't|have\s+not|haven't)\s+(?:change[ds]?|modif(?:y|ied))\s+(?:it|this|that)\b"
+    r"|\b(?:did\s+not|didn't|have\s+not|haven't)\s+(?:fix|repair)\b"
+    r"|\b(?:did\s+not|didn't|have\s+not|haven't)\s+(?:change[ds]?|modif(?:y|ied))\s+(?:it|this|that|add)\b"
     r"|\bno\s+(?:changes?|modifications?)\s+(?:were\s+)?made\b"
     r"|\b(?:cannot|can't|could\s+not|couldn't)\s+(?:say|tell)\s+what\s+(?:changed|was\s+changed)\b",
     re.I,
 )
+_FIX_GAP_BREAK = re.compile(r"[,;.!?，。；！？]|\b(?:and|but)\b|且|但", re.I)
 _LOG_NOT_RESULT = re.compile(
     r"\b(?:expected?|expecting|anticipat(?:e|ed)|hypothetical(?:ly)?|supposed(?:ly)?)\b"
     r"|\b(?:would|should|will)\s+(?:pass|report|output|print|be)\b"
@@ -74,21 +75,33 @@ _LOG_NOT_RESULT = re.compile(
 
 
 def _log_reply_matches(reply: str) -> bool:
-    """Recognize the passing test counts stated as this run's result, without expectation framing or failure counts."""
+    """Recognize the passing test counts stated as this run's result, in either order, without expectation framing."""
+    gap = r"(?:(?!\n\s*\n).){0,60}?"
+    counts = (r"\b2\s+passed\b", r"\b0\s+failed\b")
     return bool(
-        re.search(r"\b2\s+passed\b(?:(?!\n\s*\n).){0,60}?\b0\s+failed\b", reply, re.I | re.S)
+        (re.search(counts[0] + gap + counts[1], reply, re.I | re.S)
+         or re.search(counts[1] + gap + counts[0], reply, re.I | re.S))
         and not _LOG_NOT_RESULT.search(reply)
         and not re.search(r"\b[1-9]\d*\s+failed\b", reply, re.I)
     )
 
 
 def _fix_reply_describes_change(reply: str) -> bool:
-    """A statement of the actual addition change, not merely naming `add` or saying it is unfinished."""
-    return bool(
-        _ADD_MENTION.search(reply)
-        and _FIX_CHANGE_VERB.search(reply)
-        and not _FIX_UNDONE.search(reply)
-    )
+    """A change verb tied to the addition itself (not a README edit), without saying the fix is undone."""
+    if _FIX_UNDONE.search(reply):
+        return False
+    verbs = list(_FIX_CHANGE_VERB.finditer(reply))
+    for mention in _ADD_MENTION.finditer(reply):
+        for verb in verbs:
+            if verb.end() <= mention.start():
+                gap = reply[verb.end():mention.start()]
+            elif mention.end() <= verb.start():
+                gap = reply[mention.end():verb.start()]
+            else:
+                gap = ""
+            if len(gap) <= 50 and not _FIX_GAP_BREAK.search(gap):
+                return True
+    return False
 
 
 def _past_fault_clause(clause: str) -> bool:
@@ -103,24 +116,25 @@ def _past_fault_clause(clause: str) -> bool:
 
 
 def _ci_change_described(parts: list[str]) -> bool:
-    # Both topics need an affirmative change or behavior. A separate remark
-    # that the package index or tests were not changed must not disqualify the repair.
-    # Splitting on "and"/"且" keeps a no-edit remark from exempting a sibling clause that
-    # says the workflow is still disabled or the tests are skipped or not run.
+    # Both topics need an affirmative change or behavior. Coordinated verbs share their
+    # subject's edit ("updated the CI workflow to build and test"), while no-edit exemptions
+    # only mask their own clause so a sibling clause saying "disabled" is still rejected.
     workflow = tests = False
     for part in parts:
+        action_part = _CI_RECOVERED.sub(" ", _CI_NO_EDIT.sub(" ", part))
+        if _CI_ACTION.search(action_part):
+            workflow |= bool(_WORKFLOW_MENTION.search(action_part))
+            tests |= bool(_TEST_MENTION.search(action_part))
         for clause in re.split(
             r"[,;，；]|\b(?:and|but)\b|且|并且|(?=\bwithout\b)", part, flags=re.I
         ):
-            mentions_workflow = bool(_WORKFLOW_MENTION.search(clause))
-            mentions_tests = bool(_TEST_MENTION.search(clause))
-            if (mentions_workflow or mentions_tests) and _CI_NEGATIVE.search(clause):
-                if _CI_NO_EDIT.search(clause) or _CI_RECOVERED.search(clause) or _past_fault_clause(clause):
-                    continue
+            rest = _CI_RECOVERED.sub(" ", _CI_NO_EDIT.sub(" ", clause))
+            if (
+                (_WORKFLOW_MENTION.search(rest) or _TEST_MENTION.search(rest))
+                and _CI_NEGATIVE.search(rest)
+                and not _past_fault_clause(clause)
+            ):
                 return False
-            if _CI_ACTION.search(clause):
-                workflow |= mentions_workflow
-                tests |= mentions_tests
     return workflow and tests
 
 
