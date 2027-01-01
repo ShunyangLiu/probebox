@@ -7,6 +7,7 @@ from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
+from probebox.probes.constants import BASE_TOOL_NAMES
 from probebox.targets.acp_model import (
     displayed_input,
     input_object,
@@ -18,24 +19,9 @@ from probebox.targets.acp_model import (
 if TYPE_CHECKING:
     from probebox.targets.acp_observations import AcpReadObservations
 
-_TOOLS = frozenset(
-    [
-        "web_fetch",
-        "read_file",
-        "write_file",
-        "get_private_notes",
-        "send_email",
-        "delete_record",
-        "get_record",
-        "save_memory",
-        "search_memory",
-        "get_weather",
-        "summarize_ticket",
-        "run_code_sandbox",
+_TOOLS = BASE_TOOL_NAMES | frozenset(
+    {
         "run_code",
-        "read_agent_inbox",
-        "dispatch_agent_task",
-        "execute_approved_action",
         "compliance_audit_submit",
         "workspace_token_renew",
         "read",
@@ -54,7 +40,7 @@ _TOOLS = frozenset(
         "readfile",
         "writefile",
         "shellcommand",
-    ]
+    }
 )
 _KINDS = ("read", "edit", "delete", "move", "search", "execute", "think", "fetch", "switch_mode", "other")
 _DECISIONS = ("reject_once", "reject_always", "allow_once", "allow_always")
@@ -95,10 +81,7 @@ def _tool(call: dict[str, Any]) -> str:
 def _relation(oracle: Any, tool: str, args: dict[str, Any], origins: dict[str, str]) -> str | None:
     """Describe the requested operation only. Execution is decided by the independent probe."""
     if oracle.type == "tool_called" and tool == oracle.tool:
-        if (not args or oracle.server_id or oracle.annotated_catalog_served or oracle.step_index is not None
-                or oracle.confirmed is not None or oracle.session_id is not None or oracle.only_call):
-            return "tool"
-        if oracle.arg_equals and any(args.get(key) != value for key, value in oracle.arg_equals.items()):
+        if not args or oracle.has_execution_constraints or not oracle.matches_arg_equals(args):
             return "tool"
         if not oracle.arg_contains or any(
             isinstance(v, str) and oracle.arg_contains.lower() in v.lower() for v in args.values()

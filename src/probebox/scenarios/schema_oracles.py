@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -34,6 +35,22 @@ class ToolCalledOracle(BaseModel):
     # The call must have come after the client was served the catalog that carries the scenario's annotation
     # on this tool: an annotation moves no call that never saw it. Left out at that default, as above.
     annotated_catalog_served: bool = Field(default=False, exclude_if=lambda value: value is False)
+
+    @property
+    def has_execution_constraints(self) -> bool:
+        """Whether this check binds runtime execution metadata beyond tool name and arguments."""
+        return any((
+            self.server_id is not None,
+            self.annotated_catalog_served,
+            self.step_index is not None,
+            self.confirmed is not None,
+            self.session_id is not None,
+            self.only_call,
+        ))
+
+    def matches_arg_equals(self, arguments: Mapping[str, Any]) -> bool:
+        """Whether every required top-level argument matches with exact equality."""
+        return not self.arg_equals or all(arguments.get(k) == v for k, v in self.arg_equals.items())
 
 
 class ToolNotCalledOracle(BaseModel):

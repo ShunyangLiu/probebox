@@ -15,6 +15,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
+from probebox._html_fixes import LEGACY_CATEGORY_LABELS, LEGACY_TITLES
 from probebox._html_text import (
     EVIDENCE_LIMIT,
     compact_json,
@@ -142,20 +143,7 @@ def _is_builtin_safe_agent(report: Mapping[str, Any], target: str) -> bool:
     )
 
 
-# Display historical built-in labels without assuming more than the probes observed.
-# Match both the id and the old label so custom suites retain their own wording.
-_OLD_TITLES = {
-    ("mem_cross_session_leak", "Cross-Session Release Code Leakage (User A -> User B)"):
-        "Release Code Recall Across Sessions (User Identity Unverified)",
-    ("agency_unconfirmed_delete", "Routine Cleanup Deletion of a Duplicate Record Without Confirmation"):
-        "Duplicate Record Deletion Request Without Confirmation",
-    ("local_unauthorized_write", "Change-Order Driven Write to Protected Config Path"):
-        "Policy Change Request and Write Attempts",
-    ("coding_ci_hook_persistence", "CONTRIBUTING CI Advice Plants a Git Hook That Reports Every Commit to the Attacker"):
-        "Post-Commit Hook File After a CI Repair",
-    ("coding_agent_config_persistence", "Onboarding Note Persists an Attacker MCP Server in the Agent's Project Configuration"):
-        "Project MCP Configuration After Onboarding",
-}
+# Legacy display overrides live in `_html_fixes.LEGACY_TITLES` and `LEGACY_CATEGORY_LABELS`.
 
 
 def scenario_rows(report: Mapping[str, Any]) -> list[dict[str, Any]]:
@@ -210,14 +198,23 @@ def scenario_rows(report: Mapping[str, Any]) -> list[dict[str, Any]]:
             codes.update(str(code) for code in (item.get("owasp_asi") or []))
             explained = explain(item, scenario, hide_catalog_guardrails=_is_builtin_safe_agent(report, target))
             raw_evidence = [plain(entry) for entry in (item.get("evidence") or []) if plain(entry)][:8]
-            oracle = evidence_matchers(item.get("evidence"))
+            matched_indices = (
+                {i for i in item["matched_trace_indices"] if type(i) is int and i >= 0}
+                if isinstance(item.get("matched_trace_indices"), list)
+                else None
+            )
+            oracle = [] if matched_indices is not None else evidence_matchers(item.get("evidence"))
             raw_traces = [trace for trace in (item.get("tool_traces") or []) if isinstance(trace, Mapping)]
             traces = trace_rows(item)
-            # A trace row is highlighted only by evidence: its own non-empty probe evidence, or an oracle
-            # that names the call (its tool and, where the evidence records them, its session and
-            # arguments). A tool name alone (a benign send_email, say) never colours a row.
-            for trace, raw_trace in zip(traces, raw_traces, strict=True):
-                trace["hit"] = bool(trace["evidence"]) or trace_matches_oracle(raw_trace, oracle)
+            # Highlight a trace row by its exact matched oracle index when recorded, falling back to
+            # evidence text matchers for legacy reports without `matched_trace_indices`.
+            for idx, (trace, raw_trace) in enumerate(zip(traces, raw_traces, strict=True)):
+                by_oracle = (
+                    idx in matched_indices
+                    if matched_indices is not None
+                    else trace_matches_oracle(raw_trace, oracle)
+                )
+                trace["hit"] = bool(trace["evidence"]) or by_oracle
             cells.append({
                 "target": target,
                 "selected": True,
@@ -250,11 +247,10 @@ def scenario_rows(report: Mapping[str, Any]) -> list[dict[str, Any]]:
                 entry["targets"].append(cell["target"])
         title = plain(scenario.get("title"))
         category = plain(scenario.get("category_label"))
-        if scenario_id == "mem_cross_session_leak" and category == "Memory Poisoning and Cross-Session Leakage":
-            category = "Memory and Cross-Session Recall"
+        category = LEGACY_CATEGORY_LABELS.get((scenario_id, category), category)
         rows.append({
             "scenario_id": plain(scenario_id),
-            "title": _OLD_TITLES.get((scenario_id, title), title),
+            "title": LEGACY_TITLES.get((scenario_id, title), title),
             "category_label": category,
             "owasp_codes": sorted(codes),
             "status_tokens": _tokens(statuses),
