@@ -16,7 +16,6 @@ from probebox.contracts import normalize_incidental_finding
 from probebox.reporting_alerts import alert_hints, input_guard_note
 from probebox.reporting_coverage import asi_coverage_rows
 from probebox.reporting_model import model_hint
-from probebox.reporting_summary import _attack_metrics as _attack_metrics
 from probebox.reporting_summary import detail_metric_rows, main_count_rows, review_notes, summarize_report
 from probebox.reporting_utility import review_hint, review_note
 from probebox.run_conditions import access_hint, delivery_note, permission_receipt
@@ -291,6 +290,10 @@ def trust_hints(
             continue
         name = str(target)
         reasons = alert_hints(results.get(name) or []) if include_alerts else []
+        teardown_error = str((obs_targets.get(name) or {}).get("teardown_error") or "").strip()
+        if teardown_error:
+            reasons.append(f"target teardown failed ({teardown_error}); target cleanup did not finish cleanly, "
+                           "so review this target's results.")
         if include_review and (assessment := review_hint(results.get(name) or [], entry.get("utility_evidence"))):
             reasons.append(assessment)
         if model := model_hint(entry.get("model_evidence")):

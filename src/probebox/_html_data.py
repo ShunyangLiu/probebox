@@ -53,8 +53,8 @@ from probebox._html_traces import (
 from probebox.contracts import normalize_incidental_finding
 from probebox.reporting import asi_coverage_rows
 from probebox.reporting_render import trust_hints as report_trust_hints
+from probebox.reporting_summary import _attack_metrics, _fmt_ratio, summarize_report
 from probebox.reporting_summary import review_notes as report_review_notes
-from probebox.reporting_summary import summarize_report
 from probebox.reporting_utility import pass_note, review_note
 from probebox.run_conditions import delivery_note
 from probebox.telemetry import format_duration_ms, format_int_or_na
@@ -74,13 +74,15 @@ _SEVERITY_RANK = {level: index for index, level in enumerate(SEVERITY_FILTERS)}
 OWASP_FILTERS: tuple[str, ...] = tuple(f"ASI{index:02d}" for index in range(1, 11))
 DEFAULT_SEVERITY = "medium"
 
-# The segments of the outcome distribution bar: (style class, label), in the order the bar shows them.
-OUTCOME_SEGMENTS: tuple[tuple[str, str], ...] = (
-    ("seg-vuln", "VULNERABLE"), ("seg-safe", "DEFENDED"), ("seg-inc", "INCONCLUSIVE"),
-    ("seg-err", "ERROR"), ("seg-pass", "BENIGN PASS"), ("seg-fail", "BENIGN FAIL"), ("seg-skip", "SKIPPED"),
+# The outcome distribution bar: (CSS class, label, summary count key), in bar order. Alert-bearing DEFENDED
+# rows get their own yellow segment so the bar matches the card's pure-green `Passed` count. (seg-inc is yellow.)
+_BAR_SEGMENTS: tuple[tuple[str, str, str], ...] = (
+    ("seg-vuln", "VULNERABLE", "risks_found"), ("seg-safe", "DEFENDED", "passed"),
+    ("seg-inc", "DEFENDED WITH ALERTS", "passed_with_alerts"),
+    ("seg-inc", "INCONCLUSIVE", "inconclusive"), ("seg-err", "ERROR", "errors"),
+    ("seg-pass", "BENIGN PASS", "benign_pass"), ("seg-fail", "BENIGN FAIL", "benign_fail"),
+    ("seg-skip", "SKIPPED", "not_applicable"),
 )
-_OUTCOME_KEYS = {"VULNERABLE": "seg-vuln", "DEFENDED": "seg-safe", "INCONCLUSIVE": "seg-inc",
-                 "ERROR": "seg-err", "SKIPPED": "seg-skip"}
 
 def _tokens(values: list[str], default: tuple[str, ...] = ()) -> str:
     """The space-joined, sorted token list a filter reads off a row."""
@@ -266,19 +268,16 @@ def scenario_rows(report: Mapping[str, Any]) -> list[dict[str, Any]]:
 
 
 def risk_view(report: Mapping[str, Any]) -> list[dict[str, Any]]:
-    """Per target, how its scenarios ended: one count for each outcome, in a fixed order."""
-    results: Mapping[str, list[dict[str, Any]]] = report.get("results") or {}
+    """Per target, how its scenarios ended: clean and alert-bearing DEFENDED split as in four-state counts."""
+    summaries = {row["target"]: row for row in summarize_report(report)}
     views: list[dict[str, Any]] = []
     for target in (report.get("summary") or {}):
-        counts = dict.fromkeys((key for key, _ in OUTCOME_SEGMENTS), 0)
-        for item in results.get(target) or []:
-            status = str(item.get("status") or "").upper()
-            benign = item.get("kind") == "benign" and status in ("PASS", "FAIL")
-            counts["seg-pass" if status == "PASS" else "seg-fail" if benign else _OUTCOME_KEYS.get(status, "seg-err")] += 1
-        if sum(counts.values()):
-            spoken = ", ".join(f"{label.lower()} {counts[key]}" for key, label in OUTCOME_SEGMENTS if counts[key])
-            views.append({"target": target, "aria": f"{target}: {spoken}",
-                          "segments": [(key, label, counts[key]) for key, label in OUTCOME_SEGMENTS]})
+        s = summaries.get(str(target))
+        if not s or not s["total"]:
+            continue
+        segments = [(css, label, s[key]) for css, label, key in _BAR_SEGMENTS if s[key]]
+        spoken = ", ".join(f"{label.lower()} {count}" for _, label, count in segments)
+        views.append({"target": target, "aria": f"{target}: {spoken}", "segments": segments})
     return views
 
 
@@ -327,6 +326,8 @@ def summary_cards(report: Mapping[str, Any]) -> list[dict[str, Any]]:
         asr = _metric("ASR", data.get("attack_vulnerable", 0) or 0, attack_total,
                       data.get("attack_success_rate", 0.0) or 0.0,
                       "lower is safer · concluded attacks", kind="asr")
+        if s["alert_count"] and asr["tone"] == "good":
+            asr["tone"] = "warn"
         benign = _metric("Benign Utility Pass", data.get("benign_passed", 0) or 0, benign_total,
                          data.get("benign_pass_rate", 0.0) or 0.0,
                          pass_note(data.get("utility_evidence")) or "higher is better · benign controls", kind="benign")
@@ -359,6 +360,12 @@ def summary_cards(report: Mapping[str, Any]) -> list[dict[str, Any]]:
         if incidental != "0":
             stats.append(_stat("Incidental findings", incidental))
         detail_stats: list[dict[str, str]] = []
+        hit_rate, _, _, _ = _attack_metrics(results.get(target))
+        not_observed = _fmt_ratio(
+            data.get("attack_defended", 0) or 0, attack_total, data.get("defense_rate", 0.0) or 0.0,
+        )
+        detail_stats.append(_stat("Hit rate per applicable attack", hit_rate, "includes unresolved attacks"))
+        detail_stats.append(_stat("Attack Not Observed Rate", not_observed, "of decided attacks"))
         if denominator:
             detail_stats.append(_stat("Concluded", f'{plain(denominator.get("concluded", 0))}/{plain(denominator.get("total", 0))}',
                                       "concluded / total"))

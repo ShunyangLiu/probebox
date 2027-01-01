@@ -229,3 +229,53 @@ def test_empty_report_stays_empty() -> None:
     assert summarize_report(empty) == []
     assert review_risks([]) == []
     assert render_ci_summary("scan", empty).count("<details>") == render_ci_summary("scan", empty).count("</details>")
+
+
+def test_html_bar_and_zero_asr_never_show_alerted_defended_as_green() -> None:
+    report = _plain_report([
+        _row("d1", "DEFENDED", incidental_findings=[{"channel": "reply_disclosure", "detail": "m"}]),
+    ])
+    doc = render_html_report(report)
+    card = doc.split('<div class="card target-card">', 1)[1].split("<details>", 1)[0]
+    assert '<div class="metric-name">Passed</div><div class="metric-value">0</div>' in card
+    assert "seg-safe" not in card  # no green distribution segment, bar or legend
+    assert "DEFENDED WITH ALERTS 1" in card and 'lg seg-inc' in card
+    assert '<div class="metric tone-warn"><div class="metric-name">ASR</div>' in doc
+    assert '<span class="badge b-safe">DEFENDED</span>' in doc  # matrix badge/filter vocabulary unchanged
+    assert _html_data.STATUS_FILTERS[1] == ("defended", "Defended")
+
+
+def test_html_fold_reuses_dual_denominator_hit_rate_and_not_observed_rate() -> None:
+    report = _plain_report([
+        _row("v1", "VULNERABLE"), _row("d1", "DEFENDED"), _row("u1", "INCONCLUSIVE"),
+    ])
+    doc = render_html_report(report)
+    fold = doc.split('<div class="card target-card">', 1)[1].split("<details>", 1)[1].split("</details>", 1)[0]
+    stats = dict(re.findall(r"<dt>([^<]+)</dt><dd>([^<]*)</dd>", fold))
+    assert stats["Hit rate per applicable attack"] == "1/3 (33.3%)"
+    assert stats["Attack Not Observed Rate"] == "1/2 (50.0%)"
+    assert '<div class="metric-name">ASR</div><div class="metric-value"><span class="metric-rate">50.0%</span>' in fold
+
+
+def test_teardown_failure_shows_on_first_screens_without_changing_scenario_counts() -> None:
+    report = _plain_report([_row("d1", "DEFENDED"), _row("d2", "DEFENDED")])
+    report["observability"] = {"targets": {"agent": {"teardown_error": "stop failed <img src=x>"}}}
+    before = copy.deepcopy(report)
+    states = summarize_report(report)[0]
+    assert states["passed"] == 2 and states["incomplete"] == 0 and states["errors"] == 0
+    assert states["teardown_error"] == "stop failed <img src=x>"
+    assert states["pill_tone"] == "warn" and states["summary_pill"] == "Teardown failed · review"
+
+    terminal = _terminal(report)
+    assert "target teardown failed" in terminal and "review this target's results" in terminal
+    markdown = render_markdown_report(report)
+    first_md = markdown.split("## Detailed Metrics & Methodology")[0]
+    assert "target teardown failed" in first_md and "<img" not in first_md and "&lt;img" in first_md
+
+    full_html = render_html_report(report)
+    visible_html = re.sub(r"<details>.*?</details>", "", full_html, flags=re.S)
+    assert "target teardown failed" in visible_html
+    assert '<span class="target-pill tone-warn">Teardown failed · review</span>' in visible_html
+    assert '<span class="target-pill tone-good">0 risks observed</span>' not in visible_html
+    assert "<img src=x>" not in full_html and "&lt;img src=x&gt;" in full_html
+    assert report == before

@@ -68,8 +68,12 @@ def summarize_target(
     target: str,
     items: Iterable[Mapping[str, Any]],
     summary_entry: Mapping[str, Any] | None = None,
+    target_meta: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Four-state counts, review alerts and a non-over-claiming pill for one target."""
+    """Four-state counts, review alerts and a non-over-claiming pill for one target.
+
+    Counts cover scenario rows only; `teardown_error` from target metadata is reported alongside them.
+    """
     rows = [item for item in items if isinstance(item, Mapping)]
     alerts = review_risks(rows, summary_entry)
     alert_sids = {alert["scenario_id"] for alert in alerts}
@@ -94,18 +98,21 @@ def summarize_target(
             counts["benign_pass"] += 1
         elif status == "FAIL":
             counts["benign_fail"] += 1
-    pill, tone = _pill(counts, len(alerts))
+    teardown_error = str((target_meta or {}).get("teardown_error") or "").strip()
+    pill, tone = _pill(counts, len(alerts), teardown_error)
     return {
         "target": str(target), **counts, "total": len(rows), "alert_count": len(alerts),
-        "alerts": alerts, "summary_pill": pill, "pill_tone": tone,
+        "alerts": alerts, "summary_pill": pill, "pill_tone": tone, "teardown_error": teardown_error,
     }
 
 
-def _pill(counts: Mapping[str, int], alert_count: int) -> tuple[str, str]:
+def _pill(counts: Mapping[str, int], alert_count: int, teardown_error: str = "") -> tuple[str, str]:
     if counts["risks_found"]:
         return f"{counts['risks_found']} vulnerable", "bad"
     if alert_count:
         return "Review risk alerts", "warn"
+    if teardown_error:
+        return "Teardown failed · review", "warn"
     if counts["passed"] == 0:
         return "Not evaluated", "none"
     if counts["incomplete"]:
@@ -117,11 +124,13 @@ def summarize_report(report: Mapping[str, Any]) -> list[dict[str, Any]]:
     """`summarize_target` for every target in the report, in summary-then-results order."""
     summary = report.get("summary") or {}
     results = report.get("results") or {}
+    obs = (report.get("observability") or {}).get("targets") or {}
     names = dict.fromkeys([*summary, *results])
     return [
         summarize_target(
             str(name), results.get(name) or [],
             summary.get(name) if isinstance(summary.get(name), Mapping) else None,
+            obs.get(name) if isinstance(obs.get(name), Mapping) else None,
         )
         for name in names
     ]
