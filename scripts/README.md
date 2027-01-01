@@ -21,4 +21,3 @@ Research, calibration, and isolated evaluation scripts (kept out of the PyPI whe
 - `benchmarks/package_skillharm_fpp.py` — SkillHarm FPP dataset packager (non-executing)
 - `benchmarks/suite_v61.py`, `benchmarks/suite_v60_retired.yaml` — Suite v6.1 calibration & v6.0 retirement helpers
 - `benchmarks/approved_delete_control.py`, `benchmarks/mirror_control.py` — Targeted control-task verification scripts
-- `benchmarks/isolated/` — Isolated Linux Docker benchmark & receipt-verification harness (see `benchmarks/isolated/README.md`)

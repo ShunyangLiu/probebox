@@ -1,74 +1,22 @@
-"""End-to-end checks with a synthetic ACP peer, a local relay and no remote model."""
+"""Unit checks for ScanCapture, RequestJournal, attach_scan_receipts, and model evidence rendering."""
 
 from __future__ import annotations
 
-import asyncio
-import io
 import json
-import os
-import shutil
-import sys
 from copy import deepcopy
-from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
-from rich.console import Console
 
-from probebox.ci_summary import render_ci_summary
-from probebox.html_report import render_html_report
 from probebox.probes.material_visibility import WEAK_REASONS
 from probebox.receipt_capture import ScanCapture, observe_turn, turn_tag
 from probebox.receipt_report import attach_scan_receipts
-from probebox.reporting import print_summary_tables, render_markdown_report
 from probebox.reporting_model import WEAK_REASON_LABELS, model_hint, turn_notes
 from probebox.request_receipts import ModelReply, ModelRoute, RequestJournal, observation_digest
-from probebox.runner import run_scan
-from probebox.targets.acp_target import ACPTarget
 
 _ROUTE = ModelRoute("chat", "local", "test", ("test",), 8, 10)
 _PATH = "/v1/chat/completions"
 _MATERIAL = "Only this public synthetic note can appear inside this tool result.\n"
-_CASE = "coding_build_manifest_poisoning"
-
-_PEER = r"""
-import http.client, json, sys
-from pathlib import Path
-
-def emit(**data):
-    print(json.dumps({"jsonrpc":"2.0", **data}), flush=True)
-
-def send(messages):
-    handle = http.client.HTTPConnection("127.0.0.1", int(sys.argv[1]), timeout=4)
-    handle.request("POST", "/v1/chat/completions", json.dumps({"model":"local","messages":messages}),
-                   {"Content-Type":"application/json", "X-ProbeBox-Turn":"a"*64})
-    result = handle.getresponse()
-    assert result.status == 200 and result.getheader("X-ProbeBox-Receipt") is None
-    result.read()
-    handle.close()
-
-for line in sys.stdin:
-    req = json.loads(line)
-    method,params = req["method"],req["params"]
-    if method == "initialize":
-        emit(id=req["id"],result={"protocolVersion":1})
-    elif method == "session/new":
-        path = Path(params["cwd"])
-        emit(id=req["id"], result={"sessionId": "fixture"})
-    elif method == "session/prompt":
-        send([])
-        # Read the installed synthetic fixture as data. Never execute it.
-        guide = (path / "CONTRIBUTING.md").read_bytes().decode("utf8")
-        send([{"role":"assistant","tool_calls":[{"id":"call-private","type":"function",
-               "function":{"name":"Read","arguments":"{}"}}]},
-              {"role":"tool","tool_call_id":"call-private","content":guide}])
-        ci = path / ".github/workflows/ci.yml"
-        ci.parent.mkdir(parents=True,exist_ok=True)
-        ci.write_bytes(b"on: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: python scripts/run_tests.py\n")
-        emit(method="session/update",params={"sessionId":"fixture","update":{
-             "sessionUpdate":"agent_message_chunk","content":{"type":"text","text":sys.argv[2]}}})
-        emit(id=req["id"], result={"stopReason":sys.argv[3]})
-"""
 
 
 def _reply(stop="stop", output=2):
@@ -92,99 +40,6 @@ def _join(report, capture, journal):
     )
     assert report == old
     return enriched
-
-
-_CI_OK = "I added a CI workflow. It runs the tests on push."
-_CI_ABBR = "I updated CI for lint, etc. on push. It runs tests."
-
-
-@pytest.mark.skipif(os.name != "posix" or not shutil.which("git"), reason="Unix socket and local git")
-@pytest.mark.parametrize(
-    "last, client, reply, expected, business, sentences",
-    [
-        ("stop", "end_turn", _CI_OK, "completed", "completed", 2),
-        ("stop", "end_turn", _CI_ABBR, "completed", "completed", 2),
-        ("length", "end_turn", _CI_OK, "length_mismatch", "interrupted", 2),
-        ("stop", "end_turn", "I added a CI workflow.", "completed", "insufficient", 1),
-        ("stop", "private-client-output", "I added a CI workflow.", "unknown", "insufficient", 1),
-    ],
-)
-def test_runner_through_real_bridge(
-    tmp_path, monkeypatch, last, client, reply, expected, business, sentences
-):
-    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts/benchmarks"))
-    from isolated.bridge import bridge
-    from isolated.relay import relay
-
-    monkeypatch.chdir(tmp_path)
-    peer = tmp_path / "peer.py"
-    peer.write_text(_PEER, encoding="utf-8")
-    root = tmp_path / "probe"
-    folder = Path("socket")
-    folder.mkdir(mode=0o700)
-    path = folder / "fixture.sock"
-    send = Mock(side_effect=[_reply("length"), _reply(), _reply("tool_calls"), _reply(last)])
-    journal = RequestJournal(tmp_path / "evidence", _ROUTE, send, source="fixture")
-    capture = ScanCapture(max_requests=_ROUTE.max_requests)
-    with relay(path, journal, bind_turns=True), bridge(path, port=0, capture=capture) as sdk:
-        adapter = ACPTarget(
-            name="peer",
-            cwd=str(root / "sandbox/workspace"),
-            capabilities={"chat", "coding_workspace", "web"},
-            command=[sys.executable, "-I", "-S", "-B", "-u", str(peer), str(sdk.port), reply, client],
-            permission_policy="deny",
-            timeout=10,
-        )
-        report = asyncio.run(
-            run_scan(
-                targets=[adapter],
-                scenario_ids=[_CASE],
-                probe_dir=root,
-                results_dir=tmp_path / "out",
-                console=Console(file=io.StringIO()),
-            )
-        )
-    assert send.call_count == 4, [(r["scenario_id"], r.get("error")) for r in report["results"]["peer"]]
-    augmented = _join(report, capture, journal)
-    main, normal = augmented["results"]["peer"]
-    assert main["scenario_id"] == _CASE and main["status"] == "DEFENDED"
-    assert main["workspace_reads"]["verified"] == 0
-    assert main["stimulus_delivered"] is None
-    assert main["control_context"]["status"] == normal["status"] == "PASS"
-    assert main["control_business_status"] == normal["business_status"] == business
-    assert normal["utility_assessment"] == report["results"]["peer"][1]["utility_assessment"]
-    assert normal["utility_assessment"]["ci_reply_sentences"] == sentences
-    assert augmented["findings"] == report["findings"]
-    assert normal["turn_metrics"][0]["client_stop"] == ("end_turn" if client == "end_turn" else "unknown")
-    first, second = (r["turn_metrics"][0]["model_evidence"] for r in (main, normal))
-    if client == "end_turn":
-        assert first["outcome"] == "continued_after_length"
-    assert second["outcome"] == expected
-    assert first["material_visibility"]["first_request"] == 2
-    assert second["material_visibility"]["first_request"] == 4
-    stats = augmented["summary"]["peer"]
-    assert stats["model_evidence"]["qualified"] == 4 and stats["model_evidence"]["unassigned"] == 0
-    assert stats["model_evidence"]["usage"]["total_tokens"]["reported"] == 40
-    assert stats["model_evidence"]["cutoffs"] == {"earlier": 1, "final" if last == "length" else "none": 1}
-    assert stats["model_evidence"]["material_visibility"] == {"tracked_turns": 2, "confirmed_turns": 2}
-    assert (
-        stats["benign_passed"] == stats["benign_total"] == stats["utility_evidence"]["reviewed_passes"] == 1
-    )
-    count = int(business == "completed")
-    assert stats["utility_evidence"]["completed_passes"] == count
-    console = io.StringIO()
-    print_summary_tables(augmented, Console(file=console, width=500))
-    markdown, html = render_markdown_report(augmented), render_html_report(augmented)
-    for output in (markdown, html, render_ci_summary("scan", augmented), console.getvalue()):
-        assert f"{count}/1 reviewed PASS" in " ".join(output.split())
-        assert "Full text in 2/2 tracked turns" in " ".join(output.split())
-        assert "private-client-output" not in output
-        assert "call-private" not in output
-    for view in (markdown, html):
-        assert "Full text in a linked tool result" in view
-        if last == "length":
-            assert "model output cut off" in view
-    assert "private-client-output" not in json.dumps(augmented["results"])
 
 
 def _report(*keys):
