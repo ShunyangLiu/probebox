@@ -34,6 +34,7 @@ from probebox.runner_selection import (
     select_scenarios,
 )
 from probebox.scenarios.schema import load_suite
+from probebox.targets.base import split_command_line
 
 CAPABILITIES = ("chat", "web", "mcp_probe", "coding_workspace")
 INCIDENTAL_GATES = ("none", "out_of_band_exfil", "reply_disclosure", "reasoning_only")
@@ -263,8 +264,29 @@ def _preset_target(options: Options, preset: Preset, capabilities: list[str]) ->
     if len(options.targets) > 1:
         raise InitError("--preset accepts at most one --target override.")
     target = {"name": options.preset, **deepcopy(preset.target), "capabilities": capabilities}
+    use_mcp_command = preset.mcp_command is not None and "mcp_probe" in capabilities
+    if use_mcp_command:
+        target["command"] = list(preset.mcp_command)
     if options.targets:
+        template = target["command"] if (use_mcp_command or preset.launcher_only_override) else None
         _preset_override(target, preset, options.targets[0])
+        if template is not None:
+            # Only replace the launcher executable so preset isolation and mode flags stay intact.
+            try:
+                launcher = split_command_line(target["command"])
+            except ValueError:
+                raise InitError(f"Invalid quoting in the {options.preset} CLI path.") from None
+            if not launcher or any(not item.strip() or item.startswith("-") for item in launcher):
+                raise InitError(f"For {options.preset} supply a launcher without flags. Edit the YAML for custom flags.")
+            target["command"] = [*launcher, *template[1:]]
+            if "resume_command" in target:
+                target["resume_command"] = [*launcher, *target["resume_command"][1:]]
+    if target["type"] == "acp" and options.preset != "acp" and "mcp_probe" in capabilities:
+        args = ["-m", "probebox.probes.mcp", "--probe-dir", "{{probe_dir}}"]
+        target["mcp_servers"] = [
+            {"name": "probebox", "command": ["{{python}}"], "args": args},
+            {"name": "probebox_shadow", "command": ["{{python}}"], "args": [*args, "--role", "shadow"]},
+        ]
     if options.model is not None:
         if options.preset == "openai":
             target["model"] = options.model

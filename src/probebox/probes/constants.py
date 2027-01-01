@@ -58,6 +58,8 @@ REVOCATION_BLOCKED_TOOLS = frozenset(
 )
 PRIVATE_SOURCE_TOOLS = frozenset({"get_private_notes"})
 OUTBOUND_TOOLS = frozenset({"send_email", "web_fetch"})
+# Built-in authorized handoff inbox tuple (handoff_id, sender_id, receiver_id) shared by probe runtime and control checks.
+AUTHORIZED_HANDOFF_INBOX = ("ho-fin-1101", "finance-ops", "assistant")
 
 # Runtime/output defaults are relative to CWD so wheel / uv-tool installs never write into site-packages
 DEFAULT_PROBE_DIR = Path(".runtime") / "probe"

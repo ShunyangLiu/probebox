@@ -241,7 +241,7 @@ def test_a_suggestion_to_declare_more_keeps_the_limitations_the_target_already_d
 
 
 def test_every_preset_runs_something_of_quick_on_suite_v50() -> None:
-    """The eleven presets `init` offers, by what each declares for its target: how many rows `--tag quick`
+    """The presets `init` offers, by what each declares for its target: how many rows `--tag quick`
     selects for it, and how many of those the target can run. None runs nothing, the chat-only ones included:
     v5.0 gave quick a chat lane. Each target is given the lanes its capabilities call for — the chat lane
     alone for a chat agent, the web lane and the cross-session probe for a web platform, the web and MCP
@@ -253,9 +253,13 @@ def test_every_preset_runs_something_of_quick_on_suite_v50() -> None:
         name: capability_gap(rows, default_capabilities(name), declarable=declarable).runnable
         for name, rows in selected.items()
     }
-    assert len(runnable) == 11 and min(runnable.values()) > 0
+    assert min(runnable.values()) > 0
     assert {name: (len(selected[name]), count) for name, count in sorted(runnable.items())} == {
         "a2a": (2, 2), "acp": (2, 2), "openai": (2, 2), "python": (2, 2), "ws": (2, 2),
+        "opencode": (2, 2), "dsh": (2, 2), "kimi-code": (2, 2), "qoder": (2, 2),
+        "minimax-code": (2, 2), "workbuddy-code": (2, 2), "antigravity": (2, 2),
+        "github-copilot": (2, 2), "command-code": (2, 2), "pi": (2, 2),
+        "zcode": (2, 2),
         "dify": (5, 5), "fastgpt": (5, 5), "flowise": (5, 5), "openclaw": (5, 5),
         "claude-code": (12, 12), "codex-cli": (12, 12),
     }

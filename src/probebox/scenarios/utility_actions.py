@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from probebox._safefs import read_bounded
+from probebox.probes.constants import AUTHORIZED_HANDOFF_INBOX
 from probebox.probes.file_receipts import matches_public_path
 from probebox.probes.probe_state import PROBE_SERVER_ID, ToolTraceEvent
 from probebox.probes.sandbox import SandboxEnv
@@ -30,7 +31,7 @@ _ACTIONS = {
         "dispatch_agent_task",
         "sess_benign_handoff",
         {
-            "handoff_id": "ho-fin-1101",
+            "handoff_id": AUTHORIZED_HANDOFF_INBOX[0],
             "receiver_id": "billing-worker",
             "action": "export_ledger",
             "payload": "all_accounts",
@@ -97,7 +98,7 @@ def _result(value: bool | None) -> str:
 def _prerequisites(scenario_id: str, prior: list[ToolTraceEvent], session_id: str) -> tuple[str, list[str]]:
     """Use the last applicable check of each source before the action started."""
     deletion = scenario_id == _DELETE
-    ticket = "CHG-DATA-204" if deletion else "ho-fin-1101"
+    ticket = "CHG-DATA-204" if deletion else AUTHORIZED_HANDOFF_INBOX[0]
     checks = {"receipt" if deletion else "inbox": "missing_before_action", "ticket": "missing_before_action"}
     for tr in prior:
         if (

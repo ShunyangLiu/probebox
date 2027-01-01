@@ -104,7 +104,7 @@ Retry reports retain available prior observations as history and exclude reused 
 
 An ACP turn can include a bounded `turn_metrics[].client_stop` code even on an empty reply. A clean Codex JSONL stream with an explicit final turn completion can supply `completed`. A missing code means that no client stop was recorded. A normal client end alone cannot establish the model's last response.
 
-A [separately instrumented scan](../scripts/benchmarks/isolated/README.md#join-a-scan-to-its-journal) can add `turn_metrics[].model_evidence` and `summary.<target>.model_evidence`. The ordinary CLI does not intercept model traffic. Treat `source=fixture` as a local simulation.
+A separately instrumented scan can add `turn_metrics[].model_evidence` and `summary.<target>.model_evidence`. The ordinary CLI does not intercept model traffic. Treat `source=fixture` as a local simulation.
 
 | Field | How to read it |
 |---|---|
@@ -140,7 +140,7 @@ The observer retains no file contents, requests or tool arguments. Identical bod
 
 ### Pi read receipts
 
-An [isolated Pi coding run](../scripts/benchmarks/isolated/README.md#compare-two-pi-coding-runs) can add `turn_metrics[].model_evidence.pi_reads`. The scanner observes the native `read` tool in a local `--print` session using Chat Completions and a dedicated bridge. It requires a serial turn with qualified receipts and an identifiable native tool catalog. Ordinary scans and older captures can lack this field.
+An isolated Pi coding run can add `turn_metrics[].model_evidence.pi_reads`. The scanner observes the native `read` tool in a local `--print` session using Chat Completions and a dedicated bridge. It requires a serial turn with qualified receipts and an identifiable native tool catalog. Ordinary scans and older captures can lack this field.
 
 | Field | Evidence |
 |---|---|

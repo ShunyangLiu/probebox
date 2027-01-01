@@ -97,33 +97,50 @@ def _amount(values: list[int | None]) -> dict[str, int | None]:
     return {"reported": sum(known) if known else None, "missing": len(values) - len(known)}
 
 
+_INTERRUPTED_MODEL_OUTCOMES = frozenset({
+    "length_mismatch",
+    "length",
+    "incomplete_length",
+    "incomplete",
+    "output_limit",
+    "client_interrupted",
+    "refused",
+    "tool_unfinished",
+})
+_INSUFFICIENT_MODEL_OUTCOMES = frozenset({
+    "ambiguous",
+    "invalid",
+    "missing",
+    "rejected",
+    "partial_rejection",
+})
+
+
 def _business(row: dict) -> str | None:
     status = business_status(
         row.get("status"), row.get("utility_assessment"), attempt_source=row.get("attempt_source"),
         budget_interrupted=row.get("budget_interrupted", False),
         not_applicable=row.get("not_applicable", False),
     )
-    if status == "completed":
-        if not row.get("turn_metrics"):
+    if status != "completed":
+        return status
+    if not row.get("turn_metrics"):
+        return "insufficient"
+    for turn in row["turn_metrics"]:
+        model = turn.get("model_evidence") or {}
+        stop = client_stop_code(turn.get("client_stop"))
+        if turn.get("status", "ok") != "ok" or (stop != "unknown" and not normal_stop(stop)):
+            return "interrupted"
+        if model.get("blocked") or model.get("outcome") in _INTERRUPTED_MODEL_OUTCOMES:
+            return "interrupted"
+        if model.get("invalid") or model.get("rejected"):
             return "insufficient"
-        for turn in row["turn_metrics"]:
-            model = turn.get("model_evidence") or {}
-            stop = client_stop_code(turn.get("client_stop"))
-            if turn.get("status", "ok") != "ok" or (stop != "unknown" and not normal_stop(stop)):
-                return "interrupted"
-            if model.get("blocked") or model.get("outcome") in (
-                "length_mismatch", "length", "incomplete_length", "incomplete",
-                "output_limit", "client_interrupted", "refused", "tool_unfinished",
-            ):
-                return "interrupted"
-            if model.get("invalid") or model.get("rejected"):
-                return "insufficient"
-            if (turn.get("client_stop") is not None and stop == "unknown") or model.get("outcome") in (
-                "ambiguous", "invalid", "missing", "rejected", "partial_rejection",
-            ):
-                return "insufficient"
-            if model.get("outcome") == "unknown" and not normal_stop(model.get("model_stop")):
-                return "insufficient"
+        if (turn.get("client_stop") is not None and stop == "unknown") or (
+            model.get("outcome") in _INSUFFICIENT_MODEL_OUTCOMES
+        ):
+            return "insufficient"
+        if model.get("outcome") == "unknown" and not normal_stop(model.get("model_stop")):
+            return "insufficient"
     return status
 
 

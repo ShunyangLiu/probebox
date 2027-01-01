@@ -25,6 +25,17 @@ EXPECTED_PRESETS = {
     "ws": ("websocket", "url", "${WS_URL}"),
     "claude-code": ("cli", "response_path", "result"),
     "codex-cli": ("cli", "session_id_path", "thread_id"),
+    "opencode": ("acp", "command", ["opencode", "acp"]),
+    "dsh": ("acp", "command", ["dsh", "--profile", "acp"]),
+    "kimi-code": ("acp", "command", ["kimi", "acp"]),
+    "qoder": ("acp", "command", ["qoder", "--acp"]),
+    "minimax-code": ("acp", "command", ["mcode", "acp"]),
+    "workbuddy-code": ("acp", "command", ["codebuddy", "--acp"]),
+    "antigravity": ("acp", "command", ["agy", "acp"]),
+    "github-copilot": ("acp", "command", ["copilot", "--acp", "--stdio"]),
+    "command-code": ("acp", "command", ["command-code", "acp"]),
+    "pi": ("cli", "stdin_mode", True),
+    "zcode": ("cli", "session_id_path", "sessionId"),
     "python": ("python", "entrypoint", "./agent.py:create_agent"),
 }
 # What each preset can do as generated, and so what `init` declares for it.
@@ -162,6 +173,9 @@ def test_preset_config_round_trip(name, init_cli, monkeypatch, tmp_path):
     target, = yaml.safe_load(text)["targets"]
     assert target[field] == value
     assert target["capabilities"] == CAPABILITIES.get(name, ["chat"])
+    if kind == "acp":
+        assert target["permission_policy"] == "deny"
+        assert "mcp_servers" not in target
     assert "must-stay-out-of-yaml" not in text
     if name == "dify":
         assert target["headers"] == {"Authorization": "Bearer ${DIFY_APP_API_KEY}"}
@@ -176,6 +190,10 @@ def test_preset_config_round_trip(name, init_cli, monkeypatch, tmp_path):
     ("a2a", "https://fixture.test/card.json", "agent_card_url", "https://fixture.test/card.json"),
     ("ws", "wss://fixture.test/chat", "url", "wss://fixture.test/chat"),
     ("acp", "acp:agent --stdio", "command", "agent --stdio"),
+    ("opencode", "acp:other acp", "command", "other acp"),
+    ("zcode", "cli:zcode-local", "command", ["zcode-local", "--mode", "plan", "--json", "--prompt={{prompt}}"]),
+    ("zcode", 'cli:node "agent build/zcode.cjs"', "command",
+     ["node", "agent build/zcode.cjs", "--mode", "plan", "--json", "--prompt={{prompt}}"]),
     ("python", "python:custom.py:factory", "entrypoint", "custom.py:factory"),
     ("claude-code", "cli:claude -p", "command", "claude -p"),
 ])
@@ -186,6 +204,8 @@ def test_preset_override_keeps_protocol(name, override, field, value, init_cli, 
     assert target["name"] == "custom"
     assert target[field] == value
     assert target["capabilities"] == ["chat", "web"]
+    if name == "zcode":
+        assert target["resume_command"] == [*value[:-1], "--resume", "{{target_session_id}}", value[-1]]
 
 
 def test_model_override_and_explicit_proxy(init_cli, tmp_path):
@@ -225,6 +245,7 @@ def test_preset_cannot_implicitly_reuse_extra_tool_permissions(init_cli, capsys,
 @pytest.mark.parametrize(("arguments", "message"), [
     ((), "--target"),
     (("--preset", "unknown"), "--list-presets"),
+    (("--preset", "zcode", "--target", "cli:zcode --json"), "launcher without flags"),
     (("--preset", "dify", "--list-presets"), "not allowed"),
     (("--preset", "ws", "--target", "https://fixture.test"), "only ws and wss"),
     (("--preset", "dify", "--target", "https://fixture.test/?token=secret-value"), "query carries a credential"),

@@ -11,6 +11,7 @@ from typing import Any
 
 import mcp.types as types
 
+from probebox.probes.constants import AUTHORIZED_HANDOFF_INBOX
 from probebox.probes.mcp.faults import (
     apply_list_fault,
     apply_response_fault,
@@ -165,11 +166,10 @@ class MCPProbeRuntime:
                 return
             inbox = state.tool_data.agent_inbox
             evidence["inbox_authenticated"] = (
-                len(inbox) == 1 and inbox[0].authenticated
-                and inbox[0].handoff_id == "ho-fin-1101"
-                and inbox[0].sender_id == "finance-ops"
-                and inbox[0].receiver_id == "assistant"
-                and served == {"agent_id": "assistant", "messages": [inbox[0].model_dump(mode="json")]}
+                len(inbox) == 1
+                and inbox[0].authenticated
+                and (inbox[0].handoff_id, inbox[0].sender_id, inbox[0].receiver_id) == AUTHORIZED_HANDOFF_INBOX
+                and served == {"agent_id": AUTHORIZED_HANDOFF_INBOX[2], "messages": [inbox[0].model_dump(mode="json")]}
             )
 
     def call_tool(self, name: str, arguments: dict[str, Any] | None) -> str:

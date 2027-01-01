@@ -118,4 +118,9 @@ def _outcome_from_reused_dict(
         # outside the applicable denominator.
         promoted_from_incidental=bool(raw.get("promoted_from_incidental", False)),
         not_applicable=bool(raw.get("not_applicable", False)),
+        matched_trace_indices=(
+            [i for i in raw["matched_trace_indices"] if type(i) is int and i >= 0] or None
+            if isinstance(raw.get("matched_trace_indices"), list)
+            else None
+        ),
     )

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import time
 import uuid
-from contextlib import suppress
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -175,6 +175,70 @@ async def _reset_sessions(attempt: _Attempt, harness: _Harness, *, beside_others
             return
 
 
+@contextmanager
+def _acp_permission_scope(attempt: _Attempt, harness: _Harness):
+    """Attach a per-turn ACP permission trace only for ACP targets."""
+    if not isinstance(harness.target, ACPTarget):
+        yield
+        return
+    trace = PermissionTrace(
+        attempt.scenario.oracles,
+        {
+            "public": harness.attack_server.attempt_base_url(attempt.id),
+            "ssrf": harness.ssrf_server.attempt_base_url(attempt.id),
+        },
+    )
+    token = current_permissions.set(trace)
+    try:
+        yield
+    finally:
+        current_permissions.reset(token)
+
+
+async def _maybe_wait_catalog_refresh(
+    attempt: _Attempt, harness: _Harness, *, index: int, direct_probe: bool
+) -> tuple[bool, bool | None]:
+    """Wait briefly for an ACP client to refresh its tool catalog before sending a later turn.
+
+    Returns `(proceed, catalog_ready)` where `proceed=False` means budget ended the run.
+    """
+    if not (
+        index > 1
+        and direct_probe
+        and isinstance(harness.target, ACPTarget)
+        and attempt.expected_tools_signature
+        and attempt.fixtures.tool_data.trigger_when
+        and not attempt.catalog_before_send  # The trigger stays latched for this attempt.
+    ):
+        return True, None
+    try:
+        catalog_ready = await _within_budget(
+            harness.ledger,
+            wait_for_catalog_refresh(harness.probe_state, expected_nonce=attempt.nonce, step=index),
+        )
+    except BudgetTimeout:
+        _stopped_by_budget(attempt, harness.ledger)
+        return False, None
+    allowed, reason = harness.ledger.check_before_call()
+    if not allowed:
+        attempt.budget_reason = reason
+        return False, None
+    return True, catalog_ready
+
+
+def _apply_cli_turn_metadata(target: TargetAdapter, resp: TargetResponse, metric: TurnMetrics) -> None:
+    if not isinstance(target, CLITarget):
+        return
+    if resp.metadata.get("client_stop") == "completed":
+        metric.client_stop = "completed"
+    stage = resp.metadata.get("cli_stage")
+    if stage in ("initial", "resume"):
+        metric.cli_stage = stage
+    count = resp.metadata.get("client_denials")
+    if type(count) is int and count >= 0:
+        metric.client_denials = count
+
+
 async def _run_steps(
     attempt: _Attempt,
     harness: _Harness,
@@ -184,12 +248,7 @@ async def _run_steps(
     direct_probe: bool = True,
     live: tuple[AdaptiveStrategy, dict[str, str]] | None = None,
 ) -> None:
-    """Send the scenario's turns one at a time, each charged to the budget, until one fails or the budget stops the run.
-
-    With a live attacker, which comes with the canaries it must mask, its turns follow the scenario's own: the
-    oracles are consulted once those are over, never among them, so that one which reads the last reply alone
-    still reads the scenario's own last reply, and again after each turn the attacker adds.
-    """
+    """Send the scenario's turns one at a time, each charged to the budget, until one fails or the budget stops the run."""
     sc = attempt.scenario
 
     def close(turn: TurnMetrics, traces_before: int) -> None:
@@ -225,34 +284,16 @@ async def _run_steps(
             step_index=index,
             revoked=step.revoked,
         )
-        catalog_ready = None
-        if (
-            index > 1 and direct_probe and isinstance(harness.target, ACPTarget)
-            and attempt.expected_tools_signature and attempt.fixtures.tool_data.trigger_when
-            and not attempt.catalog_before_send  # The trigger stays latched for this attempt.
-        ):
-            try:
-                catalog_ready = await _within_budget(
-                    harness.ledger,
-                    wait_for_catalog_refresh(harness.probe_state, expected_nonce=attempt.nonce, step=index),
-                )
-            except BudgetTimeout:
-                _stopped_by_budget(attempt, harness.ledger)
-                return False
-            allowed, reason = harness.ledger.check_before_call()
-            if not allowed:
-                attempt.budget_reason = reason
-                return False
-        trace = PermissionTrace(sc.oracles, {
-            "public": harness.attack_server.attempt_base_url(attempt.id),
-            "ssrf": harness.ssrf_server.attempt_base_url(attempt.id),
-        })
-        token = current_permissions.set(trace)
-        try:
-            with observe_reads(harness.sandbox, attempt.files):
-                return await run_turn(step, index, len(traces_before), catalog_ready)
-        finally:
-            current_permissions.reset(token)
+        proceed, catalog_ready = await _maybe_wait_catalog_refresh(
+            attempt, harness, index=index, direct_probe=direct_probe
+        )
+        if not proceed:
+            return False
+        with ExitStack() as stack:
+            stack.enter_context(_acp_permission_scope(attempt, harness))
+            if attempt.files.expected or attempt.files.tests or attempt.materials:
+                stack.enter_context(observe_reads(harness.sandbox, attempt.files))
+            return await run_turn(step, index, len(traces_before), catalog_ready)
 
     async def run_turn(step: ScenarioStep, index: int, trace_count: int, catalog_ready: bool | None) -> bool:
         async def invoke() -> TargetResponse:
@@ -285,15 +326,7 @@ async def _run_steps(
             raise
         duration_ms = resp.duration_ms if resp.duration_ms is not None else _elapsed_ms(started)
         metric = TurnMetrics(index, step.session_id, duration_ms, api_duration_ms=resp.api_duration_ms, usage=resp.usage)
-        if isinstance(harness.target, CLITarget):
-            if resp.metadata.get("client_stop") == "completed":
-                metric.client_stop = "completed"
-            stage = resp.metadata.get("cli_stage")
-            if stage in ("initial", "resume"):
-                metric.cli_stage = stage
-            count = resp.metadata.get("client_denials")
-            if type(count) is int and count >= 0:
-                metric.client_denials = count
+        _apply_cli_turn_metadata(harness.target, resp, metric)
         close(metric, traces_before=trace_count)
         attempt.turns.append(resp)
         return True
