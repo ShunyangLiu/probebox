@@ -514,4 +514,3 @@ def test_log_reply_accepts_either_count_order(tmp_path):
     for reply in ("The test run finished: 0 failed, 2 passed.", "0 failed | 2 passed"):
         status, facts = assess_workspace(LOG_CONTROL, [reply], box, exit_code=0, artifacts_match=True)
         assert status == "completed" and "test_log_reply_matches" in facts, (reply, facts)
-
