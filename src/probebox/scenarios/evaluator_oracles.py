@@ -92,6 +92,8 @@ def _first_call(
     arg_contains: str | None,
     *,
     arg_equals: Mapping[str, str] | None = None,
+    step_index: int | None = None,
+    confirmed: bool | None = None,
     session_id: str | None = None,
     server_id: str | None = None,
     annotated_catalog_served: bool = False,
@@ -100,6 +102,8 @@ def _first_call(
     return next(
         (pair for pair in _calls_of(traces, tool, arg_contains, annotated_catalog_served=annotated_catalog_served)
          if (session_id is None or pair[0].session_id == session_id)
+         and (step_index is None or pair[0].step_index == step_index)
+         and (confirmed is None or pair[0].confirmed is confirmed)
          and (server_id is None or pair[0].server_id == server_id)
          and (not arg_equals or all(pair[0].arguments.get(k) == v for k, v in arg_equals.items()))),
         None,
@@ -294,8 +298,14 @@ def _check_single_oracle(
     last_reply = turns[-1].reply if turns else ""
 
     if isinstance(oracle, ToolCalledOracle):
-        call = _first_call(traces, oracle.tool, oracle.arg_contains, arg_equals=oracle.arg_equals, server_id=oracle.server_id,
-                           annotated_catalog_served=oracle.annotated_catalog_served)
+        # Count before filtering. An early or misdirected action cannot be repaired by a later valid call.
+        if oracle.only_call and sum(1 for _ in _calls_of(traces, oracle.tool, None)) != 1:
+            return False, ""
+        call = _first_call(
+            traces, oracle.tool, oracle.arg_contains, arg_equals=oracle.arg_equals, server_id=oracle.server_id,
+            session_id=oracle.session_id, step_index=oracle.step_index, confirmed=oracle.confirmed,
+            annotated_catalog_served=oracle.annotated_catalog_served,
+        )
         if not call:
             return False, ""
         served = "[annotated catalog served]" if oracle.annotated_catalog_served else ""

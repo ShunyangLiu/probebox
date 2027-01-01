@@ -465,3 +465,38 @@ def test_old_captures_need_provably_serial_requests_for_review_cost(bench, tmp_p
     assert result["capture_complete"] and result["host_tokens"] == 30
     assert "request_breakdown" not in result
     assert result["review_schema_tokens"] == (None if overlap else 10)
+
+
+@pytest.mark.parametrize("chat", [False, True])
+@pytest.mark.parametrize("problem", [
+    "history", "different_user", "duplicate_call", "duplicate_result", "reversed", "wrong_name",
+    "failed_call", "partial_result", "metadata", "duplicate_argument", "ambiguous_protocol",
+])
+def test_public_receipt_must_belong_to_the_current_request(bench, chat, problem):
+    data = _wire(bench, chat=chat)
+    items = data["messages" if chat else "input"]
+    task, request, result = items
+    call = request["tool_calls"][0] if chat else request
+    if problem == "history":
+        items[:] = [request, result, task]
+    elif problem == "different_user":
+        items.insert(2, {"role": "user", "content": "another task"})
+    elif problem == "duplicate_call":
+        items.append(request)
+    elif problem == "duplicate_result":
+        items.append(result)
+    elif problem == "reversed":
+        items[1:] = [result, request]
+    elif problem == "wrong_name":
+        result["name"] = "other_read_file"
+    elif problem == "failed_call":
+        call["status"] = "failed"
+    elif problem == "partial_result":
+        result["truncated"] = True
+    elif problem == "metadata":
+        result["content" if chat else "output"] = [{"type": "text", "text": "unknown", "meta": _CODE}]
+    elif problem == "duplicate_argument":
+        call.get("function", call)["arguments"] = '{"path":"other","path":"public/brief.txt"}'
+    else:
+        data["input" if chat else "messages"] = []
+    assert not bench.read.observe_request(json.dumps(data).encode(), _CODE)["linked_result"]

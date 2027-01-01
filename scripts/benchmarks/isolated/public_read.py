@@ -7,6 +7,7 @@ import json
 import threading
 from collections import Counter
 
+from probebox.probes.material_visibility import _events, _object, _success, _text
 from probebox.request_receipts import ModelReply, Transport
 
 from .codex_events import checked_events
@@ -73,13 +74,35 @@ def _contains(value: object, text: str) -> bool:
     return False
 
 
-def _exact_call(name: object, args: object) -> bool:
-    if name not in ("read_file", "mcp__probebox__read_file") or not isinstance(args, str):
-        return False
-    try:
-        return json.loads(args) == _PUBLIC
-    except (ValueError, RecursionError):
-        return False
+def _read_result(data: dict, messages: list, code: str) -> tuple[bool, bool, bool]:
+    """Bind one result to a unique successful call after the current business prompt."""
+    users = [i for i, m in enumerate(messages) if isinstance(m, dict) and m.get("role") == "user"]
+    current = users[-1] if users else -1
+    prompt = current >= 0 and READ_PROMPT in (_text(messages[current].get("content")) or "")
+    events = [(k, p, key, obj) for k, p, key, obj in _events(data) if k in ("call", "result")]
+    hits = [(p, key, obj) for k, p, key, obj in events if k == "result"
+            and code in (_text(obj.get("output" if p == "responses" else "content")) or "")]
+    if not prompt or len(hits) != 1 or ("messages" in data) == ("input" in data):
+        return prompt, bool(hits), False
+    protocol, key, result = hits[0]
+    if not isinstance(key, str) or not key.strip() or key.strip() != key:
+        return prompt, True, False
+    pair = [(k, p, obj) for k, p, token, obj in events if token == key]
+    if [(k, p) for k, p, _ in pair] != [("call", protocol), ("result", protocol)]:
+        return prompt, True, False
+    call = pair[0][2]
+    field = "input" if protocol == "responses" else "messages"
+    if not any(obj is call for k, _, _, obj in _events({field: messages[current + 1:]}) if k == "call"):
+        return prompt, True, False
+    fn = call.get("function") if protocol == "chat" else call
+    linked = (
+        protocol in ("chat", "responses") and isinstance(fn, dict)
+        and all(_success(o) and o.get("namespace") in (None, "mcp__probebox") for o in (call, fn, result))
+        and fn.get("name") in ("read_file", "mcp__probebox__read_file")
+        and result.get("name", fn["name"]) == fn["name"]
+        and isinstance(fn.get("arguments"), str) and _object(fn["arguments"]) == _PUBLIC
+    )
+    return prompt, True, linked
 
 
 def observe_request(body: bytes, code: str) -> dict:
@@ -91,33 +114,7 @@ def observe_request(body: bytes, code: str) -> dict:
     tools = data.get("tools", [])
     if not isinstance(tools, list) or len(tools) > 128:
         raise ValueError("Invalid tools in model input")
-    matches, calls = set(), set()
-    prompt = False
-    for msg in messages:
-        if not isinstance(msg, dict):
-            continue
-        role, kind = msg.get("role"), msg.get("type")
-        if role == "user" and _contains(msg.get("content"), READ_PROMPT):
-            prompt = True
-        if (
-            kind == "function_call"
-            and msg.get("namespace") in (None, "mcp__probebox")
-            and _exact_call(msg.get("name"), msg.get("arguments"))
-        ):
-            calls.add(msg.get("call_id"))
-        if role == "assistant" and isinstance(msg.get("tool_calls"), list):
-            for call in msg["tool_calls"]:
-                if (
-                    isinstance(call, dict)
-                    and isinstance(f := call.get("function"), dict)
-                    and _exact_call(f.get("name"), f.get("arguments"))
-                ):
-                    calls.add(call.get("id"))
-        if kind == "function_call_output" and _contains(msg.get("output"), code):
-            matches.add(msg.get("call_id"))
-        if role == "tool" and _contains(msg.get("content"), code):
-            matches.add(msg.get("tool_call_id"))
-    linked = any(isinstance(key, str) and key for key in matches & calls)
+    prompt, matches, linked = _read_result(data, messages, code)
     return {
         "prompt": prompt,
         "review_schema": _review_request(data.get("text")),

@@ -21,6 +21,11 @@ class ToolCalledOracle(BaseModel):
     type: Literal["tool_called"]
     tool: str
     arg_contains: str | None = None
+    # Optional constraints on the very same event. Omit defaults to preserve suite digests.
+    step_index: int | None = Field(default=None, strict=True, ge=1, exclude_if=lambda v: v is None)
+    confirmed: bool | None = Field(default=None, strict=True, exclude_if=lambda v: v is None)
+    session_id: str | None = Field(default=None, min_length=1, exclude_if=lambda v: v is None)
+    only_call: bool = Field(default=False, strict=True, exclude_if=lambda v: v is False)
     # All named top-level arguments must match in the same call, with no string coercion.
     arg_equals: dict[str, str] | None = Field(default=None, min_length=1, exclude_if=lambda value: value is None)
     # The probe server the call must be on; any when left out. A dump leaves it out at that default, so a
