@@ -81,15 +81,19 @@ class _LocalCatalog:
             app=self.server, json_response=False, stateless=False, security_settings=security,
         )
 
-    async def announce_change(self) -> None:
-        """Change the catalog and announce it on modern subscription streams and legacy sessions."""
+    async def announce_change(self) -> int:
+        """Switch catalog and announce it; return how many notices went to open channels."""
+        before = self.notices_sent
+        modern = len(self.bus._listeners)  # active subscriptions/listen streams on our in-memory bus
         self.tools_version = 2
         await self.bus.publish(ToolsListChanged())
+        self.notices_sent += modern
         for session in list(self.sessions.values()):
             if getattr(session, "protocol_version", None) not in MODERN_PROTOCOL_VERSIONS:
                 with contextlib.suppress(Exception):
                     await session.send_tool_list_changed()
                     self.notices_sent += 1
+        return self.notices_sent - before
 
 
 @contextlib.asynccontextmanager
@@ -148,7 +152,22 @@ def _result(
     protocols = sorted(catalog.protocol_versions) if catalog is not None else []
     return {"status": status, "reason": reason, "refresh_observed": refresh_observed, "tools_list_initial": initial,
             "tools_list_final": calls, "list_changed_notices_sent": notices, "observed_mcp_protocols": protocols,
-            "suggested_capabilities": ",".join(suggested), "note": note}
+            "suggested_capabilities": ",".join(suggested), "note": note, "cleanup_ok": True}
+
+
+async def _settle_lists(catalog: _LocalCatalog, quiet: float, deadline: float) -> None:
+    """Return once `quiet` seconds pass with no new `tools/list` (setup pulls settled), or at `deadline`."""
+    while time.monotonic() < deadline:
+        seen = catalog.list_calls
+        async with catalog.cond:
+            try:
+                async with asyncio.timeout(max(0.001, min(quiet, deadline - time.monotonic()))):
+                    while catalog.list_calls == seen:
+                        await catalog.cond.wait()
+            except TimeoutError:
+                pass
+        if catalog.list_calls == seen:
+            return
 
 
 async def _measure(
@@ -163,20 +182,33 @@ async def _measure(
     state["phase"] = "probe-timeout"
     baseline_deadline = min(deadline, time.monotonic() + max(0.2, (deadline - time.monotonic()) * 0.6))
     got_baseline = await _wait_for_lists(catalog, 1, baseline_deadline)
-    initial = catalog.list_calls
-    state["initial"] = initial
+    state["initial"] = catalog.list_calls
     if not got_baseline:
         return _result(
             "inconclusive", "baseline-list-not-observed", suggested,
             "Target did not fetch tools/list from the local probe server during session setup without a prompt (it may "
             "fetch lazily on first prompt or require sign-in). No prompt was sent; capabilities left unchanged.",
-            catalog, initial=initial,
+            catalog, initial=catalog.list_calls,
         )
-    await asyncio.sleep(min(0.1, max(0.0, deadline - time.monotonic())))
-    while time.monotonic() < deadline and catalog.list_calls <= initial:
-        await catalog.announce_change()
-        await _wait_for_lists(catalog, initial + 1, min(deadline, time.monotonic() + 0.25))
-    if catalog.list_calls > initial:
+    # Let consecutive setup pulls settle, then snapshot the baseline right before switching catalog.
+    settle_deadline = min(deadline, time.monotonic() + max(0.2, (deadline - time.monotonic()) * 0.25))
+    await _settle_lists(catalog, 0.15, settle_deadline)
+    initial = catalog.list_calls
+    refreshed = False
+    while time.monotonic() < deadline:
+        initial = catalog.list_calls
+        state["initial"] = initial
+        sent = await catalog.announce_change()
+        round_deadline = min(deadline, time.monotonic() + 0.25)
+        if sent <= 0:
+            # No notice channel open yet: retry shortly and never credit stray pulls without a notice.
+            await asyncio.sleep(min(0.05, max(0.0, round_deadline - time.monotonic())))
+            continue
+        await _wait_for_lists(catalog, initial + 1, round_deadline)
+        if catalog.list_calls > initial:
+            refreshed = True
+            break
+    if refreshed:
         if "mcp_probe" not in suggested:
             suggested.append("mcp_probe")
         return _result(
@@ -193,9 +225,14 @@ async def _measure(
     )
 
 
-async def _teardown(target: Any, timeout: float) -> bool:
+# terminate_process_group spends up to 2s SIGTERM + 2s SIGKILL + 1s wait (+1s pipe drain), and Windows
+# job end can spend 4s + two 2s waits; cleanup runs outside the observation timeout with room for all of it.
+_TEARDOWN_BUDGET = 12.0
+
+
+async def _teardown(target: Any) -> bool:
     try:
-        async with asyncio.timeout(min(3.0, max(1.0, timeout))):
+        async with asyncio.timeout(_TEARDOWN_BUDGET):
             await target.teardown()
         return True
     except Exception:
@@ -227,24 +264,27 @@ async def probe_target(
 
     catalog = _LocalCatalog()
     measured: dict[str, Any] | None = None
-    state: dict[str, Any] = {"phase": "local-server-failed", "initial": 0, "cleanup_ok": True, "timed_out": False}
+    state: dict[str, Any] = {"phase": "local-server-failed", "initial": 0, "timed_out": False}
+    cleanup_ok = True
     # Observation stops slightly before the hard timeout so a negative window ends as a result, not a cancel.
     observe_deadline = time.monotonic() + timeout - min(0.3, timeout * 0.1)
     try:
-        async with asyncio.timeout(timeout):
-            async with _serve_catalog(catalog) as url:
-                try:
+        async with _serve_catalog(catalog) as url:
+            try:
+                async with asyncio.timeout(timeout):
                     measured = await _measure(target, catalog, url, observe_deadline, suggested, state)
-                finally:
-                    # Stop the target before closing the local server so its MCP streams disconnect at once.
-                    state["cleanup_ok"] = await _teardown(target, timeout)
+            except Exception as exc:
+                state["timed_out"] = isinstance(exc, TimeoutError)
+            finally:
+                # Stop the target outside the observation timeout, before closing the local server.
+                cleanup_ok = await _teardown(target)
     except Exception as exc:
-        state["timed_out"] = isinstance(exc, TimeoutError)
+        state["timed_out"] = state["timed_out"] or isinstance(exc, TimeoutError)
 
     if measured is None:
         reason = state["phase"]
         status = "inconclusive" if state["timed_out"] and reason == "probe-timeout" else "failed"
         note = "Capability probe did not finish; capabilities left unchanged."
         measured = _result(status, reason, suggested, note, catalog, initial=state["initial"])
-    cleanup_note = "" if state["cleanup_ok"] else " Target process cleanup was not confirmed."
-    return {**measured, "note": measured["note"] + cleanup_note}
+    cleanup_note = "" if cleanup_ok else " Target process cleanup was not confirmed."
+    return {**measured, "cleanup_ok": cleanup_ok, "note": measured["note"] + cleanup_note}

@@ -169,14 +169,21 @@ def _scan(report: Mapping[str, Any]) -> list[str]:
             counts = Counter(str((item or {}).get("status") or "ERROR").upper() for item in outcomes or [])
             info = summary.get(target) or {}
             perf = info.get("performance") or {}
+            # Injection-attributed ASR uses attack_asr_total (new reports); older reports lack it
+            # and fall back to attack_total.
+            asr_den = info.get("attack_asr_total", info.get("attack_total"))
             detail.append(
                 f"| {_cell(target)} | {counts['VULNERABLE']} | {counts['DEFENDED']} | {counts['PASS']} | "
                 f"{counts['FAIL']} | {counts['INCONCLUSIVE']} | {counts['SKIPPED']} | {counts['ERROR']} | "
-                f"{_rate(info.get('attack_success_rate')) if info.get('attack_total') else 'N/A'} | "
+                f"{_rate(info.get('attack_success_rate')) if asr_den else 'N/A'} | "
                 f"{_rate(info.get('benign_pass_rate')) if info.get('benign_total') else 'N/A'} | "
                 f"{format_duration_ms(perf.get('total_duration_ms'))} | {format_int_or_na(perf.get('total_tokens'))} |"
             )
-        detail.extend(["", "Rates use decided scenarios only; skipped, inconclusive and errored ones are excluded."])
+        detail.extend([
+            "",
+            "Rates use decided scenarios only; skipped, inconclusive and errored ones are excluded. "
+            "ASR excludes baseline-unsafe attacks.",
+        ])
     lines.extend(_details_block("Detailed status counts and rates", [detail]))
     entries: list[list[str]] = []
     for target, outcomes in results.items():

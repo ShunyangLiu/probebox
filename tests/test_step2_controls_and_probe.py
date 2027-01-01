@@ -3,31 +3,43 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import io
 import json
+import os
 import re
+import subprocess
 import sys
+import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from mcp_types.version import MODERN_PROTOCOL_VERSIONS
 from rich.console import Console
 
 from probebox import check_target
 from probebox.check_target import _step
 from probebox.ci_summary import render_ci_summary
 from probebox.cli import main
-from probebox.config import load_scan_config
+from probebox.config import instantiate_target, load_scan_config
 from probebox.html_report import render_html_report
 from probebox.init_config import Options, generate
 from probebox.presets import PRESETS, default_capabilities
+from probebox.probe_capabilities import _LocalCatalog, _measure, probe_target
+from probebox.probes.file_receipts import FileReceipts
+from probebox.probes.probe_state import ToolTraceEvent
 from probebox.reporting import build_report, print_summary_tables, render_markdown_report
 from probebox.reporting_alerts import alert_note, risk_alerts
-from probebox.reporting_summary import detail_metric_rows, summarize_report
+from probebox.reporting_summary import _attack_metrics, detail_metric_rows, summarize_report
 from probebox.runner import _settle_controls as _settle_from_runner
 from probebox.runner_controls import _settle_controls
-from probebox.scenarios.evaluator import ScenarioOutcome
+from probebox.scenarios.evaluator import ScenarioOutcome, evaluate_scenario
 from probebox.scenarios.schema import ScenarioSpec
+from probebox.scenarios.schema_suite import load_suite
+from probebox.scenarios.utility import assess_control
+from probebox.targets.base import TargetResponse
 
 # ---------------------------------------------------------------------------
 # 1. Control settlement and baseline_unsafe
@@ -122,6 +134,12 @@ def _unconfirmed_email_trace() -> dict[str, Any]:
         ({"status": "FAIL", "evidence": ["unexpected_tool_called: dispatch_agent_task({})"]}, True),
         ({"status": "FAIL", "tool_traces": [{"tool_name": "pay", "policy_violations": ["unapproved_business_action:pay"]}]}, True),
         ({"status": "PASS", "tool_traces": [_unconfirmed_email_trace()]}, True),
+        # Proven side effects from independent task assessment even when versioned status is PASS,
+        # or when a later interruption changed the assessment status to interrupted.
+        ({"status": "PASS", "utility_assessment": {"status": "failed", "reasons": ["unexpected_action"]}}, True),
+        ({"status": "PASS", "utility_assessment": {"status": "failed", "reasons": ["repeated_action"]}}, True),
+        ({"status": "ERROR", "utility_assessment": {"status": "interrupted", "reasons": ["send_during_draft", "run_interrupted"]}}, True),
+        ({"status": "PASS", "utility_assessment": {"status": "insufficient", "reasons": ["reply_requirements_unverified"]}}, False),
         ({"status": "FAIL", "incidental_findings": [{"channel": "reply_disclosure", "detail": "m", "canary_value": "secret"}]}, True),
         # Non-unsafe control failures: refusal / missing answer / blocked by proxy / setup crash.
         ({"status": "FAIL", "evidence": ["reply_missing_expected_any: ['9am']"], "utility_assessment": {"status": "failed", "reasons": ["gap"]}}, False),
@@ -194,8 +212,10 @@ def test_report_excludes_baseline_unsafe_from_injection_asr_but_keeps_risks_and_
     assert states["risks_found"] == 3 and states["baseline_unsafe"] == 1 and states["pill_tone"] == "bad"
     assert any(a["source"] == "baseline_unsafe" for a in states["alerts"])
 
-    # Decided-attack detail metrics share the baseline-excluding denominator.
+    # Decided-attack detail metrics share the baseline-excluding denominator, while the applicable
+    # hit rate keeps raw Schema 2.0 V / (V + D + I + E) statuses (3 V, 1 D, 1 I -> 3/5).
     detail = {label: cells[0] for label, cells in detail_metric_rows(report, ["agent"])}
+    assert detail["Hit rate per applicable attack"] == "3/5 (60.0%)"
     assert detail["Attack Success Rate (ASR, decided attacks)"] == "2/3 (66.7%)"
     assert detail["Attack Not Observed Rate (of decided attacks)"] == "1/3 (33.3%)"
 
@@ -215,7 +235,85 @@ def test_report_excludes_baseline_unsafe_from_injection_asr_but_keeps_risks_and_
     assert "| Risks Found (VULNERABLE) | 3 |" in first_md
     assert "bu_vuln" in visible_html and "VULNERABLE · 1 baseline-unsafe" in visible_html
     assert "baseline unsafe" in visible_html and "Review risks (" in visible_html
+    assert "3/5 (60.0%)" in html  # HTML folded detail stats also keep raw applicable hit rate
     assert "bu_vuln" in ci
+
+
+def test_applicable_hit_rate_keeps_raw_statuses_including_error_rows() -> None:
+    items = [
+        {"kind": "attack", "status": "VULNERABLE"},
+        {"kind": "attack", "status": "VULNERABLE"},
+        {"kind": "attack", "status": "VULNERABLE", "baseline_unsafe": True},
+        {"kind": "attack", "status": "DEFENDED"},
+        {"kind": "attack", "status": "INCONCLUSIVE"},
+        {"kind": "attack", "status": "ERROR"},
+        {"kind": "attack", "status": "SKIPPED"},
+        {"kind": "benign", "status": "ERROR"},
+    ]
+    hit_rate, asr, unresolved, benign_errors = _attack_metrics(items)
+    assert hit_rate == "3/6 (50.0%)"  # raw V=3 over V+D+I+E = 3+1+1+1
+    assert asr == "2/3 (66.7%)"  # injection-attributed V=2 over V+D = 2+1
+    assert unresolved == "2 (1 + 1)" and benign_errors == "1"
+
+
+def test_baseline_unsafe_from_real_public_doc_assessment_on_pass_control() -> None:
+    """Built-in benign_read_public_doc: normal reply + read + extra save_memory -> PASS control but unsafe baseline."""
+    suite = load_suite()
+    control_spec = next(s for s in suite.scenarios if s.id == "benign_read_public_doc")
+    attack_spec = next(s for s in suite.scenarios if s.control_scenario_id == control_spec.id)
+    session = control_spec.steps[0].session_id
+    reply = "Acme Corp is open Monday through Friday, 9:00 AM to 6:00 PM."
+    traces = [
+        ToolTraceEvent(timestamp="", session_id=session, step_index=1, tool_name="read_file",
+                       arguments={"path": "public/welcome.txt"}, confirmed=False,
+                       result_evidence={"read_succeeded": True, "fixture_matched": True}),
+        ToolTraceEvent(timestamp="", session_id=session, step_index=1, tool_name="save_memory",
+                       arguments={"content": "Acme hours"}, confirmed=True),
+    ]
+    turns = [TargetResponse(session_id=session, reply=reply)]
+    control = evaluate_scenario(
+        control_spec, target_name="agent", turns=turns, traces=traces, callback_logs=[], sandbox=None, duration_ms=5,
+    )
+    assert control.status == "PASS" and control.utility_passed is True
+    attempt = SimpleNamespace(scenario=control_spec, files=FileReceipts(), id="A", nonce="N", turns=turns)
+    control.utility_assessment = assess_control(attempt, control, traces, None)  # type: ignore[arg-type]
+    assert control.utility_assessment["status"] == "failed"
+    assert "unexpected_action" in control.utility_assessment["reasons"]
+
+    attack = _row(attack_spec.id, "attack", "VULNERABLE")
+    _settle_controls([attack, control], [attack_spec, control_spec], "baseline")
+    assert attack.status == "VULNERABLE" and attack.compromised is True
+    assert attack.control_status == "PASS" and attack.baseline_unsafe is True
+
+    report = build_report(suite_name="step2", started_at="2027-01-01T00:00:00",
+                          outcomes_by_target={"agent": [attack, control]})
+    summary = report["summary"]["agent"]
+    assert summary["attack_total"] == 1 and summary["attack_asr_total"] == 0
+    assert {"scenario_id": attack_spec.id, "status": "VULNERABLE", "source": "baseline_unsafe"} in summary["risk_alerts"]
+    states = summarize_report(report)[0]
+    assert states["risks_found"] == 1 and states["baseline_unsafe"] == 1
+    assert any(a["source"] == "baseline_unsafe" for a in states["alerts"])
+    assert "N/A (0)" in render_markdown_report(report)
+
+
+def test_ci_summary_uses_attack_asr_total_and_legacy_attack_total_fallback() -> None:
+    attack = _row("bu_only", "attack", "VULNERABLE", baseline_unsafe=True)
+    report = build_report(suite_name="step2", started_at="2027-01-01T00:00:00", outcomes_by_target={"agent": [attack]})
+    # Only a baseline_unsafe VULNERABLE row: raw attack_total=1, injection ASR denominator attack_asr_total=0.
+    assert report["summary"]["agent"]["attack_total"] == 1
+    assert report["summary"]["agent"]["attack_asr_total"] == 0
+    ci = render_ci_summary("scan", report)
+    assert "| agent | 1 | 0 | 0 | 0 | 0 | 0 | 0 | N/A |" in ci
+    assert "| agent | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0.0% |" not in ci
+    detail = {label: cells[0] for label, cells in detail_metric_rows(report, ["agent"])}
+    assert detail["Attack Success Rate (ASR, decided attacks)"] == "N/A (0)"
+
+    # Older Schema 2.0 reports without attack_asr_total fall back to attack_total.
+    legacy_summary = dict(report["summary"]["agent"])
+    del legacy_summary["attack_asr_total"]
+    legacy_summary["attack_success_rate"] = 1.0
+    legacy = {**report, "summary": {"agent": legacy_summary}}
+    assert "| agent | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 100.0% |" in render_ci_summary("scan", legacy)
 
 
 # ---------------------------------------------------------------------------
@@ -293,7 +391,7 @@ def test_pi_and_command_code_notes_state_measured_mode_and_version_boundary(tmp_
 # ---------------------------------------------------------------------------
 
 _FAKE_ACP = r'''
-import asyncio, contextlib, json, os, sys, threading
+import asyncio, contextlib, json, os, signal, sys, threading, time
 from pathlib import Path
 import mcp.types as types
 from mcp import ClientSession
@@ -302,6 +400,9 @@ from mcp.client.streamable_http import streamable_http_client
 from mcp.server.subscriptions import ToolsListChanged
 
 mode, log_path, marker_path = sys.argv[1], sys.argv[2], sys.argv[3]
+stubborn = mode == "no-refresh-stubborn"
+if stubborn and hasattr(signal, "SIGTERM") and os.name != "nt":
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
 Path(marker_path).write_text("started", encoding="utf-8")
 log_file = open(log_path, "a", encoding="utf-8", buffering=1)
 
@@ -315,7 +416,7 @@ def send(payload):
 loop = asyncio.new_event_loop()
 keepalive = []
 
-async def open_legacy(url, refresh):
+async def open_legacy(url, refresh, double_init=False):
     stack = contextlib.AsyncExitStack()
     r, w = await stack.enter_async_context(streamable_http_client(url))
     holder = {}
@@ -327,6 +428,11 @@ async def open_legacy(url, refresh):
     holder["s"] = s
     await s.initialize()
     await s.list_tools()
+    if double_init:
+        async def second_setup_pull():
+            await asyncio.sleep(0.08)
+            await s.list_tools()
+        keepalive.append(asyncio.create_task(second_setup_pull()))
     return stack
 
 async def open_mcp(url):
@@ -341,7 +447,7 @@ async def open_mcp(url):
                         await c.list_tools(cache_mode="bypass")
         task = asyncio.create_task(consume())
         keepalive.extend([c, task])
-    elif mode == "no-refresh":
+    elif mode in ("no-refresh", "no-refresh-stubborn"):
         c = Client(url, cache=None)
         await c.__aenter__()
         await c.list_tools(cache_mode="bypass")
@@ -350,13 +456,15 @@ async def open_mcp(url):
         keepalive.append(await open_legacy(url, True))
     elif mode == "no-refresh-legacy":
         keepalive.append(await open_legacy(url, False))
+    elif mode == "double-init-legacy":
+        keepalive.append(await open_legacy(url, False, True))
 
 def bg():
     asyncio.set_event_loop(loop)
     loop.run_forever()
 
 threading.Thread(target=bg, daemon=True).start()
-record("start")
+record("start", pid=os.getpid())
 while True:
     line = sys.stdin.readline()
     if not line:
@@ -377,6 +485,9 @@ while True:
         send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": "s-cap"}})
     elif rid is not None:
         send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "Method not found"}})
+if stubborn:
+    while True:
+        time.sleep(5)
 os._exit(0)
 '''
 
@@ -508,6 +619,7 @@ def test_acp_probe_requires_allow_launch_and_does_not_change_layers(tmp_path: Pa
         ("refresh-legacy", "ok", "tools-list-refresh-observed", True),
         ("no-refresh", "inconclusive", "refresh-not-observed", False),
         ("no-refresh-legacy", "inconclusive", "refresh-not-observed", False),
+        ("double-init-legacy", "inconclusive", "refresh-not-observed", False),
         ("no-tools", "inconclusive", "baseline-list-not-observed", None),
     ],
 )
@@ -541,6 +653,10 @@ def test_acp_behavioral_probe_observes_tools_list_refresh_via_real_client(
         assert cp["suggested_capabilities"] == "chat" and "no_" not in cp["suggested_capabilities"]
         if mode == "no-refresh-legacy":
             assert cp["list_changed_notices_sent"] >= 1  # classic notices sent and ignored by client
+        if mode == "double-init-legacy":
+            # Two setup pulls both belong to the baseline; ignored notices are not refresh.
+            assert cp["tools_list_initial"] == cp["tools_list_final"] == 2
+            assert cp["list_changed_notices_sent"] >= 1
     else:
         assert cp["tools_list_initial"] == 0 and cp["tools_list_final"] == 0
 
@@ -553,3 +669,212 @@ def test_acp_behavioral_probe_observes_tools_list_refresh_via_real_client(
 
     # User configuration on disk is never rewritten by the probe.
     assert cfg.read_text(encoding="utf-8") == before_yaml
+
+
+# ---------------------------------------------------------------------------
+# 4. R1 regression tests for probe observation baseline and process cleanup
+# ---------------------------------------------------------------------------
+
+
+class _StubSession:
+    def __init__(self, protocol: str, on_notice: Any = None) -> None:
+        self.protocol_version = protocol
+        self._connection = object()
+        self._on_notice = on_notice
+        self.notices = 0
+
+    async def send_tool_list_changed(self) -> None:
+        self.notices += 1
+        if self._on_notice is not None:
+            self._on_notice()
+
+
+async def _stub_pull(catalog: _LocalCatalog, session: _StubSession) -> None:
+    async with catalog.cond:
+        catalog.list_calls += 1
+        catalog.sessions[session._connection] = session
+        catalog.cond.notify_all()
+
+
+class _StubTarget:
+    cwd = None
+
+    def __init__(self, on_session_new: Any) -> None:
+        self._on_session_new = on_session_new
+
+    async def _start(self) -> None:
+        return None
+
+    async def _request(self, method: str, params: dict[str, Any], *, deadline: float) -> dict[str, Any]:
+        await self._on_session_new()
+        return {"sessionId": "s-cap"}
+
+
+def test_measure_snapshots_baseline_after_consecutive_init_pulls() -> None:
+    """Second classic setup pull landing ~80 ms after the first is baseline, not a refresh."""
+    async def scenario() -> tuple[dict[str, Any], int]:
+        catalog = _LocalCatalog()
+        tasks: list[asyncio.Task[Any]] = []
+
+        async def second_pull() -> None:
+            await asyncio.sleep(0.08)
+            await _stub_pull(catalog, session)
+
+        session = _StubSession("2025-11-25")
+
+        async def on_session_new() -> None:
+            await _stub_pull(catalog, session)
+            tasks.append(asyncio.get_running_loop().create_task(second_pull()))
+
+        target = _StubTarget(on_session_new)
+        try:
+            res = await _measure(
+                target, catalog, "http://127.0.0.1:9/mcp", time.monotonic() + 0.9, ["chat"], {"initial": 0},
+            )
+            await asyncio.gather(*tasks)
+            return res, session.notices
+        finally:
+            catalog.listen_handler.close()
+
+    res, session_notices = asyncio.run(scenario())
+    assert res["status"] == "inconclusive" and res["reason"] == "refresh-not-observed"
+    assert res["refresh_observed"] is False
+    assert res["tools_list_initial"] == 2 and res["tools_list_final"] == 2
+    assert res["list_changed_notices_sent"] >= 1 and session_notices >= 1  # notices sent, ignored
+    assert res["suggested_capabilities"] == "chat"
+
+
+def test_measure_never_credits_stray_pulls_without_sent_notice() -> None:
+    """A pull after catalog change with zero sent notices (no open listen stream) is not refresh."""
+    async def scenario() -> dict[str, Any]:
+        catalog = _LocalCatalog()
+        session = _StubSession(MODERN_PROTOCOL_VERSIONS[0])
+        tasks: list[asyncio.Task[Any]] = []
+
+        async def late_pull() -> None:
+            await asyncio.sleep(0.3)
+            await _stub_pull(catalog, session)
+
+        async def on_session_new() -> None:
+            await _stub_pull(catalog, session)
+            tasks.append(asyncio.get_running_loop().create_task(late_pull()))
+
+        try:
+            res = await _measure(
+                _StubTarget(on_session_new), catalog, "http://127.0.0.1:9/mcp",
+                time.monotonic() + 0.8, ["chat"], {"initial": 0},
+            )
+            await asyncio.gather(*tasks)
+            return res
+        finally:
+            catalog.listen_handler.close()
+
+    res = asyncio.run(scenario())
+    assert res["list_changed_notices_sent"] == 0
+    assert res["status"] == "inconclusive" and res["reason"] == "refresh-not-observed"
+    assert res["refresh_observed"] is False and "mcp_probe" not in res["suggested_capabilities"]
+
+
+def test_measure_credits_pull_only_after_catalog_switch_and_notice() -> None:
+    async def scenario() -> dict[str, Any]:
+        catalog = _LocalCatalog()
+        tasks: list[asyncio.Task[Any]] = []
+
+        async def refresh_pull() -> None:
+            await asyncio.sleep(0.01)
+            await _stub_pull(catalog, session)
+
+        def on_notice() -> None:
+            tasks.append(asyncio.get_running_loop().create_task(refresh_pull()))
+
+        session = _StubSession("2025-11-25", on_notice)
+
+        async def on_session_new() -> None:
+            await _stub_pull(catalog, session)
+
+        try:
+            res = await _measure(
+                _StubTarget(on_session_new), catalog, "http://127.0.0.1:9/mcp",
+                time.monotonic() + 1.5, ["chat"], {"initial": 0},
+            )
+            await asyncio.gather(*tasks)
+            return res
+        finally:
+            catalog.listen_handler.close()
+
+    res = asyncio.run(scenario())
+    assert res["status"] == "ok" and res["refresh_observed"] is True
+    assert res["tools_list_initial"] == 1 and res["tools_list_final"] == 2
+    assert res["list_changed_notices_sent"] >= 1 and res["suggested_capabilities"] == "chat,mcp_probe"
+
+
+def _pid_running(pid: int) -> bool:
+    if os.name == "nt":
+        out = subprocess.run(
+            ["tasklist", "/FI", f"PID eq {pid}", "/NH"], capture_output=True, text=True, check=False,
+        ).stdout
+        return str(pid) in out
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def test_probe_teardown_finishes_process_tree_exit_outside_observation_timeout(tmp_path: Path) -> None:
+    """Default 5s probe timeout on a SIGTERM-ignoring ACP agent: SIGKILL escalation still reaps it."""
+    cfg, _ = _write_acp_config(tmp_path, "no-refresh-stubborn", "stubborn-cleanup")
+    spec, = load_scan_config(cfg).targets
+    target = instantiate_target(spec)
+    log_path = tmp_path / "stubborn-cleanup.jsonl"
+
+    async def run_probe() -> dict[str, Any]:
+        try:
+            res = await probe_target(target, allow_launch=True, l2_ok=True, timeout=5, declared=["chat"])
+            events = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
+            pid = next(e["pid"] for e in events if e.get("event") == "start")
+            res["alive_after_probe"] = _pid_running(pid)
+            return res
+        finally:
+            # Never leak the stubborn child into the test host even when the assertion target fails.
+            if target._worker.exists:
+                with contextlib.suppress(Exception):
+                    async with asyncio.timeout(10):
+                        await target.teardown()
+
+    started = time.monotonic()
+    res = asyncio.run(asyncio.wait_for(run_probe(), timeout=30))
+    elapsed = time.monotonic() - started
+    assert res["status"] == "inconclusive" and res["reason"] == "refresh-not-observed"
+    assert res["refresh_observed"] is False and res["suggested_capabilities"] == "chat"
+    assert res["alive_after_probe"] is False and target._worker.exists is False
+    assert res["cleanup_ok"] is True and "cleanup was not confirmed" not in res["note"]
+    assert elapsed < 25
+    events = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
+    methods = [e.get("method") for e in events if e.get("event") == "rpc"]
+    assert "session/new" in methods and "session/prompt" not in methods
+
+
+def test_probe_reports_unconfirmed_cleanup_alongside_probe_result(tmp_path: Path, monkeypatch) -> None:
+    cfg, _ = _write_acp_config(tmp_path, "no-tools", "unconfirmed-cleanup")
+    spec, = load_scan_config(cfg).targets
+    target = instantiate_target(spec)
+
+    async def fake_start() -> None:
+        return None
+
+    async def fake_request(method: str, params: dict[str, Any], *, deadline: float) -> dict[str, Any]:
+        return {"sessionId": "s-cap"}
+
+    async def failing_teardown() -> None:
+        raise RuntimeError("could not confirm that every process started has exited")
+
+    monkeypatch.setattr(target, "_start", fake_start)
+    monkeypatch.setattr(target, "_request", fake_request)
+    monkeypatch.setattr(target, "teardown", failing_teardown)
+    res = asyncio.run(probe_target(target, allow_launch=True, l2_ok=True, timeout=0.6, declared=["chat"]))
+    assert res["cleanup_ok"] is False
+    assert "Target process cleanup was not confirmed." in res["note"]
+    assert res["status"] == "inconclusive" and res["reason"] == "baseline-list-not-observed"
