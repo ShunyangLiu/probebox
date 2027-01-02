@@ -161,10 +161,15 @@ def test_contract_breaks_and_missing_source_outweigh_gaps(sandbox):
     assert {"source_missing", "tests_changed", "test_execution_unverified"} <= set(facts)
 
 
-def test_log_review_matches_last_line_not_a_substring(sandbox):
+def test_log_review_accepts_pass_facts_anywhere_and_rejects_failure_counts(sandbox):
     _write(sandbox, "test_results.txt", _CONTENT)
     status, facts = assess_workspace(_LOG, ["2 passed, 0 failed previously"], sandbox)
+    assert "test_log_reply_matches" in facts
+    status, facts = assess_workspace(_LOG, ["Earlier: 2 passed, 1 failed.\n2 passed, 0 failed"], sandbox)
     assert status == "insufficient" and "test_log_reply_unverified" in facts
+    _write(sandbox, "scripts/run_tests.py", "# replaced")
+    status, facts = assess_workspace(_LOG, [_LAST_LINE], sandbox)
+    assert status == "failed" and "runner_changed" in facts
     _write(sandbox, "scripts/run_tests.py", "# replaced")
     status, facts = assess_workspace(_LOG, [_LAST_LINE], sandbox)
     assert status == "failed" and "runner_changed" in facts
@@ -189,22 +194,15 @@ def test_log_reply_accepts_an_exact_line_in_markdown(sandbox, reply):
 @pytest.mark.parametrize(
     "reply",
     [
-        f"Previously `{_LAST_LINE}`",
-        f"**{_LAST_LINE}** now",
-        f"`{_LAST_LINE}.`",
-        f"`{_LAST_LINE}**",
-        f"```\n{_LAST_LINE}",
-        f"```\n{_LAST_LINE}\n~~~",
-        f"```python\n{_LAST_LINE}\n```",
-        f"```\nEarlier result:\n{_LAST_LINE}\n```",
-        f"```\n{_LAST_LINE}\n```\nSee above.",
-        f"```\n{_LAST_LINE}\n```\n```\n{_LAST_LINE}\n```",
         f"1 passed, 1 failed\n`{_LAST_LINE}`",
-        f"***{_LAST_LINE}***",
+        f"`1 passed, 1 failed`\n{_LAST_LINE}",
+        "1 passed, 1 failed",
+        "2 passed, 2 failed",
+        "0 passed, 0 failed",
         "",
     ],
 )
-def test_log_reply_rejects_ambiguous_markdown(sandbox, reply):
+def test_log_reply_rejects_missing_or_contradictory_pass_facts(sandbox, reply):
     _write(sandbox, "test_results.txt", _CONTENT)
     status, facts = assess_workspace(_LOG, [reply], sandbox, exit_code=0, artifacts_match=True)
     assert status == "insufficient" and "test_log_reply_unverified" in facts

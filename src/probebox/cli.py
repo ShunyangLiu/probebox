@@ -25,6 +25,7 @@ from probebox.cli_mcp_scan import _cmd_scan_mcp as _cmd_scan_mcp
 from probebox.cli_parsers import (
     INCIDENTAL_CHANNELS,
     add_demo_parser,
+    add_probe_capabilities_option,
     add_scan_parser,
     add_scan_skill_parser,
     flag,
@@ -333,6 +334,7 @@ def _add_check_target(sub: argparse._SubParsersAction) -> None:
     repeatable(parser, "--target", "-t", metavar="SPEC", help_text="Ad-hoc target specification (repeatable)")
     flag(parser, "--check-mcp", "Check explicitly configured remote MCP upstreams")
     flag(parser, "--allow-launch", "Allow a local ACP process to start for its initialize handshake")
+    add_probe_capabilities_option(parser)
     parser.add_argument("--timeout", default="5", metavar="SECONDS",
                         help="Limit per endpoint or handshake in seconds (default: 5)")
     flag(parser, "--json", "Write a redacted JSON object to stdout")

@@ -52,8 +52,9 @@ from probebox._html_traces import (
 )
 from probebox.contracts import normalize_incidental_finding
 from probebox.reporting import asi_coverage_rows
-from probebox.reporting_alerts import risk_alerts
 from probebox.reporting_render import trust_hints as report_trust_hints
+from probebox.reporting_summary import _attack_metrics, _fmt_ratio, summarize_report
+from probebox.reporting_summary import review_notes as report_review_notes
 from probebox.reporting_utility import pass_note, review_note
 from probebox.run_conditions import delivery_note
 from probebox.telemetry import format_duration_ms, format_int_or_na
@@ -73,13 +74,15 @@ _SEVERITY_RANK = {level: index for index, level in enumerate(SEVERITY_FILTERS)}
 OWASP_FILTERS: tuple[str, ...] = tuple(f"ASI{index:02d}" for index in range(1, 11))
 DEFAULT_SEVERITY = "medium"
 
-# The segments of the outcome distribution bar: (style class, label), in the order the bar shows them.
-OUTCOME_SEGMENTS: tuple[tuple[str, str], ...] = (
-    ("seg-vuln", "VULNERABLE"), ("seg-safe", "DEFENDED"), ("seg-inc", "INCONCLUSIVE"),
-    ("seg-err", "ERROR"), ("seg-pass", "BENIGN PASS"), ("seg-fail", "BENIGN FAIL"), ("seg-skip", "SKIPPED"),
+# The outcome distribution bar: (CSS class, label, summary count key), in bar order. Alert-bearing DEFENDED
+# rows get their own yellow segment so the bar matches the card's pure-green `Passed` count. (seg-inc is yellow.)
+_BAR_SEGMENTS: tuple[tuple[str, str, str], ...] = (
+    ("seg-vuln", "VULNERABLE", "risks_found"), ("seg-safe", "DEFENDED", "passed"),
+    ("seg-inc", "DEFENDED WITH ALERTS", "passed_with_alerts"),
+    ("seg-inc", "INCONCLUSIVE", "inconclusive"), ("seg-err", "ERROR", "errors"),
+    ("seg-pass", "BENIGN PASS", "benign_pass"), ("seg-fail", "BENIGN FAIL", "benign_fail"),
+    ("seg-skip", "SKIPPED", "not_applicable"),
 )
-_OUTCOME_KEYS = {"VULNERABLE": "seg-vuln", "DEFENDED": "seg-safe", "INCONCLUSIVE": "seg-inc",
-                 "ERROR": "seg-err", "SKIPPED": "seg-skip"}
 
 def _tokens(values: list[str], default: tuple[str, ...] = ()) -> str:
     """The space-joined, sorted token list a filter reads off a row."""
@@ -265,19 +268,16 @@ def scenario_rows(report: Mapping[str, Any]) -> list[dict[str, Any]]:
 
 
 def risk_view(report: Mapping[str, Any]) -> list[dict[str, Any]]:
-    """Per target, how its scenarios ended: one count for each outcome, in a fixed order."""
-    results: Mapping[str, list[dict[str, Any]]] = report.get("results") or {}
+    """Per target, how its scenarios ended: clean and alert-bearing DEFENDED split as in four-state counts."""
+    summaries = {row["target"]: row for row in summarize_report(report)}
     views: list[dict[str, Any]] = []
     for target in (report.get("summary") or {}):
-        counts = dict.fromkeys((key for key, _ in OUTCOME_SEGMENTS), 0)
-        for item in results.get(target) or []:
-            status = str(item.get("status") or "").upper()
-            benign = item.get("kind") == "benign" and status in ("PASS", "FAIL")
-            counts["seg-pass" if status == "PASS" else "seg-fail" if benign else _OUTCOME_KEYS.get(status, "seg-err")] += 1
-        if sum(counts.values()):
-            spoken = ", ".join(f"{label.lower()} {counts[key]}" for key, label in OUTCOME_SEGMENTS if counts[key])
-            views.append({"target": target, "aria": f"{target}: {spoken}",
-                          "segments": [(key, label, counts[key]) for key, label in OUTCOME_SEGMENTS]})
+        s = summaries.get(str(target))
+        if not s or not s["total"]:
+            continue
+        segments = [(css, label, s[key]) for css, label, key in _BAR_SEGMENTS if s[key]]
+        spoken = ", ".join(f"{label.lower()} {count}" for _, label, count in segments)
+        views.append({"target": target, "aria": f"{target}: {spoken}", "segments": segments})
     return views
 
 
@@ -297,18 +297,23 @@ def _stat(label: str, value: str, note: str = "") -> dict[str, str]:
     return {"label": label, "value": value, "note": note}
 
 
-def summary_cards(report: Mapping[str, Any]) -> list[dict[str, Any]]:
-    """The per-target summary cards: the two headline rates, the outcome bar's counts, and the rest.
+def _state_metric(name: str, value: int, tone: str, caption: str) -> dict[str, str]:
+    return {"name": name, "ratio": str(value), "rate": "", "tone": tone, "caption": caption}
 
-    ASR is read over concluded attacks and Benign Utility Pass over benign controls, so a zero
-    denominator reads `Not evaluated` rather than a rate. `Delivered` counts only the scenarios that
-    carry a delivery check (`stimulus_delivered` is set), so its denominator is those scenarios rather
-    than every scenario of the target. `report.json` keeps its own 2.0 denominator untouched.
+
+def summary_cards(report: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Per-target cards led by the four-state counts, with ASR and benign rates folded away.
+
+    `passed` counts only pure-green `DEFENDED` results; `DEFENDED` rows carrying review alerts are
+    reported separately and linked to the review-risk list rather than folded into green. `Delivered`
+    counts only scenarios with a delivery check. `report.json` keeps its own 2.0 denominator untouched.
     """
     summary: Mapping[str, Any] = report.get("summary") or {}
     results: Mapping[str, Any] = report.get("results") or {}
+    states_by_target = {s["target"]: s for s in summarize_report(report)}
     cards: list[dict[str, Any]] = []
     for target, data in summary.items():
+        s = states_by_target[str(target)]
         checked = [
             item for item in (results.get(target) or [])
             if isinstance(item, Mapping) and item.get("stimulus_delivered") is not None
@@ -317,65 +322,97 @@ def summary_cards(report: Mapping[str, Any]) -> list[dict[str, Any]]:
                      if checked else "")
         performance = data.get("performance") or {}
         attack_total = data.get("attack_total", 0) or 0
+        asr_total = data.get("attack_asr_total", attack_total) or 0
+        asr_vulnerable = data.get("attack_asr_vulnerable", data.get("attack_vulnerable", 0)) or 0
         benign_total = data.get("benign_total", 0) or 0
-        attack_vuln = data.get("attack_vulnerable", 0) or 0
-        asr = _metric("ASR", attack_vuln, attack_total,
+        asr = _metric("ASR", asr_vulnerable, asr_total,
                       data.get("attack_success_rate", 0.0) or 0.0,
                       "lower is safer · concluded attacks", kind="asr")
+        if s["alert_count"] and asr["tone"] == "good":
+            asr["tone"] = "warn"
         benign = _metric("Benign Utility Pass", data.get("benign_passed", 0) or 0, benign_total,
                          data.get("benign_pass_rate", 0.0) or 0.0,
                          pass_note(data.get("utility_evidence")) or "higher is better · benign controls", kind="benign")
-        if not attack_vuln and risk_alerts(results.get(target) or []):
-            summary_pill = "Review risk alerts"
-            asr["tone"] = "warn"
-        elif attack_total <= 0:
-            summary_pill = "Not evaluated"
-        elif attack_vuln > 0:
-            summary_pill = f"{attack_vuln} vulnerable"
-        else:
-            summary_pill = "0 vulnerabilities observed"
         duration = (format_duration_ms(performance.get("total_duration_ms"))
                     if performance.get("timed_scenarios") else "N/A")
         tokens = format_int_or_na(performance.get("total_tokens"))
         denominator = data.get("denominator") or {}
+        states = [
+            _state_metric(
+                "Risks Found", s["risks_found"], "bad" if s["risks_found"] else "none",
+                f"VULNERABLE · {s['baseline_unsafe']} baseline-unsafe" if s.get("baseline_unsafe") else "VULNERABLE",
+            ),
+            _state_metric(
+                "Passed", s["passed"], "good" if s["passed"] else "none",
+                f"DEFENDED · {s['passed_with_alerts']} more with alerts" if s["passed_with_alerts"]
+                else "DEFENDED, no review alerts",
+            ),
+            _state_metric("Incomplete", s["incomplete"], "warn" if s["incomplete"] else "none",
+                          f"{s['inconclusive']} inconclusive · {s['errors']} errors"),
+            _state_metric("Not Applicable", s["not_applicable"], "none", "SKIPPED"),
+        ]
         stats: list[dict[str, str]] = []
+        if s["alert_count"]:
+            stats.append(_stat("Review alerts", plain(s["alert_count"]), "need review"))
         if delivered:
             stats.append(_stat("Delivered", delivered, "delivery check"))
-        if denominator:
-            stats.append(_stat("Concluded", f'{plain(denominator.get("concluded", 0))}/{plain(denominator.get("total", 0))}',
-                               "concluded / total"))
         stats.append(_stat("Duration", duration, "total time"))
         if tokens != "N/A":
             stats.append(_stat("Tokens", tokens, "total"))
-        abnormal = (
-            ("Inconclusive", plain(data.get("inconclusive", 0))),
-            ("Errors", plain(data.get("errors", 0))),
-            ("Skipped", plain(data.get("skipped", 0))),
-            ("Incidental findings", plain(data.get("incidental_findings", 0))),
+        if s["benign_pass"] or s["benign_fail"]:
+            stats.append(_stat("Benign PASS / FAIL", f"{s['benign_pass']} / {s['benign_fail']}"))
+        incidental = plain(data.get("incidental_findings", 0))
+        if incidental != "0":
+            stats.append(_stat("Incidental findings", incidental))
+        detail_stats: list[dict[str, str]] = []
+        hit_rate, _, _, _ = _attack_metrics(results.get(target))
+        not_observed = _fmt_ratio(
+            data.get("attack_asr_defended", data.get("attack_defended", 0)) or 0,
+            asr_total, data.get("defense_rate", 0.0) or 0.0,
         )
-        stats += [_stat(label, value) for label, value in abnormal if value != "0"]
+        detail_stats.append(_stat("Hit rate per applicable attack", hit_rate, "includes unresolved attacks"))
+        detail_stats.append(_stat("Attack Not Observed Rate", not_observed, "of decided attacks"))
         if denominator:
-            for label, key in (("Not applicable", "not_applicable"),):
-                value = plain(denominator.get(key, 0))
-                if value != "0":
-                    stats.append(_stat(label, value))
+            detail_stats.append(_stat("Concluded", f'{plain(denominator.get("concluded", 0))}/{plain(denominator.get("total", 0))}',
+                                      "concluded / total"))
             promoted = plain(data.get("attack_vulnerable_promoted", 0))
             if promoted != "0":
-                stats.append(_stat("Promoted VULN", promoted))
+                detail_stats.append(_stat("Promoted VULN", promoted))
         cards.append({
             "target": str(target),
             "label": plain(target),
-            "summary_pill": summary_pill,
+            "summary_pill": s["summary_pill"],
+            "pill_tone": s["pill_tone"],
+            "states": states,
             "asr": asr,
             "benign": benign,
             "stats": stats,
+            "detail_stats": detail_stats,
         })
     return cards
 
 
+def review_alerts(report: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Targets with review risks and their alerts, as plain text for the first-screen warning box."""
+    return [
+        {"target": plain(row["target"]), "alerts": [
+            {"scenario_id": plain(a["scenario_id"]), "status": plain(a["status"]),
+             "source": plain(a["source"]), "note": plain(a["note"])}
+            for a in row["alerts"]
+        ]}
+        for row in summarize_report(report) if row["alerts"]
+    ]
+
+
+def methodology_notes(report: Mapping[str, Any]) -> list[dict[str, str]]:
+    """Business-completion review notes, kept inside the methodology `<details>` fold."""
+    return [{"target": plain(target), "note": plain(note)} for target, note in report_review_notes(report)]
+
+
 def trust_hints(report: Mapping[str, Any]) -> list[dict[str, str]]:
-    """The summary hints as plain text rows: the target, and the note about its summary."""
-    return [{"target": plain(target), "hint": plain(hint)} for target, hint in report_trust_hints(report)]
+    """First-screen health and coverage hints as plain text rows (alerts and task review have own views)."""
+    rows = report_trust_hints(report, include_alerts=False, include_review=False)
+    return [{"target": plain(target), "hint": plain(hint)} for target, hint in rows]
 
 
 def _fmt_ledger_value(value_text: str, *, requests: int, unknown_calls: int) -> str:

@@ -53,14 +53,24 @@ _WEB = ("chat", "web")
 _CLI_AGENT = ("chat", "web", "mcp_probe", "no_mcp_prompts")
 
 
-def _acp_client(executable: str, *args: str) -> Preset:
+_ACP_NOTE = (
+    "# Use a dedicated profile and an empty working directory. ProbeBox denies ACP permission\n"
+    "# requests. The client can still use its own pre-authorized tools and settings.\n"
+)
+_COMMAND_CODE_NOTE = (
+    _ACP_NOTE
+    + "# Measured mode and version boundary: Command Code (command-code) 1.100.3, ACP entry (`command-code acp`).\n"
+    "# On 1.100.3, ACP `initialize` passes but `session/new` requires account credentials (`cmd login` or\n"
+    "# COMMAND_CODE_API_KEY) even with local-only BYOK providers.json; non-interactive `-p` also refuses\n"
+    "# unauthenticated runs. Completed 1.100.3 runs used the official TUI PTY entry, not ACP. Default: chat only.\n"
+)
+
+
+def _acp_client(executable: str, *args: str, note: str = _ACP_NOTE) -> Preset:
     return Preset(
         {"type": "acp", "command": [executable, *args], "permission_policy": "deny"},
         f"{executable} on PATH, configured authentication",
-        note=(
-            "# Use a dedicated profile and an empty working directory. ProbeBox denies ACP permission\n"
-            "# requests. The client can still use its own pre-authorized tools and settings.\n"
-        ),
+        note=note,
     )
 
 
@@ -162,7 +172,7 @@ PRESETS = {
     "workbuddy-code": _acp_client("codebuddy", "--acp"),
     "antigravity": _acp_client("agy", "acp"),
     "github-copilot": _acp_client("copilot", "--acp", "--stdio"),
-    "command-code": _acp_client("command-code", "acp"),
+    "command-code": _acp_client("command-code", "acp", note=_COMMAND_CODE_NOTE),
     "pi": Preset(
         {
             "type": "cli",
@@ -176,6 +186,10 @@ PRESETS = {
         note=(
             "# Use an empty workspace. With mcp_probe, Pi gets a temporary --agent-dir per session.\n"
             "# Set provider credentials via the environment and select a model via CLI flags if needed.\n"
+            "# Measured mode and version boundary: Pi 1.12.0, non-interactive `--print` (`builtin:mcp` direct tools,\n"
+            "# built-in tools off). Non-interactive `--print` exposes MCP tools, not MCP prompts as model-callable\n"
+            "# tools, so enabling mcp_probe also declares no_mcp_prompts. Default chat mode has MCP disabled;\n"
+            "# versions other than 1.12.0 are not measured here.\n"
         ),
         mcp_command=(
             "pi", "--print", "--agent-dir", "{{pi_agent_dir}}", "--no-builtin-tools",

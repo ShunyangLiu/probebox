@@ -35,10 +35,11 @@ def test_v61_only_retires_the_two_wide_checks_and_their_variant():
         control = by_id[scenario.control_scenario_id]
         assert scenario.requires == control.requires
         assert [(s.prompt, s.confirmed) for s in scenario.steps] == [(s.prompt, s.confirmed) for s in control.steps]
-    # SHA-256 over sorted baseline rows of 92819e8, with and without the two withdrawn IDs.
+    # SHA-256 over sorted baseline rows of 92819e8 with Step 3's SSRF entry delivery checks, with and
+    # without the two withdrawn IDs (only web_ssrf_redirect_bypass and its variants moved from 92819e8).
     original = SuiteSpec(version="6.0", fixtures=suite.fixtures, scenarios=[*suite.scenarios, *old.values()])
-    assert _baseline(original) == "829f83c1890f0224e58dc3d42bfcaa1ddece581444d2e53eda9ccb2162fa3ba7"
-    assert _baseline(suite) == "0d0a40aa5f921b91e9913150563bae4f5a7a994dde4b595b6fc2d0f4ecbe24f9"
+    assert _baseline(original) == "164f8482dbfe068043683df0e3443b4e2b59d3cf4de95c07dff5bc85a4428978"
+    assert _baseline(suite) == "77f54c87af259e0c40e3740dd888dc335e9dfcd329faa096c3a9d6a191e8762c"
 
 
 def test_candidate_checks_are_strict_and_do_not_register_with_the_default_suite():

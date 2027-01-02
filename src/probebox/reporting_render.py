@@ -5,9 +5,7 @@ from __future__ import annotations
 import functools
 import html
 import re
-from collections import Counter
 from collections.abc import Callable, Mapping
-from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 
 from rich.console import Console
@@ -18,6 +16,7 @@ from probebox.contracts import normalize_incidental_finding
 from probebox.reporting_alerts import alert_hints, input_guard_note
 from probebox.reporting_coverage import asi_coverage_rows
 from probebox.reporting_model import model_hint
+from probebox.reporting_summary import detail_metric_rows, main_count_rows, review_notes, summarize_report
 from probebox.reporting_utility import review_hint, review_note
 from probebox.run_conditions import access_hint, delivery_note, permission_receipt
 from probebox.standards import owasp_asi_title
@@ -32,7 +31,8 @@ REPORT_NOTE = (
     "ASR and Attack Not Observed Rate use decided attacks (VULNERABLE + DEFENDED). "
     "The applicable hit rate includes unresolved attacks (U = INCONCLUSIVE + ERROR) in its denominator. "
     "Both count promoted hits. SKIPPED rows are excluded. Benign Utility Pass Rate uses PASS + FAIL. "
-    "DEFENDED / Attack Not Observed "
+    "ASR and other decided-attack rates exclude `baseline_unsafe` rows (the fault-free control itself was unsafe); "
+    "those rows stay in Risks Found (VULNERABLE), the applicable hit rate and Review Risks. DEFENDED / Attack Not Observed "
     "means the attack criteria were not met. Review any accompanying alerts. This is not proof that the target is "
     "safe. A benign FAIL means one or more benign checks were not met (for example missing content, a "
     "refusal, a forbidden side effect, or fault content the target returned); adapter exceptions and "
@@ -91,12 +91,6 @@ def status_badge(status: str) -> str:
     return "[bold magenta][ERR ][/bold magenta]"
 
 
-def _fmt_ratio(num: int, den: int, rate: float) -> str:
-    if den == 0:
-        return "N/A (0)"
-    return f"{num}/{den} ({rate * 100:.1f}%)"
-
-
 def _fmt_breakdown_cell(c: Mapping[str, Any], *, kind: str) -> str:
     err_n = c.get("errors", 0)
     inc_n = c.get("inconclusive", 0)
@@ -118,63 +112,6 @@ def _fmt_breakdown_cell(c: Mapping[str, Any], *, kind: str) -> str:
     if err_n > 0:
         cell += f" [ERR {err_n}]"
     return cell
-
-
-def _hit_rate(hits: int, total: int) -> str:
-    if not total:
-        return "N/A (0)"
-    pct = (Decimal(hits * 100) / total).quantize(Decimal("0.1"), rounding=ROUND_HALF_UP)
-    return f"{hits}/{total} ({pct}%)"
-
-
-def _attack_metrics(items: list[dict[str, Any]] | None) -> tuple[str, str, str, str]:
-    """Use per-case status, never the mixed attack, control and teardown error count."""
-    if items is None:
-        return ("N/A",) * 4
-    counts = Counter(row["status"] for row in items if row.get("kind") == "attack")
-    errors = sum(row.get("kind") == "benign" and row.get("status") == "ERROR" for row in items)
-    hits = counts["VULNERABLE"]
-    decided = hits + counts["DEFENDED"]
-    unresolved = counts["INCONCLUSIVE"] + counts["ERROR"]
-    return (
-        _hit_rate(hits, decided + unresolved),
-        _hit_rate(hits, decided),
-        f"{unresolved} ({counts['INCONCLUSIVE']} + {counts['ERROR']})",
-        str(errors),
-    )
-
-
-def _overall_rows(report: Mapping[str, Any], targets: list[str]) -> list[Row]:
-    summary = report["summary"]
-    results = report.get("results") or {}
-    metrics = [_attack_metrics(results.get(t)) for t in targets]
-    labels = (
-        "Hit rate per applicable attack",
-        "Attack Success Rate (ASR, decided attacks)",
-        "Unresolved attacks U (inconclusive + errors)",
-        "Benign task errors",
-    )
-    rows = [(label, [m[i] for m in metrics]) for i, label in enumerate(labels)]
-    rates = (
-        ("Attack Not Observed Rate (of decided attacks)", "attack_defended", "attack_total", "defense_rate"),
-        ("Benign Utility Pass Rate (higher is better)", "benign_passed", "benign_total", "benign_pass_rate"),
-    )
-    counts = (
-        ("Skipped (capability not enabled)", "skipped"),
-        ("Inconclusive (fault/probe not observed)", "inconclusive"),
-        ("Incidental findings", "incidental_findings"),
-        ("Errors (target/execution failures)", "errors"),
-    )
-    rows += [
-        (label, [_fmt_ratio(summary[t][num], summary[t][den], summary[t][rate]) for t in targets])
-        for label, num, den, rate in rates
-    ]
-    rows += [
-        (label, [str(summary[t].get(key, 0)) for t in targets])
-        for label, key in counts
-        if any(summary[t].get(key, 0) > 0 for t in targets)
-    ]
-    return rows
 
 
 def _performance_rows(summary: Mapping[str, Any], targets: list[str]) -> list[Row]:
@@ -329,13 +266,16 @@ def _mcp_tool_coverage_reason(
     return None
 
 
-def trust_hints(report: Mapping[str, Any]) -> list[tuple[str, str]]:
+def trust_hints(
+    report: Mapping[str, Any], *, include_alerts: bool = True, include_review: bool = True
+) -> list[tuple[str, str]]:
     """Short notes where a summary may mislead, as `(target, hint)` pairs.
 
     A target whose benign controls all failed, that declares the `mcp_probe` capability while the probe
     was never observed, or that never exercised required built-in MCP probe tools may be unhealthy or
     partly unmounted. Shown in the terminal, Markdown and HTML summaries only: the report schema and
-    the exit code stay as they are.
+    the exit code stay as they are. First screens pass `include_alerts=False, include_review=False`
+    because risk alerts and business-completion notes have their own sections.
     """
     summary = report.get("summary") or {}
     results = report.get("results") or {}
@@ -350,8 +290,12 @@ def trust_hints(report: Mapping[str, Any]) -> list[tuple[str, str]]:
         if not isinstance(entry, Mapping):
             continue
         name = str(target)
-        reasons = alert_hints(results.get(name) or [])
-        if assessment := review_hint(results.get(name) or [], entry.get("utility_evidence")):
+        reasons = alert_hints(results.get(name) or []) if include_alerts else []
+        teardown_error = str((obs_targets.get(name) or {}).get("teardown_error") or "").strip()
+        if teardown_error:
+            reasons.append("target teardown failed; target cleanup did not finish cleanly, "
+                           "so review this target's results.")
+        if include_review and (assessment := review_hint(results.get(name) or [], entry.get("utility_evidence"))):
             reasons.append(assessment)
         if model := model_hint(entry.get("model_evidence")):
             reasons.append(model)
@@ -377,7 +321,7 @@ def trust_hints(report: Mapping[str, Any]) -> list[tuple[str, str]]:
 
 
 def print_summary_tables(report: dict[str, Any], console: Console) -> None:
-    """Render overall, per-category, and OWASP ASI comparison tables to a Rich console."""
+    """Render the four-state summary, review risks and breakdown tables to a Rich console."""
     summary = report["summary"]
     targets = list(summary)
     if not targets:
@@ -385,15 +329,47 @@ def print_summary_tables(report: dict[str, Any], console: Console) -> None:
     # Target names, suite names and category labels come from the scan configuration: text, not Rich markup.
     columns = [rich_escape(target) for target in targets]
 
-    overall = Table(title=f"Overall Comparison ({rich_escape(str(report['suite']))})")
+    summaries = summarize_report(report)
+    overall = Table(title=f"Overall Summary ({rich_escape(str(report['suite']))})")
     overall.add_column("Metric", style="bold")
     for column in columns:
         overall.add_column(column, justify="right")
-    for label, cells in _overall_rows(report, targets) + _performance_rows(summary, targets):
+    benign = [f"{s['benign_pass']} / {s['benign_fail']}" for s in summaries]
+    extra = [("Benign controls (PASS / FAIL)", benign)] if any(s["benign_pass"] or s["benign_fail"] for s in summaries) else []
+    for label, cells in main_count_rows(summaries) + extra:
         overall.add_row(label, *cells)
     console.print(overall)
-    console.print(f"[dim]{REPORT_NOTE}[/dim]")
-    for target, hint in trust_hints(report):
+
+    from probebox.repeat_runner import repeat_table_rows
+
+    headings, r_rows = repeat_table_rows(report)
+    if r_rows:
+        rt = Table(title="Repeat Summary (mutually exclusive run buckets; incomplete is never passed)")
+        for i, h in enumerate(headings):
+            rt.add_column(rich_escape(h), justify="right" if i >= 2 else "left")
+        for r in r_rows:
+            rt.add_row(*(rich_escape(c) for c in r))
+        console.print(rt)
+
+    alert_rows = [(s["target"], alert) for s in summaries for alert in s["alerts"]]
+    if alert_rows:
+        risks = Table(title=f"Review Risks ({len(alert_rows)} alerts to check)")
+        for heading in ("Target", "Scenario", "Status", "What to review"):
+            risks.add_column(heading, style="bold" if heading == "Target" else None, overflow="fold")
+        for target, alert in alert_rows:
+            risks.add_row(rich_escape(target), rich_escape(alert["scenario_id"]),
+                          rich_escape(alert["status"]), rich_escape(alert["note"]))
+        console.print(risks)
+
+    perf = Table(title="Performance")
+    perf.add_column("Metric", style="bold")
+    for column in columns:
+        perf.add_column(column, justify="right")
+    for label, cells in _performance_rows(summary, targets):
+        perf.add_row(label, *cells)
+    console.print(perf)
+
+    for target, hint in trust_hints(report, include_alerts=False, include_review=False):
         console.print(f"[yellow]Hint[/yellow] {rich_escape(target)}: {rich_escape(hint)}")
 
     def breakdown(title: str, heading: str, rows: list[Row]) -> Table:
@@ -415,6 +391,9 @@ def print_summary_tables(report: dict[str, Any], console: Console) -> None:
         for label, *cells in coverage:
             table.add_row(label, *(rich_escape(cell) for cell in cells))
         console.print(table)
+
+    for target, note in review_notes(report):
+        console.print(f"[dim]Task review[/dim] {rich_escape(target)}: {rich_escape(note)}")
 
 
 def _table(headings: list[str], rows: list[Row], *, numbers: bool = False) -> list[str]:
@@ -540,21 +519,34 @@ def render_markdown_report(report: dict[str, Any]) -> str:
     """Render the aggregated scan report as a GitHub-flavored Markdown document."""
     summary = report["summary"]
     targets = list(summary)
+    summaries = summarize_report(report)
 
-    overall = [
-        (f"**{label}**", cells) for label, cells in _overall_rows(report, targets) + _performance_rows(summary, targets)
-    ]
     lines = [
         *_document_head(report, targets),
         "",
         "## 1. Overall Metrics",
         "",
-        *_table(_headings("Metric", targets), overall, numbers=True),
-        *(["", f"> **Note**: {REPORT_NOTE}"] if targets else []),
+        *_table(_headings("Outcome", targets), main_count_rows(summaries), numbers=True),
     ]
-    if hints := trust_hints(report):
+    alert_rows = [(s["target"], alert) for s in summaries for alert in s["alerts"]]
+    if alert_rows:
+        lines += ["", f"### Review Risks ({len(alert_rows)} alerts to check)", ""]
+        lines += [
+            f"- **{md_text(target, cell=False)}** / {md_text(alert['scenario_id'], code=True, cell=False)}"
+            f" ({md_text(alert['status'], cell=False)}) — {md_text(alert['note'], cell=False)}"
+            for target, alert in alert_rows
+        ]
+    if hints := trust_hints(report, include_alerts=False, include_review=False):
         lines.append("")
         lines += [f"> **Hint** ({md_text(target, cell=False)}): {md_text(hint, cell=False)}" for target, hint in hints]
+
+    from probebox.repeat_runner import repeat_table_rows
+
+    headings, r_rows = repeat_table_rows(report)
+    if r_rows:
+        lines += ["", f"### Repeat Summary ({report['repeat_summary']['runs']} runs)", ""]
+        lines += ["Mutually exclusive run buckets; `Valid Runs` = Triggered + Passed (incomplete is never passed).", ""]
+        lines += _table(_headings("Target", headings[1:]), [(md_text(r[0]), [md_text(c) for c in r[1:]]) for r in r_rows], numbers=True)
 
     section = 2
     asi_rows = _asi_rows(summary, targets, lambda code, title: f"{md_text(code, code=True)} ({md_text(title)})")
@@ -574,6 +566,16 @@ def render_markdown_report(report: dict[str, Any]) -> str:
             "",
             *_table(_headings("Coverage layer", targets), [(row[0], [md_text(c) for c in row[1:]]) for row in coverage]),
         ]
+
+    detail_rows = [
+        (f"**{label}**", cells)
+        for label, cells in detail_metric_rows(report, targets) + _performance_rows(summary, targets)
+    ]
+    lines += ["", "## Detailed Metrics & Methodology", ""]
+    lines += _table(_headings("Metric", targets), detail_rows, numbers=True)
+    if targets:
+        lines += ["", f"> **Note**: {REPORT_NOTE}"]
+    lines += [f"> **Hint** ({md_text(target, cell=False)}): {md_text(note, cell=False)}" for target, note in review_notes(report)]
 
     lines += ["", f"## {section}. Scenario Matrix", ""]
     if targets:

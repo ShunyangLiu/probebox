@@ -1,4 +1,4 @@
-from probebox.reporting_render import _attack_metrics
+from probebox.reporting_summary import _attack_metrics
 
 
 def test_unresolved_excludes_skips_and_benign_errors():

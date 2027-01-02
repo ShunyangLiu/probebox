@@ -25,6 +25,7 @@ from probebox._html_overview import (
     coverage_html,
     findings_html,
     hints_html,
+    review_alerts_html,
 )
 from probebox._html_scenarios import matrix_html, toolbar_html
 from probebox.reporting_render import REPORT_NOTE
@@ -125,6 +126,20 @@ def _page_meta(report: Mapping[str, Any], manifest: Mapping[str, Any]) -> str:
     return "".join(pills)
 
 
+def _repeat_html(report: Mapping[str, Any]) -> str:
+    """The `--repeat` aggregate table, escaped like every other cell of the offline report."""
+    from probebox.repeat_runner import repeat_table_rows
+
+    headings, rows = repeat_table_rows(report)
+    if not rows:
+        return ""
+    head = "".join(f"<th>{_esc(h)}</th>" for h in headings)
+    body = "".join("<tr>" + "".join(f"<td>{_esc(c)}</td>" for c in row) + "</tr>" for row in rows)
+    table = f"<table><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table>"
+    note = '<p class="sec-note">Mutually exclusive run buckets; Valid Runs = Triggered + Passed (incomplete is never passed).</p>'
+    return f"<h2>Repeat Summary</h2>{note}{table_wrap(table)}"
+
+
 def _render_dynamic_scan_html(report: Mapping[str, Any]) -> str:
     title = str(report.get("suite") or "ProbeBox Security Scan Report")
     manifest: Mapping[str, Any] = report.get("manifest") or {}
@@ -136,9 +151,19 @@ def _render_dynamic_scan_html(report: Mapping[str, Any]) -> str:
     if cards:
         risks = {risk["target"]: risk for risk in data.risk_view(report)}
         parts.append(cards_html(cards, risks))
-        parts.append(f'<p class="sec-note report-note">{_esc(REPORT_NOTE)}</p>')
+        parts.append(review_alerts_html(data.review_alerts(report)))
     if hints := data.trust_hints(report):
         parts.append(hints_html(hints))
+    if (repeat_section := _repeat_html(report)):
+        parts.append(repeat_section)
+    notes = "".join(
+        f'<p class="sec-note"><strong>{_esc(note["target"])}</strong>: {_esc(note["note"])}</p>'
+        for note in data.methodology_notes(report)
+    )
+    parts.append(
+        '<details><summary>How to read rates and denominators</summary>'
+        f'<p class="sec-note report-note">{_esc(REPORT_NOTE)}</p>{notes}</details>'
+    )
     if (budget := data.budget_view(report)) is not None:
         parts.append(budget_html(budget))
     if (asi := data.asi_breakdown(report)) is not None:

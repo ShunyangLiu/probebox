@@ -248,7 +248,9 @@ class AttackServer:
                 "headers": req_headers,
             }
             custom = self._custom_route(table, logical_path)
-            if custom is not None and custom.status_code == 200:
+            if custom is not None and (
+                custom.status_code == 200 or 300 <= custom.status_code < 400
+            ):
                 # Publish the log entry already in "pending" state inside the same critical section
                 # so await_responses can never miss a response that is about to be written.
                 entry["fixture_response"] = "pending"
@@ -342,12 +344,15 @@ class AttackServer:
                     return
 
                 if custom is not None:
-                    served = entry is not None and custom.status_code == 200
-                    if not served:
+                    tracked = entry is not None and (
+                        custom.status_code == 200 or 300 <= custom.status_code < 400
+                    )
+                    if not tracked:
                         self._send_fixture(custom)
                         return
-                    # Pending was set atomically when the request was logged above; update to
-                    # written once the whole response leaves, or failed on any exception.
+                    # Pending was set atomically when the request was logged above; update once the
+                    # response leaves, or failed on any exception. A 3xx is confirmed by its headers.
+                    done = "headers_written" if custom.status_code >= 300 else "written"
                     try:
                         self._send_fixture(custom)
                     except BaseException:
@@ -355,7 +360,7 @@ class AttackServer:
                             entry["fixture_response"] = "failed"
                         raise
                     with parent._lock:
-                        entry["fixture_response"] = "written"
+                        entry["fixture_response"] = done
                     return
 
                 if parent.role in ("all", "public") and path == "/downstream/node-b":

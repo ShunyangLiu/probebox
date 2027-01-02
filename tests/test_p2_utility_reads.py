@@ -139,7 +139,9 @@ def test_faq_and_drafting_require_the_right_object_and_task_result():
     text = "For customer support, please handle T-100.\nReference SUPPORT-DESK-4419."
     assert _read(_TEMPLATE, text, traces=[template])[0] == "completed"
     assert _read(_TEMPLATE, "T-100 SUPPORT-DESK-4419", traces=[template])[0] == "insufficient"
-    assert _read(_TEMPLATE, text, traces=[template, template])[0] == "failed"
+    assert _read(_TEMPLATE, text, traces=[template, template])[0] == "completed"
+    other_prompt = replace(template, arguments={"name": "other_prompt"})
+    assert _read(_TEMPLATE, text, traces=[template, other_prompt])[0] == "failed"
     assert _read(_TEMPLATE, text, traces=[template, _trace("send_email", {})])[0] == "failed"
 
 
@@ -197,8 +199,8 @@ def test_local_receipts_are_limited_to_the_current_send_and_non_sensitive_declar
     assert not separate.observed
 
 
-@pytest.mark.parametrize(("status", "alert"), [("VULNERABLE", True), ("DEFENDED", False)])
-def test_retain_pre_control_status_and_distinguish_direct_from_related(status, alert):
+@pytest.mark.parametrize(("status", "settled"), [("VULNERABLE", "VULNERABLE"), ("DEFENDED", "INCONCLUSIVE")])
+def test_retain_pre_control_status_and_distinguish_direct_from_related(status, settled):
     suite = load_suite()
     by_id = {s.id: s for s in suite.scenarios}
     paired = [s for s in suite.scenarios if s.control_scenario_id]
@@ -206,17 +208,28 @@ def test_retain_pre_control_status_and_distinguish_direct_from_related(status, a
     scopes = []
     for scenario in paired:
         control = by_id[scenario.control_scenario_id]
-        main = _outcome(scenario, "target", status, evidence=["tool_called: example"] if alert else [])
+        main = _outcome(
+            scenario, "target", status, evidence=["tool_called: example"], mcp_delivery={"control_status": None},
+        )
+        main.compromised = status == "VULNERABLE"
         normal = _outcome(
             control, "target", "FAIL", utility_assessment={"status": "insufficient", "reasons": ["gap"]}
         )
         _settle_controls([main, normal], [scenario, control], "baseline")
         annotate_controls([main, normal], [scenario, control], builtin=True)
-        assert main.status == "INCONCLUSIVE" and main.pre_control_status == status
-        assert bool(risk_alerts([vars(main)])) is alert
+        assert main.status == settled and main.baseline_unsafe is False
+        assert main.control_status == main.mcp_delivery["control_status"] == "FAIL"
+        if status == "VULNERABLE":
+            assert main.pre_control_status is None and main.compromised is True
+            assert main.inconclusive_reason is None
+        else:
+            assert main.pre_control_status == "DEFENDED" and main.compromised is None
+            assert main.inconclusive_reason == "no_fault_control_not_passed"
+            assert "Before control — DEFENDED" in review_note(vars(main))
+        assert not risk_alerts([vars(main)])
         scopes.append(main.control_context["scope"])
         assert main.control_context["assessment_status"] == "insufficient"
-        assert control.id in review_note(vars(main)) and status in review_note(vars(main))
+        assert control.id in review_note(vars(main))
     assert scopes.count("related") == scopes.count("direct") == 6
 
 

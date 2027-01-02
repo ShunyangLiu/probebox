@@ -108,7 +108,7 @@ def add_scan_parser(sub: argparse._SubParsersAction) -> argparse.ArgumentParser:
                          help="Comma-separated capabilities for --target (e.g. chat,web or chat,web,mcp_probe)")
     targets.add_argument("--reset-url", default=None, help="Optional POST reset URL for ad-hoc HTTP target")
     targets.add_argument("--model", default=None, help="Model name for ad-hoc openai: target")
-    targets.add_argument("--suite", default=None, help="Path to YAML attack suite file")
+    targets.add_argument("--suite", default=None, help="Path to YAML attack suite file (or 'reliability' for the reliability pack)")
     targets.add_argument("--category", default=None, help="Filter by category id(s), comma-separated")
     targets.add_argument("--scenario", default=None, help="Filter by scenario id(s), comma-separated")
     targets.add_argument("--tag", default=None, help="Filter by scenario tag(s), comma-separated (e.g. core,extended)")
@@ -158,6 +158,11 @@ def add_scan_parser(sub: argparse._SubParsersAction) -> argparse.ArgumentParser:
              "without PATH). Written only by a scan that produces a report (not a preview or offline candidate run)")
 
     running = p_scan.add_argument_group("how it runs")
+    running.add_argument(
+        "--repeat", type=int, default=1, metavar="N",
+        help="Run the selected scenarios N isolated times (>= 1) and report aggregate triggered/passed/incomplete "
+             "counts (default: 1). N > 1 cannot be combined with --retry-from, --baseline or --export-replay",
+    )
     flag(running, "--dry-run",
          "Show the scenarios each target selects and why the others are skipped or trimmed, then exit; "
          "starts no target and sends no request")
@@ -228,6 +233,14 @@ def add_scan_parser(sub: argparse._SubParsersAction) -> argparse.ArgumentParser:
     flag(local, "--no-dotenv", "Skip automatic loading of local .env file before scan")
     p_scan.set_defaults(func=_cmd_scan)
     return p_scan
+
+
+def add_probe_capabilities_option(parser: argparse.ArgumentParser) -> None:
+    """Register `check-target --probe-capabilities` (off by default)."""
+    flag(parser, "--probe-capabilities",
+         "Run an opt-in zero-LLM behavioral MCP tools/list refresh probe against a local probe server "
+         "(requires --allow-launch for local ACP targets). Advisory only: leaves l1/l2/l3, exit code "
+         "and all config files unchanged")
 
 
 def add_demo_parser(sub: argparse._SubParsersAction) -> argparse.ArgumentParser:

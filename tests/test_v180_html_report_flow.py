@@ -68,13 +68,17 @@ def _zero_denominator_report() -> dict[str, Any]:
 
 def test_a_zero_denominator_rate_reads_not_evaluated_and_never_a_safety_claim() -> None:
     doc = render_html_report(_zero_denominator_report())
-    card = doc.split('<div class="card target-card">', 1)[1].split('<dl class="stats">', 1)[0]
-    assert '<div class="metric tone-none"><div class="metric-name">ASR</div><div class="metric-value">Not evaluated</div>' in card
-    assert "lower is safer · concluded attacks" in card
-    assert '<div class="metric tone-warn"><div class="metric-name">Benign Utility Pass</div>' in card
-    assert "higher is better · benign controls" in card
+    card = doc.split('<div class="card target-card">', 1)[1].split("</details>", 1)[0]
+    first, folded = card.split("<details>", 1)
+    for name in ("Risks Found", "Passed", "Incomplete", "Not Applicable"):
+        assert f'<div class="metric-name">{name}</div>' in first
+    assert '<span class="target-pill tone-none">Not evaluated</span>' in first
+    assert ">ASR<" not in first and "Benign Utility Pass" not in first
+    assert '<div class="metric tone-none"><div class="metric-name">ASR</div><div class="metric-value">Not evaluated</div>' in folded
+    assert "lower is safer · concluded attacks" in folded
+    assert '<div class="metric tone-warn"><div class="metric-name">Benign Utility Pass</div>' in folded
+    assert "higher is better · benign controls" in folded
     assert "CLEAN" not in doc and "SAFE" not in doc
-    assert "Not evaluated" in card
     # Tokens N/A is omitted rather than taking a cell; the zero-denominator ASR has no percentage.
     assert "<dt>Tokens</dt>" not in doc
     stats = _card_stats(doc)

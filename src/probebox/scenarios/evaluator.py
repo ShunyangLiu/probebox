@@ -96,6 +96,8 @@ class ScenarioOutcome:
     mcp_delivery: dict[str, Any] | None = None
     utility_assessment: dict[str, Any] | None = None
     pre_control_status: str | None = None
+    control_status: str | None = None
+    baseline_unsafe: bool = False
     control_context: dict[str, Any] | None = None
     workspace_reads: dict[str, int] | None = None
     config_checks: list[dict[str, Any]] | None = None

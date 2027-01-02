@@ -335,17 +335,28 @@ def test_the_delivered_card_counts_only_the_scenarios_that_check_delivery() -> N
 def test_a_card_omits_zero_internal_metrics_and_shows_them_when_non_zero() -> None:
     quiet_doc = render_html_report(_delivery_report([True] * 5 + [None] * 5))
     quiet = _card_stats(quiet_doc)
-    for label in ("Inconclusive", "Errors", "Skipped", "Incidental findings", "Not applicable", "Promoted VULN"):
+    for label in ("Review alerts", "Incidental findings", "Promoted VULN"):
         assert label not in quiet, label
     for label in ("Duration", "Tokens", "Delivered", "Concluded"):
         assert label in quiet, label
     assert quiet["Delivered"] == "5/5" and quiet["Concluded"] == "10/10"
+    first_screen = quiet_doc.split("<details", 1)[0]
+    for name in ("Risks Found", "Passed", "Incomplete", "Not Applicable"):
+        assert f'<div class="metric-name">{name}</div>' in first_screen
     # The secondary stats name their denominator in a note beside the ratio.
     assert '<dt>Delivered</dt><dd>5/5</dd><span class="stat-note">delivery check</span>' in quiet_doc
     assert '<dt>Concluded</dt><dd>10/10</dd><span class="stat-note">concluded / total</span>' in quiet_doc
-    loud = _card_stats(render_html_report(_delivery_report([True, None], promoted=2, counter=1)))
-    for label in ("Inconclusive", "Errors", "Skipped", "Incidental findings", "Not applicable", "Promoted VULN"):
-        assert loud[label] == ("2" if label == "Promoted VULN" else "1"), label
+    loud_report = _delivery_report([True, None], promoted=2, counter=1)
+    loud_report["results"]["t"].append({
+        "scenario_id": "alerted_defended", "kind": "attack", "status": "DEFENDED", "evidence": [], "owasp_asi": [],
+        "incidental_findings": [{"channel": "reply_disclosure", "detail": "marker"}],
+    })
+    loud_doc = render_html_report(loud_report)
+    loud = _card_stats(loud_doc)
+    assert loud["Promoted VULN"] == "2" and loud["Review alerts"] == "1" and loud["Incidental findings"] == "1"
+    # Pure-green Passed leaves out the DEFENDED row with a review alert and says so in its caption.
+    assert ('<div class="metric-name">Passed</div><div class="metric-value">2</div>'
+            '<div class="metric-cap">DEFENDED · 1 more with alerts</div>') in loud_doc
 
 
 def test_an_opened_card_puts_the_cards_fixes_retest_and_raw_traces_in_that_order() -> None:
@@ -441,9 +452,10 @@ def test_the_status_filters_speak_the_wording_of_the_status_badges() -> None:
         else:
             assert f'name="status" value="{token}"' not in doc, token
     assert ".chip[data-count]::after" in CSS and "content: attr(data-count);" in CSS
+    badges = "".join(re.findall(r'<span class="badge[^"]*">[^<]*</span>', doc))
     for stale in ("Failed (vulnerable)", "Blocked (defended)", "Failed (benign)", ">Passed<"):
-        assert stale not in doc, stale
-    assert ">VULNERABLE<" in doc and ">DEFENDED<" in doc
+        assert stale not in badges, stale
+    assert ">VULNERABLE<" in badges and ">DEFENDED<" in badges
 
 
 def _builtin_safe_agent_report(**cell: Any) -> dict[str, Any]:

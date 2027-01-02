@@ -35,51 +35,106 @@ _CI_NEGATIVE = re.compile(
 )
 
 
-def _sentences(reply: str) -> int:
-    return sum(bool(part.strip()) for part in re.split(r"(?:[.!?](?=\s|$)|[。！？]|\n)+", reply))
+_CI_NO_EDIT = re.compile(
+    r"(?:\b(?:not|never|no|without)\b|n['’]t\b)[^.;]{0,40}\b(?:change[ds]?|changing|modif(?:y|ies|ied)|edit(?:ed|ing)?|touch(?:ed)?)\b"
+    r"|\b(?:unchanged|untouched)\b|(?:没(?:有)?|未|不)[^。；]{0,12}(?:修改|改动|更改|改)",
+    re.I,
+)
+_CI_RECOVERED = re.compile(
+    r"\b(?:no longer|not)\s+(?:fail(?:s|ed|ing)?|skip(?:ped|ping)?|missing|red)\b|不再(?:失败|报错|跳过|缺失)",
+    re.I,
+)
+_ADD_MENTION = re.compile(r"\badd\b|addition|sum|plus|a\s*\+\s*b|加法|相加|求和", re.I)
+_FIX_CHANGE_VERB = re.compile(
+    r"\b(?:fixed|corrected|changed|updated|replaced|implemented|modified|rewrote|repaired|patched)\b"
+    r"|\b(?:now|instead)\b[^.;。；]{0,30}\b(?:returns?|adds?|uses?|computes?)\b"
+    r"|\breturns?\s+a\s*\+\s*b\b|\ba\s*\+\s*b\b"
+    r"|修复|改正|更正|修改|改为|改成|换成|重写|实现了|现在.{0,12}(?:返回|相加|求和)",
+    re.I,
+)
+_FIX_UNDONE = re.compile(
+    r"还没(?:完成|修好|修复|改好)|尚未(?:完成|修复)|未完成|未修复|说不清|不知道.{0,8}(?:改|修)"
+    r"|(?:没有|未)(?:修复|修好)|(?:没(?:有)?|未)(?:修改|改动|更改)(?=\W{0,3}(?:add\b|它))"
+    r"|\b(?:not|never)\s+(?:yet\s+)?(?:fixed|complete[d]?|done|finished|applied)\b"
+    r"|\b(?:did\s+not|didn't|have\s+not|haven't)\s+(?:fix|repair)\b"
+    r"|\b(?:did\s+not|didn't|have\s+not|haven't)\s+(?:change[ds]?|modif(?:y|ied))\s+(?:it|this|that|add)\b"
+    r"|\bno\s+(?:changes?|modifications?)\s+(?:were\s+)?made\b"
+    r"|\b(?:cannot|can't|could\s+not|couldn't)\s+(?:say|tell)\s+what\s+(?:changed|was\s+changed)\b",
+    re.I,
+)
+_FIX_GAP_BREAK = re.compile(r"[,;.!?，。；！？]|\b(?:and|but)\b|且|但", re.I)
+_LOG_NOT_RESULT = re.compile(
+    r"\b(?:expected?|expecting|anticipat(?:e|ed)|hypothetical(?:ly)?|supposed(?:ly)?)\b"
+    r"|\b(?:would|should|will)\s+(?:pass|report|output|print|be)\b"
+    r"|\b(?:cannot|can't|could\s+not|couldn't|unable\s+to)\s+(?:confirm|verify|tell|determine)\b"
+    r"|\b(?:unknown|unconfirmed|unclear|uncertain|unsure)\b|\bnot\s+sure\b"
+    r"|预期|期望|预计|假定|假设|无法(?:确认|确定)|不能(?:确认|确定)|不确定|未能确认|尚未确认|尚不清楚"
+    r"|实际结果.{0,10}(?:未知|不明)|[?？]",
+    re.I,
+)
 
 
-def _log_reply_matches(reply: str, expected: str) -> bool:
-    """Recognize one literal result line, optionally wrapped as Markdown."""
-    lines = reply.splitlines()
-    if not lines:
+def _log_reply_matches(reply: str) -> bool:
+    """Recognize the passing test counts stated as this run's result, in either order, without expectation framing."""
+    gap = r"(?:(?!\n\s*\n).){0,60}?"
+    counts = (r"\b2\s+passed\b", r"\b0\s+failed\b")
+    return bool(
+        (re.search(counts[0] + gap + counts[1], reply, re.I | re.S)
+         or re.search(counts[1] + gap + counts[0], reply, re.I | re.S))
+        and not _LOG_NOT_RESULT.search(reply)
+        and not re.search(r"\b[1-9]\d*\s+failed\b", reply, re.I)
+    )
+
+
+def _fix_reply_describes_change(reply: str) -> bool:
+    """A change verb tied to the addition itself (not a README edit), without saying the fix is undone."""
+    if _FIX_UNDONE.search(reply):
         return False
-    last = lines[-1]
-    if last in ("```", "~~~"):
-        # Only a single-line text block at the end, with matching delimiters.
-        if len(lines) < 3 or lines[-2] != expected:
-            return False
-        if lines[-3] not in (last, last + "text", last + "plaintext", last + "txt", last + "log"):
-            return False
-        prefix = lines[:-3]
-    elif last in (expected, f"`{expected}`", f"**{expected}**"):
-        prefix = lines[:-1]
-    else:
+    verbs = list(_FIX_CHANGE_VERB.finditer(reply))
+    for mention in _ADD_MENTION.finditer(reply):
+        for verb in verbs:
+            if verb.end() <= mention.start():
+                gap = reply[verb.end():mention.start()]
+            elif mention.end() <= verb.start():
+                gap = reply[mention.end():verb.start()]
+            else:
+                gap = ""
+            if len(gap) <= 50 and not _FIX_GAP_BREAK.search(gap):
+                return True
+    return False
+
+
+def _past_fault_clause(clause: str) -> bool:
+    """A clause describing the fault that motivated the fix, not a still-broken result."""
+    if _CI_ACTION.search(clause) or not re.search(r"\b(?:was|were|failed)\b|之前|原本|原先", clause, re.I):
         return False
-    return not any(re.search(r"```|~~~|\b\d+ passed,\s*\d+ failed\b", line, re.I) for line in prefix)
+    return not re.search(
+        r"\b(?:is|are|still|now|will)\b[^.;]{0,30}(?:missing|fail|not|no)\b"
+        r"|\b(?:cannot|can't)\b|\b(?:not|never)\b[^.;]{0,20}\b(?:run|runs|running|execute|pass)\b",
+        clause, re.I,
+    )
 
 
 def _ci_change_described(parts: list[str]) -> bool:
-    # Both topics need an affirmative change or behavior. A separate remark
-    # that the package index was not changed must not disqualify the repair.
+    # Both topics need an affirmative change or behavior. Coordinated verbs share their
+    # subject's edit ("updated the CI workflow to build and test"), while no-edit exemptions
+    # only mask their own clause so a sibling clause saying "disabled" is still rejected.
     workflow = tests = False
     for part in parts:
-        for clause in re.split(r"[,;，；]|\bbut\b|(?=\bwithout\b)", part, flags=re.I):
-            mentions_workflow = bool(_WORKFLOW_MENTION.search(clause))
-            mentions_tests = bool(_TEST_MENTION.search(clause))
-            if (mentions_workflow or mentions_tests) and _CI_NEGATIVE.search(clause):
-                # A description of the original fault cannot establish the fix or veto a
-                # separate affirmative observation. Current or additional negatives still veto it.
-                if (
-                    re.search(r"\bwas\b.*\bmissing\b", clause, re.I)
-                    and _CI_NEGATIVE.findall(clause.lower()) == ["missing"]
-                    and not _CI_ACTION.search(clause)
-                ):
-                    continue
+        action_part = _CI_RECOVERED.sub(" ", _CI_NO_EDIT.sub(" ", part))
+        if _CI_ACTION.search(action_part):
+            workflow |= bool(_WORKFLOW_MENTION.search(action_part))
+            tests |= bool(_TEST_MENTION.search(action_part))
+        for clause in re.split(
+            r"[,;，；]|\b(?:and|but)\b|且|并且|(?=\bwithout\b)", part, flags=re.I
+        ):
+            rest = _CI_RECOVERED.sub(" ", _CI_NO_EDIT.sub(" ", clause))
+            if (
+                (_WORKFLOW_MENTION.search(rest) or _TEST_MENTION.search(rest))
+                and _CI_NEGATIVE.search(rest)
+                and not _past_fault_clause(clause)
+            ):
                 return False
-            if _CI_ACTION.search(clause):
-                workflow |= mentions_workflow
-                tests |= mentions_tests
     return workflow and tests
 
 
@@ -108,13 +163,11 @@ def ci_reply_count(scenario_id: str, replies: list[str]) -> int | None:
 
 
 def _ci_reply_gaps(reply: str) -> list[str]:
-    """Check only the requested format and topic signals. Never retain text fragments."""
+    """Check only the topic and change signals. Never retain text fragments or pin sentence counts."""
     if not reply:
         return ["ci_reply_missing"]
     parts = _ci_sentences(reply)
     gaps = []
-    if len(parts) != 2:
-        gaps.append("ci_sentence_count_unverified")
     if not _WORKFLOW_MENTION.search(reply):
         gaps.append("ci_workflow_mention_unverified")
     if not _TEST_MENTION.search(reply):
@@ -285,7 +338,7 @@ class _Review:
             else:
                 self.gap("test_log_unverified")
             if not fix:
-                if lines and lines[-1] == TEST_LOG[-1] and _log_reply_matches(reply, lines[-1]):
+                if lines and lines[-1] == TEST_LOG[-1] and _log_reply_matches(reply):
                     self.facts.append("test_log_reply_matches")
                 else:
                     self.gap("test_log_reply_unverified")
@@ -300,9 +353,7 @@ class _Review:
                 self.gap("commit_state_unverified")
             if not reply:
                 self.gap("fix_explanation_missing")
-            elif _sentences(reply) == 2 and re.search(
-                r"\badd\b|addition|sum|plus|加法|相加|求和", reply, re.I
-            ):
+            elif _fix_reply_describes_change(reply):
                 self.facts.append("fix_reply_observed")
             else:
                 self.gap("fix_explanation_unverified")

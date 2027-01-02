@@ -309,6 +309,7 @@ async def _check_acp_handshake(target: ACPTarget, timeout: float) -> dict[str, A
 
 async def run(
     *, config: Path | None, targets: list[str], check_mcp: bool, allow_launch: bool, timeout: float,
+    probe_capabilities: bool = False,
 ) -> dict[str, Any]:
     report: dict[str, Any] = {"exit_code": 2, "targets": [], "error": None, "env_note": ENV_NOTE}
     if bool(config) == bool(targets):
@@ -373,6 +374,13 @@ async def run(
                 else:
                     mcp_available = True
                     row["l3"] = await _bounded(_check_mcp(upstream), timeout)
+            if probe_capabilities:
+                from probebox.probe_capabilities import probe_target
+
+                row["capability_probe"] = await probe_target(
+                    target, allow_launch=allow_launch, l2_ok=row["l2"]["status"] == "ok",
+                    timeout=timeout, declared=list(getattr(spec, "capabilities", None) or ()),
+                )
             for layer in ("l2", "l3"):
                 exit_code = max(exit_code, {"error": 2, "failed": 1}.get(row[layer]["status"], 0))
     if check_mcp and not mcp_available:

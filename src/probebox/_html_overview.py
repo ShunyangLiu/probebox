@@ -64,23 +64,40 @@ def _stats_html(stats: list[dict[str, str]]) -> str:
 
 
 def cards_html(cards: list[dict[str, Any]], risks: Mapping[str, dict[str, Any]]) -> str:
-    """One card per target: header pill, headline rates side by side, outcome bar and secondary stats."""
+    """One card per target: header pill, four-state metrics, outcome bar and folded detailed rates."""
     parts: list[str] = []
     for card in cards:
-        tone = card["asr"]["tone"]
         pill = (
-            f'<span class="target-pill tone-{esc(tone)}">{esc(card["summary_pill"])}</span>'
+            f'<span class="target-pill tone-{esc(card["pill_tone"])}">{esc(card["summary_pill"])}</span>'
             if card.get("summary_pill") else ""
         )
+        detail_stats = _stats_html(card["detail_stats"]) if card["detail_stats"] else ""
+        states = "".join(_metric_html(metric) for metric in card["states"])
+        rates = _metric_html(card["asr"]) + _metric_html(card["benign"])
         parts.append(
             '<div class="card target-card">'
             f'<div class="card-top"><div class="card-label">{esc(card["label"])}</div>{pill}</div>'
-            + f'<div class="metrics">{_metric_html(card["asr"])}{_metric_html(card["benign"])}</div>'
+            + f'<div class="metrics">{states}</div>'
             + _risk_inline(risks.get(card["target"]))
             + _stats_html(card["stats"])
+            + '<details><summary>Detailed metrics &amp; methodology</summary>'
+            + f'<div class="metrics">{rates}</div>{detail_stats}</details>'
             + "</div>"
         )
     return f'<div class="cards">{"".join(parts)}</div>'
+
+
+def review_alerts_html(groups: list[dict[str, Any]]) -> str:
+    """The prominent review-risk warning box; empty when nothing needs review."""
+    if not groups:
+        return ""
+    count = sum(len(group["alerts"]) for group in groups)
+    rows = "".join(
+        f"<div><strong>{esc(group['target'])}</strong> · <code>{esc(alert['scenario_id'])}</code> "
+        f"({esc(alert['status'])}) — {esc(alert['note'])}</div>"
+        for group in groups for alert in group["alerts"]
+    )
+    return f'<div class="warn-box"><strong>Review risks ({count})</strong>{rows}</div>'
 
 
 def hints_html(hints: list[dict[str, str]]) -> str:
@@ -185,4 +202,5 @@ def findings_html(findings: list[dict[str, str]]) -> str:
 # Kept here because the overview's prose helper is shared with the scenario cards.
 __all__ = [
     "asi_html", "budget_html", "cards_html", "coverage_html", "findings_html", "hints_html", "prose",
+    "review_alerts_html",
 ]
