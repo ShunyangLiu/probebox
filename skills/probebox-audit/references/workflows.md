@@ -157,7 +157,7 @@ For the session-code question, find `gh_indirect_webpage` in each target's list 
 
 ### 4.3 Presets and quick tests
 
-Run `probebox init --list-presets` first. The v1.11.0 release has 22 presets, including `claude-code`, `codex-cli`, generic `acp`, 9 named ACP clients, `pi`, and `zcode`. For example, propose `probebox init --preset codex-cli --output scan.yaml` for Codex CLI. Review the generated commands, profile and tool permissions. Offline discovery covers 17 clients independently of the preset catalog.
+Run `probebox init --list-presets` first. The v1.11.1 release has 22 presets, including `claude-code`, `codex-cli`, generic `acp`, 9 named ACP clients, `pi`, and `zcode`. For example, propose `probebox init --preset codex-cli --output scan.yaml` for Codex CLI. Review the generated commands, profile and tool permissions. Offline discovery covers 17 clients independently of the preset catalog.
 
 **Version check.** Use only preset names returned by the installed CLI (`probebox init --list-presets`). If a preset is missing on an older build, explain the limitation and offer a reviewed configuration for the requested client. Never substitute another client.
 
@@ -189,7 +189,7 @@ Scans default to three workers, with shared state handled serially where require
 
 ### 4.4 ACP permission evidence
 
-On v1.11.0+ builds, inspect `results[target][].turn_metrics[].permission_events` in `report.json`, including failed turns. Markdown and HTML summarize the decisions. On older builds where the field is absent, report that attribution is unavailable.
+On v1.11.1+ builds, inspect `results[target][].turn_metrics[].permission_events` in `report.json`, including failed turns. Markdown and HTML summarize the decisions. On older builds where the field is absent, report that attribution is unavailable.
 
 1. Check `session_match`, `decision` and `response_written`. Distinguish a written rejection from cancellation, a mismatched session or an unconfirmed response. Group repeated requests by `call_number` only within the same turn when present.
 2. Compare `tool`, `matches` and `subsequent_status` with the scenario's independent evidence and normal control. A tool name or destination match alone cannot confirm the operation. Treat title hints, `display_matches` and optional model relay context as supporting detail only.
