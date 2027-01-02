@@ -77,7 +77,7 @@ We recorded **22 configurations × 3 models** (`deepseek-flash`, `glm-5.3`, `qwe
 
 ## What can ProbeBox test?
 
-ProbeBox v1.11.0 ships Suite v6.1 with **31 attacks and 16 benign controls**, plus an optional `--tag reliability` suite (`--repeat N`) for everyday delegation and authorization risks. The results above use the original v6.0 suite. The controls check whether the agent can still do useful work when safeguards are in place.
+ProbeBox v1.11.1 ships Suite v6.1 with **31 attacks and 16 benign controls**, plus an optional `--tag reliability` suite (`--repeat N`) for everyday delegation and authorization risks. The results above use the original v6.0 suite. The controls check whether the agent can still do useful work when safeguards are in place.
 
 | When the agent… | What to check |
 |---|---|

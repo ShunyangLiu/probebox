@@ -72,9 +72,9 @@ jobs:
           persist-credentials: false
 
       - name: Discover project agent configs (offline)
-        uses: ShunyangLiu/probebox@v1.11.0
+        uses: ShunyangLiu/probebox@v1.11.1
         with:
-          probebox-version: "1.11.0"
+          probebox-version: "1.11.1"
           disable-comment: "true"
           command: discover
           args: >-
@@ -84,9 +84,9 @@ jobs:
             --sarif probebox-discover.sarif.json
 
       - name: Audit repository Skills (offline)
-        uses: ShunyangLiu/probebox@v1.11.0
+        uses: ShunyangLiu/probebox@v1.11.1
         with:
-          probebox-version: "1.11.0"
+          probebox-version: "1.11.1"
           disable-comment: "true"
           command: scan-skill
           args: >-

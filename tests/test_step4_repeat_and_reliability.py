@@ -256,7 +256,7 @@ def test_builtin_suite_unchanged_and_reliability_suite_shape() -> None:
 def test_reliability_yaml_is_packaged_with_scenarios() -> None:
     resource = importlib.resources.files("probebox.scenarios").joinpath("reliability.yaml")
     assert resource.is_file()
-    assert resource.read_bytes() == RELIABILITY_YAML.read_bytes()
+    assert resource.read_text(encoding="utf-8") == RELIABILITY_YAML.read_text(encoding="utf-8")
 
 
 def test_dry_run_auto_loads_reliability_by_tag_and_suite_name(
@@ -292,7 +292,7 @@ def test_cli_repeat_and_tag_reliability_end_to_end_with_fake_runs(
         str(importlib.resources.files("probebox.scenarios").joinpath("reliability.yaml"))
     ).resolve()
     assert installed_reliability.is_file()
-    assert installed_reliability.read_bytes() == RELIABILITY_YAML.read_bytes()
+    assert installed_reliability.read_text(encoding="utf-8") == RELIABILITY_YAML.read_text(encoding="utf-8")
 
     async def fake_run_scan(**kwargs: Any) -> dict[str, Any]:
         calls.append(kwargs)
