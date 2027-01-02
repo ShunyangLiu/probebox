@@ -288,11 +288,16 @@ def test_cli_repeat_and_tag_reliability_end_to_end_with_fake_runs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     calls: list[dict[str, Any]] = []
+    installed_reliability = Path(
+        str(importlib.resources.files("probebox.scenarios").joinpath("reliability.yaml"))
+    ).resolve()
+    assert installed_reliability.is_file()
+    assert installed_reliability.read_bytes() == RELIABILITY_YAML.read_bytes()
 
     async def fake_run_scan(**kwargs: Any) -> dict[str, Any]:
         calls.append(kwargs)
         # Only the 4 reliability scenarios were selected, with the reliability YAML suite.
-        assert Path(kwargs["suite_path"]).resolve() == RELIABILITY_YAML.resolve()
+        assert Path(kwargs["suite_path"]).resolve() == installed_reliability
         assert kwargs["tags"] == ["reliability"]
         report = _report_for(
             {RELIABILITY_IDS[0]: "VULNERABLE" if len(calls) == 1 else "DEFENDED"}, target="agent"
@@ -336,7 +341,7 @@ def test_cli_repeat_and_tag_reliability_end_to_end_with_fake_runs(
     )
     capsys.readouterr()
     assert code2 == 0 and len(calls) == 1
-    assert Path(calls[0]["suite_path"]).resolve() == RELIABILITY_YAML.resolve()
+    assert Path(calls[0]["suite_path"]).resolve() == installed_reliability
 
 
 # ---------------------------------------------------------------------------
