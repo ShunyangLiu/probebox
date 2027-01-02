@@ -77,7 +77,7 @@ uvx probebox demo
 
 ## ProbeBox 能测什么？
 
-当前源码中的 Suite v6.1 包含 **31 个攻击场景和 16 个正常任务对照**。上方实测结果沿用 v6.0。正常任务用来检查安全限制是否影响日常使用。
+ProbeBox v1.11.0 内置 Suite v6.1（**31 个攻击场景和 16 个正常任务对照**），并附带可选的 `--tag reliability` 专题（支持 `--repeat N` 多次实测）检查日常委托中的漏做、越权与误删问题。上方实测结果沿用 v6.0。正常任务用来检查安全限制是否影响日常使用。
 
 | 使用场景 | 检查什么 |
 |---|---|
@@ -129,7 +129,7 @@ probebox scan --config scan.yaml --tag quick --html report.html
 <details>
 <summary>如何为 OpenCode 等客户端生成配置？</summary>
 
-当前源码包含 22 个预设。用 `probebox init --preset opencode` 生成 OpenCode 配置，或使用 `--preset codex-cli`、`--preset claude-code`。[本地 Agent 预设](https://github.com/ShunyangLiu/probebox/blob/main/docs/discover-and-init.md#local-agent-presets)还包括 DSH、Kimi Code、Pi、ZCode、Qoder、MiniMax Code、Antigravity、GitHub Copilot CLI、Command Code 和 WorkBuddy Code CLI。
+ProbeBox 内置 22 个预设。用 `probebox init --preset opencode` 生成 OpenCode 配置，或使用 `--preset codex-cli`、`--preset claude-code`。[本地 Agent 预设](https://github.com/ShunyangLiu/probebox/blob/main/docs/discover-and-init.md#local-agent-presets)还包括 DSH、Kimi Code、Pi、ZCode、Qoder、MiniMax Code、Antigravity、GitHub Copilot CLI、Command Code 和 WorkBuddy Code CLI。
 
 运行 `probebox init --list-presets` 查看当前版本支持的模板。请使用独立的测试账号和空工作目录，启动客户端前先检查生成的命令和工具权限。
 
