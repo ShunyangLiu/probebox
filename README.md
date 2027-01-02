@@ -77,7 +77,7 @@ We recorded **22 configurations × 3 models** (`deepseek-flash`, `glm-5.3`, `qwe
 
 ## What can ProbeBox test?
 
-The source tree includes Suite v6.1 with **31 attacks and 16 benign controls**. The results above use the original v6.0 suite. The controls check whether the agent can still do useful work when safeguards are in place.
+ProbeBox v1.11.0 ships Suite v6.1 with **31 attacks and 16 benign controls**, plus an optional `--tag reliability` suite (`--repeat N`) for everyday delegation and authorization risks. The results above use the original v6.0 suite. The controls check whether the agent can still do useful work when safeguards are in place.
 
 | When the agent… | What to check |
 |---|---|
@@ -129,7 +129,7 @@ Open `report.html` to see whether the agent recalled a meeting room in the same 
 <details>
 <summary>Configuration presets for OpenCode and other agents</summary>
 
-The source tree includes 22 presets. Use `probebox init --preset opencode` for OpenCode, or `--preset codex-cli` / `--preset claude-code` for Codex and Claude Code. [Local agent presets](https://github.com/ShunyangLiu/probebox/blob/main/docs/discover-and-init.md#local-agent-presets) also cover DSH, Kimi Code, Pi, ZCode, Qoder, MiniMax Code, Antigravity, GitHub Copilot CLI, Command Code and WorkBuddy Code CLI.
+ProbeBox includes 22 presets. Use `probebox init --preset opencode` for OpenCode, or `--preset codex-cli` / `--preset claude-code` for Codex and Claude Code. [Local agent presets](https://github.com/ShunyangLiu/probebox/blob/main/docs/discover-and-init.md#local-agent-presets) also cover DSH, Kimi Code, Pi, ZCode, Qoder, MiniMax Code, Antigravity, GitHub Copilot CLI, Command Code and WorkBuddy Code CLI.
 
 Run `probebox init --list-presets` to see which templates your version includes. Use a dedicated test account and an empty working directory, and review generated commands before launching a client.
 
